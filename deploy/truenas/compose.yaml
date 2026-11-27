@@ -1,0 +1,26 @@
+# TrueNAS SCALE custom app (24.10+, Docker apps).
+#
+# deploy-truenas.sh fills in __IMAGE__ and __PORT__ before creating the app.
+# The same file works for a manual "Install via YAML" in the TrueNAS UI: replace
+# both placeholders first.
+services:
+  workbench:
+    image: __IMAGE__
+    restart: unless-stopped
+    ports:
+      - "__PORT__:8787"
+    environment:
+      WORKBENCH_ADDR: 0.0.0.0:8787
+      WORKBENCH_DATA_DIR: /data
+      RUST_LOG: info
+    volumes:
+      - workbench-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  workbench-data:
