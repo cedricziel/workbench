@@ -13,6 +13,7 @@ Run from the repository root. Stop on the first failure.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+python3 scripts/test_deploy_truenas.py
 ```
 
 ## 2. HTTP pipeline smoke test
@@ -62,9 +63,36 @@ rm -rf "$MCP_DATA"
 Expect `serverInfo.name == "workbench"`, three tools, and a queued job from
 `submit_request`. MCP stdout must contain only JSON-RPC lines.
 
+## 4. Container smoke test (requires Docker)
+
+```sh
+set -euo pipefail
+IMAGE=workbench:verify
+docker build -t "$IMAGE" .
+docker run -d --rm --name workbench-verify -p 18789:8787 "$IMAGE"
+trap 'docker rm -f workbench-verify >/dev/null 2>&1 || true' EXIT
+for _ in $(seq 1 30); do
+  [ "$(docker inspect -f '{{.State.Health.Status}}' workbench-verify)" = healthy ] && break
+  sleep 1
+done
+curl -fsS http://127.0.0.1:18789/api/health
+```
+
+The container must report healthy and serve `/api/health`. Submission and
+deployment behave as in step 2.
+
+## 5. Deployment script
+
+`python3 scripts/test_deploy_truenas.py` (step 1) covers the TrueNAS API
+contract with a mock: create payload, redeploy call, auth failures, and
+required arguments. A live deploy needs `TRUENAS_URL` and `TRUENAS_API_KEY`;
+see `docs/deployment.md`. Do not run a live deploy as part of routine checks.
+
 ## What this covers
 
 - Pipeline transitions and terminal state (unit tests).
 - Artifact validation and HTML escaping (unit tests).
 - MCP handshake, tool listing, submission, invalid input (unit tests).
 - Real binary: HTTP submit, deploy, served page, MCP stdio (steps 2-3).
+- Container image builds, becomes healthy, serves the API (step 4).
+- Deploy script request shapes and failure modes (step 5).

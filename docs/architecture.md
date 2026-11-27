@@ -18,8 +18,9 @@ the surfaces or the pipeline.
 - Authentication, multi-tenancy, quotas.
 - Durable job storage and horizontal workers.
 - A real model-backed agent (the current agent is deterministic).
-- Container image builds and remote deploys (the traits exist; adapters are
-  next).
+- Container image builds and remote deploys **for generated apps** (the traits
+  exist; adapters are next). Workbench itself is already containerized and
+  continuously deployed to hive.
 
 ## Pipeline
 
@@ -173,6 +174,18 @@ $WORKBENCH_DATA_DIR/
   jobs/<job-id>/build/    build artifact
   apps/<job-id>/          deployed app served at /apps/<job-id>/
 ```
+
+## Deploying workbench itself
+
+Workbench is a container image built from the repository `Dockerfile`, served
+by a TrueNAS SCALE custom app on hive. CI runs on every push to `main`:
+tests, image build, push to the Forgejo registry, then
+`app.redeploy` followed by a wait for `RUNNING`.
+
+This is deliberately separate from the `Deployer` port: the port deploys
+_factory output_, while this pipeline deploys _the factory_. They share the
+same principle — one standard path, configured in one place. Details and
+secrets are in [deployment.md](deployment.md).
 
 ## Failure semantics
 
