@@ -1,0 +1,8 @@
+target
+.git
+.workbench
+.opencode
+docs
+deploy
+scripts
+README.md

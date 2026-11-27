@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1.89-slim-bookworm AS build
+WORKDIR /src
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release -p workbench-server --bin workbench
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home workbench \
+    && mkdir -p /data \
+    && chown workbench:workbench /data
+
+COPY --from=build /src/target/release/workbench /usr/local/bin/workbench
+
+USER workbench
+ENV WORKBENCH_ADDR=0.0.0.0:8787 \
+    WORKBENCH_DATA_DIR=/data \
+    RUST_LOG=info
+
+VOLUME ["/data"]
+EXPOSE 8787
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8787/api/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/workbench"]
+CMD ["serve"]
