@@ -1,0 +1,16 @@
+[package]
+name = "workbench-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+workbench-core = { path = "../workbench-core" }
+
+[dev-dependencies]
+tempfile.workspace = true
