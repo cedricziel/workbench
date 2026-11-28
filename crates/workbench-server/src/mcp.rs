@@ -184,8 +184,52 @@ fn tools() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
     use workbench_core::Stage;
+
+    /// Generous default because CI containers can be much slower than a dev
+    /// machine; override with `WORKBENCH_TEST_TIMEOUT_SECS` when needed.
+    const DEFAULT_TEST_TIMEOUT_SECS: u64 = 60;
+    const TEST_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+    fn test_timeout() -> Duration {
+        let secs = std::env::var("WORKBENCH_TEST_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(DEFAULT_TEST_TIMEOUT_SECS);
+        Duration::from_secs(secs)
+    }
+
+    async fn wait_for_deployed<F, Fut>(job_id: &str, mut observe: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = (Stage, Option<String>)>,
+    {
+        let timeout = test_timeout();
+        let started = Instant::now();
+        loop {
+            let (stage, error) = observe().await;
+            match stage {
+                Stage::Deployed => return,
+                Stage::Failed => panic!(
+                    "job {job_id} failed after {:?}: {}",
+                    started.elapsed(),
+                    error.unwrap_or_default()
+                ),
+                _ => {}
+            }
+            if started.elapsed() >= timeout {
+                panic!(
+                    "job {job_id} did not reach deployed within {timeout:?} \
+                     (elapsed: {:?}, last observed stage: {stage:?})",
+                    started.elapsed()
+                );
+            }
+            tokio::time::sleep(TEST_POLL_INTERVAL).await;
+        }
+    }
 
     fn test_factory() -> (Arc<Factory>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -268,23 +312,23 @@ mod tests {
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
         let id = job["id"].as_str().unwrap().to_string();
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let current = tool_call(&factory, "get_request", json!({ "id": id })).await;
-            let job: Value =
-                serde_json::from_str(current["content"][0]["text"].as_str().unwrap()).unwrap();
-            let stage = job["stage"].as_str().unwrap();
-            if stage == "deployed" {
-                assert!(job["deployment"]["url"].as_str().unwrap().contains(&id));
-                break;
+        wait_for_deployed(&id, || {
+            let (factory, id) = (factory.clone(), id.clone());
+            async move {
+                let current = tool_call(&factory, "get_request", json!({ "id": id })).await;
+                let job: Value =
+                    serde_json::from_str(current["content"][0]["text"].as_str().unwrap()).unwrap();
+                let stage = serde_json::from_value(job["stage"].clone()).unwrap();
+                let error = job["error"].as_str().map(str::to_owned);
+                (stage, error)
             }
-            assert_ne!(stage, "failed");
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "job did not finish in time"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        })
+        .await;
+
+        let current = tool_call(&factory, "get_request", json!({ "id": id })).await;
+        let job: Value =
+            serde_json::from_str(current["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(job["deployment"]["url"].as_str().unwrap().contains(&id));
     }
 
     #[tokio::test]
@@ -321,23 +365,13 @@ mod tests {
             })
             .await
             .unwrap();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let current = factory.store().get(job.id).await.unwrap().unwrap();
-            if current.stage == Stage::Deployed {
-                break;
+        wait_for_deployed(&job.id.to_string(), || {
+            let factory = factory.clone();
+            async move {
+                let current = factory.store().get(job.id).await.unwrap().unwrap();
+                (current.stage, current.error)
             }
-            assert_ne!(
-                current.stage,
-                Stage::Failed,
-                "{}",
-                current.error.unwrap_or_default()
-            );
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "job did not finish in time"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        })
+        .await;
     }
 }
