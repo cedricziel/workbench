@@ -84,6 +84,8 @@ test("renders the console, a tool card, and an error card", async ({
     page.getByText("Coffee Shop", { exact: true }).first(),
   ).toBeVisible();
 
+  await page.getByRole("button", { name: "Chat" }).click();
+
   await page
     .getByPlaceholder("Describe the app or the change…")
     .fill("add a page");

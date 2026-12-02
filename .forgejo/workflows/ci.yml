@@ -57,7 +57,7 @@ jobs:
           git fetch -q --depth 1 origin "$GITHUB_REF"
           git checkout -q FETCH_HEAD
       - name: Enable pnpm
-        run: corepack enable && corepack prepare pnpm@12.15.0 --activate
+        run: corepack enable && corepack prepare pnpm@12.25.1 --activate
       - name: Install UI dependencies
         run: cd ui && pnpm install --frozen-lockfile
       - name: Test and build UI
