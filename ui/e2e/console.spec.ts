@@ -77,8 +77,7 @@ test("renders the console, a tool card, and an error card", async ({
     }),
   );
 
-  await page.goto("/");
-  await page.getByRole("button", { name: "Chat" }).click();
+  await page.goto("/projects/coffee-shop/chat");
 
   await expect(page.getByRole("heading", { name: "workbench" })).toBeVisible();
   await expect(
