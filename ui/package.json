@@ -12,6 +12,7 @@
   "dependencies": {
     "@assistant-ui/react": "^0.15.38",
     "@assistant-ui/react-markdown": "^0.14.26",
+    "assistant-stream": "^0.3.59",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

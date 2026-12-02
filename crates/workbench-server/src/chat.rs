@@ -256,7 +256,9 @@ impl ChatService {
                 if frames.is_closed() {
                     stop!(MessageStatus::Incomplete);
                 }
-                let (payload, is_error) = self.execute(&call.name, &call.arguments).await;
+                let (payload, is_error) = self
+                    .execute(request.thread_id, &call.name, &call.arguments)
+                    .await;
                 if let Some(ChatPart::ToolCall {
                     result,
                     is_error: rendered_error,
@@ -362,14 +364,32 @@ impl ChatService {
 
     /// Runs one tool through the shared MCP dispatch and returns the payload
     /// shown to both the model and the UI.
-    async fn execute(&self, name: &str, arguments: &Value) -> (Value, bool) {
+    async fn execute(&self, thread_id: ThreadId, name: &str, arguments: &Value) -> (Value, bool) {
         match self.toolset.call(name, arguments.clone()).await {
             Ok(result) => {
                 let is_error = result
                     .get("isError")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                (tool_payload(&result), is_error)
+                let payload = tool_payload(&result);
+                if !is_error && name == "create_project" {
+                    // A project created in an unscoped thread scopes that
+                    // thread to the project, so switching projects finds it.
+                    if let Some(project) = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| id.parse().ok())
+                    {
+                        if let Err(err) = self
+                            .conversations
+                            .update_thread(thread_id, None, Some(project))
+                            .await
+                        {
+                            tracing::warn!(error = %err, "failed to scope the thread to its project");
+                        }
+                    }
+                }
+                (payload, is_error)
             }
             Err((_, message)) => (json!({ "error": message }), true),
         }

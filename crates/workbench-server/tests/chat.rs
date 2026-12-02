@@ -330,6 +330,37 @@ async fn chat_stops_after_eight_turns() {
 }
 
 #[tokio::test]
+async fn creating_a_project_scopes_an_unscoped_thread() {
+    let (server, _dir, _db) = common::test_server().await;
+    let model = ScriptedModel::new(vec![
+        call_turn("create_project", json!({ "name": "Adopted Shop" })),
+        text_turn("created"),
+    ]);
+    let router = router_with(&server, model.clone());
+    let thread_id = thread(&server, None).await;
+
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(user_message("create a shop", &thread_id)),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let _ = sse_frames(response).await;
+
+    let detail = server
+        .conversations()
+        .get_thread_detail(uuid::Uuid::parse_str(&thread_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let projects = server.factory.list_projects().await.unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(detail.thread.project_id, Some(projects[0].id));
+}
+
+#[tokio::test]
 async fn chat_persists_the_turn_and_titles_the_thread() {
     let (server, _dir, _db) = common::test_server().await;
     let model = ScriptedModel::new(vec![text_turn("hello")]);

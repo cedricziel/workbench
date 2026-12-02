@@ -35,9 +35,9 @@
 - [x] 7.4 Require `thread_id` on `POST /api/chat`, replace the thread's active message path each turn, and persist the assistant result; verify a reload returns the same transcript.
 - [ ] 7.5 Persist a partial assistant message as `incomplete` on client disconnect and mark in-flight messages `incomplete` on restart; verify both paths.
 - [x] 7.6 Derive and edit thread titles; verify the first user message titles an untitled thread and an explicit title is preserved.
-- [ ] 7.7 Implement the assistant-ui thread-list and history adapters and a per-project sidebar using `ThreadListPrimitive`; verify new thread, project filter, switch, rename, delete, and reload.
-- [ ] 7.8 Associate a thread with the selected project at creation, adopt a project created in an unscoped thread, reject moving a scoped thread, and clear the association when the project disappears; verify each path.
-- [ ] 7.9 Switch projects through the selector: reload the project's thread list and open its most recent thread or a new one; verify the previous thread keeps its project and is still listed there.
+- [x] 7.7 Implement the assistant-ui thread-list and history adapters and a per-project sidebar using `ThreadListPrimitive`; verify new thread, project filter, switch, rename, delete, and reload.
+- [x] 7.8 Associate a thread with the selected project at creation, adopt a project created in an unscoped thread, reject moving a scoped thread, and clear the association when the project disappears; verify each path.
+- [x] 7.9 Switch projects through the selector: reload the project's thread list and open its most recent thread or a new one; verify the previous thread keeps its project and is still listed there.
 
 ## 8. Write-tool approvals
 
