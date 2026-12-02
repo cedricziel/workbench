@@ -1,44 +1,45 @@
 //! Postgres container fixture for tests.
 //!
-//! Every test that touches storage gets its own container, so tests stay
-//! isolated and parallel without a shared database or cleanup ordering. This is
-//! compiled for this crate's tests and, behind the `test-support` feature, for
-//! the integration test binaries of the other crates.
+//! One container serves a whole test process and every test gets a database of
+//! its own. Starting a container costs seconds, creating a database costs
+//! milliseconds, so sharing the container keeps tests parallel and isolated
+//! without paying that cost per test. This is compiled for this crate's tests
+//! and, behind the `test-support` feature, for the integration test binaries of
+//! the other crates.
 
+use sqlx::Connection;
+use std::sync::{Arc, LazyLock, Weak};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+use uuid::Uuid;
 
 /// Pinned so a schema change and a server major version never move together.
 const IMAGE: &str = "postgres";
 const TAG: &str = "17-alpine";
 
-/// Caps how many containers run at once. Tests still get their own database, but
-/// a full suite would otherwise keep dozens of Postgres instances alive and
-/// eventually fail to start one or kill a connection mid-handshake.
-static RUNNING: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+/// Headroom for a whole test binary running on every core, each test with its
+/// own pool. The default of 100 is close enough to be worth raising.
+const MAX_CONNECTIONS: u32 = 300;
 
-/// A running Postgres container. Dropping it removes the container.
-pub struct TestDatabase {
-    _permit: tokio::sync::OwnedSemaphorePermit,
+/// The container every test in this process shares. The strong reference lives
+/// in the `TestDatabase`s, so the last one to drop takes the container with it
+/// and a finished test binary leaves nothing behind.
+static SESSION: LazyLock<tokio::sync::Mutex<Weak<Session>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(Weak::new()));
+
+struct Session {
+    /// Held for as long as the session lives; dropping it removes the
+    /// container.
     _container: ContainerAsync<GenericImage>,
-    url: String,
+    /// `postgres://user:password@host:port`, without a database.
+    base_url: String,
+    /// The database Postgres creates itself, used to create the others.
+    maintenance: String,
 }
 
-impl TestDatabase {
-    /// Starts a container and waits for Postgres to accept connections.
-    ///
-    /// # Panics
-    ///
-    /// Panics when Docker is unreachable or the container does not become
-    /// healthy. A missing Docker is a broken test environment, not a test
-    /// failure to swallow.
-    pub async fn start() -> Self {
-        let permit = std::sync::Arc::clone(&RUNNING)
-            .acquire_owned()
-            .await
-            .expect("the container semaphore is never closed");
+impl Session {
+    async fn start() -> Self {
         let container = match start_container().await {
             Ok(container) => container,
             // A busy Docker daemon occasionally refuses a create request.
@@ -56,11 +57,49 @@ impl TestDatabase {
             .get_host_port_ipv4(5432.tcp())
             .await
             .expect("the container should publish its port");
-        let url = format!("postgres://workbench:workbench@127.0.0.1:{port}/workbench");
-        wait_until_accepting(&url).await;
+        let base_url = format!("postgres://workbench:workbench@127.0.0.1:{port}");
+        let maintenance = format!("{base_url}/workbench");
+        wait_until_accepting(&maintenance).await;
         Self {
-            _permit: permit,
             _container: container,
+            base_url,
+            maintenance,
+        }
+    }
+}
+
+/// A database of its own on the process-wide container.
+pub struct TestDatabase {
+    /// Held so the container outlives every test using it.
+    _session: Arc<Session>,
+    url: String,
+}
+
+impl TestDatabase {
+    /// Creates an empty database for one test.
+    ///
+    /// # Panics
+    ///
+    /// Panics when Docker is unreachable or the container does not become
+    /// healthy. A missing Docker is a broken test environment, not a test
+    /// failure to swallow.
+    pub async fn start() -> Self {
+        let session = shared_session().await;
+        let name = format!("test_{}", Uuid::new_v4().simple());
+        // The identifier is generated here, and Postgres has no bind parameter
+        // for one. Connect per call rather than keeping a pool: every test runs
+        // on its own runtime, and a pool is tied to the runtime that made it.
+        let mut admin = sqlx::PgConnection::connect(&session.maintenance)
+            .await
+            .expect("the shared container accepts connections");
+        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+            .execute(&mut admin)
+            .await
+            .unwrap_or_else(|err| panic!("creating {name} on the shared container: {err}"));
+        let _ = admin.close().await;
+        let url = format!("{}/{}", session.base_url, name);
+        Self {
+            _session: session,
             url,
         }
     }
@@ -68,6 +107,19 @@ impl TestDatabase {
     pub fn url(&self) -> &str {
         &self.url
     }
+}
+
+/// Returns the process-wide container, starting it on the first call. The lock
+/// covers startup so concurrent callers share one container instead of racing
+/// to start one each.
+async fn shared_session() -> Arc<Session> {
+    let mut slot = SESSION.lock().await;
+    if let Some(session) = slot.upgrade() {
+        return session;
+    }
+    let session = Arc::new(Session::start().await);
+    *slot = Arc::downgrade(&session);
+    session
 }
 
 async fn start_container(
@@ -80,6 +132,11 @@ async fn start_container(
         .with_env_var("POSTGRES_USER", "workbench")
         .with_env_var("POSTGRES_PASSWORD", "workbench")
         .with_env_var("POSTGRES_DB", "workbench")
+        .with_cmd([
+            "postgres".to_string(),
+            "-c".to_string(),
+            format!("max_connections={MAX_CONNECTIONS}"),
+        ])
         .start()
         .await
 }
@@ -89,8 +146,6 @@ async fn start_container(
 /// alone therefore returns too early, so the fixture proves a connection works
 /// before handing the URL out.
 async fn wait_until_accepting(url: &str) {
-    use sqlx::Connection;
-
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let mut last = "no attempt completed".to_string();
     while std::time::Instant::now() < deadline {
@@ -112,4 +167,30 @@ async fn wait_until_accepting(url: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     panic!("Postgres never accepted connections within 120s: {last}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The point of the fixture: separate rows, one container.
+    #[tokio::test]
+    async fn databases_are_isolated_on_one_container() {
+        let first = TestDatabase::start().await;
+        let second = TestDatabase::start().await;
+
+        assert_ne!(first.url(), second.url());
+        assert_eq!(server_of(first.url()), server_of(second.url()));
+
+        for database in [&first, &second] {
+            let connection = sqlx::PgConnection::connect(database.url())
+                .await
+                .expect("each database is reachable");
+            let _ = connection.close().await;
+        }
+    }
+
+    fn server_of(url: &str) -> &str {
+        url.rsplit_once('/').expect("a database URL has a path").0
+    }
 }
