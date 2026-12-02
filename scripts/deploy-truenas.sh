@@ -296,10 +296,6 @@ def compose_config():
     }
 
 
-def desired_environment():
-    return compose_config()["services"]["workbench"]["environment"]
-
-
 def apply_config(client):
     """Merge the current environment into an existing app's stored config.
 
@@ -317,7 +313,7 @@ def apply_config(client):
         "app_update_config",
         {
             "target": APP,
-            "changes": {"services": {"workbench": {"environment": desired_environment()}}},
+            "changes": {"custom_compose_config": compose_config()},
             "expected_revision": revision,
         },
     )

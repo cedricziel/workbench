@@ -302,7 +302,7 @@ class DeployScriptTest(unittest.TestCase):
         updates = tool_calls(state, "app_update_config")
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0]["expected_revision"], "rev-1")
-        environment = updates[0]["changes"]["services"]["workbench"]["environment"]
+        environment = updates[0]["changes"]["custom_compose_config"]["services"]["workbench"]["environment"]
         self.assertEqual(environment["WORKBENCH_MODEL"], "test-model")
         self.assertEqual(environment["WORKBENCH_MODEL_API_KEY"], MODEL_API_KEY)
         self.assertFalse(tool_calls(state, "call_method"))
