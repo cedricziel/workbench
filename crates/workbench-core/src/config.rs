@@ -774,7 +774,9 @@ mod tests {
     fn auth_is_disabled_by_default() {
         let config = config_with(&[]).unwrap();
         assert!(config.auth().is_none());
-        assert!(Config::local("/tmp/workbench", "postgres://localhost/w").auth().is_none());
+        assert!(Config::local("/tmp/workbench", "postgres://localhost/w")
+            .auth()
+            .is_none());
     }
 
     #[test]

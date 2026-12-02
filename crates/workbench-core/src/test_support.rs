@@ -39,17 +39,19 @@ impl TestDatabase {
             .acquire_owned()
             .await
             .expect("the container semaphore is never closed");
-        let container = GenericImage::new(IMAGE, TAG)
-            .with_wait_for(WaitFor::message_on_stderr(
-                "database system is ready to accept connections",
-            ))
-            .with_exposed_port(5432.tcp())
-            .with_env_var("POSTGRES_USER", "workbench")
-            .with_env_var("POSTGRES_PASSWORD", "workbench")
-            .with_env_var("POSTGRES_DB", "workbench")
-            .start()
-            .await
-            .expect("a Postgres container should start; is Docker running?");
+        let container = match start_container().await {
+            Ok(container) => container,
+            // A busy Docker daemon occasionally refuses a create request.
+            // One retry separates that from a real environment problem.
+            Err(first) => {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                start_container().await.unwrap_or_else(|second| {
+                    panic!(
+                        "a Postgres container should start; is Docker running? {first} / {second}"
+                    )
+                })
+            }
+        };
         let port = container
             .get_host_port_ipv4(5432.tcp())
             .await
@@ -66,6 +68,20 @@ impl TestDatabase {
     pub fn url(&self) -> &str {
         &self.url
     }
+}
+
+async fn start_container(
+) -> Result<ContainerAsync<GenericImage>, testcontainers::TestcontainersError> {
+    GenericImage::new(IMAGE, TAG)
+        .with_wait_for(WaitFor::message_on_stderr(
+            "database system is ready to accept connections",
+        ))
+        .with_exposed_port(5432.tcp())
+        .with_env_var("POSTGRES_USER", "workbench")
+        .with_env_var("POSTGRES_PASSWORD", "workbench")
+        .with_env_var("POSTGRES_DB", "workbench")
+        .start()
+        .await
 }
 
 /// The log line above fires twice: initdb starts a temporary server, prints it,

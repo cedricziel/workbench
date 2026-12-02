@@ -21,13 +21,14 @@ use workbench_server::web;
 struct AuthFixture {
     server: workbench_server::Server,
     _dir: tempfile::TempDir,
+    _db: workbench_core::test_support::TestDatabase,
     sessions: Arc<MemorySessionStore>,
     provider: Arc<ScriptedAuthProvider>,
     router: Router,
 }
 
 async fn auth_fixture() -> AuthFixture {
-    let (server, dir) = test_server().await;
+    let (server, dir, db) = test_server().await;
     let provider = ScriptedAuthProvider::new(Identity {
         subject: "user-1".into(),
         username: "alice".into(),
@@ -54,6 +55,7 @@ async fn auth_fixture() -> AuthFixture {
     AuthFixture {
         server,
         _dir: dir,
+        _db: db,
         sessions,
         provider,
         router,
@@ -372,7 +374,7 @@ async fn expired_sessions_are_rejected() {
 
 #[tokio::test]
 async fn disabled_auth_keeps_the_surfaces_open() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let router = server.router();
     assert_eq!(
         get(&router, "/api/projects", &[]).await.status(),

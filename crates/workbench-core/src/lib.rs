@@ -8,10 +8,10 @@ mod factory;
 pub mod ports;
 pub mod recovery;
 pub mod store;
-#[cfg(any(test, feature = "testing"))]
-pub mod testing;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod util;
 
 pub use auth::{
