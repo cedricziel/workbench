@@ -78,6 +78,33 @@ grep -q '^event: project.created' "$DATA/events.sse"
 grep -q '^event: project.updated' "$DATA/events.sse"
 grep -q '^id: ' "$DATA/events.sse"
 
+BOARD=$(curl -fsS "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/board")
+BACKLOG=$(printf '%s' "$BOARD" | python3 -c 'import json,sys; print(json.load(sys.stdin)["stages"][0]["id"])')
+PROGRESS=$(printf '%s' "$BOARD" | python3 -c 'import json,sys; print(json.load(sys.stdin)["stages"][1]["id"])')
+CARD=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/work-items" \
+  -H 'content-type: application/json' \
+  -d "{\"board_stage_id\":\"$BACKLOG\",\"title\":\"Smoke card\",\"description\":\"smoke board page\"}")
+CARD_ID=$(printf '%s' "$CARD" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -fsS -X POST "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/work-items/$CARD_ID/move" \
+  -H 'content-type: application/json' -d "{\"board_stage_id\":\"$PROGRESS\"}" >/dev/null
+
+CARD_STAGE=""
+for _ in $(seq 1 200); do
+  BOARD=$(curl -fsS "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/board")
+  CARD_STAGE=$(printf '%s' "$BOARD" | python3 -c '
+import json,sys
+board=json.load(sys.stdin)
+for stage in board["stages"]:
+    if any(item["id"] == sys.argv[1] for item in stage["items"]):
+        print(stage["name"]); break
+' "$CARD_ID")
+  [ "$CARD_STAGE" = "Done" ] && break
+  sleep 0.1
+done
+[ "$CARD_STAGE" = "Done" ]
+curl -fsS "http://127.0.0.1:$PORT/api/overview" \
+  | python3 -c 'import json,sys; o=json.load(sys.stdin); assert o["projects"][0]["slug"] == sys.argv[1]' "$SLUG"
+
 ATTEMPT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/attempts" \
   -H 'content-type: application/json' \
   -d '{"prompt":"smoke test page"}')
@@ -103,7 +130,7 @@ printf '%s' "$DELETED" | python3 -c 'import json,sys; assert json.load(sys.stdin
 
 curl -sS -X POST "http://127.0.0.1:$PORT/mcp" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 10, names; print(names)'
+  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 21, names; print(names)'
 
 if [ -n "${WORKBENCH_MODEL_API_KEY:-}" ]; then
   curl -sS -N --max-time 120 "http://127.0.0.1:$PORT/api/chat" \
@@ -123,7 +150,7 @@ fi
 `/api/health` must report `status: ok` with one project and one attempt.
 `GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
 built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
-`POST /mcp` must expose the same ten tools, and `/api/chat` must stream `[DONE]`
+`POST /mcp` must expose the same twenty-one tools, and `/api/chat` must stream `[DONE]`
 with a model configured or return `503` without one.
 
 ## 3. Auth smoke test
@@ -160,7 +187,7 @@ curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/api/pro
 curl -fsS -H 'authorization: Bearer smoke-token' \
   -X POST "http://127.0.0.1:$PORT/mcp" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 7'
+  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 21'
 curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/auth/me" \
   | python3 -c 'import json,sys; me=json.load(sys.stdin); assert me["authenticated"] and me["username"] == "ci"'
 ```

@@ -30,14 +30,17 @@ pub use config::{
     MODEL_NAME_ENV, MODEL_TIMEOUT_ENV,
 };
 pub use domain::{
-    allocate_slug, app_url, slugify, AppKind, Artifact, Attempt, AttemptId, ChatApproval,
+    allocate_slug, app_url, default_board_stages, normalize_labels, slugify, AppKind, Artifact,
+    Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId, ChatApproval,
     ChatDelta, ChatMessage, ChatPart, ChatRole, ChatStatus, ChatToolCall, ChatToolResult,
     ChatTranscript, ChatTurn, Counts, Deployment, GeneratedProject, GenerationRequest, LogLine,
-    Manifest, Project, ProjectId, Stage, ToolDefinition, MAX_SLUG_LEN,
+    Manifest, Overview, Priority, Project, ProjectId, ProjectOverview, Stage, StageCount,
+    StagePatch, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
+    MAX_SLUG_LEN,
 };
 pub use error::{Error, Result};
 pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
-pub use ports::{Agent, Builder, ChatModel, Deployer, Repository, Store};
+pub use ports::{Agent, BoardStore, Builder, ChatModel, Deployer, Repository, Store};
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
 pub use store::PostgresStore;

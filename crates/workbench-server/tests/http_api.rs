@@ -23,6 +23,13 @@ async fn ui_serves_the_shell_and_rejects_unknown_assets() {
     let body = text(index).await;
     assert!(body.contains("workbench"), "{body}");
 
+    for path in ["/projects/coffee-shop/board", "/projects/coffee-shop/chat"] {
+        let route = call(&router, Method::GET, path, None).await;
+        assert_eq!(route.status(), StatusCode::OK, "{path}");
+        let body = text(route).await;
+        assert!(body.contains("workbench"), "{path}: {body}");
+    }
+
     let missing = call(&router, Method::GET, "/assets/missing.js", None).await;
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 }

@@ -11,7 +11,7 @@ use workbench_adapters::{
     OpenAiChatModel, StaticBuilder, TemplateAgent,
 };
 use workbench_core::{
-    AuthService, BearerAuthenticator, Config, Factory, PostgresStore, Repository,
+    AuthService, BearerAuthenticator, BoardStore, Config, Factory, PostgresStore, Repository,
     SessionAuthenticator, SessionStore, Store,
 };
 
@@ -47,6 +47,7 @@ impl Server {
                 .context("failed to open the workbench database")?,
         );
         let sessions: Arc<dyn SessionStore> = store.clone();
+        let board: Arc<dyn BoardStore> = store.clone();
         let store: Arc<dyn Store> = store;
         write_askpass_script(&paths.askpass_path())?;
 
@@ -81,7 +82,7 @@ impl Server {
         let deployer = Arc::new(LocalDeployer::new(deployments_dir.clone()));
 
         let factory = Arc::new(Factory::new(
-            store, repository, agent, builder, deployer, paths,
+            store, board, repository, agent, builder, deployer, paths,
         ));
         factory.recover().await?;
 

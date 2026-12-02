@@ -19,6 +19,7 @@ export type LiveEvent =
   | { type: "project.deleted"; project: Project }
   | { type: "attempt.queued"; attempt: Attempt }
   | { type: "attempt.updated"; attempt: Attempt }
+  | { type: "board.updated"; project_id: string }
   | {
       type: "deployment.activated";
       project_id: string;
@@ -39,6 +40,7 @@ export const LIVE_EVENT_NAMES = [
   "project.deleted",
   "attempt.queued",
   "attempt.updated",
+  "board.updated",
   "deployment.activated",
   "resync",
 ] as const;
@@ -49,6 +51,7 @@ export function applyLiveEvent(
 ): LiveState {
   switch (action.type) {
     case "resync":
+    case "board.updated":
       return state;
     case "snapshot": {
       const present = new Set(action.projects.map((project) => project.id));
@@ -171,6 +174,10 @@ export function parseLiveEvent(name: string, raw: string): LiveEvent | null {
     case "attempt.queued":
     case "attempt.updated":
       return isAttempt(payload) ? { type: name, attempt: payload } : null;
+    case "board.updated":
+      return isRecord(payload) && typeof payload.project_id === "string"
+        ? { type: "board.updated", project_id: payload.project_id }
+        : null;
     case "deployment.activated":
       return isRecord(payload) &&
         typeof payload.project_id === "string" &&

@@ -14,6 +14,7 @@ import {
   initialLiveState,
   LIVE_EVENT_NAMES,
   parseLiveEvent,
+  type LiveEvent,
 } from "./events";
 import { getAttempt, listProjects, type Project } from "./projects";
 
@@ -27,6 +28,7 @@ export type LiveContextValue = {
   refreshProjects: () => Promise<void>;
   rememberProject: (project: Project) => void;
   clearError: () => void;
+  subscribe: (listener: (event: LiveEvent) => void) => () => void;
 };
 
 const emptyContext: LiveContextValue = {
@@ -39,6 +41,7 @@ const emptyContext: LiveContextValue = {
   refreshProjects: async () => {},
   rememberProject: () => {},
   clearError: () => {},
+  subscribe: () => () => {},
 };
 
 export const LiveStateContext = createContext<LiveContextValue>(emptyContext);
@@ -69,6 +72,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
   const [connected, setConnected] = useState(false);
   const attempts = useRef(state.attempts);
   attempts.current = state.attempts;
+  const listeners = useRef(new Set<(event: LiveEvent) => void>());
 
   const refreshProjects = useCallback(async () => {
     try {
@@ -101,6 +105,16 @@ export function LiveProvider({ children }: { children: ReactNode }) {
 
   const clearError = useCallback(() => setError(null), []);
 
+  const subscribe = useCallback(
+    (listener: (event: LiveEvent) => void) => {
+      listeners.current.add(listener);
+      return () => {
+        listeners.current.delete(listener);
+      };
+    },
+    [],
+  );
+
   useEffect(() => {
     void refreshProjects();
   }, [refreshProjects]);
@@ -114,6 +128,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
       if (disposed) return;
       const parsed = parseLiveEvent(event.type, event.data);
       if (!parsed) return;
+      for (const listener of listeners.current) listener(parsed);
       if (parsed.type === "resync") {
         void refreshProjects();
         void refreshAttempts();
@@ -150,6 +165,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
         refreshProjects,
         rememberProject,
         clearError,
+        subscribe,
       }}
     >
       {children}

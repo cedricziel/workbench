@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { requireOk } from "./auth";
+import { BoardPage } from "./BoardPage";
 import { ChatPage } from "./ChatPage";
+import { OverviewPage } from "./OverviewPage";
 import { ProjectSidebar } from "./ProjectSidebar";
 import { useLiveProjects } from "./live";
 import {
@@ -13,13 +15,7 @@ import { ShellContext } from "./shell";
 
 const STORAGE_KEY = "workbench.project";
 
-function storedProjectId(): string {
-  try {
-    return localStorage.getItem(STORAGE_KEY) ?? "";
-  } catch {
-    return "";
-  }
-}
+type Destination = "overview" | "board" | "chat";
 
 type Identity = {
   authenticated: boolean;
@@ -30,6 +26,25 @@ type Identity = {
   display_name?: string | null;
   groups?: string[];
 };
+
+function storedProjectId(): string {
+  try {
+    return localStorage.getItem(STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function readLocation(): { destination: Destination; slug: string | null } {
+  const match = window.location.pathname.match(
+    /^\/projects\/([^/]+)(?:\/(board|chat))?\/?$/,
+  );
+  if (!match) return { destination: "overview", slug: null };
+  return {
+    destination: match[2] === "chat" ? "chat" : "board",
+    slug: decodeURIComponent(match[1]),
+  };
+}
 
 export default function App() {
   const {
@@ -44,6 +59,9 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [projectId, setProjectId] = useState(storedProjectId);
   const [identity, setIdentity] = useState<Identity | null>(null);
+  const [destination, setDestination] = useState<Destination>(
+    () => readLocation().destination,
+  );
 
   useEffect(() => {
     try {
@@ -65,6 +83,33 @@ export default function App() {
   }, [projectId, projects, projectsLoaded]);
 
   useEffect(() => {
+    const onPop = () => setDestination(readLocation().destination);
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  useEffect(() => {
+    if (!projectsLoaded) return;
+    const route = readLocation();
+    if (route.destination === "overview") {
+      setDestination("overview");
+      return;
+    }
+    if (!route.slug) {
+      setDestination(route.destination);
+      return;
+    }
+    const project = projects.find((item) => item.slug === route.slug);
+    if (project) {
+      if (project.id !== projectId) setProjectId(project.id);
+      setDestination(route.destination);
+    } else {
+      window.history.replaceState({}, "", "/");
+      setDestination("overview");
+    }
+  }, [projectId, projects, projectsLoaded]);
+
+  useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
@@ -82,6 +127,20 @@ export default function App() {
     };
   }, []);
 
+  const navigate = useCallback(
+    (next: Destination, project?: Project | null) => {
+      const active =
+        project ?? projects.find((item) => item.id === projectId) ?? null;
+      const path =
+        next !== "overview" && active
+          ? `/projects/${active.slug}/${next}`
+          : "/";
+      window.history.pushState({}, "", path);
+      setDestination(next);
+    },
+    [projectId, projects],
+  );
+
   const run = useCallback(async (action: () => Promise<void>) => {
     setBusy(true);
     setActionError(null);
@@ -96,11 +155,49 @@ export default function App() {
     }
   }, []);
 
+  const selectProject = useCallback(
+    (project: Project) => {
+      rememberProject(project);
+      setProjectId(project.id);
+      if (destination !== "overview") {
+        window.history.pushState(
+          {},
+          "",
+          `/projects/${project.slug}/${destination}`,
+        );
+      }
+    },
+    [destination, rememberProject],
+  );
+
+  const handleSelect = useCallback(
+    (id: string) => {
+      setProjectId(id);
+      const project = projects.find((item) => item.id === id);
+      if (destination !== "overview" && project) {
+        window.history.pushState(
+          {},
+          "",
+          `/projects/${project.slug}/${destination}`,
+        );
+      }
+    },
+    [destination, projects],
+  );
+
   const handleCreate = (name: string) =>
     run(async () => {
       const project = await createProject(name);
       await refreshProjects();
+      rememberProject(project);
       setProjectId(project.id);
+      if (destination !== "overview") {
+        window.history.pushState(
+          {},
+          "",
+          `/projects/${project.slug}/${destination}`,
+        );
+      }
     });
 
   const handleRename = (id: string, name: string) =>
@@ -113,16 +210,12 @@ export default function App() {
     run(async () => {
       await deleteProject(id);
       await refreshProjects();
-      setProjectId((current) => (current === id ? "" : current));
+      if (projectId === id) {
+        setProjectId("");
+        window.history.pushState({}, "", "/");
+        setDestination("overview");
+      }
     });
-
-  const selectProject = useCallback(
-    (project: Project) => {
-      rememberProject(project);
-      setProjectId(project.id);
-    },
-    [rememberProject],
-  );
 
   return (
     <ShellContext.Provider value={{ projectId, projects, selectProject }}>
@@ -157,12 +250,36 @@ export default function App() {
         </header>
 
         <div className="layout">
+          <nav className="rail" aria-label="Destinations">
+            <button
+              type="button"
+              className={destination === "overview" ? "active" : ""}
+              onClick={() => navigate("overview")}
+            >
+              Overview
+            </button>
+            <button
+              type="button"
+              className={destination === "board" ? "active" : ""}
+              onClick={() => navigate("board")}
+            >
+              Board
+            </button>
+            <button
+              type="button"
+              className={destination === "chat" ? "active" : ""}
+              onClick={() => navigate("chat")}
+            >
+              Chat
+            </button>
+          </nav>
+
           <ProjectSidebar
             projects={projects}
             activeId={projectId}
             busy={busy}
             error={actionError ?? liveError}
-            onSelect={setProjectId}
+            onSelect={handleSelect}
             onCreate={handleCreate}
             onRename={handleRename}
             onDelete={handleDelete}
@@ -172,8 +289,22 @@ export default function App() {
             }}
           />
 
-          <main>
-            <ChatPage />
+          <main
+            className={
+              destination === "board"
+                ? "board-main"
+                : destination === "overview"
+                  ? "overview-main"
+                  : undefined
+            }
+          >
+            {destination === "overview" ? (
+              <OverviewPage onOpenBoard={(project) => navigate("board", project)} />
+            ) : destination === "board" ? (
+              <BoardPage />
+            ) : (
+              <ChatPage />
+            )}
           </main>
         </div>
       </div>

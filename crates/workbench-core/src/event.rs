@@ -12,6 +12,10 @@ pub enum Event {
     ProjectDeleted(Project),
     AttemptQueued(Attempt),
     AttemptUpdated(Attempt),
+    /// A structural board change. The payload names the project to refetch.
+    BoardUpdated {
+        project_id: ProjectId,
+    },
     DeploymentActivated {
         project_id: ProjectId,
         attempt_id: AttemptId,
@@ -28,6 +32,7 @@ impl Event {
             Event::ProjectDeleted(_) => "project.deleted",
             Event::AttemptQueued(_) => "attempt.queued",
             Event::AttemptUpdated(_) => "attempt.updated",
+            Event::BoardUpdated { .. } => "board.updated",
             Event::DeploymentActivated { .. } => "deployment.activated",
         }
     }
@@ -43,6 +48,7 @@ impl Event {
             Event::AttemptQueued(attempt) | Event::AttemptUpdated(attempt) => {
                 serde_json::to_value(attempt).expect("attempt serializes to JSON")
             }
+            Event::BoardUpdated { project_id } => json!({ "project_id": project_id }),
             Event::DeploymentActivated {
                 project_id,
                 attempt_id,

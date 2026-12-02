@@ -114,7 +114,7 @@ impl Stage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogLine {
     pub at: DateTime<Utc>,
     pub message: String,
@@ -154,7 +154,7 @@ pub struct Artifact {
 }
 
 /// Where an artifact ended up.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Deployment {
     pub url: String,
     /// Adapter-specific locator (filesystem path, image tag, service name...).
@@ -163,7 +163,7 @@ pub struct Deployment {
 }
 
 /// One build run inside a project.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attempt {
     pub id: AttemptId,
     pub project_id: ProjectId,
@@ -175,10 +175,10 @@ pub struct Attempt {
     pub deployment: Option<Deployment>,
     pub error: Option<String>,
     /// Work item this attempt builds, when it came from a board.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub work_item_id: Option<Uuid>,
     /// Board stage the attempt started from, when it came from a board.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub origin_stage_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -214,6 +214,193 @@ impl Attempt {
         });
         self.updated_at = now;
     }
+}
+
+pub type BoardStageId = Uuid;
+pub type WorkItemId = Uuid;
+
+/// A configurable column in a project's board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardStage {
+    pub id: BoardStageId,
+    pub project_id: ProjectId,
+    pub name: String,
+    pub position: i32,
+    pub auto_start: bool,
+    pub on_success_stage_id: Option<BoardStageId>,
+    pub max_retries: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl BoardStage {
+    pub fn new(project_id: ProjectId, name: impl Into<String>, position: i32) -> Self {
+        let now = now();
+        Self {
+            id: Uuid::new_v4(),
+            project_id,
+            name: name.into(),
+            position,
+            auto_start: false,
+            on_success_stage_id: None,
+            max_retries: 3,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+/// The three stages every new project starts with.
+pub fn default_board_stages(project_id: ProjectId) -> Vec<BoardStage> {
+    let backlog = BoardStage::new(project_id, "Backlog", 0);
+    let done = BoardStage::new(project_id, "Done", 2);
+    let mut progress = BoardStage::new(project_id, "In progress", 1);
+    progress.auto_start = true;
+    progress.on_success_stage_id = Some(done.id);
+    vec![backlog, progress, done]
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+    Urgent,
+}
+
+impl Priority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::Low => "low",
+            Priority::Normal => "normal",
+            Priority::High => "high",
+            Priority::Urgent => "urgent",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "low" => Priority::Low,
+            "normal" => Priority::Normal,
+            "high" => Priority::High,
+            "urgent" => Priority::Urgent,
+            _ => return None,
+        })
+    }
+}
+
+/// A unit of planned work on a project's board.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkItem {
+    pub id: WorkItemId,
+    pub project_id: ProjectId,
+    pub board_stage_id: BoardStageId,
+    pub title: String,
+    pub description: String,
+    pub priority: Priority,
+    pub labels: Vec<String>,
+    pub assignee: Option<String>,
+    pub position: i32,
+    pub retry_count: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A board card with its latest linked attempt, if any.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoardItem {
+    #[serde(flatten)]
+    pub item: WorkItem,
+    pub latest_attempt: Option<Attempt>,
+}
+
+/// One board column with its items in order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoardStageColumn {
+    #[serde(flatten)]
+    pub stage: BoardStage,
+    pub items: Vec<BoardItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Board {
+    pub project_id: ProjectId,
+    pub stages: Vec<BoardStageColumn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkItemDetail {
+    #[serde(flatten)]
+    pub item: WorkItem,
+    pub attempts: Vec<Attempt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageCount {
+    pub stage_id: BoardStageId,
+    pub name: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectOverview {
+    pub id: ProjectId,
+    pub slug: String,
+    pub name: String,
+    pub url: String,
+    pub stages: Vec<StageCount>,
+    pub running: i64,
+    pub needs_attention: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overview {
+    pub projects: Vec<ProjectOverview>,
+}
+
+/// Partial stage edit. `on_success_stage_id` uses a nested option so a caller
+/// can distinguish "leave it alone" from "clear it".
+#[derive(Debug, Clone, Default)]
+pub struct StagePatch {
+    pub name: Option<String>,
+    pub position: Option<i32>,
+    pub auto_start: Option<bool>,
+    pub on_success_stage_id: Option<Option<BoardStageId>>,
+    pub max_retries: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkItemPatch {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub priority: Option<Priority>,
+    pub labels: Option<Vec<String>>,
+    pub assignee: Option<Option<String>>,
+}
+
+/// Input for a new work item. Position defaults to the end of the stage.
+#[derive(Debug, Clone)]
+pub struct WorkItemInput {
+    pub board_stage_id: BoardStageId,
+    pub title: String,
+    pub description: String,
+    pub priority: Priority,
+    pub labels: Vec<String>,
+    pub assignee: Option<String>,
+    pub position: Option<i32>,
+}
+
+/// Trims, drops empties, and deduplicates labels in first-seen order.
+pub fn normalize_labels(labels: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    labels
+        .into_iter()
+        .map(|label| label.trim().to_string())
+        .filter(|label| !label.is_empty())
+        .filter(|label| seen.insert(label.clone()))
+        .collect()
 }
 
 /// Row counts reported by the health endpoint.

@@ -1,13 +1,19 @@
 use crate::auth::{Identity, Session, SessionStore};
-use crate::domain::{Attempt, AttemptId, Counts, Deployment, LogLine, Project, ProjectId, Stage};
-use crate::ports::Store;
+use crate::domain::{
+    Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId, Counts,
+    Deployment, LogLine, Overview, Priority, Project, ProjectId, ProjectOverview, Stage,
+    StageCount, WorkItem, WorkItemDetail, WorkItemId,
+};
+use crate::ports::{BoardStore, Store};
 use crate::{Error, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::types::Json;
 use sqlx::{Postgres, Row, Transaction};
+use std::collections::HashMap;
 use std::fmt;
+use uuid::Uuid;
 
 /// Serializes schema creation across processes starting at the same time.
 const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
@@ -187,6 +193,12 @@ impl PostgresStore {
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
+
+    /// Convenience for fixtures: insert a project with the default board.
+    pub async fn insert_project(&self, project: Project) -> Result<()> {
+        let stages = crate::domain::default_board_stages(project.id);
+        <Self as Store>::insert_project(self, project, stages).await
+    }
 }
 
 async fn lock_schema(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
@@ -200,7 +212,8 @@ async fn lock_schema(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
 
 #[async_trait]
 impl Store for PostgresStore {
-    async fn insert_project(&self, project: Project) -> Result<()> {
+    async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             "INSERT INTO projects
              (id, slug, name, repository_url, url, created_at, updated_at, deleted_at)
@@ -214,9 +227,40 @@ impl Store for PostgresStore {
         .bind(project.created_at)
         .bind(project.updated_at)
         .bind(project.deleted_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(constraint_err)?;
+        for stage in &stages {
+            sqlx::query(
+                "INSERT INTO board_stages
+                 (id, project_id, name, position, auto_start, on_success_stage_id,
+                  max_retries, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            )
+            .bind(stage.id)
+            .bind(stage.project_id)
+            .bind(&stage.name)
+            .bind(stage.position)
+            .bind(stage.auto_start)
+            .bind(None::<BoardStageId>)
+            .bind(stage.max_retries)
+            .bind(stage.created_at)
+            .bind(stage.updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(constraint_err)?;
+        }
+        for stage in &stages {
+            if let Some(target) = stage.on_success_stage_id {
+                sqlx::query("UPDATE board_stages SET on_success_stage_id = $1 WHERE id = $2")
+                    .bind(target)
+                    .bind(stage.id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(constraint_err)?;
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -369,10 +413,10 @@ impl Store for PostgresStore {
         Ok(())
     }
 
-    async fn fail_running_attempts(&self, reason: &str) -> Result<usize> {
+    async fn fail_running_attempts(&self, reason: &str) -> Result<Vec<Attempt>> {
         let now = crate::domain::now();
         let message = format!("failed: {reason}");
-        let changed = sqlx::query(
+        let rows = sqlx::query(
             "UPDATE attempts
              SET stage = 'failed',
                  error = $1,
@@ -380,7 +424,8 @@ impl Store for PostgresStore {
                    jsonb_build_object('at', $2::text, 'message', $3::text)),
                  updated_at = $4
              WHERE stage IN ('generating', 'building', 'deploying')
-             RETURNING id",
+             RETURNING id, project_id, name, prompt, stage, logs, error, deployment,
+                       work_item_id, origin_stage_id, created_at, updated_at",
         )
         .bind(reason)
         .bind(now.to_rfc3339())
@@ -389,7 +434,7 @@ impl Store for PostgresStore {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(changed.len())
+        rows.iter().map(attempt_from_row).collect()
     }
 
     async fn counts(&self) -> Result<Counts> {
@@ -408,6 +453,659 @@ impl Store for PostgresStore {
             attempts: row.try_get::<i64, _>("attempts").map_err(db_err)?,
         })
     }
+}
+
+#[async_trait]
+impl BoardStore for PostgresStore {
+    async fn list_stages(&self, project: ProjectId) -> Result<Vec<BoardStage>> {
+        let rows = sqlx::query(
+            "SELECT id, project_id, name, position, auto_start, on_success_stage_id,
+                    max_retries, created_at, updated_at
+             FROM board_stages WHERE project_id = $1 ORDER BY position, seq",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.iter().map(stage_from_row).collect()
+    }
+
+    async fn insert_stage(&self, stage: BoardStage) -> Result<BoardStage> {
+        ensure_stage_fields(&stage)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let stages = lock_stages(&mut tx, stage.project_id).await?;
+        validate_route(&stages, stage.id, stage.on_success_stage_id)?;
+        let index = clamp_position(stage.position, stages.len());
+        sqlx::query(
+            "INSERT INTO board_stages
+             (id, project_id, name, position, auto_start, on_success_stage_id,
+              max_retries, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(stage.id)
+        .bind(stage.project_id)
+        .bind(&stage.name)
+        .bind(index as i32)
+        .bind(stage.auto_start)
+        .bind(stage.on_success_stage_id)
+        .bind(stage.max_retries)
+        .bind(stage.created_at)
+        .bind(stage.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(constraint_err)?;
+        let mut ids: Vec<BoardStageId> = stages.iter().map(|row| row.id).collect();
+        ids.insert(index, stage.id);
+        renumber_stages(&mut tx, &ids).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(BoardStage {
+            position: index as i32,
+            ..stage
+        })
+    }
+
+    async fn update_stage(&self, stage: BoardStage) -> Result<BoardStage> {
+        ensure_stage_fields(&stage)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let stages = lock_stages(&mut tx, stage.project_id).await?;
+        let Some(current) = stages.iter().position(|row| row.id == stage.id) else {
+            return Err(Error::BoardStageNotFound(stage.id));
+        };
+        validate_route(&stages, stage.id, stage.on_success_stage_id)?;
+        let mut ids: Vec<BoardStageId> = stages.iter().map(|row| row.id).collect();
+        ids.remove(current);
+        let index = clamp_position(stage.position, ids.len());
+        ids.insert(index, stage.id);
+        sqlx::query(
+            "UPDATE board_stages
+             SET name = $1, position = $2, auto_start = $3, on_success_stage_id = $4,
+                 max_retries = $5, updated_at = $6
+             WHERE id = $7 AND project_id = $8",
+        )
+        .bind(&stage.name)
+        .bind(index as i32)
+        .bind(stage.auto_start)
+        .bind(stage.on_success_stage_id)
+        .bind(stage.max_retries)
+        .bind(stage.updated_at)
+        .bind(stage.id)
+        .bind(stage.project_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(constraint_err)?;
+        renumber_stages(&mut tx, &ids).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(BoardStage {
+            position: index as i32,
+            ..stage
+        })
+    }
+
+    async fn delete_stage(&self, project: ProjectId, stage: BoardStageId) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let stages = lock_stages(&mut tx, project).await?;
+        if !stages.iter().any(|row| row.id == stage) {
+            return Err(Error::BoardStageNotFound(stage));
+        }
+        if stages.len() <= 1 {
+            return Err(Error::Conflict(
+                "a project must keep at least one stage".into(),
+            ));
+        }
+        let items: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM work_items WHERE board_stage_id = $1")
+                .bind(stage)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if items > 0 {
+            return Err(Error::Conflict("stage still contains work items".into()));
+        }
+        sqlx::query("DELETE FROM board_stages WHERE id = $1 AND project_id = $2")
+            .bind(stage)
+            .bind(project)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let ids: Vec<BoardStageId> = stages
+            .iter()
+            .map(|row| row.id)
+            .filter(|id| *id != stage)
+            .collect();
+        renumber_stages(&mut tx, &ids).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn board(&self, project: ProjectId) -> Result<Board> {
+        let stages = self.list_stages(project).await?;
+        let item_rows = sqlx::query(
+            "SELECT id, project_id, board_stage_id, title, description, priority,
+                    labels, assignee, position, retry_count, created_at, updated_at
+             FROM work_items WHERE project_id = $1
+             ORDER BY board_stage_id, position, seq",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let items: Vec<WorkItem> = item_rows
+            .iter()
+            .map(work_item_from_row)
+            .collect::<Result<Vec<_>>>()?;
+        let attempt_rows = sqlx::query(
+            "SELECT DISTINCT ON (work_item_id)
+                    a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
+                    a.deployment, a.work_item_id, a.origin_stage_id, a.created_at,
+                    a.updated_at
+             FROM attempts a
+             WHERE a.project_id = $1 AND a.work_item_id IS NOT NULL
+             ORDER BY a.work_item_id, a.seq DESC",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut latest: HashMap<WorkItemId, Attempt> = HashMap::new();
+        for row in &attempt_rows {
+            let attempt = attempt_from_row(row)?;
+            if let Some(item) = attempt.work_item_id {
+                latest.insert(item, attempt);
+            }
+        }
+
+        let mut columns: Vec<BoardStageColumn> = stages
+            .into_iter()
+            .map(|stage| BoardStageColumn {
+                stage,
+                items: Vec::new(),
+            })
+            .collect();
+        let index: HashMap<BoardStageId, usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(position, column)| (column.stage.id, position))
+            .collect();
+        for item in items {
+            if let Some(position) = index.get(&item.board_stage_id).copied() {
+                let latest_attempt = latest.get(&item.id).cloned();
+                columns[position].items.push(BoardItem {
+                    item,
+                    latest_attempt,
+                });
+            }
+        }
+        Ok(Board {
+            project_id: project,
+            stages: columns,
+        })
+    }
+
+    async fn work_item(
+        &self,
+        project: ProjectId,
+        item: WorkItemId,
+    ) -> Result<Option<WorkItemDetail>> {
+        let row = sqlx::query(
+            "SELECT id, project_id, board_stage_id, title, description, priority,
+                    labels, assignee, position, retry_count, created_at, updated_at
+             FROM work_items WHERE id = $1 AND project_id = $2",
+        )
+        .bind(item)
+        .bind(project)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let item = work_item_from_row(&row)?;
+        let attempts = sqlx::query(
+            "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
+                    work_item_id, origin_stage_id, created_at, updated_at
+             FROM attempts WHERE work_item_id = $1 ORDER BY seq DESC",
+        )
+        .bind(item.id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?
+        .iter()
+        .map(attempt_from_row)
+        .collect::<Result<Vec<_>>>()?;
+        Ok(Some(WorkItemDetail { item, attempts }))
+    }
+
+    async fn create_work_item(&self, item: WorkItem) -> Result<WorkItem> {
+        ensure_work_item_fields(&item)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let stage =
+            sqlx::query("SELECT id FROM board_stages WHERE id = $1 AND project_id = $2 FOR UPDATE")
+                .bind(item.board_stage_id)
+                .bind(item.project_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if stage.is_none() {
+            return Err(Error::BoardStageNotFound(item.board_stage_id));
+        }
+        let ids = lock_item_ids(&mut tx, item.board_stage_id).await?;
+        let index = clamp_position(item.position, ids.len());
+        sqlx::query(
+            "INSERT INTO work_items
+             (id, project_id, board_stage_id, title, description, priority, labels,
+              assignee, position, retry_count, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(item.id)
+        .bind(item.project_id)
+        .bind(item.board_stage_id)
+        .bind(&item.title)
+        .bind(&item.description)
+        .bind(item.priority.as_str())
+        .bind(&item.labels)
+        .bind(&item.assignee)
+        .bind(index as i32)
+        .bind(item.retry_count)
+        .bind(item.created_at)
+        .bind(item.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(constraint_err)?;
+        let mut ordered = ids;
+        ordered.insert(index, item.id);
+        renumber_items(&mut tx, &ordered).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(WorkItem {
+            position: index as i32,
+            ..item
+        })
+    }
+
+    async fn update_work_item(&self, item: WorkItem) -> Result<WorkItem> {
+        ensure_work_item_fields(&item)?;
+        let changed = sqlx::query(
+            "UPDATE work_items
+             SET title = $1, description = $2, priority = $3, labels = $4,
+                 assignee = $5, updated_at = $6
+             WHERE id = $7 AND project_id = $8",
+        )
+        .bind(&item.title)
+        .bind(&item.description)
+        .bind(item.priority.as_str())
+        .bind(&item.labels)
+        .bind(&item.assignee)
+        .bind(item.updated_at)
+        .bind(item.id)
+        .bind(item.project_id)
+        .execute(&self.pool)
+        .await
+        .map_err(constraint_err)?;
+        if changed.rows_affected() == 0 {
+            return Err(Error::WorkItemNotFound(item.id));
+        }
+        Ok(item)
+    }
+
+    async fn delete_work_item(&self, project: ProjectId, item: WorkItemId) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT board_stage_id FROM work_items
+             WHERE id = $1 AND project_id = $2 FOR UPDATE",
+        )
+        .bind(item)
+        .bind(project)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            return Err(Error::WorkItemNotFound(item));
+        };
+        let stage: BoardStageId = row.try_get("board_stage_id").map_err(db_err)?;
+        let active: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM attempts
+             WHERE work_item_id = $1
+               AND stage IN ('queued', 'generating', 'building', 'deploying')
+             LIMIT 1",
+        )
+        .bind(item)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if active.is_some() {
+            return Err(Error::Conflict(
+                "work item still has an active attempt".into(),
+            ));
+        }
+        sqlx::query("DELETE FROM work_items WHERE id = $1 AND project_id = $2")
+            .bind(item)
+            .bind(project)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let ids: Vec<WorkItemId> = lock_item_ids(&mut tx, stage)
+            .await?
+            .into_iter()
+            .filter(|id| *id != item)
+            .collect();
+        renumber_items(&mut tx, &ids).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn move_work_item(
+        &self,
+        project: ProjectId,
+        item: WorkItemId,
+        stage: BoardStageId,
+        position: Option<i32>,
+    ) -> Result<WorkItem> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT id, project_id, board_stage_id, title, description, priority,
+                    labels, assignee, position, retry_count, created_at, updated_at
+             FROM work_items WHERE id = $1 AND project_id = $2 FOR UPDATE",
+        )
+        .bind(item)
+        .bind(project)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            return Err(Error::WorkItemNotFound(item));
+        };
+        let mut moved = work_item_from_row(&row)?;
+        let target =
+            sqlx::query("SELECT id FROM board_stages WHERE id = $1 AND project_id = $2 FOR UPDATE")
+                .bind(stage)
+                .bind(project)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if target.is_none() {
+            return Err(Error::BoardStageNotFound(stage));
+        }
+        let source = moved.board_stage_id;
+        let mut source_ids = lock_item_ids(&mut tx, source).await?;
+        source_ids.retain(|id| *id != item);
+        let mut target_ids = if source == stage {
+            source_ids.clone()
+        } else {
+            lock_item_ids(&mut tx, stage).await?
+        };
+        let index = clamp_position(position.unwrap_or(i32::MAX), target_ids.len());
+        target_ids.insert(index, item);
+        moved.board_stage_id = stage;
+        moved.position = index as i32;
+        moved.updated_at = crate::domain::now();
+        sqlx::query(
+            "UPDATE work_items SET board_stage_id = $1, position = $2, updated_at = $3
+             WHERE id = $4",
+        )
+        .bind(stage)
+        .bind(index as i32)
+        .bind(moved.updated_at)
+        .bind(item)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if source == stage {
+            renumber_items(&mut tx, &target_ids).await?;
+        } else {
+            renumber_items(&mut tx, &source_ids).await?;
+            renumber_items(&mut tx, &target_ids).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(moved)
+    }
+
+    async fn set_retry_count(
+        &self,
+        project: ProjectId,
+        item: WorkItemId,
+        count: i32,
+    ) -> Result<()> {
+        let changed = sqlx::query(
+            "UPDATE work_items SET retry_count = $1, updated_at = $2
+             WHERE id = $3 AND project_id = $4",
+        )
+        .bind(count.max(0))
+        .bind(crate::domain::now())
+        .bind(item)
+        .bind(project)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if changed.rows_affected() == 0 {
+            return Err(Error::WorkItemNotFound(item));
+        }
+        Ok(())
+    }
+
+    async fn active_attempt(&self, item: WorkItemId) -> Result<Option<Attempt>> {
+        let row = sqlx::query(
+            "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
+                    work_item_id, origin_stage_id, created_at, updated_at
+             FROM attempts
+             WHERE work_item_id = $1
+               AND stage IN ('queued', 'generating', 'building', 'deploying')
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(item)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.as_ref().map(attempt_from_row).transpose()
+    }
+
+    async fn overview(&self) -> Result<Overview> {
+        let projects = self.list_projects().await?;
+        let mut overview = Vec::with_capacity(projects.len());
+        for project in projects {
+            let board = self.board(project.id).await?;
+            let mut stages = Vec::with_capacity(board.stages.len());
+            let mut running = 0;
+            let mut needs_attention = 0;
+            for column in &board.stages {
+                stages.push(StageCount {
+                    stage_id: column.stage.id,
+                    name: column.stage.name.clone(),
+                    count: column.items.len() as i64,
+                });
+                for card in &column.items {
+                    let Some(attempt) = &card.latest_attempt else {
+                        continue;
+                    };
+                    if !attempt.stage.is_terminal() {
+                        running += 1;
+                    } else if attempt.stage == Stage::Failed
+                        && !(column.stage.auto_start
+                            && card.item.retry_count < column.stage.max_retries)
+                    {
+                        needs_attention += 1;
+                    }
+                }
+            }
+            overview.push(ProjectOverview {
+                id: project.id,
+                slug: project.slug,
+                name: project.name,
+                url: project.url,
+                stages,
+                running,
+                needs_attention,
+            });
+        }
+        Ok(Overview { projects: overview })
+    }
+}
+
+async fn lock_stages(
+    tx: &mut Transaction<'_, Postgres>,
+    project: ProjectId,
+) -> Result<Vec<BoardStage>> {
+    let rows = sqlx::query(
+        "SELECT id, project_id, name, position, auto_start, on_success_stage_id,
+                max_retries, created_at, updated_at
+         FROM board_stages WHERE project_id = $1
+         ORDER BY position, seq FOR UPDATE",
+    )
+    .bind(project)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    rows.iter().map(stage_from_row).collect()
+}
+
+async fn lock_item_ids(
+    tx: &mut Transaction<'_, Postgres>,
+    stage: BoardStageId,
+) -> Result<Vec<WorkItemId>> {
+    let rows = sqlx::query(
+        "SELECT id FROM work_items WHERE board_stage_id = $1
+         ORDER BY position, seq FOR UPDATE",
+    )
+    .bind(stage)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    rows.iter()
+        .map(|row| row.try_get("id").map_err(db_err))
+        .collect()
+}
+
+async fn renumber_stages(tx: &mut Transaction<'_, Postgres>, ids: &[BoardStageId]) -> Result<()> {
+    for (position, id) in ids.iter().enumerate() {
+        sqlx::query("UPDATE board_stages SET position = $1 WHERE id = $2")
+            .bind(position as i32)
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+async fn renumber_items(tx: &mut Transaction<'_, Postgres>, ids: &[WorkItemId]) -> Result<()> {
+    for (position, id) in ids.iter().enumerate() {
+        sqlx::query("UPDATE work_items SET position = $1 WHERE id = $2")
+            .bind(position as i32)
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+fn clamp_position(raw: i32, len: usize) -> usize {
+    raw.clamp(0, len as i32) as usize
+}
+
+fn ensure_stage_fields(stage: &BoardStage) -> Result<()> {
+    if stage.name.trim().is_empty() {
+        return Err(Error::InvalidRequest("stage name must not be empty".into()));
+    }
+    if stage.max_retries < 0 {
+        return Err(Error::InvalidRequest(
+            "max_retries must not be negative".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_work_item_fields(item: &WorkItem) -> Result<()> {
+    if item.title.trim().is_empty() {
+        return Err(Error::InvalidRequest("title must not be empty".into()));
+    }
+    Ok(())
+}
+
+fn validate_route(
+    stages: &[BoardStage],
+    edited: BoardStageId,
+    target: Option<BoardStageId>,
+) -> Result<()> {
+    let Some(target) = target else {
+        return Ok(());
+    };
+    if target == edited {
+        return Err(Error::Conflict(format!(
+            "success route would create a cycle: {} -> {}",
+            stage_name(stages, edited),
+            stage_name(stages, edited)
+        )));
+    }
+    if !stages.iter().any(|stage| stage.id == target) {
+        return Err(Error::InvalidRequest(
+            "success target must be a stage in the same project".into(),
+        ));
+    }
+    let mut next: HashMap<BoardStageId, Option<BoardStageId>> = stages
+        .iter()
+        .map(|stage| (stage.id, stage.on_success_stage_id))
+        .collect();
+    next.insert(edited, Some(target));
+    let mut path = vec![edited];
+    let mut cursor = Some(target);
+    while let Some(id) = cursor {
+        path.push(id);
+        if id == edited {
+            let names: Vec<String> = path
+                .iter()
+                .map(|stage| stage_name(stages, *stage))
+                .collect();
+            return Err(Error::Conflict(format!(
+                "success route would create a cycle: {}",
+                names.join(" -> ")
+            )));
+        }
+        if path.len() > stages.len() + 2 {
+            return Err(Error::Conflict("success route would create a cycle".into()));
+        }
+        cursor = next.get(&id).copied().flatten();
+    }
+    Ok(())
+}
+
+fn stage_name(stages: &[BoardStage], id: BoardStageId) -> String {
+    stages
+        .iter()
+        .find(|stage| stage.id == id)
+        .map(|stage| stage.name.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn stage_from_row(row: &PgRow) -> Result<BoardStage> {
+    Ok(BoardStage {
+        id: row.try_get("id").map_err(db_err)?,
+        project_id: row.try_get("project_id").map_err(db_err)?,
+        name: row.try_get("name").map_err(db_err)?,
+        position: row.try_get("position").map_err(db_err)?,
+        auto_start: row.try_get("auto_start").map_err(db_err)?,
+        on_success_stage_id: row.try_get("on_success_stage_id").map_err(db_err)?,
+        max_retries: row.try_get("max_retries").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        updated_at: row.try_get("updated_at").map_err(db_err)?,
+    })
+}
+
+fn work_item_from_row(row: &PgRow) -> Result<WorkItem> {
+    let priority: String = row.try_get("priority").map_err(db_err)?;
+    Ok(WorkItem {
+        id: row.try_get("id").map_err(db_err)?,
+        project_id: row.try_get("project_id").map_err(db_err)?,
+        board_stage_id: row.try_get("board_stage_id").map_err(db_err)?,
+        title: row.try_get("title").map_err(db_err)?,
+        description: row.try_get("description").map_err(db_err)?,
+        priority: Priority::parse(&priority)
+            .ok_or_else(|| Error::Store(format!("unknown work item priority {priority:?}")))?,
+        labels: row.try_get("labels").map_err(db_err)?,
+        assignee: row.try_get("assignee").map_err(db_err)?,
+        position: row.try_get("position").map_err(db_err)?,
+        retry_count: row.try_get("retry_count").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        updated_at: row.try_get("updated_at").map_err(db_err)?,
+    })
 }
 
 #[async_trait]
@@ -802,7 +1500,7 @@ mod tests {
             .fail_running_attempts("attempt interrupted by restart")
             .await
             .unwrap();
-        assert_eq!(changed, 1);
+        assert_eq!(changed.len(), 1);
 
         let queued = store.get_attempt(queued.id).await.unwrap().unwrap();
         assert_eq!(queued.stage, Stage::Queued);
@@ -831,7 +1529,11 @@ mod tests {
         assert_eq!(failed.logs.len(), 1);
 
         assert_eq!(
-            store.fail_running_attempts("second restart").await.unwrap(),
+            store
+                .fail_running_attempts("second restart")
+                .await
+                .unwrap()
+                .len(),
             0
         );
     }

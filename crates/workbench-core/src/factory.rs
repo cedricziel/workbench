@@ -1,9 +1,11 @@
 use crate::config::Paths;
 use crate::domain::{
-    allocate_slug, Attempt, AttemptId, Counts, GenerationRequest, Project, ProjectId, Stage,
+    allocate_slug, default_board_stages, normalize_labels, Attempt, AttemptId, Board, BoardStage,
+    BoardStageId, Counts, GenerationRequest, Project, ProjectId, Stage, StagePatch, WorkItem,
+    WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
 };
 use crate::event::{Event, PublishedEvent};
-use crate::ports::{Agent, Builder, Deployer, Repository, Store};
+use crate::ports::{Agent, BoardStore, Builder, Deployer, Repository, Store};
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +19,7 @@ use tokio::sync::{broadcast, mpsc};
 /// same path regardless of how the request arrived.
 pub struct Factory {
     store: Arc<dyn Store>,
+    board: Arc<dyn BoardStore>,
     repository: Arc<dyn Repository>,
     agent: Arc<dyn Agent>,
     builder: Arc<dyn Builder>,
@@ -31,6 +34,7 @@ pub struct Factory {
 impl Factory {
     pub fn new(
         store: Arc<dyn Store>,
+        board: Arc<dyn BoardStore>,
         repository: Arc<dyn Repository>,
         agent: Arc<dyn Agent>,
         builder: Arc<dyn Builder>,
@@ -39,6 +43,7 @@ impl Factory {
     ) -> Self {
         Self {
             store,
+            board,
             repository,
             agent,
             builder,
@@ -83,8 +88,18 @@ impl Factory {
 
     /// Marks in-flight attempts failed and repairs deployment pointers. Startup
     /// calls this once before serving traffic.
-    pub async fn recover(&self) -> Result<usize> {
-        crate::recovery::recover(self.store.as_ref(), self.deployer.as_ref()).await
+    pub async fn recover(self: &Arc<Self>) -> Result<usize> {
+        let failed = crate::recovery::recover(self.store.as_ref(), self.deployer.as_ref()).await?;
+        for attempt in &failed {
+            if let Err(err) = self.settle_attempt(attempt).await {
+                tracing::error!(
+                    attempt = %attempt.id,
+                    error = %err,
+                    "failed to settle a recovered work item"
+                );
+            }
+        }
+        Ok(failed.len())
     }
 
     /// Validates the name, allocates a slug, provisions the repository, and
@@ -108,8 +123,9 @@ impl Factory {
             .map(str::to_string)
             .unwrap_or_else(|| slug.clone());
         let project = Project::new(slug.clone(), display_name, repository_url);
+        let stages = default_board_stages(project.id);
 
-        if let Err(err) = self.store.insert_project(project.clone()).await {
+        if let Err(err) = self.store.insert_project(project.clone(), stages).await {
             if let Err(rollback) = self.repository.remove(&slug).await {
                 tracing::error!(
                     slug = %slug,
@@ -141,9 +157,7 @@ impl Factory {
         self.store.insert_attempt(attempt.clone()).await?;
         self.publish(Event::AttemptQueued(attempt.clone()));
         tracing::info!(attempt = %attempt.id, project = %project_id, "attempt queued");
-        self.queue
-            .enqueue(Arc::clone(self), project_id, attempt.id)
-            .await;
+        self.queue.enqueue(Arc::clone(self), project_id, attempt.id);
         Ok(attempt)
     }
 
@@ -211,9 +225,346 @@ impl Factory {
         self.store.counts().await
     }
 
+    pub async fn board(&self, project: ProjectId) -> Result<Board> {
+        self.get_project(project).await?;
+        self.board.board(project).await
+    }
+
+    pub async fn list_stages(&self, project: ProjectId) -> Result<Vec<BoardStage>> {
+        self.get_project(project).await?;
+        self.board.list_stages(project).await
+    }
+
+    pub async fn create_stage(
+        &self,
+        project: ProjectId,
+        name: &str,
+        auto_start: bool,
+        on_success_stage_id: Option<BoardStageId>,
+        max_retries: i32,
+        position: Option<i32>,
+    ) -> Result<BoardStage> {
+        self.get_project(project).await?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::InvalidRequest("stage name must not be empty".into()));
+        }
+        if max_retries < 0 {
+            return Err(Error::InvalidRequest(
+                "max_retries must not be negative".into(),
+            ));
+        }
+        let mut stage = BoardStage::new(project, name, position.unwrap_or(i32::MAX));
+        stage.auto_start = auto_start;
+        stage.on_success_stage_id = on_success_stage_id;
+        stage.max_retries = max_retries;
+        let stage = self.board.insert_stage(stage).await?;
+        self.publish(Event::BoardUpdated {
+            project_id: project,
+        });
+        Ok(stage)
+    }
+
+    pub async fn update_stage(
+        &self,
+        project: ProjectId,
+        stage_id: BoardStageId,
+        patch: StagePatch,
+    ) -> Result<BoardStage> {
+        self.get_project(project).await?;
+        let stages = self.board.list_stages(project).await?;
+        let mut stage = stages
+            .into_iter()
+            .find(|stage| stage.id == stage_id)
+            .ok_or(Error::BoardStageNotFound(stage_id))?;
+        if let Some(name) = patch.name {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Err(Error::InvalidRequest("stage name must not be empty".into()));
+            }
+            stage.name = name;
+        }
+        if let Some(position) = patch.position {
+            stage.position = position;
+        }
+        if let Some(auto_start) = patch.auto_start {
+            stage.auto_start = auto_start;
+        }
+        if let Some(target) = patch.on_success_stage_id {
+            stage.on_success_stage_id = target;
+        }
+        if let Some(max_retries) = patch.max_retries {
+            if max_retries < 0 {
+                return Err(Error::InvalidRequest(
+                    "max_retries must not be negative".into(),
+                ));
+            }
+            stage.max_retries = max_retries;
+        }
+        stage.updated_at = crate::domain::now();
+        let stage = self.board.update_stage(stage).await?;
+        self.publish(Event::BoardUpdated {
+            project_id: project,
+        });
+        Ok(stage)
+    }
+
+    pub async fn delete_stage(&self, project: ProjectId, stage_id: BoardStageId) -> Result<()> {
+        self.get_project(project).await?;
+        self.board.delete_stage(project, stage_id).await?;
+        self.publish(Event::BoardUpdated {
+            project_id: project,
+        });
+        Ok(())
+    }
+
+    pub async fn work_item(&self, project: ProjectId, item: WorkItemId) -> Result<WorkItemDetail> {
+        self.get_project(project).await?;
+        self.board
+            .work_item(project, item)
+            .await?
+            .ok_or(Error::WorkItemNotFound(item))
+    }
+
+    pub async fn create_work_item(
+        self: &Arc<Self>,
+        project: ProjectId,
+        input: WorkItemInput,
+    ) -> Result<WorkItem> {
+        self.get_project(project).await?;
+        let stages = self.board.list_stages(project).await?;
+        let stage = stages
+            .iter()
+            .find(|stage| stage.id == input.board_stage_id)
+            .ok_or(Error::BoardStageNotFound(input.board_stage_id))?
+            .clone();
+        let title = input.title.trim();
+        if title.is_empty() {
+            return Err(Error::InvalidRequest("title must not be empty".into()));
+        }
+        let now = crate::domain::now();
+        let item = WorkItem {
+            id: uuid::Uuid::new_v4(),
+            project_id: project,
+            board_stage_id: stage.id,
+            title: title.to_string(),
+            description: input.description.trim().to_string(),
+            priority: input.priority,
+            labels: normalize_labels(input.labels),
+            assignee: input
+                .assignee
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            position: input.position.unwrap_or(i32::MAX),
+            retry_count: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        let item = self.board.create_work_item(item).await?;
+        self.publish(Event::BoardUpdated {
+            project_id: project,
+        });
+        if stage.auto_start {
+            let project = self.get_project(project).await?;
+            self.start_item(&project, &item, false).await?;
+        }
+        Ok(item)
+    }
+
+    pub async fn update_work_item(
+        &self,
+        project: ProjectId,
+        item_id: WorkItemId,
+        patch: WorkItemPatch,
+    ) -> Result<WorkItem> {
+        let detail = self.work_item(project, item_id).await?;
+        let mut item = detail.item;
+        if let Some(title) = patch.title {
+            let title = title.trim().to_string();
+            if title.is_empty() {
+                return Err(Error::InvalidRequest("title must not be empty".into()));
+            }
+            item.title = title;
+        }
+        if let Some(description) = patch.description {
+            item.description = description.trim().to_string();
+        }
+        if let Some(priority) = patch.priority {
+            item.priority = priority;
+        }
+        if let Some(labels) = patch.labels {
+            item.labels = normalize_labels(labels);
+        }
+        if let Some(assignee) = patch.assignee {
+            item.assignee = assignee
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+        }
+        item.updated_at = crate::domain::now();
+        let item = self.board.update_work_item(item).await?;
+        self.publish(Event::BoardUpdated {
+            project_id: project,
+        });
+        Ok(item)
+    }
+
+    pub async fn move_work_item(
+        self: &Arc<Self>,
+        project: ProjectId,
+        item_id: WorkItemId,
+        stage_id: BoardStageId,
+        position: Option<i32>,
+    ) -> Result<WorkItem> {
+        self.get_project(project).await?;
+        let stages = self.board.list_stages(project).await?;
+        let stage = stages
+            .iter()
+            .find(|stage| stage.id == stage_id)
+            .ok_or(Error::BoardStageNotFound(stage_id))?
+            .clone();
+        let moved = self
+            .board
+            .move_work_item(project, item_id, stage.id, position)
+            .await?;
+        self.board.set_retry_count(project, item_id, 0).await?;
+        self.publish(Event::BoardUpdated {
+            project_id: project,
+        });
+        if stage.auto_start {
+            let project = self.get_project(project).await?;
+            self.start_item(&project, &moved, false).await?;
+        }
+        Ok(moved)
+    }
+
+    pub async fn delete_work_item(&self, project: ProjectId, item_id: WorkItemId) -> Result<()> {
+        self.get_project(project).await?;
+        self.board.delete_work_item(project, item_id).await?;
+        self.publish(Event::BoardUpdated {
+            project_id: project,
+        });
+        Ok(())
+    }
+
+    pub async fn start_work_item(
+        self: &Arc<Self>,
+        project: ProjectId,
+        item_id: WorkItemId,
+    ) -> Result<Attempt> {
+        let detail = self.work_item(project, item_id).await?;
+        let project = self.get_project(project).await?;
+        self.start_item(&project, &detail.item, true)
+            .await?
+            .ok_or_else(|| Error::Conflict("work item already has an active attempt".into()))
+    }
+
+    pub async fn overview(&self) -> Result<crate::domain::Overview> {
+        self.board.overview().await
+    }
+
+    async fn start_item(
+        self: &Arc<Self>,
+        project: &Project,
+        item: &WorkItem,
+        reset_retry: bool,
+    ) -> Result<Option<Attempt>> {
+        if self.board.active_attempt(item.id).await?.is_some() {
+            return Ok(None);
+        }
+        if reset_retry {
+            self.board.set_retry_count(project.id, item.id, 0).await?;
+        }
+        let prompt = if item.description.trim().is_empty() {
+            item.title.clone()
+        } else {
+            item.description.clone()
+        };
+        let mut attempt = Attempt::new(project, prompt);
+        attempt.work_item_id = Some(item.id);
+        attempt.origin_stage_id = Some(item.board_stage_id);
+        if let Err(err) = self.store.insert_attempt(attempt.clone()).await {
+            return match err {
+                Error::Store(message) if message.contains("constraint") => Err(Error::Conflict(
+                    "work item already has an active attempt".into(),
+                )),
+                other => Err(other),
+            };
+        }
+        self.publish(Event::AttemptQueued(attempt.clone()));
+        self.queue.enqueue(Arc::clone(self), project.id, attempt.id);
+        Ok(Some(attempt))
+    }
+
+    async fn settle_attempt(self: &Arc<Self>, attempt: &Attempt) -> Result<()> {
+        let Some(item_id) = attempt.work_item_id else {
+            return Ok(());
+        };
+        let Some(detail) = self.board.work_item(attempt.project_id, item_id).await? else {
+            return Ok(());
+        };
+        let Some(origin_id) = attempt.origin_stage_id else {
+            return Ok(());
+        };
+        let stages = self.board.list_stages(attempt.project_id).await?;
+        let Some(origin) = stages.iter().find(|stage| stage.id == origin_id) else {
+            return Ok(());
+        };
+        // A manual move wins over in-flight routing.
+        if detail.item.board_stage_id != origin.id {
+            return Ok(());
+        }
+        match attempt.stage {
+            Stage::Deployed => {
+                self.board
+                    .set_retry_count(attempt.project_id, item_id, 0)
+                    .await?;
+                self.publish(Event::BoardUpdated {
+                    project_id: attempt.project_id,
+                });
+                if let Some(target_id) = origin.on_success_stage_id {
+                    if let Some(target) = stages.iter().find(|stage| stage.id == target_id) {
+                        let moved = self
+                            .board
+                            .move_work_item(attempt.project_id, item_id, target.id, None)
+                            .await?;
+                        self.board
+                            .set_retry_count(attempt.project_id, item_id, 0)
+                            .await?;
+                        self.publish(Event::BoardUpdated {
+                            project_id: attempt.project_id,
+                        });
+                        if target.auto_start {
+                            let project = self.get_project(attempt.project_id).await?;
+                            self.start_item(&project, &moved, false).await?;
+                        }
+                    }
+                }
+            }
+            Stage::Failed if origin.auto_start && detail.item.retry_count < origin.max_retries => {
+                let next = detail.item.retry_count + 1;
+                self.board
+                    .set_retry_count(attempt.project_id, item_id, next)
+                    .await?;
+                self.publish(Event::BoardUpdated {
+                    project_id: attempt.project_id,
+                });
+                let project = self.get_project(attempt.project_id).await?;
+                let item = self
+                    .board
+                    .work_item(attempt.project_id, item_id)
+                    .await?
+                    .map(|detail| detail.item)
+                    .unwrap_or(detail.item);
+                self.start_item(&project, &item, false).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Runs one attempt to a terminal stage. Failures are recorded on the
     /// attempt and returned; the queue worker only logs them.
-    pub async fn run_attempt(&self, id: AttemptId) -> Result<()> {
+    pub async fn run_attempt(self: &Arc<Self>, id: AttemptId) -> Result<()> {
         let mut attempt = self.get_attempt(id).await?;
         if attempt.stage.is_terminal() {
             return Ok(());
@@ -223,6 +574,13 @@ impl Factory {
         match self.execute(&mut attempt, &project).await {
             Ok(()) => {
                 self.touch_project(project.id).await?;
+                if let Err(err) = self.settle_attempt(&attempt).await {
+                    tracing::error!(
+                        attempt = %attempt.id,
+                        error = %err,
+                        "failed to settle work item after successful attempt"
+                    );
+                }
                 Ok(())
             }
             Err(err) => {
@@ -242,6 +600,13 @@ impl Factory {
                         project = %project.id,
                         error = %touch_err,
                         "failed to touch project after attempt failure"
+                    );
+                }
+                if let Err(settle_err) = self.settle_attempt(&attempt).await {
+                    tracing::error!(
+                        attempt = %attempt.id,
+                        error = %settle_err,
+                        "failed to settle work item after failed attempt"
                     );
                 }
                 Err(err)
@@ -387,7 +752,7 @@ impl TaskQueue {
         self.generations.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    async fn enqueue(&self, factory: Arc<Factory>, project: ProjectId, attempt: AttemptId) {
+    fn enqueue(&self, factory: Arc<Factory>, project: ProjectId, attempt: AttemptId) {
         let mut workers = self.lock();
         if let Some(worker) = workers.get(&project) {
             if worker.sender.send(attempt).is_ok() {
@@ -510,8 +875,10 @@ mod tests {
         let agent = FakeAgent::new();
         let builder = FakeBuilder::new();
         let deployer = FakeDeployer::new();
+        let board: Arc<dyn BoardStore> = store.clone();
         let factory = Arc::new(Factory::new(
             wrap(Arc::clone(&store)),
+            board,
             repository.clone(),
             agent.clone(),
             builder.clone(),
@@ -1141,6 +1508,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn item_input(stage_id: uuid::Uuid, title: &str) -> WorkItemInput {
+        WorkItemInput {
+            board_stage_id: stage_id,
+            title: title.to_string(),
+            description: "build this".to_string(),
+            priority: crate::domain::Priority::Normal,
+            labels: Vec::new(),
+            assignee: None,
+            position: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_auto_start_retries_to_the_cap_then_stops() {
+        let h = harness().await;
+        h.agent.fail();
+        let project = h.factory.create_project(Some("retry")).await.unwrap();
+        let board = h.factory.board(project.id).await.unwrap();
+        let progress = board.stages[1].stage.id;
+        let item = h
+            .factory
+            .create_work_item(project.id, item_input(progress, "retrying"))
+            .await
+            .unwrap();
+
+        let detail = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let detail = h.factory.work_item(project.id, item.id).await.unwrap();
+                if detail.attempts.len() >= 4
+                    && detail
+                        .attempts
+                        .iter()
+                        .all(|attempt| attempt.stage == Stage::Failed)
+                {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retries did not settle");
+
+        assert_eq!(detail.item.retry_count, 3);
+        assert_eq!(detail.item.board_stage_id, progress);
+        assert_eq!(detail.attempts.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn board_writes_publish_board_updated() {
+        let h = harness().await;
+        let mut receiver = h.factory.subscribe();
+        let project = h
+            .factory
+            .create_project(Some("board events"))
+            .await
+            .unwrap();
+        assert_eq!(next_event(&mut receiver).await.name(), "project.created");
+        let board = h.factory.board(project.id).await.unwrap();
+        let backlog = board.stages[0].stage.id;
+        h.factory
+            .create_work_item(project.id, item_input(backlog, "publish me"))
+            .await
+            .unwrap();
+        let event = next_event(&mut receiver).await;
+        assert_eq!(event.name(), "board.updated");
+        assert_eq!(event.payload()["project_id"], project.id.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_manual_move_during_a_run_wins_over_success_routing() {
+        let h = harness().await;
+        h.agent.hold_for(Duration::from_millis(80));
+        let project = h.factory.create_project(Some("manual")).await.unwrap();
+        let board = h.factory.board(project.id).await.unwrap();
+        let backlog = board.stages[0].stage.id;
+        let progress = board.stages[1].stage.id;
+        let item = h
+            .factory
+            .create_work_item(project.id, item_input(progress, "move me"))
+            .await
+            .unwrap();
+        let attempt = h
+            .factory
+            .get_attempt(
+                h.factory
+                    .work_item(project.id, item.id)
+                    .await
+                    .unwrap()
+                    .attempts[0]
+                    .id,
+            )
+            .await
+            .unwrap();
+
+        h.factory
+            .move_work_item(project.id, item.id, backlog, None)
+            .await
+            .unwrap();
+        let attempt = wait_terminal(h.store.as_ref(), attempt.id).await;
+        assert_eq!(attempt.stage, Stage::Deployed);
+
+        let detail = h.factory.work_item(project.id, item.id).await.unwrap();
+        assert_eq!(detail.item.board_stage_id, backlog);
+        assert_eq!(detail.attempts.len(), 1);
     }
 
     #[tokio::test]

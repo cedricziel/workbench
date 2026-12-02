@@ -1,0 +1,150 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Board } from "./board";
+import { BoardPage } from "./BoardPage";
+import { LiveStateContext, type LiveContextValue } from "./live";
+import { ShellContext } from "./shell";
+import type { Project } from "./projects";
+
+vi.mock("./board", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./board")>();
+  return { ...actual, getBoard: vi.fn(), getWorkItem: vi.fn() };
+});
+
+import { getBoard, getWorkItem } from "./board";
+
+const project: Project = {
+  id: "project-1",
+  slug: "coffee-shop",
+  name: "Coffee Shop",
+  url: "/apps/projects/coffee-shop/",
+  repository_url: "file:///repos/coffee-shop.git",
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+  deleted_at: null,
+};
+
+const board: Board = {
+  project_id: project.id,
+  stages: [
+    {
+      id: "backlog",
+      project_id: project.id,
+      name: "Backlog",
+      position: 0,
+      auto_start: false,
+      on_success_stage_id: null,
+      max_retries: 3,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      items: [
+        {
+          id: "item-1",
+          project_id: project.id,
+          board_stage_id: "backlog",
+          title: "Write docs",
+          description: "",
+          priority: "normal",
+          labels: ["ops"],
+          assignee: "cedric",
+          position: 0,
+          retry_count: 0,
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:00:00Z",
+          latest_attempt: null,
+        },
+      ],
+    },
+    {
+      id: "progress",
+      project_id: project.id,
+      name: "In progress",
+      position: 1,
+      auto_start: true,
+      on_success_stage_id: "done",
+      max_retries: 3,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      items: [],
+    },
+    {
+      id: "done",
+      project_id: project.id,
+      name: "Done",
+      position: 2,
+      auto_start: false,
+      on_success_stage_id: null,
+      max_retries: 3,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      items: [],
+    },
+  ],
+};
+
+function liveValue(): LiveContextValue {
+  return {
+    projects: [project],
+    attempts: {},
+    deleted: new Set(),
+    loaded: true,
+    error: null,
+    connected: true,
+    refreshProjects: async () => {},
+    rememberProject: () => {},
+    clearError: () => {},
+    subscribe: () => () => {},
+  };
+}
+
+function renderBoard() {
+  return render(
+    <ShellContext.Provider
+      value={{
+        projectId: project.id,
+        projects: [project],
+        selectProject: vi.fn(),
+      }}
+    >
+      <LiveStateContext.Provider value={liveValue()}>
+        <BoardPage />
+      </LiveStateContext.Provider>
+    </ShellContext.Provider>,
+  );
+}
+
+describe("BoardPage", () => {
+  beforeEach(() => {
+    vi.mocked(getBoard).mockResolvedValue(board);
+    vi.mocked(getWorkItem).mockResolvedValue({
+      ...board.stages[0].items[0],
+      attempts: [],
+    });
+  });
+
+  it("renders stages in order with their cards", async () => {
+    renderBoard();
+    expect(await screen.findByText("Backlog")).toBeInTheDocument();
+    expect(screen.getByText("In progress")).toBeInTheDocument();
+    expect(screen.getByText("Done")).toBeInTheDocument();
+    expect(screen.getByText("Write docs")).toBeInTheDocument();
+    expect(screen.getByText("ops")).toBeInTheDocument();
+  });
+
+  it("opens the card side panel", async () => {
+    renderBoard();
+    fireEvent.click(await screen.findByText("Write docs"));
+    expect(await screen.findByText("Attempts")).toBeInTheDocument();
+    expect(screen.getByText("No attempts yet.")).toBeInTheDocument();
+  });
+
+  it("filters cards by label", async () => {
+    renderBoard();
+    await screen.findByText("Write docs");
+    fireEvent.change(screen.getByLabelText("Filter by label"), {
+      target: { value: "nothing" },
+    });
+    expect(screen.queryByText("Write docs")).not.toBeInTheDocument();
+    expect(screen.getByText("Backlog")).toBeInTheDocument();
+  });
+});

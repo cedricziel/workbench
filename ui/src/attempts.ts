@@ -14,6 +14,10 @@ export type Attempt = {
   logs: LogLine[];
   error?: string | null;
   deployment?: Deployment | null;
+  work_item_id?: string | null;
+  origin_stage_id?: string | null;
+  created_at?: string;
+  updated_at?: string;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {

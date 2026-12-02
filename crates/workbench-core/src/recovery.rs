@@ -1,4 +1,4 @@
-use crate::domain::Stage;
+use crate::domain::{Attempt, Stage};
 use crate::ports::{Deployer, Store};
 use crate::Result;
 
@@ -6,11 +6,15 @@ use crate::Result;
 pub const RESTART_REASON: &str = "attempt interrupted by restart";
 
 /// Startup recovery: fail interrupted attempts, then point every project at its
-/// newest deployed attempt.
-pub async fn recover(store: &dyn Store, deployer: &dyn Deployer) -> Result<usize> {
+/// newest deployed attempt. Returns the failed attempts so the board can settle
+/// linked work items.
+pub async fn recover(store: &dyn Store, deployer: &dyn Deployer) -> Result<Vec<Attempt>> {
     let failed = store.fail_running_attempts(RESTART_REASON).await?;
-    if failed > 0 {
-        tracing::warn!(attempts = failed, "marked interrupted attempts as failed");
+    if !failed.is_empty() {
+        tracing::warn!(
+            attempts = failed.len(),
+            "marked interrupted attempts as failed"
+        );
     }
     reconcile_deployments(store, deployer).await?;
     Ok(failed)
@@ -137,7 +141,7 @@ mod tests {
 
         let deployer = FakeDeployer::new();
         let failed = recover(store.as_ref(), deployer.as_ref()).await.unwrap();
-        assert_eq!(failed, 1);
+        assert_eq!(failed.len(), 1);
         let loaded = store.get_attempt(interrupted.id).await.unwrap().unwrap();
         assert_eq!(loaded.stage, Stage::Failed);
         assert_eq!(deployer.activated(), vec![deployed_attempt.id]);
