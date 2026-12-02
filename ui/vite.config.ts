@@ -18,5 +18,16 @@ export default defineConfig({
   build: {
     outDir: "../crates/workbench-server/static",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          if (id.includes("@assistant-ui")) return "assistant-ui";
+          if (id.includes("/react/") || id.includes("scheduler"))
+            return "react";
+          return "vendor";
+        },
+      },
+    },
   },
 });

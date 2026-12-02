@@ -40,6 +40,13 @@ function toServerMessages(messages: readonly ThreadMessage[]): ServerMessage[] {
 
 type UiContent = NonNullable<ChatModelRunResult["content"]>;
 
+// The server owns the tool loop, so one run is one request. A second step in
+// the client would replay the same user turn and duplicate write-tool calls.
+export const runtimeOptions = {
+  maxSteps: 1,
+  unstable_enableMessageQueue: true,
+} as const;
+
 export function useFactoryRuntime(projectId: string | null) {
   const adapter = useMemo<ChatModelAdapter>(
     () => ({
@@ -81,8 +88,5 @@ export function useFactoryRuntime(projectId: string | null) {
     [projectId],
   );
 
-  return useLocalRuntime(adapter, {
-    maxSteps: 1,
-    unstable_enableMessageQueue: true,
-  });
+  return useLocalRuntime(adapter, runtimeOptions);
 }
