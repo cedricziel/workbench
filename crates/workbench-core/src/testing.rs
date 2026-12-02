@@ -1,6 +1,9 @@
 //! Deterministic adapters shared by core unit tests. Production code never
 //! sees this module.
 
+use crate::auth::{
+    AuthProvider, AuthorizationStart, CompletedLogin, Identity, PendingLogin, Session, SessionStore,
+};
 use crate::domain::{
     AppKind, Artifact, Attempt, AttemptId, ChatDelta, ChatMessage, ChatToolCall, ChatTurn, Counts,
     Deployment, GeneratedProject, GenerationRequest, Manifest, Project, ProjectId, ToolDefinition,
@@ -507,6 +510,114 @@ impl ChatModel for ScriptedChatModel {
             reasoning: String::new(),
             tool_calls: turn.tool_calls,
         })
+    }
+}
+
+/// In-memory session store for surface tests. Production uses `SqliteStore`.
+pub struct MemorySessionStore {
+    sessions: Mutex<std::collections::HashMap<String, Session>>,
+}
+
+impl MemorySessionStore {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sessions: Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Session>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+#[async_trait]
+impl SessionStore for MemorySessionStore {
+    async fn insert_session(&self, session: Session) -> Result<()> {
+        self.lock().insert(session.token_hash.clone(), session);
+        Ok(())
+    }
+
+    async fn get_session(&self, token_hash: &str) -> Result<Option<Session>> {
+        Ok(self.lock().get(token_hash).cloned())
+    }
+
+    async fn delete_session(&self, token_hash: &str) -> Result<()> {
+        self.lock().remove(token_hash);
+        Ok(())
+    }
+
+    async fn prune_expired_sessions(&self, now: chrono::DateTime<chrono::Utc>) -> Result<usize> {
+        let mut sessions = self.lock();
+        let before = sessions.len();
+        sessions.retain(|_, session| session.expires_at > now);
+        Ok(before - sessions.len())
+    }
+}
+
+/// A provider that always returns the same identity and a predictable login
+/// URL, so surface tests never need a live identity provider.
+pub struct ScriptedAuthProvider {
+    identity: Identity,
+    starts: AtomicUsize,
+    fail_complete: AtomicBool,
+}
+
+impl ScriptedAuthProvider {
+    pub fn new(identity: Identity) -> Arc<Self> {
+        Arc::new(Self {
+            identity,
+            starts: AtomicUsize::new(0),
+            fail_complete: AtomicBool::new(false),
+        })
+    }
+
+    pub fn fail_complete(&self) {
+        self.fail_complete.store(true, Ordering::SeqCst);
+    }
+
+    pub fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl AuthProvider for ScriptedAuthProvider {
+    fn name(&self) -> &'static str {
+        "scripted"
+    }
+
+    async fn begin(&self) -> Result<AuthorizationStart> {
+        let index = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(AuthorizationStart {
+            url: format!("https://idp.example.test/authorize?state=state-{index}"),
+            state: format!("state-{index}"),
+            nonce: format!("nonce-{index}"),
+            code_verifier: format!("verifier-{index}"),
+        })
+    }
+
+    async fn complete(&self, _code: &str, _pending: &PendingLogin) -> Result<CompletedLogin> {
+        if self.fail_complete.load(Ordering::SeqCst) {
+            return Err(Error::Auth("provider rejected the code".into()));
+        }
+        Ok(CompletedLogin {
+            identity: self.identity.clone(),
+            id_token: Some("scripted-id-token".into()),
+        })
+    }
+
+    async fn logout_url(&self, _id_token: Option<&str>) -> Option<String> {
+        Some("https://idp.example.test/logout".into())
     }
 }
 

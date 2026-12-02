@@ -22,6 +22,10 @@ pub enum Error {
     Config(String),
     #[error("chat failed: {0}")]
     Chat(String),
+    #[error("authentication failed: {0}")]
+    Auth(String),
+    #[error("invalid authentication state: {0}")]
+    AuthState(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

@@ -16,9 +16,15 @@ license = "MIT"
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 include_dir = "0.7"
+jsonwebtoken = "9"
+openidconnect = { version = "4.1", default-features = false, features = [
+    "reqwest",
+    "rustls-tls",
+] }
 reqwest = { version = "0.13", default-features = false, features = [
     "charset",
     "http2",
@@ -33,6 +39,7 @@ rusqlite = { version = "0.43", default-features = false, features = [
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = [
@@ -49,4 +56,5 @@ tokio = { version = "1", features = [
 tokio-stream = { version = "0.1", features = ["sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
 uuid = { version = "1", features = ["serde", "v4"] }
