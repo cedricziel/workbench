@@ -63,15 +63,15 @@ surface cannot skip stages.
 
 ## Domain model
 
-| Type                | Meaning                                                                 |
-| ------------------- | ----------------------------------------------------------------------- |
-| `Project`           | Stable UUID, unique slug, repository URL, deployment URL, timestamps.   |
-| `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment. |
-| `GenerationRequest` | `prompt` plus the project `name` passed to the agent.                   |
-| `Manifest`          | Standard app contract written by the agent (`app.json`).                |
-| `GeneratedProject`  | Agent output: directory + manifest.                                     |
-| `Artifact`          | Build output: immutable directory + manifest.                           |
-| `Deployment`        | URL, adapter-specific target, adapter name.                             |
+| Type                | Meaning                                                                                       |
+| ------------------- | --------------------------------------------------------------------------------------------- |
+| `Project`           | Stable UUID, unique slug, repository URL, deployment URL, timestamps, and soft-delete marker. |
+| `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment.                       |
+| `GenerationRequest` | `prompt` plus the project `name` passed to the agent.                                         |
+| `Manifest`          | Standard app contract written by the agent (`app.json`).                                      |
+| `GeneratedProject`  | Agent output: directory + manifest.                                                           |
+| `Artifact`          | Build output: immutable directory + manifest.                                                 |
+| `Deployment`        | URL, adapter-specific target, adapter name.                                                   |
 
 A project's `url` is assigned at creation as `/apps/projects/<slug>/` and never
 changes. Slugs are lowercase ASCII, hyphen-separated, at most 48 characters;
@@ -184,10 +184,12 @@ change there; no surface or pipeline code moves.
 1. Create `$WORKBENCH_DATA_DIR`, open `workbench.db`, create the schema.
 2. Mark every non-terminal attempt `failed` with "attempt interrupted by
    restart" and append a log line; terminal attempts are untouched.
-3. Point each project's `current` at its newest `deployed` attempt, or delete
-   the pointer when there is none.
+3. Point each live project's `current` at its newest `deployed` attempt, or
+   delete the pointer when there is none.
 4. Build adapters; fail fast on invalid configuration, a missing `git` binary,
-   or an unsupported database `user_version`.
+   or an unsupported database `user_version`. The current schema version is `2`,
+   which adds `projects.deleted_at`; older directories are abandoned rather than
+   migrated.
 
 There is no migration path. An older data directory is abandoned; use a fresh
 one.
@@ -215,9 +217,12 @@ All surfaces share one `Factory` instance and the same adapters.
 | GET    | `/`                                                     | Conversational console (assistant-ui).    |
 | GET    | `/api/health`                                           | Liveness plus project and attempt counts. |
 | POST   | `/api/chat`                                             | `{ messages, project_id? }` → SSE stream. |
+| GET    | `/openapi.json`                                         | OpenAPI 3.1 document for the API.         |
 | POST   | `/api/projects`                                         | `{ "name"? }` → `201` project.            |
-| GET    | `/api/projects`                                         | All projects, newest first.               |
-| GET    | `/api/projects/:id`                                     | One project.                              |
+| GET    | `/api/projects`                                         | Live projects, newest first.              |
+| GET    | `/api/projects/:id`                                     | One live project.                         |
+| PATCH  | `/api/projects/:id`                                     | `{ "name" }` → renamed project.           |
+| DELETE | `/api/projects/:id`                                     | Soft-delete; returns the deleted project. |
 | POST   | `/api/projects/:id/attempts`                            | `{ "prompt" }` → `201` queued attempt.    |
 | GET    | `/api/projects/:id/attempts`                            | That project's attempts, newest first.    |
 | GET    | `/api/attempts/:id`                                     | One attempt with stage, logs, deployment. |
@@ -225,7 +230,22 @@ All surfaces share one `Factory` instance and the same adapters.
 | GET    | `/apps/projects/:slug/`, `/apps/projects/:slug/{*path}` | Serve the current deployment, or `404`.   |
 
 There is no projectless request endpoint and no per-attempt app URL. Former
-request-shaped routes and UUID app paths return `404`.
+request-shaped routes and UUID app paths return `404`. A deleted project keeps
+its row, attempts, repository, and deployments, but every read path hides it and
+its app URL returns `404`.
+
+### API contract
+
+`workbench-core::api` holds one operation registry: HTTP method and path,
+request and response schema names, MCP tool name and input schema, and a
+read-only flag. `GET /openapi.json` publishes those operations as an OpenAPI 3.1
+document, and the MCP `tools/list` response is built from the same registry.
+`wait_for_attempt` is the only MCP-only tool; it is a client convenience over
+`get_attempt` rather than a factory operation.
+
+An integration test walks the registry, calls every HTTP route with real ids and
+every MCP tool, and compares the JSON payload keys with the published component
+schemas. Adding an operation without wiring both surfaces fails that test.
 
 Serving resolves the slug through the store, reads the project's `current`
 pointer, and only then serves files from that version directory. Absolute
@@ -254,13 +274,16 @@ durable in the store.
 
 ### MCP (stdio and HTTP)
 
-Tools:
+Tools (generated from the operation registry, plus `wait_for_attempt`):
 
 | Tool               | Arguments              | Result                                                                |
 | ------------------ | ---------------------- | --------------------------------------------------------------------- |
+| `get_health`       | —                      | `status` plus live project and attempt counts.                        |
 | `create_project`   | `name?`                | Project JSON.                                                         |
-| `list_projects`    | —                      | Project array, newest first.                                          |
+| `list_projects`    | —                      | Live project array, newest first.                                     |
 | `get_project`      | `id` or `slug`         | Project JSON.                                                         |
+| `update_project`   | `id`, `name`           | Renamed project JSON; slug and URL unchanged.                         |
+| `delete_project`   | `id`                   | Soft-deleted project JSON with `deleted_at`.                          |
 | `submit_attempt`   | `project_id`, `prompt` | Queued attempt JSON.                                                  |
 | `list_attempts`    | `id` (project)         | Attempt array, newest first.                                          |
 | `get_attempt`      | `id` (attempt)         | Attempt JSON with stage/logs.                                         |
@@ -331,6 +354,8 @@ Worktrees, builds, and deployments are siblings, never inside a worktree, so
   error).
 - If the repository push fails, the attempt fails and the project stays
   readable and usable for later attempts.
+- A soft-deleted project disappears from lists, lookups, attempt reads, health
+  counts, and app serving while its rows and files stay on disk.
 - Artifact and deployment paths are validated against traversal; symlinks are
   not followed outside the version directory.
 - An attempt interrupted by a restart becomes `failed` with an interruption log

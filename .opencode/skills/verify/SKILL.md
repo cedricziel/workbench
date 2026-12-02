@@ -46,6 +46,13 @@ PROJECT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects" \
 PROJECT_ID=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 SLUG=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["slug"])')
 
+curl -fsS "http://127.0.0.1:$PORT/openapi.json" \
+  | python3 -c 'import json,sys; doc=json.load(sys.stdin); assert doc["openapi"].startswith("3.1"); assert "/api/projects/{id}" in doc["paths"]; print(sorted(doc["paths"]))'
+
+RENAMED=$(curl -sS -X PATCH "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID" \
+  -H 'content-type: application/json' -d '{"name":"Smoke Renamed"}')
+printf '%s' "$RENAMED" | python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["name"] == "Smoke Renamed" and p["slug"] == sys.argv[1]' "$SLUG"
+
 ATTEMPT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/attempts" \
   -H 'content-type: application/json' \
   -d '{"prompt":"smoke test page"}')
@@ -65,9 +72,13 @@ curl -fsS "http://127.0.0.1:$PORT/apps/projects/$SLUG/" | grep -q "smoke test pa
 curl -fsS "http://127.0.0.1:$PORT/api/health"
 curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'id="root"'
 
+DELETED=$(curl -sS -X DELETE "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID")
+printf '%s' "$DELETED" | python3 -c 'import json,sys; assert json.load(sys.stdin)["deleted_at"]'
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
+
 curl -sS -X POST "http://127.0.0.1:$PORT/mcp" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 7, names; print(names)'
+  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 10, names; print(names)'
 
 if [ -n "${WORKBENCH_MODEL_API_KEY:-}" ]; then
   curl -sS -N --max-time 120 "http://127.0.0.1:$PORT/api/chat" \
@@ -86,9 +97,9 @@ fi
 
 `/api/health` must report `status: ok` with one project and one attempt.
 `GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
-built console shell. `POST /mcp` must expose the same seven tools, and
-`/api/chat` must stream `[DONE]` with a model configured or return `503`
-without one.
+built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
+`POST /mcp` must expose the same ten tools, and `/api/chat` must stream `[DONE]`
+with a model configured or return `503` without one.
 
 ## 3. MCP smoke test
 
@@ -130,7 +141,7 @@ def tool(name, arguments):
 
 assert call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "verify"}})["result"]["serverInfo"]["name"] == "workbench"
 names = sorted(item["name"] for item in call("tools/list")["result"]["tools"])
-assert names == sorted(["create_project", "list_projects", "get_project", "submit_attempt", "list_attempts", "get_attempt", "wait_for_attempt"]), names
+assert names == sorted(["get_health", "create_project", "list_projects", "get_project", "update_project", "delete_project", "submit_attempt", "list_attempts", "get_attempt", "wait_for_attempt"]), names
 
 project = tool("create_project", {"name": "MCP Smoke"})
 assert project["url"] == "/apps/projects/mcp-smoke/", project
@@ -141,8 +152,15 @@ assert tool("get_project", {"slug": "mcp-smoke"})["id"] == project["id"]
 assert [a["id"] for a in tool("list_attempts", {"id": project["id"]})] == [attempt["id"]]
 assert tool("get_attempt", {"id": attempt["id"]})["project_id"] == project["id"]
 assert tool("list_projects", {})[0]["id"] == project["id"]
+renamed = tool("update_project", {"id": project["id"], "name": "MCP Renamed"})
+assert renamed["name"] == "MCP Renamed" and renamed["slug"] == "mcp-smoke"
+health = tool("get_health", {})
+assert health["status"] == "ok" and health["projects"] == 1, health
 waited = tool("wait_for_attempt", {"id": attempt["id"], "timeout_ms": 5000})
 assert waited["id"] == attempt["id"], waited
+deleted = tool("delete_project", {"id": project["id"]})
+assert deleted["deleted_at"], deleted
+assert tool("list_projects", {}) == []
 
 process.stdin.close()
 process.wait(timeout=10)
@@ -151,9 +169,10 @@ PY
 rm -rf "$MCP_DATA"
 ```
 
-Expect all seven tools, a project with a repository URL and slug URL, and a
-queued attempt that `wait_for_attempt` can settle. MCP stdout must contain only
-JSON-RPC lines; the driver reads one line per request.
+Expect all ten tools, a project with a repository URL and slug URL, a rename
+that keeps the slug, a health snapshot, a queued attempt that
+`wait_for_attempt` can settle, and a delete that empties the list. MCP stdout
+must contain only JSON-RPC lines; the driver reads one line per request.
 
 ## 4. Container smoke test (requires Docker)
 
@@ -193,11 +212,14 @@ deploy as part of routine checks.
 - SQLite persistence and restart recovery (unit tests).
 - Repository commit/push and deployment pointer behavior (unit tests).
 - Artifact validation and HTML escaping (unit tests).
-- MCP handshake, seven-tool inventory, HTTP transport, submission, waiting,
-  invalid input (unit tests).
+- MCP handshake, ten-tool inventory, HTTP transport, submission, waiting,
+  rename, delete, health, invalid input (unit tests).
 - Chat endpoint validation, SSE frames, tool execution, turn bound, and
   cancellation (unit tests).
-- UI SSE parser and build (`pnpm test`, `pnpm build`).
+- UI SSE parser, project API client, and build (`pnpm test`, `pnpm build`).
+- UI sidebar: create, select, rename, and delete projects. Open `/` against the
+  smoke-test server and confirm the sidebar updates without a reload. When a
+  browser is unavailable, the project API calls above cover the same paths.
 - Real binary: create project, submit attempt, deploy, served page, console
   shell, HTTP MCP, chat stream or `503` (steps 2-3).
 - Container image builds, contains git, becomes healthy, serves the API (step 4).

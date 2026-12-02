@@ -55,7 +55,8 @@ curl -sS "http://127.0.0.1:8787/api/attempts/$ATTEMPT_ID"
 
 A project's slug is derived from its name and stays fixed. Two projects named
 `Coffee Shop` get `coffee-shop` and `coffee-shop-2`, with separate repositories
-and URLs.
+and URLs. Rename with `PATCH /api/projects/<id>`; delete with
+`DELETE /api/projects/<id>`, which hides the project without erasing its data.
 
 Without `WORKBENCH_FORGEJO_HOST`, repositories are bare git repositories under
 `$WORKBENCH_DATA_DIR/repos/`, so development and tests need no credentials.
@@ -76,9 +77,17 @@ Run `workbench mcp` as an MCP stdio server. Example client entry:
 }
 ```
 
-Tools: `create_project`, `list_projects`, `get_project`, `submit_attempt`,
-`list_attempts`, `get_attempt`, `wait_for_attempt`. `submit_attempt` requires a
-`project_id` and a non-empty `prompt`. `get_project` accepts a UUID or a slug.
+Tools: `get_health`, `create_project`, `list_projects`, `get_project`,
+`update_project`, `delete_project`, `submit_attempt`, `list_attempts`,
+`get_attempt`, `wait_for_attempt`. `submit_attempt` requires a `project_id` and
+a non-empty `prompt`. `get_project` accepts a UUID or a slug. Renaming changes
+only the display name; deleting is a soft delete that hides the project and its
+app URL while keeping its records, repository, and deployments.
+
+The HTTP API is described by OpenAPI 3.1 at `GET /openapi.json`. The MCP tool
+inventory and that document are generated from one operation registry in
+`workbench-core::api`, so a new project or attempt operation is published to
+both surfaces.
 
 The same toolset is served over Streamable HTTP at `POST /mcp`, so remote agents
 can use `http://<host>:8787/mcp` instead of spawning the binary. The endpoint is
@@ -86,11 +95,12 @@ stateless and unauthenticated: keep it on a trusted network.
 
 ## Console
 
-`/` is an assistant-ui thread. The browser sends messages to `POST /api/chat`;
-a server-side model tool loop calls the MCP tools and streams text, tool calls,
-and build progress back. The same project scope selector drives a conversation
-about one app, or lets the assistant create one. Conversations are in memory
-only; projects and attempts are durable.
+`/` is an assistant-ui thread next to a project sidebar. The sidebar lists live
+projects and lets you create, select, rename, and delete them; the selection is
+remembered in the browser and scopes the conversation to that app. The browser
+sends messages to `POST /api/chat`; a server-side model tool loop calls the MCP
+tools and streams text, tool calls, and build progress back. Conversations are
+in memory only; projects and attempts are durable.
 
 Do not expose the console publicly without auth: it spends model tokens and can
 start builds.
