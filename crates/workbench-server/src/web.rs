@@ -19,7 +19,10 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::{BroadcastStream, IntervalStream, ReceiverStream};
 use tokio_stream::StreamExt;
 use uuid::Uuid;
-use workbench_core::{AuthService, ChatRole, Error, Factory, Manifest, PublishedEvent};
+use workbench_core::{
+    AuthService, ChatRole, Error, Factory, Manifest, Priority, PublishedEvent, StagePatch,
+    WorkItemInput, WorkItemPatch,
+};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 static UI_ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
@@ -37,6 +40,9 @@ pub fn router(state: AppState) -> Router {
     let middleware_state = state.clone();
     Router::new()
         .route("/", get(index))
+        .route("/projects/{slug}", get(index))
+        .route("/projects/{slug}/board", get(index))
+        .route("/projects/{slug}/chat", get(index))
         .route("/assets/{*path}", get(ui_asset))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
         .route("/openapi.json", get(openapi))
@@ -48,11 +54,33 @@ pub fn router(state: AppState) -> Router {
         .route("/api/events", get(events))
         .route("/api/chat", post(chat_turn))
         .route("/api/projects", post(create_project).get(list_projects))
+        .route("/api/overview", get(overview))
         .route(
             "/api/projects/{id}",
             get(get_project)
                 .patch(rename_project)
                 .delete(delete_project),
+        )
+        .route("/api/projects/{id}/board", get(get_board))
+        .route("/api/projects/{id}/stages", post(create_stage))
+        .route(
+            "/api/projects/{id}/stages/{stage_id}",
+            axum::routing::patch(update_stage).delete(delete_stage),
+        )
+        .route("/api/projects/{id}/work-items", post(create_work_item))
+        .route(
+            "/api/projects/{id}/work-items/{item_id}",
+            get(get_work_item)
+                .patch(update_work_item)
+                .delete(delete_work_item),
+        )
+        .route(
+            "/api/projects/{id}/work-items/{item_id}/move",
+            post(move_work_item),
+        )
+        .route(
+            "/api/projects/{id}/work-items/{item_id}/start",
+            post(start_work_item),
         )
         .route(
             "/api/projects/{id}/attempts",
@@ -357,6 +385,133 @@ async fn get_attempt(
     Ok(Json(state.factory.get_attempt(id).await?))
 }
 
+async fn overview(
+    State(state): State<AppState>,
+) -> Result<Json<workbench_core::Overview>, ApiError> {
+    Ok(Json(state.factory.overview().await?))
+}
+
+async fn get_board(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<workbench_core::Board>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    Ok(Json(state.factory.board(project).await?))
+}
+
+async fn create_stage(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<workbench_core::BoardStage>), ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let input = parse_create_stage(extract_body(body)?)?;
+    let stage = state
+        .factory
+        .create_stage(
+            project,
+            &input.name,
+            input.auto_start,
+            input.on_success_stage_id,
+            input.max_retries,
+            input.position,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(stage)))
+}
+
+async fn update_stage(
+    State(state): State<AppState>,
+    AxumPath((id, stage_id)): AxumPath<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<workbench_core::BoardStage>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let stage = parse_uuid(&stage_id, "stage")?;
+    let patch = parse_update_stage(extract_body(body)?)?;
+    Ok(Json(
+        state.factory.update_stage(project, stage, patch).await?,
+    ))
+}
+
+async fn delete_stage(
+    State(state): State<AppState>,
+    AxumPath((id, stage_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let stage = parse_uuid(&stage_id, "stage")?;
+    state.factory.delete_stage(project, stage).await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn create_work_item(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<workbench_core::WorkItem>), ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let input = parse_create_work_item(extract_body(body)?)?;
+    let item = state.factory.create_work_item(project, input).await?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn get_work_item(
+    State(state): State<AppState>,
+    AxumPath((id, item_id)): AxumPath<(String, String)>,
+) -> Result<Json<workbench_core::WorkItemDetail>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let item = parse_uuid(&item_id, "work item")?;
+    Ok(Json(state.factory.work_item(project, item).await?))
+}
+
+async fn update_work_item(
+    State(state): State<AppState>,
+    AxumPath((id, item_id)): AxumPath<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<workbench_core::WorkItem>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let item = parse_uuid(&item_id, "work item")?;
+    let patch = parse_update_work_item(extract_body(body)?)?;
+    Ok(Json(
+        state.factory.update_work_item(project, item, patch).await?,
+    ))
+}
+
+async fn move_work_item(
+    State(state): State<AppState>,
+    AxumPath((id, item_id)): AxumPath<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<workbench_core::WorkItem>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let item = parse_uuid(&item_id, "work item")?;
+    let (stage, position) = parse_move_work_item(extract_body(body)?)?;
+    Ok(Json(
+        state
+            .factory
+            .move_work_item(project, item, stage, position)
+            .await?,
+    ))
+}
+
+async fn delete_work_item(
+    State(state): State<AppState>,
+    AxumPath((id, item_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let item = parse_uuid(&item_id, "work item")?;
+    state.factory.delete_work_item(project, item).await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+async fn start_work_item(
+    State(state): State<AppState>,
+    AxumPath((id, item_id)): AxumPath<(String, String)>,
+) -> Result<(StatusCode, Json<workbench_core::Attempt>), ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let item = parse_uuid(&item_id, "work item")?;
+    let attempt = state.factory.start_work_item(project, item).await?;
+    Ok((StatusCode::CREATED, Json(attempt)))
+}
+
 async fn redirect_app(AxumPath(slug): AxumPath<String>) -> Redirect {
     Redirect::permanent(&format!("/apps/projects/{slug}/"))
 }
@@ -520,6 +675,273 @@ fn parse_attempt_body(value: Value) -> Result<String, ApiError> {
     prompt.ok_or_else(|| ApiError::BadRequest("`prompt` is required".into()))
 }
 
+struct CreateStageInput {
+    name: String,
+    auto_start: bool,
+    on_success_stage_id: Option<Uuid>,
+    max_retries: i32,
+    position: Option<i32>,
+}
+
+fn body_object(value: Value) -> Result<serde_json::Map<String, Value>, ApiError> {
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err(ApiError::BadRequest(
+            "request body must be a JSON object".into(),
+        )),
+    }
+}
+
+fn reject_unknown(
+    object: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), ApiError> {
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(ApiError::BadRequest(format!("unknown field `{key}`")));
+    }
+    Ok(())
+}
+
+fn required_string(object: &serde_json::Map<String, Value>, key: &str) -> Result<String, ApiError> {
+    match object.get(key) {
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value.clone()),
+        Some(Value::String(_)) => Err(ApiError::BadRequest(format!("`{key}` must not be empty"))),
+        Some(_) => Err(ApiError::BadRequest(format!("`{key}` must be a string"))),
+        None => Err(ApiError::BadRequest(format!("`{key}` is required"))),
+    }
+}
+
+fn optional_text(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, ApiError> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(ApiError::BadRequest(format!("`{key}` must be a string"))),
+    }
+}
+
+fn optional_bool(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, ApiError> {
+    match object.get(key) {
+        None => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(ApiError::BadRequest(format!("`{key}` must be a boolean"))),
+    }
+}
+
+fn optional_index(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<i32>, ApiError> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .filter(|value| (0..=i32::MAX as i64).contains(value))
+            .map(|value| Some(value as i32))
+            .ok_or_else(|| ApiError::BadRequest(format!("`{key}` must be a non-negative integer"))),
+        Some(_) => Err(ApiError::BadRequest(format!(
+            "`{key}` must be a non-negative integer"
+        ))),
+    }
+}
+
+fn required_uuid(object: &serde_json::Map<String, Value>, key: &str) -> Result<Uuid, ApiError> {
+    let raw = match object.get(key) {
+        Some(Value::String(raw)) => raw,
+        Some(_) => return Err(ApiError::BadRequest(format!("`{key}` must be a UUID"))),
+        None => return Err(ApiError::BadRequest(format!("`{key}` is required"))),
+    };
+    parse_uuid(raw, key)
+}
+
+fn priority_field(object: &serde_json::Map<String, Value>) -> Result<Priority, ApiError> {
+    match object.get("priority") {
+        None => Ok(Priority::Normal),
+        Some(Value::String(raw)) => {
+            Priority::parse(raw).ok_or_else(|| ApiError::BadRequest("`priority` is invalid".into()))
+        }
+        Some(_) => Err(ApiError::BadRequest("`priority` must be a string".into())),
+    }
+}
+
+fn labels_field(object: &serde_json::Map<String, Value>) -> Result<Vec<String>, ApiError> {
+    match object.get("labels") {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| ApiError::BadRequest("`labels` must be strings".into()))
+            })
+            .collect(),
+        Some(_) => Err(ApiError::BadRequest("`labels` must be an array".into())),
+    }
+}
+
+fn parse_create_stage(value: Value) -> Result<CreateStageInput, ApiError> {
+    let object = body_object(value)?;
+    reject_unknown(
+        &object,
+        &[
+            "name",
+            "auto_start",
+            "on_success_stage_id",
+            "max_retries",
+            "position",
+        ],
+    )?;
+    let max_retries = optional_index(&object, "max_retries")?.unwrap_or(3);
+    let on_success_stage_id = match object.get("on_success_stage_id") {
+        None => None,
+        Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(parse_uuid(raw, "stage")?),
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "`on_success_stage_id` must be a UUID or null".into(),
+            ))
+        }
+    };
+    Ok(CreateStageInput {
+        name: required_string(&object, "name")?,
+        auto_start: optional_bool(&object, "auto_start", false)?,
+        on_success_stage_id,
+        max_retries,
+        position: optional_index(&object, "position")?,
+    })
+}
+
+fn parse_update_stage(value: Value) -> Result<StagePatch, ApiError> {
+    let object = body_object(value)?;
+    reject_unknown(
+        &object,
+        &[
+            "name",
+            "position",
+            "auto_start",
+            "on_success_stage_id",
+            "max_retries",
+        ],
+    )?;
+    let name = match object.get("name") {
+        None => None,
+        Some(Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "`name` must be a non-empty string".into(),
+            ))
+        }
+    };
+    let on_success_stage_id = match object.get("on_success_stage_id") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(raw)) => Some(Some(parse_uuid(raw, "stage")?)),
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "`on_success_stage_id` must be a UUID or null".into(),
+            ))
+        }
+    };
+    Ok(StagePatch {
+        name,
+        position: optional_index(&object, "position")?,
+        auto_start: match object.get("auto_start") {
+            None => None,
+            Some(Value::Bool(value)) => Some(*value),
+            Some(_) => {
+                return Err(ApiError::BadRequest(
+                    "`auto_start` must be a boolean".into(),
+                ))
+            }
+        },
+        on_success_stage_id,
+        max_retries: optional_index(&object, "max_retries")?,
+    })
+}
+
+fn parse_create_work_item(value: Value) -> Result<WorkItemInput, ApiError> {
+    let object = body_object(value)?;
+    reject_unknown(
+        &object,
+        &[
+            "board_stage_id",
+            "title",
+            "description",
+            "priority",
+            "labels",
+            "assignee",
+            "position",
+        ],
+    )?;
+    Ok(WorkItemInput {
+        board_stage_id: required_uuid(&object, "board_stage_id")?,
+        title: required_string(&object, "title")?,
+        description: optional_text(&object, "description")?.unwrap_or_default(),
+        priority: priority_field(&object)?,
+        labels: labels_field(&object)?,
+        assignee: optional_text(&object, "assignee")?,
+        position: optional_index(&object, "position")?,
+    })
+}
+
+fn parse_update_work_item(value: Value) -> Result<WorkItemPatch, ApiError> {
+    let object = body_object(value)?;
+    reject_unknown(
+        &object,
+        &["title", "description", "priority", "labels", "assignee"],
+    )?;
+    let title = match object.get("title") {
+        None => None,
+        Some(Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "`title` must be a non-empty string".into(),
+            ))
+        }
+    };
+    let priority = match object.get("priority") {
+        None => None,
+        Some(Value::String(raw)) => Some(
+            Priority::parse(raw)
+                .ok_or_else(|| ApiError::BadRequest("`priority` is invalid".into()))?,
+        ),
+        Some(_) => return Err(ApiError::BadRequest("`priority` must be a string".into())),
+    };
+    let labels = if object.contains_key("labels") {
+        Some(labels_field(&object)?)
+    } else {
+        None
+    };
+    let assignee = if object.contains_key("assignee") {
+        Some(optional_text(&object, "assignee")?)
+    } else {
+        None
+    };
+    Ok(WorkItemPatch {
+        title,
+        description: optional_text(&object, "description")?,
+        priority,
+        labels,
+        assignee,
+    })
+}
+
+fn parse_move_work_item(value: Value) -> Result<(Uuid, Option<i32>), ApiError> {
+    let object = body_object(value)?;
+    reject_unknown(&object, &["board_stage_id", "position"])?;
+    Ok((
+        required_uuid(&object, "board_stage_id")?,
+        optional_index(&object, "position")?,
+    ))
+}
+
 fn safe_relative(path: &str) -> Option<PathBuf> {
     let path = Path::new(path);
     if path.is_absolute() {
@@ -556,6 +978,7 @@ fn parse_uuid(id: &str, kind: &str) -> Result<Uuid, ApiError> {
 pub enum ApiError {
     BadRequest(String),
     NotFound(String),
+    Conflict(String),
     Internal(String),
 }
 
@@ -564,7 +987,12 @@ impl From<Error> for ApiError {
         match err {
             Error::ProjectNotFound(id) => ApiError::NotFound(format!("project not found: {id}")),
             Error::AttemptNotFound(id) => ApiError::NotFound(format!("attempt not found: {id}")),
+            Error::BoardStageNotFound(id) => {
+                ApiError::NotFound(format!("board stage not found: {id}"))
+            }
+            Error::WorkItemNotFound(id) => ApiError::NotFound(format!("work item not found: {id}")),
             Error::InvalidRequest(message) => ApiError::BadRequest(message),
+            Error::Conflict(message) => ApiError::Conflict(message),
             other => ApiError::Internal(other.to_string()),
         }
     }
@@ -575,6 +1003,7 @@ impl IntoResponse for ApiError {
         let (status, message) = match self {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
+            ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
             ApiError::Internal(message) => {
                 tracing::error!(error = %message, "request failed");
                 (

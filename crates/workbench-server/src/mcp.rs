@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use uuid::Uuid;
-use workbench_core::{api, Attempt, Factory, ToolDefinition};
+use workbench_core::{
+    api, Attempt, Factory, Priority, StagePatch, ToolDefinition, WorkItemInput, WorkItemPatch,
+};
 
 /// One tool surface shared by the stdio transport, the HTTP transport, and the
 /// conversational orchestrator. Framing lives in the transport, never here.
@@ -213,6 +215,416 @@ impl Toolset {
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
+            "get_overview" => {
+                if let Err(err) = only_keys(object, &[]) {
+                    return Ok(err);
+                }
+                match self.factory.overview().await {
+                    Ok(overview) => Ok(tool_result(json!(overview), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_board" => {
+                if let Err(err) = only_keys(object, &["id"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.board(id).await {
+                    Ok(board) => Ok(tool_result(json!(board), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "create_stage" => {
+                if let Err(err) = only_keys(
+                    object,
+                    &[
+                        "project_id",
+                        "name",
+                        "auto_start",
+                        "on_success_stage_id",
+                        "max_retries",
+                        "position",
+                    ],
+                ) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let Some(name) = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                else {
+                    return Ok(tool_error("`name` must be a non-empty string"));
+                };
+                let auto_start = match object.get("auto_start") {
+                    None => false,
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Ok(tool_error("`auto_start` must be a boolean")),
+                };
+                let on_success_stage_id = match object.get("on_success_stage_id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(raw)) => match Uuid::parse_str(raw) {
+                        Ok(id) => Some(id),
+                        Err(_) => return Ok(tool_error("`on_success_stage_id` must be a UUID")),
+                    },
+                    Some(_) => {
+                        return Ok(tool_error("`on_success_stage_id` must be a UUID or null"))
+                    }
+                };
+                let max_retries = match int_arg(object, "max_retries") {
+                    Ok(Some(value)) => value,
+                    Ok(None) => 3,
+                    Err(err) => return Ok(err),
+                };
+                let position = match int_arg(object, "position") {
+                    Ok(value) => value,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .create_stage(
+                        project_id,
+                        name,
+                        auto_start,
+                        on_success_stage_id,
+                        max_retries,
+                        position,
+                    )
+                    .await
+                {
+                    Ok(stage) => Ok(tool_result(json!(stage), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "update_stage" => {
+                if let Err(err) = only_keys(
+                    object,
+                    &[
+                        "project_id",
+                        "stage_id",
+                        "name",
+                        "position",
+                        "auto_start",
+                        "on_success_stage_id",
+                        "max_retries",
+                    ],
+                ) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let stage_id = match uuid_arg(object, "stage_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let name = match object.get("name") {
+                    None => None,
+                    Some(Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+                    Some(_) => return Ok(tool_error("`name` must be a non-empty string")),
+                };
+                let auto_start = match object.get("auto_start") {
+                    None => None,
+                    Some(Value::Bool(value)) => Some(*value),
+                    Some(_) => return Ok(tool_error("`auto_start` must be a boolean")),
+                };
+                let on_success_stage_id = match object.get("on_success_stage_id") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(Value::String(raw)) => match Uuid::parse_str(raw) {
+                        Ok(id) => Some(Some(id)),
+                        Err(_) => return Ok(tool_error("`on_success_stage_id` must be a UUID")),
+                    },
+                    Some(_) => {
+                        return Ok(tool_error("`on_success_stage_id` must be a UUID or null"))
+                    }
+                };
+                let position = match int_arg(object, "position") {
+                    Ok(value) => value,
+                    Err(err) => return Ok(err),
+                };
+                let max_retries = match int_arg(object, "max_retries") {
+                    Ok(value) => value,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .update_stage(
+                        project_id,
+                        stage_id,
+                        StagePatch {
+                            name,
+                            position,
+                            auto_start,
+                            on_success_stage_id,
+                            max_retries,
+                        },
+                    )
+                    .await
+                {
+                    Ok(stage) => Ok(tool_result(json!(stage), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "delete_stage" => {
+                if let Err(err) = only_keys(object, &["project_id", "stage_id"]) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let stage_id = match uuid_arg(object, "stage_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.delete_stage(project_id, stage_id).await {
+                    Ok(()) => Ok(tool_result(json!({ "deleted": true }), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "create_work_item" => {
+                if let Err(err) = only_keys(
+                    object,
+                    &[
+                        "project_id",
+                        "board_stage_id",
+                        "title",
+                        "description",
+                        "priority",
+                        "labels",
+                        "assignee",
+                        "position",
+                    ],
+                ) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let board_stage_id = match uuid_arg(object, "board_stage_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let Some(title) = object
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                else {
+                    return Ok(tool_error("`title` must be a non-empty string"));
+                };
+                let description = match object.get("description") {
+                    None => String::new(),
+                    Some(Value::String(value)) => value.trim().to_string(),
+                    Some(_) => return Ok(tool_error("`description` must be a string")),
+                };
+                let priority = match priority_arg(object) {
+                    Ok(priority) => priority,
+                    Err(err) => return Ok(err),
+                };
+                let labels = match labels_arg(object) {
+                    Ok(labels) => labels,
+                    Err(err) => return Ok(err),
+                };
+                let assignee = match object.get("assignee") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => Some(value.clone()),
+                    Some(_) => return Ok(tool_error("`assignee` must be a string or null")),
+                };
+                let position = match int_arg(object, "position") {
+                    Ok(value) => value,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .create_work_item(
+                        project_id,
+                        WorkItemInput {
+                            board_stage_id,
+                            title: title.to_string(),
+                            description,
+                            priority,
+                            labels,
+                            assignee,
+                            position,
+                        },
+                    )
+                    .await
+                {
+                    Ok(item) => Ok(tool_result(json!(item), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_work_item" => {
+                if let Err(err) = only_keys(object, &["project_id", "item_id"]) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let item_id = match uuid_arg(object, "item_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.work_item(project_id, item_id).await {
+                    Ok(item) => Ok(tool_result(json!(item), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "update_work_item" => {
+                if let Err(err) = only_keys(
+                    object,
+                    &[
+                        "project_id",
+                        "item_id",
+                        "title",
+                        "description",
+                        "priority",
+                        "labels",
+                        "assignee",
+                    ],
+                ) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let item_id = match uuid_arg(object, "item_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let title = match object.get("title") {
+                    None => None,
+                    Some(Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+                    Some(_) => return Ok(tool_error("`title` must be a non-empty string")),
+                };
+                let description = match object.get("description") {
+                    None => None,
+                    Some(Value::String(value)) => Some(value.clone()),
+                    Some(_) => return Ok(tool_error("`description` must be a string")),
+                };
+                let priority = match object.get("priority") {
+                    None => None,
+                    Some(Value::String(raw)) => match Priority::parse(raw) {
+                        Some(priority) => Some(priority),
+                        None => return Ok(tool_error("`priority` is invalid")),
+                    },
+                    Some(_) => return Ok(tool_error("`priority` must be a string")),
+                };
+                let labels = if object.contains_key("labels") {
+                    match labels_arg(object) {
+                        Ok(labels) => Some(labels),
+                        Err(err) => return Ok(err),
+                    }
+                } else {
+                    None
+                };
+                let assignee = if object.contains_key("assignee") {
+                    match object.get("assignee") {
+                        Some(Value::Null) => Some(None),
+                        Some(Value::String(value)) => Some(Some(value.clone())),
+                        _ => return Ok(tool_error("`assignee` must be a string or null")),
+                    }
+                } else {
+                    None
+                };
+                match self
+                    .factory
+                    .update_work_item(
+                        project_id,
+                        item_id,
+                        WorkItemPatch {
+                            title,
+                            description,
+                            priority,
+                            labels,
+                            assignee,
+                        },
+                    )
+                    .await
+                {
+                    Ok(item) => Ok(tool_result(json!(item), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "move_work_item" => {
+                if let Err(err) = only_keys(
+                    object,
+                    &["project_id", "item_id", "board_stage_id", "position"],
+                ) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let item_id = match uuid_arg(object, "item_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let board_stage_id = match uuid_arg(object, "board_stage_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let position = match int_arg(object, "position") {
+                    Ok(value) => value,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .move_work_item(project_id, item_id, board_stage_id, position)
+                    .await
+                {
+                    Ok(item) => Ok(tool_result(json!(item), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "delete_work_item" => {
+                if let Err(err) = only_keys(object, &["project_id", "item_id"]) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let item_id = match uuid_arg(object, "item_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.delete_work_item(project_id, item_id).await {
+                    Ok(()) => Ok(tool_result(json!({ "deleted": true }), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "start_work_item" => {
+                if let Err(err) = only_keys(object, &["project_id", "item_id"]) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let item_id = match uuid_arg(object, "item_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.start_work_item(project_id, item_id).await {
+                    Ok(attempt) => Ok(tool_result(json!(attempt), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
             other => Err((-32602, format!("unknown tool: {other}"))),
         }
     }
@@ -342,6 +754,45 @@ fn uuid_arg(object: &Map<String, Value>, key: &str) -> std::result::Result<Uuid,
         return Err(tool_error(format!("`{key}` must be a UUID string")));
     };
     Uuid::parse_str(raw).map_err(|_| tool_error(format!("`{key}` must be a UUID")))
+}
+
+fn int_arg(object: &Map<String, Value>, key: &str) -> std::result::Result<Option<i32>, Value> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .filter(|value| (0..=i32::MAX as i64).contains(value))
+            .map(|value| Some(value as i32))
+            .ok_or_else(|| tool_error(format!("`{key}` must be a non-negative integer"))),
+        Some(_) => Err(tool_error(format!(
+            "`{key}` must be a non-negative integer"
+        ))),
+    }
+}
+
+fn priority_arg(object: &Map<String, Value>) -> std::result::Result<Priority, Value> {
+    match object.get("priority") {
+        None => Ok(Priority::Normal),
+        Some(Value::String(raw)) => {
+            Priority::parse(raw).ok_or_else(|| tool_error("`priority` is invalid"))
+        }
+        Some(_) => Err(tool_error("`priority` must be a string")),
+    }
+}
+
+fn labels_arg(object: &Map<String, Value>) -> std::result::Result<Vec<String>, Value> {
+    match object.get("labels") {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| tool_error("`labels` must be strings"))
+            })
+            .collect(),
+        Some(_) => Err(tool_error("`labels` must be an array")),
+    }
 }
 
 /// Successful results carry the JSON as text (for clients that only read

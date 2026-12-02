@@ -163,6 +163,171 @@ pub const OPERATIONS: &[Operation] = &[
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Attempt UUID returned by submit_attempt."}},"required":["id"],"additionalProperties":false}"#,
         },
     },
+    Operation {
+        id: "get_overview",
+        summary: "Summarize live work across every project.",
+        method: "GET",
+        path: "/api/overview",
+        request: None,
+        response: "Overview",
+        status: 200,
+        mcp: McpTool {
+            name: "get_overview",
+            description: "Summarize every live project's board: stage counts, running cards, and cards that need attention.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "get_board",
+        summary: "Read a project's board with ordered stages and work items.",
+        method: "GET",
+        path: "/api/projects/{id}/board",
+        request: None,
+        response: "Board",
+        status: 200,
+        mcp: McpTool {
+            name: "get_board",
+            description: "Read a project's board: ordered stages, ordered items, and each item's latest attempt.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."}},"required":["id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "create_stage",
+        summary: "Add a stage to a project's board.",
+        method: "POST",
+        path: "/api/projects/{id}/stages",
+        request: Some("CreateStage"),
+        response: "BoardStage",
+        status: 201,
+        mcp: McpTool {
+            name: "create_stage",
+            description: "Add a board stage. Position defaults to the end; a success target must stay inside the project and must not close a cycle.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string","description":"Project UUID."},"name":{"type":"string","description":"Stage name."},"auto_start":{"type":"boolean","description":"Start work when an item enters this stage."},"on_success_stage_id":{"type":["string","null"],"description":"Stage to move successful items to."},"max_retries":{"type":"integer","minimum":0,"description":"Automatic retry budget; defaults to 3."},"position":{"type":"integer","minimum":0,"description":"Insert index; defaults to the end."}},"required":["project_id","name"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "update_stage",
+        summary: "Change a stage's name, order, or policy.",
+        method: "PATCH",
+        path: "/api/projects/{id}/stages/{stage_id}",
+        request: Some("UpdateStage"),
+        response: "BoardStage",
+        status: 200,
+        mcp: McpTool {
+            name: "update_stage",
+            description: "Update a board stage's name, position, auto-start flag, success target, or retry budget. A success target that closes a cycle is refused.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"stage_id":{"type":"string"},"name":{"type":"string"},"position":{"type":"integer","minimum":0},"auto_start":{"type":"boolean"},"on_success_stage_id":{"type":["string","null"]},"max_retries":{"type":"integer","minimum":0}},"required":["project_id","stage_id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "delete_stage",
+        summary: "Delete an empty stage from a project's board.",
+        method: "DELETE",
+        path: "/api/projects/{id}/stages/{stage_id}",
+        request: None,
+        response: "Deleted",
+        status: 200,
+        mcp: McpTool {
+            name: "delete_stage",
+            description: "Delete a board stage. It must be empty and must not be the project's last stage.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"stage_id":{"type":"string"}},"required":["project_id","stage_id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "create_work_item",
+        summary: "Create a work item on a project's board.",
+        method: "POST",
+        path: "/api/projects/{id}/work-items",
+        request: Some("CreateWorkItem"),
+        response: "WorkItem",
+        status: 201,
+        mcp: McpTool {
+            name: "create_work_item",
+            description: "Create a board card. Creating it in an auto-start stage queues an attempt.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"board_stage_id":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string","enum":["low","normal","high","urgent"]},"labels":{"type":"array","items":{"type":"string"}},"assignee":{"type":["string","null"]},"position":{"type":"integer","minimum":0}},"required":["project_id","board_stage_id","title"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "get_work_item",
+        summary: "Read one work item and its attempt history.",
+        method: "GET",
+        path: "/api/projects/{id}/work-items/{item_id}",
+        request: None,
+        response: "WorkItemDetail",
+        status: 200,
+        mcp: McpTool {
+            name: "get_work_item",
+            description: "Read a board card and all of its linked attempts, newest first.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"}},"required":["project_id","item_id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "update_work_item",
+        summary: "Edit a work item's fields.",
+        method: "PATCH",
+        path: "/api/projects/{id}/work-items/{item_id}",
+        request: Some("UpdateWorkItem"),
+        response: "WorkItem",
+        status: 200,
+        mcp: McpTool {
+            name: "update_work_item",
+            description: "Edit a board card's title, description, priority, labels, or assignee. Moving it is a separate operation.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string","enum":["low","normal","high","urgent"]},"labels":{"type":"array","items":{"type":"string"}},"assignee":{"type":["string","null"]}},"required":["project_id","item_id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "move_work_item",
+        summary: "Move a work item to a stage and position.",
+        method: "POST",
+        path: "/api/projects/{id}/work-items/{item_id}/move",
+        request: Some("MoveWorkItem"),
+        response: "WorkItem",
+        status: 200,
+        mcp: McpTool {
+            name: "move_work_item",
+            description: "Move a board card. Entering an auto-start stage queues an attempt; the manual move resets the retry budget.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"},"board_stage_id":{"type":"string"},"position":{"type":"integer","minimum":0}},"required":["project_id","item_id","board_stage_id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "delete_work_item",
+        summary: "Delete a work item with no active attempt.",
+        method: "DELETE",
+        path: "/api/projects/{id}/work-items/{item_id}",
+        request: None,
+        response: "Deleted",
+        status: 200,
+        mcp: McpTool {
+            name: "delete_work_item",
+            description: "Delete a board card. It must have no queued or running attempt.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"}},"required":["project_id","item_id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "start_work_item",
+        summary: "Start an attempt from a work item.",
+        method: "POST",
+        path: "/api/projects/{id}/work-items/{item_id}/start",
+        request: None,
+        response: "Attempt",
+        status: 201,
+        mcp: McpTool {
+            name: "start_work_item",
+            description: "Start a linked attempt from a board card. Uses the description, or the title when the description is empty.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"}},"required":["project_id","item_id"],"additionalProperties":false}"#,
+        },
+    },
 ];
 
 fn schema(raw: &str) -> Value {
@@ -354,7 +519,8 @@ fn component_schemas() -> Value {
             "type": "object",
             "required": [
                 "id", "project_id", "name", "prompt", "stage", "logs",
-                "deployment", "error", "created_at", "updated_at"
+                "deployment", "error", "work_item_id", "origin_stage_id",
+                "created_at", "updated_at"
             ],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
@@ -381,6 +547,14 @@ fn component_schemas() -> Value {
                     }
                 },
                 "error": { "type": ["string", "null"] },
+                "work_item_id": {
+                    "type": ["string", "null"],
+                    "format": "uuid"
+                },
+                "origin_stage_id": {
+                    "type": ["string", "null"],
+                    "format": "uuid"
+                },
                 "created_at": { "type": "string", "format": "date-time" },
                 "updated_at": { "type": "string", "format": "date-time" }
             }
@@ -388,6 +562,156 @@ fn component_schemas() -> Value {
         "AttemptList": {
             "type": "array",
             "items": response_schema("Attempt")
+        },
+        "BoardStage": {
+            "type": "object",
+            "required": [
+                "id", "project_id", "name", "position", "auto_start",
+                "on_success_stage_id", "max_retries", "created_at", "updated_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "project_id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "position": { "type": "integer", "minimum": 0 },
+                "auto_start": { "type": "boolean" },
+                "on_success_stage_id": {
+                    "type": ["string", "null"],
+                    "format": "uuid"
+                },
+                "max_retries": { "type": "integer", "minimum": 0 },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        },
+        "WorkItem": {
+            "type": "object",
+            "required": [
+                "id", "project_id", "board_stage_id", "title", "description",
+                "priority", "labels", "assignee", "position", "retry_count",
+                "created_at", "updated_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "project_id": { "type": "string", "format": "uuid" },
+                "board_stage_id": { "type": "string", "format": "uuid" },
+                "title": { "type": "string" },
+                "description": { "type": "string" },
+                "priority": {
+                    "type": "string",
+                    "enum": ["low", "normal", "high", "urgent"]
+                },
+                "labels": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "assignee": { "type": ["string", "null"] },
+                "position": { "type": "integer", "minimum": 0 },
+                "retry_count": { "type": "integer", "minimum": 0 },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        },
+        "BoardItem": {
+            "allOf": [
+                response_schema("WorkItem"),
+                {
+                    "type": "object",
+                    "required": ["latest_attempt"],
+                    "properties": {
+                        "latest_attempt": {
+                            "type": ["object", "null"],
+                            "allOf": [response_schema("Attempt")]
+                        }
+                    }
+                }
+            ]
+        },
+        "BoardStageColumn": {
+            "allOf": [
+                response_schema("BoardStage"),
+                {
+                    "type": "object",
+                    "required": ["items"],
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "items": response_schema("BoardItem")
+                        }
+                    }
+                }
+            ]
+        },
+        "Board": {
+            "type": "object",
+            "required": ["project_id", "stages"],
+            "properties": {
+                "project_id": { "type": "string", "format": "uuid" },
+                "stages": {
+                    "type": "array",
+                    "items": response_schema("BoardStageColumn")
+                }
+            }
+        },
+        "WorkItemDetail": {
+            "allOf": [
+                response_schema("WorkItem"),
+                {
+                    "type": "object",
+                    "required": ["attempts"],
+                    "properties": {
+                        "attempts": {
+                            "type": "array",
+                            "items": response_schema("Attempt")
+                        }
+                    }
+                }
+            ]
+        },
+        "StageCount": {
+            "type": "object",
+            "required": ["stage_id", "name", "count"],
+            "properties": {
+                "stage_id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "count": { "type": "integer", "minimum": 0 }
+            }
+        },
+        "ProjectOverview": {
+            "type": "object",
+            "required": [
+                "id", "slug", "name", "url", "stages", "running",
+                "needs_attention"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "slug": { "type": "string" },
+                "name": { "type": "string" },
+                "url": { "type": "string" },
+                "stages": {
+                    "type": "array",
+                    "items": response_schema("StageCount")
+                },
+                "running": { "type": "integer", "minimum": 0 },
+                "needs_attention": { "type": "integer", "minimum": 0 }
+            }
+        },
+        "Overview": {
+            "type": "object",
+            "required": ["projects"],
+            "properties": {
+                "projects": {
+                    "type": "array",
+                    "items": response_schema("ProjectOverview")
+                }
+            }
+        },
+        "Deleted": {
+            "type": "object",
+            "required": ["deleted"],
+            "properties": {
+                "deleted": { "type": "boolean" }
+            }
         },
         "CreateProject": {
             "type": "object",
@@ -409,6 +733,75 @@ fn component_schemas() -> Value {
             "required": ["prompt"],
             "properties": {
                 "prompt": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+        },
+        "CreateStage": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "auto_start": { "type": "boolean" },
+                "on_success_stage_id": { "type": ["string", "null"] },
+                "max_retries": { "type": "integer", "minimum": 0 },
+                "position": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+        },
+        "UpdateStage": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "position": { "type": "integer", "minimum": 0 },
+                "auto_start": { "type": "boolean" },
+                "on_success_stage_id": { "type": ["string", "null"] },
+                "max_retries": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+        },
+        "CreateWorkItem": {
+            "type": "object",
+            "required": ["board_stage_id", "title"],
+            "properties": {
+                "board_stage_id": { "type": "string", "format": "uuid" },
+                "title": { "type": "string", "minLength": 1 },
+                "description": { "type": "string" },
+                "priority": {
+                    "type": "string",
+                    "enum": ["low", "normal", "high", "urgent"]
+                },
+                "labels": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "assignee": { "type": ["string", "null"] },
+                "position": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+        },
+        "UpdateWorkItem": {
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "minLength": 1 },
+                "description": { "type": "string" },
+                "priority": {
+                    "type": "string",
+                    "enum": ["low", "normal", "high", "urgent"]
+                },
+                "labels": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "assignee": { "type": ["string", "null"] }
+            },
+            "additionalProperties": false
+        },
+        "MoveWorkItem": {
+            "type": "object",
+            "required": ["board_stage_id"],
+            "properties": {
+                "board_stage_id": { "type": "string", "format": "uuid" },
+                "position": { "type": "integer", "minimum": 0 }
             },
             "additionalProperties": false
         }
