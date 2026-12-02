@@ -23,21 +23,33 @@ The UI build writes into `crates/workbench-server/static/` and is embedded by
 
 ## 2. HTTP pipeline smoke test
 
-Use an ephemeral port and a temp data dir; never reuse `.workbench` or a fixed
-port. Clean up the process and directory even on failure.
+Use an ephemeral port, a temp data dir, and a throwaway Postgres container;
+never reuse `.workbench`, a fixed port, or a shared database. Clean up the
+process, container, and directory even on failure.
 
 ```sh
 set -euo pipefail
 PORT=18787
 DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-verify.XXXXXX")
+DB=workbench-verify-$$
+docker run -d --name "$DB" -p 127.0.0.1::5432 \
+  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench \
+  -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
+DB_PORT=$(docker port "$DB" 5432/tcp | head -1 | sed 's/.*://')
+for _ in $(seq 1 60); do
+  docker exec "$DB" pg_isready -U workbench -d workbench >/dev/null 2>&1 && break
+  sleep 0.5
+done
+DATABASE_URL="postgres://workbench:workbench@127.0.0.1:$DB_PORT/workbench"
 cargo build -p workbench-server
 WORKBENCH_ADDR=127.0.0.1:$PORT WORKBENCH_DATA_DIR="$DATA" \
+WORKBENCH_DATABASE_URL="$DATABASE_URL" \
 WORKBENCH_MODEL_BASE_URL="${WORKBENCH_MODEL_BASE_URL:-}" \
 WORKBENCH_MODEL="${WORKBENCH_MODEL:-}" \
 WORKBENCH_MODEL_API_KEY="${WORKBENCH_MODEL_API_KEY:-}" \
   ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
 PID=$!
-trap 'kill $PID 2>/dev/null || true; rm -rf "$DATA"' EXIT
+trap 'kill $PID 2>/dev/null || true; docker rm -f "$DB" >/dev/null 2>&1 || true; rm -rf "$DATA"' EXIT
 sleep 0.7
 
 # Subscribe before mutating so project.created and project.updated are captured.
@@ -157,13 +169,14 @@ curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/auth/me
 
 ```sh
 MCP_DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-mcp.XXXXXX")
-python3 - "$MCP_DATA" <<'PY'
+python3 - "$MCP_DATA" "$DATABASE_URL" <<'PY'
 import json
 import os
 import subprocess
 import sys
 
-env = dict(os.environ, WORKBENCH_DATA_DIR=sys.argv[1])
+env = dict(os.environ, WORKBENCH_DATA_DIR=sys.argv[1],
+           WORKBENCH_DATABASE_URL=sys.argv[2])
 process = subprocess.Popen(
     ["./target/debug/workbench", "mcp"],
     stdin=subprocess.PIPE,
@@ -261,7 +274,7 @@ deploy as part of routine checks.
 ## What this covers
 
 - Pipeline transitions, per-project ordering, and terminal state (unit tests).
-- SQLite persistence and restart recovery (unit tests).
+- Postgres persistence and restart recovery (unit tests).
 - Repository commit/push and deployment pointer behavior (unit tests).
 - Artifact validation and HTML escaping (unit tests).
 - MCP handshake, ten-tool inventory, HTTP transport, submission, waiting,
