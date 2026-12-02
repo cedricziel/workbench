@@ -569,6 +569,16 @@ async fn wait_for_attempt_returns_terminal_timeout_and_errors() {
     let project_id = Uuid::parse_str(project["id"].as_str().unwrap()).unwrap();
     let project = server.factory.get_project(project_id).await.unwrap();
 
+    // Dispatch claims any claimable queued attempt, so put a running one ahead
+    // of it on the same project to keep this one queued.
+    let mut blocker = Attempt::new(&project, "already running");
+    blocker.stage = Stage::Generating;
+    server
+        .factory
+        .store()
+        .insert_attempt(blocker)
+        .await
+        .unwrap();
     let queued = Attempt::new(&project, "wait test");
     server
         .factory

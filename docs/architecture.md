@@ -21,7 +21,7 @@ pipeline.
 ## Non-goals (for now)
 
 - Authorization, multi-tenancy, per-user project ownership, quotas.
-- Multi-process workers, a durable queue, resuming interrupted attempts.
+- Multi-process workers, resuming interrupted attempts.
 - Migrating the earlier job-based data layout.
 - A real model-backed agent (the current agent is deterministic).
 - Container image builds and remote deploys **for generated apps** (the traits
@@ -52,10 +52,15 @@ Each transition appends a log line and updates `updated_at`, so any surface sees
 the same progress. `Factory` records the attempt as `deployed` before the
 deployment pointer is switched; content is never served before that point.
 
-Attempts on one project run one at a time in submission order through a
-per-project channel; attempts on different projects run concurrently. The queue
-is in memory, so an attempt interrupted by a restart is marked `failed` on
-startup (see _Startup and recovery_).
+Queue membership is the attempt row itself: a worker claims the oldest `queued`
+attempt whose project has nothing running, with `FOR UPDATE SKIP LOCKED`, and the
+claim moves it to `generating` in the same statement. A partial unique index
+enforces one running attempt per project, so the invariant holds with any number
+of workers or processes. Attempts on one project run one at a time in submission
+order; attempts on different projects share a pool bounded by
+`WORKBENCH_CONCURRENCY`. A queued attempt survives a restart and runs when
+dispatch starts; only an attempt interrupted mid-stage is marked `failed`. See
+_Startup and recovery_.
 
 The pipeline lives in `workbench-core::Factory`; surfaces never call adapters
 directly. That is what makes the standard path enforceable: adding a new
@@ -203,7 +208,8 @@ change there; no surface or pipeline code moves.
 ### Startup and recovery
 
 1. Create `$WORKBENCH_DATA_DIR`, connect to `$WORKBENCH_DATABASE_URL`, create
-   any missing tables under an advisory lock.
+   any missing tables under an advisory lock, and subscribe to the queue's
+   notification channel.
 2. Mark every attempt in `generating`, `building`, or `deploying` `failed` with
    "attempt interrupted by restart" and append a log line; `queued` attempts
    stay queued, and terminal attempts are untouched.

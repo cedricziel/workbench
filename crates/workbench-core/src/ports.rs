@@ -105,6 +105,14 @@ pub trait Store: Send + Sync {
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>>;
     async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>>;
     async fn update_attempt(&self, attempt: Attempt) -> Result<()>;
+    /// Claims the oldest queued attempt whose project has no running attempt,
+    /// moving it to `generating` in the same statement so a claim cannot leave
+    /// an attempt stuck between queued and running. Returns `None` when nothing
+    /// is claimable, including when a racing worker won the project.
+    async fn claim_next_attempt(&self) -> Result<Option<Attempt>>;
+    /// Wakes idle dispatchers when work is queued. Correctness never depends on
+    /// it: a missed notification is recovered by the poll.
+    fn wakeup(&self) -> Option<std::sync::Arc<tokio::sync::Notify>>;
     /// Marks attempts interrupted mid-pipeline as failed after a restart.
     /// Queued attempts are left alone: they are owned by dispatch, not recovery.
     /// Returns the attempts that were changed so the board can settle them.
