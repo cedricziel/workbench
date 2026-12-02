@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -6,6 +6,18 @@ use uuid::Uuid;
 
 pub type ProjectId = Uuid;
 pub type AttemptId = Uuid;
+
+/// Wall-clock time at microsecond precision.
+///
+/// Postgres stores `timestamptz` to microseconds, while `Utc::now()` is
+/// nanosecond-precise on Linux. Truncating at the source keeps the value a
+/// caller sees identical to the value that was stored, so a round trip is not
+/// silently lossy.
+pub fn now() -> DateTime<Utc> {
+    let at = Utc::now();
+    let micros = at.nanosecond() / 1_000 * 1_000;
+    at.with_nanosecond(micros).unwrap_or(at)
+}
 
 /// Longest slug a project may own, including any numeric disambiguation suffix.
 pub const MAX_SLUG_LEN: usize = 48;
@@ -33,7 +45,7 @@ impl Project {
         repository_url: impl Into<String>,
     ) -> Self {
         let slug = slug.into();
-        let now = Utc::now();
+        let now = now();
         Self {
             id: Uuid::new_v4(),
             url: app_url(&slug),
@@ -174,7 +186,7 @@ pub struct Attempt {
 
 impl Attempt {
     pub fn new(project: &Project, prompt: impl Into<String>) -> Self {
-        let now = Utc::now();
+        let now = now();
         Self {
             id: Uuid::new_v4(),
             project_id: project.id,
@@ -195,7 +207,7 @@ impl Attempt {
     }
 
     pub fn log(&mut self, message: impl Into<String>) {
-        let now = Utc::now();
+        let now = now();
         self.logs.push(LogLine {
             at: now,
             message: message.into(),
@@ -433,6 +445,16 @@ mod tests {
 
     fn taken(slugs: &[&str]) -> HashSet<String> {
         slugs.iter().map(|slug| slug.to_string()).collect()
+    }
+
+    #[test]
+    fn wall_clock_is_microsecond_precise() {
+        let at = now();
+        assert_eq!(
+            at.nanosecond() % 1_000,
+            0,
+            "{at:?} kept sub-microsecond digits"
+        );
     }
 
     #[test]

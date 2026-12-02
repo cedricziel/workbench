@@ -284,7 +284,7 @@ impl Store for PostgresStore {
 
     async fn touch_project(&self, id: ProjectId) -> Result<()> {
         sqlx::query("UPDATE projects SET updated_at = $1 WHERE id = $2")
-            .bind(Utc::now())
+            .bind(crate::domain::now())
             .bind(id)
             .execute(&self.pool)
             .await
@@ -370,7 +370,7 @@ impl Store for PostgresStore {
     }
 
     async fn fail_running_attempts(&self, reason: &str) -> Result<usize> {
-        let now = Utc::now();
+        let now = crate::domain::now();
         let message = format!("failed: {reason}");
         let changed = sqlx::query(
             "UPDATE attempts
@@ -581,7 +581,7 @@ mod tests {
     /// change and these tables only need to prove their constraints.
     async fn board_stage(store: &PostgresStore, project: &Project, name: &str) -> Uuid {
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = crate::domain::now();
         sqlx::query(
             "INSERT INTO board_stages (id, project_id, name, position, created_at, updated_at)
              VALUES ($1, $2, $3, 0, $4, $4)",
@@ -598,7 +598,7 @@ mod tests {
 
     async fn work_item(store: &PostgresStore, project: &Project, stage: Uuid, title: &str) -> Uuid {
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = crate::domain::now();
         sqlx::query(
             "INSERT INTO work_items (id, project_id, board_stage_id, title, position, created_at, updated_at)
              VALUES ($1, $2, $3, $4, 0, $5, $5)",
@@ -649,7 +649,7 @@ mod tests {
         let (_db, store) = store().await;
         let mut first = new_project("first");
         let mut second = new_project("second");
-        let same = Utc::now();
+        let same = crate::domain::now();
         for project in [&mut first, &mut second] {
             project.created_at = same;
             project.updated_at = same;
@@ -896,7 +896,7 @@ mod tests {
     async fn thread_without_a_project_and_messages_are_stored() {
         let (_db, store) = store().await;
         let thread = Uuid::new_v4();
-        let now = Utc::now();
+        let now = crate::domain::now();
         sqlx::query(
             "INSERT INTO threads (id, title, created_at, updated_at) VALUES ($1, $2, $3, $3)",
         )
@@ -940,7 +940,7 @@ mod tests {
     async fn message_status_and_thread_reference_are_enforced() {
         let (_db, store) = store().await;
         let thread = Uuid::new_v4();
-        let now = Utc::now();
+        let now = crate::domain::now();
         sqlx::query(
             "INSERT INTO threads (id, title, created_at, updated_at) VALUES ($1, $2, $3, $3)",
         )
@@ -977,7 +977,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_a_thread_removes_only_its_rows() {
         let (_db, store) = store().await;
-        let now = Utc::now();
+        let now = crate::domain::now();
         let kept = Uuid::new_v4();
         let doomed = Uuid::new_v4();
         for thread in [kept, doomed] {
@@ -1179,7 +1179,7 @@ mod tests {
 
         let mut renamed = project.clone();
         renamed.name = "Renamed".into();
-        renamed.updated_at = Utc::now();
+        renamed.updated_at = crate::domain::now();
         assert!(store.update_project(renamed.clone()).await.unwrap());
 
         let loaded = store.get_project(project.id).await.unwrap().unwrap();
@@ -1203,11 +1203,11 @@ mod tests {
         store.insert_attempt(deleted_attempt.clone()).await.unwrap();
 
         assert!(store
-            .soft_delete_project(deleted.id, Utc::now())
+            .soft_delete_project(deleted.id, crate::domain::now())
             .await
             .unwrap());
         assert!(!store
-            .soft_delete_project(deleted.id, Utc::now())
+            .soft_delete_project(deleted.id, crate::domain::now())
             .await
             .unwrap());
 

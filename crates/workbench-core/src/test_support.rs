@@ -89,21 +89,27 @@ async fn start_container(
 /// alone therefore returns too early, so the fixture proves a connection works
 /// before handing the URL out.
 async fn wait_until_accepting(url: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        match sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(url)
-            .await
+    use sqlx::Connection;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut last = "no attempt completed".to_string();
+    while std::time::Instant::now() < deadline {
+        // A pool handshake can block for its acquire timeout, which would spend
+        // the whole window in two attempts. Connect directly and bound each try.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sqlx::PgConnection::connect(url),
+        )
+        .await
         {
-            Ok(pool) => {
-                pool.close().await;
+            Ok(Ok(connection)) => {
+                let _ = connection.close().await;
                 return;
             }
-            Err(err) if std::time::Instant::now() >= deadline => {
-                panic!("Postgres never accepted connections: {err}")
-            }
-            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(150)).await,
+            Ok(Err(err)) => last = err.to_string(),
+            Err(_) => last = "connection attempt timed out".to_string(),
         }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+    panic!("Postgres never accepted connections within 120s: {last}");
 }

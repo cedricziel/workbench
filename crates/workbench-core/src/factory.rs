@@ -173,7 +173,7 @@ impl Factory {
         }
         let mut project = self.get_project(id).await?;
         project.name = name.to_string();
-        project.updated_at = chrono::Utc::now();
+        project.updated_at = crate::domain::now();
         if !self.store.update_project(project.clone()).await? {
             return Err(Error::ProjectNotFound(id));
         }
@@ -185,7 +185,7 @@ impl Factory {
     /// on disk; every read path hides the project and its attempts.
     pub async fn delete_project(&self, id: ProjectId) -> Result<Project> {
         let mut project = self.get_project(id).await?;
-        let deleted_at = chrono::Utc::now();
+        let deleted_at = crate::domain::now();
         if !self.store.soft_delete_project(id, deleted_at).await? {
             return Err(Error::ProjectNotFound(id));
         }
@@ -853,6 +853,9 @@ mod tests {
         let second = h.factory.submit_attempt(project.id, "newer").await.unwrap();
         wait_terminal(h.store.as_ref(), first.id).await;
         wait_terminal(h.store.as_ref(), second.id).await;
+        // Activation follows the recorded `deployed` stage, so it is only
+        // observable once the worker has retired.
+        wait_workers_idle(&h.factory).await;
 
         assert_eq!(h.agent.max_concurrent(), 1);
         assert_eq!(h.deployer.activated(), vec![first.id, second.id]);
