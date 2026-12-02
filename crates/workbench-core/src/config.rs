@@ -33,6 +33,16 @@ pub const AUTH_COOKIE_SECURE_ENV: &str = "WORKBENCH_AUTH_COOKIE_SECURE";
 pub const AUTH_API_TOKENS_ENV: &str = "WORKBENCH_AUTH_API_TOKENS";
 pub const DEFAULT_AUTH_SCOPES: &str = "openid profile email groups";
 pub const DEFAULT_AUTH_SESSION_TTL_SECS: u64 = 8 * 60 * 60;
+pub const FORGEJO_WEBHOOK_SECRET_ENV: &str = "WORKBENCH_FORGEJO_WEBHOOK_SECRET";
+pub const GITHUB_WEBHOOK_SECRET_ENV: &str = "WORKBENCH_GITHUB_WEBHOOK_SECRET";
+pub const GITHUB_OWNER_ENV: &str = "WORKBENCH_GITHUB_OWNER";
+pub const GITHUB_TOKEN_ENV: &str = "WORKBENCH_GITHUB_TOKEN";
+pub const GITHUB_API_URL_ENV: &str = "WORKBENCH_GITHUB_API_URL";
+pub const GITHUB_CLONE_URL_ENV: &str = "WORKBENCH_GITHUB_CLONE_URL";
+pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
+pub const DEFAULT_GITHUB_CLONE_URL: &str = "https://github.com";
+pub const RUN_TIMEOUT_ENV: &str = "WORKBENCH_RUN_TIMEOUT";
+pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 600;
 
 /// Forgejo settings. `owner` is the organization that owns generated
 /// repositories; the token is deliberately unreadable through `Debug` so a
@@ -85,6 +95,123 @@ impl fmt::Debug for ForgejoConfig {
             .field("repo_prefix", &self.repo_prefix)
             .field("token", &"<redacted>")
             .finish()
+    }
+}
+
+/// Forgejo half of the webhook configuration. The repository host and token
+/// come from [`ForgejoConfig`]; only the owner scope and signing secret belong
+/// to ingress.
+#[derive(Clone)]
+pub struct ForgejoWebhookConfig {
+    owner: String,
+    secret: String,
+}
+
+impl ForgejoWebhookConfig {
+    pub fn new(owner: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self {
+            owner: owner.into(),
+            secret: secret.into(),
+        }
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn secret(&self) -> &str {
+        &self.secret
+    }
+}
+
+impl fmt::Debug for ForgejoWebhookConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForgejoWebhookConfig")
+            .field("owner", &self.owner)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// GitHub settings used by webhook ingress and event agents.
+#[derive(Clone)]
+pub struct GithubConfig {
+    owner: String,
+    token: String,
+    webhook_secret: String,
+    api_url: String,
+    clone_url: String,
+}
+
+impl GithubConfig {
+    pub fn new(
+        owner: impl Into<String>,
+        token: impl Into<String>,
+        webhook_secret: impl Into<String>,
+        api_url: impl Into<String>,
+        clone_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            owner: owner.into(),
+            token: token.into(),
+            webhook_secret: webhook_secret.into(),
+            api_url: api_url.into().trim_end_matches('/').to_string(),
+            clone_url: clone_url.into().trim_end_matches('/').to_string(),
+        }
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn webhook_secret(&self) -> &str {
+        &self.webhook_secret
+    }
+
+    pub fn api_url(&self) -> &str {
+        &self.api_url
+    }
+
+    pub fn clone_url(&self) -> &str {
+        &self.clone_url
+    }
+}
+
+impl fmt::Debug for GithubConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GithubConfig")
+            .field("owner", &self.owner)
+            .field("token", &"<redacted>")
+            .field("webhook_secret", &"<redacted>")
+            .field("api_url", &self.api_url)
+            .field("clone_url", &self.clone_url)
+            .finish()
+    }
+}
+
+/// Configured providers. `None` means the provider's webhook route is not
+/// mounted, so an unconfigured instance exposes no ingress.
+#[derive(Clone, Debug, Default)]
+pub struct WebhooksConfig {
+    forgejo: Option<ForgejoWebhookConfig>,
+    github: Option<GithubConfig>,
+}
+
+impl WebhooksConfig {
+    pub fn new(forgejo: Option<ForgejoWebhookConfig>, github: Option<GithubConfig>) -> Self {
+        Self { forgejo, github }
+    }
+
+    pub fn forgejo(&self) -> Option<&ForgejoWebhookConfig> {
+        self.forgejo.as_ref()
+    }
+
+    pub fn github(&self) -> Option<&GithubConfig> {
+        self.github.as_ref()
     }
 }
 
@@ -261,6 +388,8 @@ pub struct Config {
     forgejo: Option<ForgejoConfig>,
     model: Option<ModelConfig>,
     auth: Option<AuthConfig>,
+    webhooks: Option<WebhooksConfig>,
+    run_timeout: Duration,
 }
 
 /// Reads the model settings. All three required variables must be present or
@@ -430,6 +559,96 @@ fn parse_api_tokens(value: Option<String>) -> Result<Vec<ApiToken>> {
     Ok(tokens)
 }
 
+fn webhook_required(
+    non_empty: &impl Fn(&str) -> Option<String>,
+    key: &str,
+    trigger: &str,
+) -> Result<String> {
+    non_empty(key).ok_or_else(|| Error::Config(format!("{key} must be set when {trigger} is set")))
+}
+
+fn http_url(value: &str, key: &str) -> Result<String> {
+    let value = value.trim_end_matches('/');
+    if value.len() <= "https://".len()
+        || !(value.starts_with("http://") || value.starts_with("https://"))
+    {
+        return Err(Error::Config(format!(
+            "{key} must be an absolute http(s) URL"
+        )));
+    }
+    Ok(value.to_string())
+}
+
+fn positive_seconds(
+    non_empty: &impl Fn(&str) -> Option<String>,
+    key: &str,
+    default: u64,
+) -> Result<Duration> {
+    let Some(value) = non_empty(key) else {
+        return Ok(Duration::from_secs(default));
+    };
+    let seconds = value
+        .parse::<u64>()
+        .map_err(|_| Error::Config(format!("{key} must be a whole number of seconds")))?;
+    if seconds == 0 {
+        return Err(Error::Config(format!("{key} must be greater than zero")));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+/// Webhook ingress is opt-in per provider. A provider is enabled only when its
+/// secret is present; a partial set of its variables fails startup.
+fn webhooks_config(non_empty: &impl Fn(&str) -> Option<String>) -> Result<Option<WebhooksConfig>> {
+    let forgejo_secret = non_empty(FORGEJO_WEBHOOK_SECRET_ENV);
+    let github_secret = non_empty(GITHUB_WEBHOOK_SECRET_ENV);
+    let github_variables = [
+        GITHUB_OWNER_ENV,
+        GITHUB_TOKEN_ENV,
+        GITHUB_API_URL_ENV,
+        GITHUB_CLONE_URL_ENV,
+    ]
+    .iter()
+    .any(|key| non_empty(key).is_some());
+    if github_secret.is_none() && github_variables {
+        return Err(Error::Config(format!(
+            "{GITHUB_WEBHOOK_SECRET_ENV} must be set when any other GitHub webhook variable is configured"
+        )));
+    }
+
+    let forgejo = match forgejo_secret {
+        None => None,
+        Some(secret) => {
+            webhook_required(non_empty, FORGEJO_HOST_ENV, FORGEJO_WEBHOOK_SECRET_ENV)?;
+            let owner = webhook_required(non_empty, FORGEJO_OWNER_ENV, FORGEJO_WEBHOOK_SECRET_ENV)?;
+            webhook_required(non_empty, FORGEJO_TOKEN_ENV, FORGEJO_WEBHOOK_SECRET_ENV)?;
+            Some(ForgejoWebhookConfig::new(owner, secret))
+        }
+    };
+
+    let github = match github_secret {
+        None => None,
+        Some(secret) => {
+            let owner = webhook_required(non_empty, GITHUB_OWNER_ENV, GITHUB_WEBHOOK_SECRET_ENV)?;
+            let token = webhook_required(non_empty, GITHUB_TOKEN_ENV, GITHUB_WEBHOOK_SECRET_ENV)?;
+            let api_url = match non_empty(GITHUB_API_URL_ENV) {
+                Some(value) => http_url(&value, GITHUB_API_URL_ENV)?,
+                None => DEFAULT_GITHUB_API_URL.to_string(),
+            };
+            let clone_url = match non_empty(GITHUB_CLONE_URL_ENV) {
+                Some(value) => http_url(&value, GITHUB_CLONE_URL_ENV)?,
+                None => DEFAULT_GITHUB_CLONE_URL.to_string(),
+            };
+            Some(GithubConfig::new(owner, token, secret, api_url, clone_url))
+        }
+    };
+
+    if forgejo.is_none() && github.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(WebhooksConfig::new(forgejo, github)))
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         Self::from_lookup(|key| std::env::var(key).ok())
@@ -463,6 +682,8 @@ impl Config {
                 parsed
             }
         };
+        let webhooks = webhooks_config(&non_empty)?;
+        let run_timeout = positive_seconds(&non_empty, RUN_TIMEOUT_ENV, DEFAULT_RUN_TIMEOUT_SECS)?;
         let database_url = non_empty(DATABASE_URL_ENV).ok_or_else(|| {
             Error::Config(format!(
                 "{DATABASE_URL_ENV} must be set, for example \
@@ -478,6 +699,8 @@ impl Config {
                 forgejo: None,
                 model,
                 auth,
+                webhooks,
+                run_timeout,
             });
         };
         let owner = non_empty(FORGEJO_OWNER_ENV).ok_or_else(|| {
@@ -498,6 +721,8 @@ impl Config {
             forgejo: Some(ForgejoConfig::new(host, owner, repo_prefix, token)),
             model,
             auth,
+            webhooks,
+            run_timeout,
         })
     }
 
@@ -511,7 +736,16 @@ impl Config {
             forgejo: None,
             model: None,
             auth: None,
+            webhooks: None,
+            run_timeout: Duration::from_secs(DEFAULT_RUN_TIMEOUT_SECS),
         }
+    }
+
+    /// Adds webhook ingress configuration. Used by tests and by deployment
+    /// wrappers that construct a config programmatically.
+    pub fn with_webhooks(mut self, webhooks: WebhooksConfig) -> Self {
+        self.webhooks = Some(webhooks);
+        self
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -537,6 +771,14 @@ impl Config {
 
     pub fn auth(&self) -> Option<&AuthConfig> {
         self.auth.as_ref()
+    }
+
+    pub fn webhooks(&self) -> Option<&WebhooksConfig> {
+        self.webhooks.as_ref()
+    }
+
+    pub fn run_timeout(&self) -> Duration {
+        self.run_timeout
     }
 
     pub fn paths(&self) -> Paths {
@@ -585,6 +827,10 @@ impl Paths {
         self.data_dir.join("deployments")
     }
 
+    pub fn runs_dir(&self) -> PathBuf {
+        self.data_dir.join("runs")
+    }
+
     pub fn askpass_path(&self) -> PathBuf {
         self.data_dir.join("git-askpass.sh")
     }
@@ -596,6 +842,7 @@ impl Paths {
             self.worktrees_dir(),
             self.builds_dir(),
             self.deployments_dir(),
+            self.runs_dir(),
         ] {
             std::fs::create_dir_all(dir)?;
         }
@@ -1009,6 +1256,7 @@ mod tests {
             paths.worktrees_dir(),
             paths.builds_dir(),
             paths.deployments_dir(),
+            paths.runs_dir(),
             paths.askpass_path(),
         ] {
             assert!(path.starts_with(data_dir), "{path:?} escaped the data dir");
@@ -1018,6 +1266,7 @@ mod tests {
             paths.repos_dir(),
             paths.builds_dir(),
             paths.deployments_dir(),
+            paths.runs_dir(),
             paths.askpass_path(),
         ] {
             assert!(
@@ -1037,6 +1286,7 @@ mod tests {
             paths.worktrees_dir(),
             paths.builds_dir(),
             paths.deployments_dir(),
+            paths.runs_dir(),
         ] {
             assert!(path.is_dir(), "{path:?} missing");
         }
@@ -1053,5 +1303,131 @@ mod tests {
     #[test]
     fn installed_git_is_detected() {
         check_git_available().unwrap();
+    }
+
+    #[test]
+    fn webhooks_are_absent_by_default() {
+        let config = config_with(&[]).unwrap();
+        assert!(config.webhooks().is_none());
+        assert!(
+            Config::local("/tmp/workbench", "postgres://localhost/workbench")
+                .webhooks()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn forgejo_webhooks_require_the_repository_settings() {
+        let err = config_with(&[(FORGEJO_WEBHOOK_SECRET_ENV, "hook-secret")]).unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert!(err.to_string().contains(FORGEJO_HOST_ENV), "{err}");
+
+        let config = config_with(&[
+            (FORGEJO_HOST_ENV, "https://code.example.test"),
+            (FORGEJO_OWNER_ENV, "acme"),
+            (FORGEJO_TOKEN_ENV, "token"),
+            (FORGEJO_WEBHOOK_SECRET_ENV, "hook-secret"),
+        ])
+        .unwrap();
+        let webhook = config.webhooks().unwrap().forgejo().unwrap();
+        assert_eq!(webhook.owner(), "acme");
+        assert_eq!(webhook.secret(), "hook-secret");
+    }
+
+    #[test]
+    fn github_webhooks_apply_the_default_hosts() {
+        let config = config_with(&[
+            (GITHUB_WEBHOOK_SECRET_ENV, "hook-secret"),
+            (GITHUB_OWNER_ENV, "acme"),
+            (GITHUB_TOKEN_ENV, "gh-token"),
+        ])
+        .unwrap();
+        let webhook = config.webhooks().unwrap().github().unwrap();
+        assert_eq!(webhook.owner(), "acme");
+        assert_eq!(webhook.token(), "gh-token");
+        assert_eq!(webhook.webhook_secret(), "hook-secret");
+        assert_eq!(webhook.api_url(), DEFAULT_GITHUB_API_URL);
+        assert_eq!(webhook.clone_url(), DEFAULT_GITHUB_CLONE_URL);
+    }
+
+    #[test]
+    fn github_webhooks_require_owner_and_token() {
+        for missing in [GITHUB_OWNER_ENV, GITHUB_TOKEN_ENV] {
+            let pairs = [
+                (GITHUB_WEBHOOK_SECRET_ENV, "hook-secret"),
+                (GITHUB_OWNER_ENV, "acme"),
+                (GITHUB_TOKEN_ENV, "gh-token"),
+            ]
+            .into_iter()
+            .filter(|(key, _)| *key != missing)
+            .collect::<Vec<_>>();
+            let err = config_with(&pairs).unwrap_err();
+            assert!(err.to_string().contains(missing), "{missing}: {err}");
+        }
+    }
+
+    #[test]
+    fn github_variables_without_a_secret_are_rejected() {
+        let err = config_with(&[(GITHUB_OWNER_ENV, "acme")]).unwrap_err();
+        assert!(err.to_string().contains(GITHUB_WEBHOOK_SECRET_ENV), "{err}");
+    }
+
+    #[test]
+    fn invalid_github_urls_are_rejected() {
+        for (key, value) in [
+            (GITHUB_API_URL_ENV, "api.github.com"),
+            (GITHUB_CLONE_URL_ENV, "ftp://github.com"),
+        ] {
+            let err = config_with(&[
+                (GITHUB_WEBHOOK_SECRET_ENV, "hook-secret"),
+                (GITHUB_OWNER_ENV, "acme"),
+                (GITHUB_TOKEN_ENV, "gh-token"),
+                (key, value),
+            ])
+            .unwrap_err();
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn webhook_secrets_are_redacted() {
+        let config = config_with(&[
+            (FORGEJO_HOST_ENV, "https://code.example.test"),
+            (FORGEJO_OWNER_ENV, "acme"),
+            (FORGEJO_TOKEN_ENV, "forgejo-token"),
+            (FORGEJO_WEBHOOK_SECRET_ENV, "forgejo-hook-secret"),
+            (GITHUB_WEBHOOK_SECRET_ENV, "github-hook-secret"),
+            (GITHUB_OWNER_ENV, "acme"),
+            (GITHUB_TOKEN_ENV, "github-token"),
+        ])
+        .unwrap();
+        let rendered = format!("{config:?}");
+        for secret in [
+            "forgejo-hook-secret",
+            "github-hook-secret",
+            "forgejo-token",
+            "github-token",
+        ] {
+            assert!(!rendered.contains(secret), "{rendered}");
+        }
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn run_timeout_defaults_and_rejects_invalid_values() {
+        assert_eq!(
+            config_with(&[]).unwrap().run_timeout(),
+            Duration::from_secs(DEFAULT_RUN_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            config_with(&[(RUN_TIMEOUT_ENV, "30")])
+                .unwrap()
+                .run_timeout(),
+            Duration::from_secs(30)
+        );
+        for value in ["0", "soon"] {
+            let err = config_with(&[(RUN_TIMEOUT_ENV, value)]).unwrap_err();
+            assert!(err.to_string().contains(RUN_TIMEOUT_ENV), "{value}: {err}");
+        }
     }
 }

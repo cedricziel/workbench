@@ -12,6 +12,16 @@ pub enum Error {
     WorkItemNotFound(Uuid),
     #[error("thread not found: {0}")]
     ThreadNotFound(Uuid),
+    #[error("delivery not found: {0}")]
+    DeliveryNotFound(Uuid),
+    #[error("agent not found: {0}")]
+    AgentNotFound(String),
+    #[error("skill not found: {0}")]
+    SkillNotFound(String),
+    #[error("trigger not found: {0}")]
+    TriggerNotFound(Uuid),
+    #[error("run not found: {0}")]
+    RunNotFound(Uuid),
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("agent failed: {0}")]
@@ -30,6 +40,14 @@ pub enum Error {
     Config(String),
     #[error("chat failed: {0}")]
     Chat(String),
+    #[error("webhook failed: {0}")]
+    Webhook(String),
+    #[error("workspace failed: {0}")]
+    Workspace(String),
+    #[error("forge request failed: {0}")]
+    Forge(String),
+    #[error("run failed: {0}")]
+    Run(String),
     #[error("authentication failed: {0}")]
     Auth(String),
     #[error("invalid authentication state: {0}")]

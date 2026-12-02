@@ -21,12 +21,15 @@ use tokio_stream::wrappers::{BroadcastStream, IntervalStream, ReceiverStream};
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 use workbench_core::{
-    AuthService, ChatRole, ConversationStore, Error, Factory, Manifest, Priority, PublishedEvent,
-    StagePatch, Thread, ThreadDetail, ThreadId, WorkItemInput, WorkItemPatch,
+    AgentDefinition, AgentPatch, AuthService, ChatRole, ConversationStore, Delivery, Error,
+    Factory, Forge, Manifest, Priority, PublishedEvent, Run, Skill, SkillPatch, StagePatch, Thread,
+    ThreadDetail, ThreadId, Trigger, TriggerPatch, WebhookEventKind, WebhookProvider,
+    WebhookRequest, WorkItemInput, WorkItemPatch,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 static UI_ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
+const MAX_WEBHOOK_BODY: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -36,6 +39,7 @@ pub struct AppState {
     pub chat: Option<Arc<ChatService>>,
     pub conversations: Arc<dyn ConversationStore>,
     pub auth: Option<Arc<AuthService>>,
+    pub webhooks: Vec<Arc<dyn WebhookProvider>>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -94,6 +98,29 @@ pub fn router(state: AppState) -> Router {
             "/api/threads/{id}",
             get(get_thread).patch(update_thread).delete(delete_thread),
         )
+        .route("/api/deliveries", get(list_deliveries))
+        .route("/api/deliveries/{id}", get(get_delivery))
+        .route("/api/agents", post(create_agent).get(list_agents))
+        .route(
+            "/api/agents/{name}",
+            get(get_agent).patch(update_agent).delete(delete_agent),
+        )
+        .route("/api/skills", post(create_skill).get(list_skills))
+        .route(
+            "/api/skills/{name}",
+            get(get_skill).patch(update_skill).delete(delete_skill),
+        )
+        .route("/api/triggers", post(create_trigger).get(list_triggers))
+        .route(
+            "/api/triggers/{id}",
+            get(get_trigger)
+                .patch(update_trigger)
+                .delete(delete_trigger),
+        )
+        .route("/api/runs", get(list_runs))
+        .route("/api/runs/{id}", get(get_run))
+        .route("/webhooks/forgejo", post(receive_forgejo))
+        .route("/webhooks/github", post(receive_github))
         .route("/apps/projects/{slug}", get(redirect_app))
         .route("/apps/projects/{slug}/", get(serve_app_index))
         .route("/apps/projects/{slug}/{*path}", get(serve_app_file))
@@ -634,6 +661,368 @@ fn parse_thread_id(value: &str) -> Result<ThreadId, ApiError> {
     Uuid::parse_str(value).map_err(|_| ApiError::BadRequest(format!("invalid thread id: {value}")))
 }
 
+async fn list_deliveries(State(state): State<AppState>) -> Result<Json<Vec<Delivery>>, ApiError> {
+    Ok(Json(state.factory.list_deliveries().await?))
+}
+
+async fn get_delivery(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Delivery>, ApiError> {
+    let id = parse_uuid(&id, "delivery")?;
+    Ok(Json(state.factory.get_delivery(id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateAgentBody {
+    name: String,
+    description: String,
+    system_prompt: String,
+    tools: Vec<String>,
+    skills: Vec<String>,
+    #[serde(default)]
+    max_turns: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateAgentBody {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+    #[serde(default)]
+    skills: Option<Vec<String>>,
+    #[serde(default)]
+    max_turns: Option<u8>,
+}
+
+async fn list_agents(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<AgentDefinition>>, ApiError> {
+    Ok(Json(state.factory.list_agents().await?))
+}
+
+async fn create_agent(
+    State(state): State<AppState>,
+    body: Result<Json<CreateAgentBody>, JsonRejection>,
+) -> Result<(StatusCode, Json<AgentDefinition>), ApiError> {
+    let body = extract_json(body)?;
+    let agent = AgentDefinition::new(
+        body.name,
+        body.description,
+        body.system_prompt,
+        body.tools,
+        body.skills,
+        body.max_turns,
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(state.factory.create_agent(agent).await?),
+    ))
+}
+
+async fn get_agent(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<AgentDefinition>, ApiError> {
+    Ok(Json(state.factory.get_agent(&name).await?))
+}
+
+async fn update_agent(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    body: Result<Json<UpdateAgentBody>, JsonRejection>,
+) -> Result<Json<AgentDefinition>, ApiError> {
+    let body = extract_json(body)?;
+    let patch = AgentPatch {
+        description: body.description,
+        system_prompt: body.system_prompt,
+        tools: body.tools,
+        skills: body.skills,
+        max_turns: body.max_turns,
+    };
+    Ok(Json(state.factory.update_agent(&name, patch).await?))
+}
+
+async fn delete_agent(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<AgentDefinition>, ApiError> {
+    Ok(Json(state.factory.delete_agent(&name).await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSkillBody {
+    name: String,
+    description: String,
+    body: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateSkillBody {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+async fn list_skills(State(state): State<AppState>) -> Result<Json<Vec<Skill>>, ApiError> {
+    Ok(Json(state.factory.list_skills().await?))
+}
+
+async fn create_skill(
+    State(state): State<AppState>,
+    body: Result<Json<CreateSkillBody>, JsonRejection>,
+) -> Result<(StatusCode, Json<Skill>), ApiError> {
+    let body = extract_json(body)?;
+    let skill = Skill::new(body.name, body.description, body.body);
+    Ok((
+        StatusCode::CREATED,
+        Json(state.factory.create_skill(skill).await?),
+    ))
+}
+
+async fn get_skill(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Skill>, ApiError> {
+    Ok(Json(state.factory.get_skill(&name).await?))
+}
+
+async fn update_skill(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    body: Result<Json<UpdateSkillBody>, JsonRejection>,
+) -> Result<Json<Skill>, ApiError> {
+    let body = extract_json(body)?;
+    let patch = SkillPatch {
+        description: body.description,
+        body: body.body,
+    };
+    Ok(Json(state.factory.update_skill(&name, patch).await?))
+}
+
+async fn delete_skill(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Skill>, ApiError> {
+    Ok(Json(state.factory.delete_skill(&name).await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTriggerBody {
+    name: String,
+    agent: String,
+    provider: String,
+    event: String,
+    #[serde(default)]
+    actions: Vec<String>,
+    #[serde(default)]
+    repositories: Vec<String>,
+    prompt: String,
+    #[serde(default = "enabled_by_default")]
+    enabled: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateTriggerBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    actions: Option<Vec<String>>,
+    #[serde(default)]
+    repositories: Option<Vec<String>>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+async fn list_triggers(State(state): State<AppState>) -> Result<Json<Vec<Trigger>>, ApiError> {
+    Ok(Json(state.factory.list_triggers().await?))
+}
+
+async fn create_trigger(
+    State(state): State<AppState>,
+    body: Result<Json<CreateTriggerBody>, JsonRejection>,
+) -> Result<(StatusCode, Json<Trigger>), ApiError> {
+    let body = extract_json(body)?;
+    let trigger = Trigger::new(
+        body.name,
+        body.agent,
+        parse_forge(&body.provider)?,
+        parse_event(&body.event)?,
+        body.actions,
+        body.repositories,
+        body.prompt,
+        body.enabled,
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(state.factory.create_trigger(trigger).await?),
+    ))
+}
+
+async fn get_trigger(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Trigger>, ApiError> {
+    let id = parse_uuid(&id, "trigger")?;
+    Ok(Json(state.factory.get_trigger(id).await?))
+}
+
+async fn update_trigger(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<UpdateTriggerBody>, JsonRejection>,
+) -> Result<Json<Trigger>, ApiError> {
+    let id = parse_uuid(&id, "trigger")?;
+    let body = extract_json(body)?;
+    let provider = body.provider.as_deref().map(parse_forge).transpose()?;
+    let event = body.event.as_deref().map(parse_event).transpose()?;
+    let patch = TriggerPatch {
+        name: body.name,
+        agent: body.agent,
+        provider,
+        event,
+        actions: body.actions,
+        repositories: body.repositories,
+        prompt: body.prompt,
+        enabled: body.enabled,
+    };
+    Ok(Json(state.factory.update_trigger(id, patch).await?))
+}
+
+async fn delete_trigger(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Trigger>, ApiError> {
+    let id = parse_uuid(&id, "trigger")?;
+    Ok(Json(state.factory.delete_trigger(id).await?))
+}
+
+async fn list_runs(State(state): State<AppState>) -> Result<Json<Vec<Run>>, ApiError> {
+    Ok(Json(state.factory.list_runs().await?))
+}
+
+async fn get_run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Run>, ApiError> {
+    let id = parse_uuid(&id, "run")?;
+    Ok(Json(state.factory.get_run(id).await?))
+}
+
+async fn receive_forgejo(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    receive_webhook(&state, Forge::Forgejo, headers, body).await
+}
+
+async fn receive_github(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    receive_webhook(&state, Forge::Github, headers, body).await
+}
+
+/// Shared ingress path: resolve the configured provider, bound the body, verify
+/// the raw bytes, normalize, then hand the event to the factory. The signature
+/// is the credential, so this route is exempt from session auth but never from
+/// verification.
+async fn receive_webhook(
+    state: &AppState,
+    forge: Forge,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(provider) = state
+        .webhooks
+        .iter()
+        .find(|provider| provider.forge() == forge)
+        .cloned()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "webhook provider is not configured" })),
+        )
+            .into_response();
+    };
+    if body.len() > MAX_WEBHOOK_BODY {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "webhook body exceeds 1 MiB" })),
+        )
+            .into_response();
+    }
+
+    let request = WebhookRequest::new(
+        headers.iter().filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.as_str().to_string(), value.to_string()))
+        }),
+        body.to_vec(),
+    );
+    if let Err(err) = provider.verify(&request) {
+        tracing::warn!(provider = forge.as_str(), error = %err, "webhook signature rejected");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid webhook signature" })),
+        )
+            .into_response();
+    }
+    let event = match provider.normalize(&request) {
+        Ok(event) => event,
+        Err(err) => {
+            tracing::warn!(provider = forge.as_str(), error = %err, "webhook payload rejected");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "invalid webhook payload" })),
+            )
+                .into_response();
+        }
+    };
+    let payload = String::from_utf8_lossy(&request.body).to_string();
+    match state
+        .factory
+        .receive_webhook(event, provider.owner(), &payload)
+        .await
+    {
+        Ok((receipt, duplicate)) => {
+            let status = if duplicate {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            };
+            (status, Json(receipt)).into_response()
+        }
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
 async fn redirect_app(AxumPath(slug): AxumPath<String>) -> Redirect {
     Redirect::permanent(&format!("/apps/projects/{slug}/"))
 }
@@ -719,6 +1108,13 @@ async fn index_entry(base: &Path) -> String {
 }
 
 fn extract_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, ApiError> {
+    body.map(|Json(value)| value)
+        .map_err(|rejection| ApiError::BadRequest(format!("invalid JSON body: {rejection}")))
+}
+
+fn extract_json<T: serde::de::DeserializeOwned>(
+    body: Result<Json<T>, JsonRejection>,
+) -> Result<T, ApiError> {
     body.map(|Json(value)| value)
         .map_err(|rejection| ApiError::BadRequest(format!("invalid JSON body: {rejection}")))
 }
@@ -1097,6 +1493,15 @@ fn parse_uuid(id: &str, kind: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(id).map_err(|_| ApiError::BadRequest(format!("invalid {kind} id: {id}")))
 }
 
+fn parse_forge(value: &str) -> Result<Forge, ApiError> {
+    Forge::parse(value).ok_or_else(|| ApiError::BadRequest(format!("unknown provider `{value}`")))
+}
+
+fn parse_event(value: &str) -> Result<WebhookEventKind, ApiError> {
+    WebhookEventKind::parse(value)
+        .ok_or_else(|| ApiError::BadRequest(format!("unknown event `{value}`")))
+}
+
 pub enum ApiError {
     BadRequest(String),
     NotFound(String),
@@ -1114,6 +1519,11 @@ impl From<Error> for ApiError {
             }
             Error::WorkItemNotFound(id) => ApiError::NotFound(format!("work item not found: {id}")),
             Error::ThreadNotFound(id) => ApiError::NotFound(format!("thread not found: {id}")),
+            Error::DeliveryNotFound(id) => ApiError::NotFound(format!("delivery not found: {id}")),
+            Error::AgentNotFound(name) => ApiError::NotFound(format!("agent not found: {name}")),
+            Error::SkillNotFound(name) => ApiError::NotFound(format!("skill not found: {name}")),
+            Error::TriggerNotFound(id) => ApiError::NotFound(format!("trigger not found: {id}")),
+            Error::RunNotFound(id) => ApiError::NotFound(format!("run not found: {id}")),
             Error::Conflict(message) => ApiError::Conflict(message),
             Error::InvalidRequest(message) => ApiError::BadRequest(message),
             other => ApiError::Internal(other.to_string()),

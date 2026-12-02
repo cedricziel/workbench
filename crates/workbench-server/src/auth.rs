@@ -184,7 +184,12 @@ fn credentials(headers: &HeaderMap) -> RequestCredentials {
 fn is_public(path: &str) -> bool {
     matches!(
         path,
-        "/api/health" | "/auth/login" | "/auth/callback" | "/auth/logout"
+        "/api/health"
+            | "/auth/login"
+            | "/auth/callback"
+            | "/auth/logout"
+            | "/webhooks/forgejo"
+            | "/webhooks/github"
     )
 }
 
@@ -267,6 +272,8 @@ mod tests {
             "/auth/login",
             "/auth/callback",
             "/auth/logout",
+            "/webhooks/forgejo",
+            "/webhooks/github",
         ] {
             assert!(is_public(path), "{path}");
         }
@@ -276,6 +283,7 @@ mod tests {
             "/mcp",
             "/apps/projects/x/",
             "/auth/me",
+            "/webhooks/gitlab",
         ] {
             assert!(!is_public(path), "{path}");
         }

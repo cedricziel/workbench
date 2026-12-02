@@ -138,6 +138,76 @@ CREATE TABLE IF NOT EXISTS approvals (
   UNIQUE (thread_id, tool_call_id)
 );
 
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  seq                  bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id                   uuid PRIMARY KEY,
+  provider             text NOT NULL,
+  provider_delivery_id text NOT NULL,
+  event                text NOT NULL,
+  action               text NOT NULL,
+  repository           text NOT NULL,
+  number               bigint,
+  actor                text NOT NULL,
+  status               text NOT NULL,
+  reason               text,
+  run_id               uuid,
+  payload              jsonb NOT NULL,
+  received_at          timestamptz NOT NULL,
+  UNIQUE (provider, provider_delivery_id)
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+  name          text PRIMARY KEY,
+  description   text NOT NULL,
+  system_prompt text NOT NULL,
+  tools         jsonb NOT NULL,
+  skills        jsonb NOT NULL,
+  max_turns     integer NOT NULL CHECK (max_turns BETWEEN 1 AND 16),
+  created_at    timestamptz NOT NULL,
+  updated_at    timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS skills (
+  name        text PRIMARY KEY,
+  description text NOT NULL,
+  body        text NOT NULL,
+  created_at  timestamptz NOT NULL,
+  updated_at  timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS triggers (
+  seq          bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id           uuid PRIMARY KEY,
+  name         text NOT NULL UNIQUE,
+  agent        text NOT NULL REFERENCES agents(name),
+  provider     text NOT NULL,
+  event        text NOT NULL,
+  actions      jsonb NOT NULL,
+  repositories jsonb NOT NULL,
+  prompt       text NOT NULL,
+  enabled      boolean NOT NULL,
+  created_at   timestamptz NOT NULL,
+  updated_at   timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_runs (
+  seq         bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id          uuid PRIMARY KEY,
+  delivery_id uuid REFERENCES webhook_deliveries(id),
+  agent       text NOT NULL,
+  trigger     text NOT NULL,
+  status      text NOT NULL,
+  repository  text NOT NULL,
+  number      bigint,
+  head_sha    text,
+  prompt      text NOT NULL,
+  logs        jsonb NOT NULL,
+  output      text,
+  error       text,
+  created_at  timestamptz NOT NULL,
+  updated_at  timestamptz NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS attempts_by_project ON attempts(project_id, seq DESC);
 CREATE INDEX IF NOT EXISTS attempts_queued ON attempts(seq) WHERE stage = 'queued';
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_running_per_project

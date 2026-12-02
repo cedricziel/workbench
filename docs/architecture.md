@@ -74,7 +74,7 @@ surface cannot skip stages.
 | `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment, optional work item.   |
 | `BoardStage`        | Ordered project column: name, position, auto-start, success target, retry budget.             |
 | `WorkItem`          | Durable board card: title, description, priority, labels, assignee, stage, retry count.       |
-| `Board`             | Ordered stages with their ordered items and each item's latest linked attempt.                 |
+| `Board`             | Ordered stages with their ordered items and each item's latest linked attempt.                |
 | `GenerationRequest` | `prompt` plus the project `name` passed to the agent.                                         |
 | `Manifest`          | Standard app contract written by the agent (`app.json`).                                      |
 | `GeneratedProject`  | Agent output: directory + manifest.                                                           |
@@ -175,16 +175,19 @@ never replace live content.
 
 Current adapters:
 
-| Port           | Adapter             | Behavior                                                                   |
-| ------------ | ------------------- | -------------------------------------------------------------------------- |
-| `Store`        | `PostgresStore`     | Postgres at `$WORKBENCH_DATABASE_URL`; pooled `sqlx` connections.          |
-| `Repository`   | `LocalRepository`   | Bare repos under `$DATA/repos/`; no credentials or network.                |
-| `Repository`   | `ForgejoRepository` | Forgejo HTTP API for creation/delete, git CLI for clone/commit/push.       |
-| `Agent`        | `TemplateAgent`     | Writes a static page from the prompt. Deterministic, no API key.           |
-| `Builder`      | `StaticBuilder`     | Copies to a clean artifact tree, validates `app.json` + entry.             |
-| `Deployer`     | `LocalDeployer`     | Stages `$DATA/deployments/<project-id>/<attempt-id>/`, switches `current`. |
-| `ChatModel`   | `OpenAiChatModel`   | OpenAI-compatible streaming chat completions with tool calls.              |
-| `AuthProvider` | `OidcProvider`     | Discovery, PKCE, code exchange, ID token validation, RP logout.            |
+| Port              | Adapter                           | Behavior                                                                   |
+| ----------------- | --------------------------------- | -------------------------------------------------------------------------- |
+| `Store`           | `PostgresStore`                   | Postgres at `$WORKBENCH_DATABASE_URL`; pooled `sqlx` connections.          |
+| `Repository`      | `LocalRepository`                 | Bare repos under `$DATA/repos/`; no credentials or network.                |
+| `Repository`      | `ForgejoRepository`               | Forgejo HTTP API for creation/delete, git CLI for clone/commit/push.       |
+| `Agent`           | `TemplateAgent`                   | Writes a static page from the prompt. Deterministic, no API key.           |
+| `Builder`         | `StaticBuilder`                   | Copies to a clean artifact tree, validates `app.json` + entry.             |
+| `Deployer`        | `LocalDeployer`                   | Stages `$DATA/deployments/<project-id>/<attempt-id>/`, switches `current`. |
+| `ChatModel`       | `OpenAiChatModel`                 | OpenAI-compatible streaming chat completions with tool calls.              |
+| `AuthProvider`    | `OidcProvider`                    | Discovery, PKCE, code exchange, ID token validation, RP logout.            |
+| `WebhookProvider` | `ForgejoWebhook`, `GithubWebhook` | HMAC verification and payload normalization for ingress.                   |
+| `Workspace`       | `GitWorkspace`                    | Clones the event repository, fetches the PR ref or commit, returns a diff. |
+| `ForgeClient`     | `ForgejoClient`, `GithubClient`   | Posts a comment on the triggering issue or pull request.                   |
 
 Repository operations shell out to the `git` CLI. A shared `GitRunner` sets
 `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`, strips `GIT_TRACE*`, and uses
@@ -284,39 +287,47 @@ and write every project. That remains on the roadmap.
 
 ### HTTP API + UI
 
-| Method | Path                                                    | Purpose                                              |
-| ------ | ------------------------------------------------------- | ---------------------------------------------------- |
-| GET    | `/`                                                     | Console shell; Overview is the landing destination.  |
-| GET    | `/auth/login`                                           | Start OIDC login; redirects to the provider.         |
-| GET    | `/auth/callback`                                        | Validate state and ID token; set session cookie.     |
-| GET    | `/auth/logout`                                          | Delete the session; redirect to the provider or `/`. |
-| GET    | `/auth/me`                                              | Current identity, or anonymous local state.          |
-| GET    | `/api/health`                                           | Liveness plus project and attempt counts.            |
-| POST   | `/api/chat`                                             | `{ messages, project_id? }` → SSE stream.            |
-| GET    | `/api/events`                                           | Factory changes as an SSE stream.                    |
-| GET    | `/openapi.json`                                         | OpenAPI 3.1 document for the API.                    |
-| POST   | `/api/projects`                                         | `{ "name"? }` → `201` project.                       |
-| GET    | `/api/projects`                                         | Live projects, newest first.                         |
-| GET    | `/api/projects/:id`                                     | One live project.                                    |
-| PATCH  | `/api/projects/:id`                                     | `{ "name" }` → renamed project.                      |
-| DELETE | `/api/projects/:id`                                     | Soft-delete; returns the deleted project.            |
-| POST   | `/api/projects/:id/attempts`                            | `{ "prompt" }` → `201` queued attempt.               |
-| GET    | `/api/projects/:id/attempts`                            | That project's attempts, newest first.               |
-| GET    | `/api/attempts/:id`                                     | One attempt with stage, logs, deployment.            |
-| GET    | `/api/overview`                                         | Cross-project stage counts and running/attention.    |
-| GET    | `/api/projects/:id/board`                               | Ordered stages, items, and latest attempts.          |
-| POST   | `/api/projects/:id/stages`                              | `{ name, auto_start?, on_success_stage_id?, ... }`.  |
-| PATCH  | `/api/projects/:id/stages/:stage_id`                    | Rename, reorder, or change stage policy.             |
-| DELETE | `/api/projects/:id/stages/:stage_id`                    | Delete an empty stage.                               |
-| POST   | `/api/projects/:id/work-items`                          | `{ board_stage_id, title, ... }` → card.             |
-| GET    | `/api/projects/:id/work-items/:item_id`                 | Card plus its attempt history.                       |
-| PATCH  | `/api/projects/:id/work-items/:item_id`                 | Edit card fields.                                    |
-| POST   | `/api/projects/:id/work-items/:item_id/move`            | Move to a stage and position.                        |
-| DELETE | `/api/projects/:id/work-items/:item_id`                 | Delete a card with no active attempt.                |
-| POST   | `/api/projects/:id/work-items/:item_id/start`           | Start a linked attempt.                              |
-| GET    | `/projects/:slug`, `/projects/:slug/board`, `/projects/:slug/chat` | Console routes served by the SPA shell.     |
-| GET    | `/apps/projects/:slug`                                  | `308` to the trailing-slash URL.                     |
-| GET    | `/apps/projects/:slug/`, `/apps/projects/:slug/{*path}` | Serve the current deployment, or `404`.              |
+| Method | Path                                                               | Purpose                                              |
+| ------ | ------------------------------------------------------------------ | ---------------------------------------------------- |
+| GET    | `/`                                                                | Console shell; Overview is the landing destination.  |
+| GET    | `/auth/login`                                                      | Start OIDC login; redirects to the provider.         |
+| GET    | `/auth/callback`                                                   | Validate state and ID token; set session cookie.     |
+| GET    | `/auth/logout`                                                     | Delete the session; redirect to the provider or `/`. |
+| GET    | `/auth/me`                                                         | Current identity, or anonymous local state.          |
+| GET    | `/api/health`                                                      | Liveness plus project and attempt counts.            |
+| POST   | `/api/chat`                                                        | `{ messages, project_id? }` → SSE stream.            |
+| GET    | `/api/events`                                                      | Factory changes as an SSE stream.                    |
+| GET    | `/openapi.json`                                                    | OpenAPI 3.1 document for the API.                    |
+| POST   | `/api/projects`                                                    | `{ "name"? }` → `201` project.                       |
+| GET    | `/api/projects`                                                    | Live projects, newest first.                         |
+| GET    | `/api/projects/:id`                                                | One live project.                                    |
+| PATCH  | `/api/projects/:id`                                                | `{ "name" }` → renamed project.                      |
+| DELETE | `/api/projects/:id`                                                | Soft-delete; returns the deleted project.            |
+| POST   | `/api/projects/:id/attempts`                                       | `{ "prompt" }` → `201` queued attempt.               |
+| GET    | `/api/projects/:id/attempts`                                       | That project's attempts, newest first.               |
+| GET    | `/api/attempts/:id`                                                | One attempt with stage, logs, deployment.            |
+| GET    | `/api/deliveries`                                                  | Webhook deliveries, newest first.                    |
+| GET    | `/api/deliveries/:id`                                              | One delivery with status, reason, and run link.      |
+| GET    | `/api/agents`, `/api/agents/:name`                                 | List, create, read, update, delete agents.           |
+| GET    | `/api/skills`, `/api/skills/:name`                                 | List, create, read, update, delete skills.           |
+| GET    | `/api/triggers`, `/api/triggers/:id`                               | List, create, read, update, delete triggers.         |
+| GET    | `/api/runs`, `/api/runs/:id`                                       | Event-agent runs with logs and output.               |
+| POST   | `/webhooks/forgejo`                                                | Forgejo delivery ingress, authenticated by HMAC.     |
+| POST   | `/webhooks/github`                                                 | GitHub delivery ingress, authenticated by HMAC.      |
+| GET    | `/api/overview`                                                    | Cross-project stage counts and running/attention.    |
+| GET    | `/api/projects/:id/board`                                          | Ordered stages, items, and latest attempts.          |
+| POST   | `/api/projects/:id/stages`                                         | `{ name, auto_start?, on_success_stage_id?, ... }`.  |
+| PATCH  | `/api/projects/:id/stages/:stage_id`                               | Rename, reorder, or change stage policy.             |
+| DELETE | `/api/projects/:id/stages/:stage_id`                               | Delete an empty stage.                               |
+| POST   | `/api/projects/:id/work-items`                                     | `{ board_stage_id, title, ... }` → card.             |
+| GET    | `/api/projects/:id/work-items/:item_id`                            | Card plus its attempt history.                       |
+| PATCH  | `/api/projects/:id/work-items/:item_id`                            | Edit card fields.                                    |
+| POST   | `/api/projects/:id/work-items/:item_id/move`                       | Move to a stage and position.                        |
+| DELETE | `/api/projects/:id/work-items/:item_id`                            | Delete a card with no active attempt.                |
+| POST   | `/api/projects/:id/work-items/:item_id/start`                      | Start a linked attempt.                              |
+| GET    | `/projects/:slug`, `/projects/:slug/board`, `/projects/:slug/chat` | Console routes served by the SPA shell.              |
+| GET    | `/apps/projects/:slug`                                             | `308` to the trailing-slash URL.                     |
+| GET    | `/apps/projects/:slug/`, `/apps/projects/:slug/{*path}`            | Serve the current deployment, or `404`.              |
 
 There is no projectless request endpoint and no per-attempt app URL. Former
 request-shaped routes and UUID app paths return `404`. A deleted project keeps
@@ -376,7 +387,7 @@ server-sent events:
 | `project.deleted`      | project JSON with `deleted_at` set               |
 | `attempt.queued`       | attempt JSON                                     |
 | `attempt.updated`      | attempt JSON with stage, logs, error, deployment |
-| `board.updated`        | `{ project_id }`; refetch that board               |
+| `board.updated`        | `{ project_id }`; refetch that board             |
 | `deployment.activated` | `{ project_id, attempt_id, url }`                |
 
 Each frame is `event: <type>`, `id: <sequence>`, `data: <JSON>`. The sequence is
@@ -393,33 +404,75 @@ change. The console mounts one `LiveProvider` in `ui/src/main.tsx` and renders
 live entities over assistant-ui tool snapshots, falling back to the snapshot
 when no event has arrived.
 
+### Webhooks
+
+`POST /webhooks/forgejo` and `POST /webhooks/github` are public in the auth
+middleware because each delivery carries its own credential: an HMAC-SHA256
+signature over the raw body (`X-Forgejo-Signature`/`X-Gitea-Signature` in hex,
+or `X-Hub-Signature-256` as `sha256=<hex>`). A missing or mismatched signature
+returns `401`; a provider without a configured secret returns `404`; bodies over
+1 MiB are rejected before verification.
+
+`workbench-adapters` owns the provider headers and payload shapes; a
+`WebhookProvider` returns a normalized event with the repository, number,
+action, actor, head SHA, and base ref. `Factory::receive_webhook` enforces the
+configured owner, stores the delivery idempotently by
+`(provider, provider_delivery_id)`, and records `ignored` with a reason when
+nothing matches. A retry returns `200` with the stored outcome; a first
+acceptance returns `202`. The raw payload stays in Postgres and is never part of
+the API response. Delivery reads are registry operations, so they exist over
+HTTP and MCP; the ingress routes are deliberately not in the registry.
+
+A matching trigger renders its prompt from the event and creates a durable run.
+Runs are FIFO per agent and have their own in-memory queue; a restart fails
+every non-terminal run instead of resuming it. `AgentRunner` clones the
+repository into `$DATA/runs/<run-id>/`, composes the agent prompt with the event
+summary and its skills, and runs a bounded model loop over the checkout. The
+tools are `list_files`, `read_file`, `search`, `git_diff`, and `post_comment`;
+there is no shell and no factory tool. Path traversal and symlink escapes are
+rejected, and file, search, diff, and comment output are capped. The only write
+is a comment on the triggering issue or pull request through `ForgeClient`; the
+final answer is stored on the run but is never posted automatically.
+`WORKBENCH_RUN_TIMEOUT` bounds the whole run.
+
+Agents, skills, and triggers are rows in the shared Postgres database, reached
+through the `EventStore` boundary that `PostgresStore` implements alongside
+`Store` and `BoardStore`. Triggers match provider, event, action, and optional
+repository globs, so one endpoint can route several repositories to different
+agents.
+
 ### MCP (stdio and HTTP)
 
 Tools (generated from the operation registry, plus `wait_for_attempt`):
 
-| Tool               | Arguments              | Result                                                                |
-| ------------------ | ---------------------- | --------------------------------------------------------------------- |
-| `get_health`       | —                      | `status` plus live project and attempt counts.                        |
-| `create_project`   | `name?`                | Project JSON.                                                         |
-| `list_projects`    | —                      | Live project array, newest first.                                     |
-| `get_project`      | `id` or `slug`         | Project JSON.                                                         |
-| `update_project`   | `id`, `name`           | Renamed project JSON; slug and URL unchanged.                         |
-| `delete_project`   | `id`                   | Soft-deleted project JSON with `deleted_at`.                          |
-| `submit_attempt`   | `project_id`, `prompt` | Queued attempt JSON.                                                  |
-| `list_attempts`    | `id` (project)         | Attempt array, newest first.                                          |
-| `get_attempt`      | `id` (attempt)         | Attempt JSON with stage/logs.                                         |
-| `wait_for_attempt` | `id`, `timeout_ms?`    | Attempt when terminal or the timeout elapses (default 60s, max 300s). |
-| `get_overview`     | —                      | Live project summaries with stage counts and attention.               |
-| `get_board`        | `id` (project)         | Ordered stages, items, and latest attempts.                           |
-| `create_stage`     | `project_id`, `name`, policy fields | Stage JSON.                                              |
-| `update_stage`     | `project_id`, `stage_id`, fields | Updated stage JSON; cycles refused.                         |
-| `delete_stage`     | `project_id`, `stage_id` | `{ "deleted": true }`; empty stages only.                         |
-| `create_work_item` | `project_id`, `board_stage_id`, `title`, fields | Card JSON.                                      |
-| `get_work_item`    | `project_id`, `item_id` | Card plus attempt history.                                        |
-| `update_work_item` | `project_id`, `item_id`, fields | Updated card JSON.                                        |
-| `move_work_item`   | `project_id`, `item_id`, `board_stage_id`, `position?` | Moved card JSON.                      |
-| `delete_work_item` | `project_id`, `item_id` | `{ "deleted": true }`; no active attempt.                         |
-| `start_work_item`  | `project_id`, `item_id` | Queued linked attempt JSON.                                       |
+| Tool               | Arguments                                              | Result                                                                |
+| ------------------ | ------------------------------------------------------ | --------------------------------------------------------------------- |
+| `get_health`       | —                                                      | `status` plus live project and attempt counts.                        |
+| `create_project`   | `name?`                                                | Project JSON.                                                         |
+| `list_projects`    | —                                                      | Live project array, newest first.                                     |
+| `get_project`      | `id` or `slug`                                         | Project JSON.                                                         |
+| `update_project`   | `id`, `name`                                           | Renamed project JSON; slug and URL unchanged.                         |
+| `delete_project`   | `id`                                                   | Soft-deleted project JSON with `deleted_at`.                          |
+| `submit_attempt`   | `project_id`, `prompt`                                 | Queued attempt JSON.                                                  |
+| `list_attempts`    | `id` (project)                                         | Attempt array, newest first.                                          |
+| `get_attempt`      | `id` (attempt)                                         | Attempt JSON with stage/logs.                                         |
+| `wait_for_attempt` | `id`, `timeout_ms?`                                    | Attempt when terminal or the timeout elapses (default 60s, max 300s). |
+| `get_overview`     | —                                                      | Live project summaries with stage counts and attention.               |
+| `get_board`        | `id` (project)                                         | Ordered stages, items, and latest attempts.                           |
+| `create_stage`     | `project_id`, `name`, policy fields                    | Stage JSON.                                                           |
+| `update_stage`     | `project_id`, `stage_id`, fields                       | Updated stage JSON; cycles refused.                                   |
+| `delete_stage`     | `project_id`, `stage_id`                               | `{ "deleted": true }`; empty stages only.                             |
+| `create_work_item` | `project_id`, `board_stage_id`, `title`, fields        | Card JSON.                                                            |
+| `get_work_item`    | `project_id`, `item_id`                                | Card plus attempt history.                                            |
+| `update_work_item` | `project_id`, `item_id`, fields                        | Updated card JSON.                                                    |
+| `move_work_item`   | `project_id`, `item_id`, `board_stage_id`, `position?` | Moved card JSON.                                                      |
+| `delete_work_item` | `project_id`, `item_id`                                | `{ "deleted": true }`; no active attempt.                             |
+| `start_work_item`  | `project_id`, `item_id`                                | Queued linked attempt JSON.                                           |
+
+Agent, skill, and trigger management (`list`, `create`, `get`, `update`,
+`delete`) and delivery/run reads (`list_deliveries`, `get_delivery`,
+`list_runs`, `get_run`) are generated from the same registry. Webhook ingress
+has no MCP tool.
 
 Successful results carry the JSON as text content and as `structuredContent`
 (objects as-is, arrays wrapped as `{"items": [...]}`). Each tool advertises
@@ -470,6 +523,7 @@ $WORKBENCH_DATA_DIR/                 file artifacts only; rows live in Postgres
   builds/<attempt-id>/             builder artifact
   deployments/<project-id>/<attempt-id>/   immutable staged version
   deployments/<project-id>/current         pointer file with an attempt id
+  runs/<run-id>/                           event-agent checkout and workspace
 ```
 
 Worktrees, builds, and deployments are siblings, never inside a worktree, so

@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use uuid::Uuid;
 use workbench_core::{
-    api, Attempt, Factory, Priority, StagePatch, ToolDefinition, WorkItemInput, WorkItemPatch,
+    api, AgentDefinition, AgentPatch, Attempt, Factory, Forge, Priority, Skill, SkillPatch,
+    StagePatch, ToolDefinition, Trigger, TriggerPatch, WebhookEventKind, WorkItemInput,
+    WorkItemPatch,
 };
 
 /// One tool surface shared by the stdio transport, the HTTP transport, and the
@@ -191,6 +193,302 @@ impl Toolset {
                 };
                 match self.factory.get_attempt(id).await {
                     Ok(attempt) => Ok(tool_result(json!(attempt), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "list_deliveries" => {
+                if let Err(err) = only_keys(object, &[]) {
+                    return Ok(err);
+                }
+                match self.factory.list_deliveries().await {
+                    Ok(deliveries) => Ok(tool_result(json!(deliveries), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_delivery" => {
+                if let Err(err) = only_keys(object, &["id"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.get_delivery(id).await {
+                    Ok(delivery) => Ok(tool_result(json!(delivery), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "list_agents" => {
+                if let Err(err) = only_keys(object, &[]) {
+                    return Ok(err);
+                }
+                match self.factory.list_agents().await {
+                    Ok(agents) => Ok(tool_result(json!(agents), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "create_agent" => {
+                if let Err(err) = only_keys(
+                    object,
+                    &[
+                        "name",
+                        "description",
+                        "system_prompt",
+                        "tools",
+                        "skills",
+                        "max_turns",
+                    ],
+                ) {
+                    return Ok(err);
+                }
+                let agent = match agent_from_args(object) {
+                    Ok(agent) => agent,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.create_agent(agent).await {
+                    Ok(agent) => Ok(tool_result(json!(agent), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_agent" => {
+                if let Err(err) = only_keys(object, &["name"]) {
+                    return Ok(err);
+                }
+                let name = match required_string(object, "name") {
+                    Ok(name) => name,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.get_agent(&name).await {
+                    Ok(agent) => Ok(tool_result(json!(agent), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "update_agent" => {
+                if let Err(err) = only_keys(
+                    object,
+                    &[
+                        "name",
+                        "description",
+                        "system_prompt",
+                        "tools",
+                        "skills",
+                        "max_turns",
+                    ],
+                ) {
+                    return Ok(err);
+                }
+                let name = match required_string(object, "name") {
+                    Ok(name) => name,
+                    Err(err) => return Ok(err),
+                };
+                let patch = match agent_patch(object) {
+                    Ok(patch) => patch,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.update_agent(&name, patch).await {
+                    Ok(agent) => Ok(tool_result(json!(agent), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "delete_agent" => {
+                if let Err(err) = only_keys(object, &["name"]) {
+                    return Ok(err);
+                }
+                let name = match required_string(object, "name") {
+                    Ok(name) => name,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.delete_agent(&name).await {
+                    Ok(agent) => Ok(tool_result(json!(agent), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "list_skills" => {
+                if let Err(err) = only_keys(object, &[]) {
+                    return Ok(err);
+                }
+                match self.factory.list_skills().await {
+                    Ok(skills) => Ok(tool_result(json!(skills), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "create_skill" => {
+                if let Err(err) = only_keys(object, &["name", "description", "body"]) {
+                    return Ok(err);
+                }
+                let name = match required_string(object, "name") {
+                    Ok(name) => name,
+                    Err(err) => return Ok(err),
+                };
+                let description = match required_string(object, "description") {
+                    Ok(value) => value,
+                    Err(err) => return Ok(err),
+                };
+                let body = match required_string(object, "body") {
+                    Ok(value) => value,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .create_skill(Skill::new(name, description, body))
+                    .await
+                {
+                    Ok(skill) => Ok(tool_result(json!(skill), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_skill" => {
+                if let Err(err) = only_keys(object, &["name"]) {
+                    return Ok(err);
+                }
+                let name = match required_string(object, "name") {
+                    Ok(name) => name,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.get_skill(&name).await {
+                    Ok(skill) => Ok(tool_result(json!(skill), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "update_skill" => {
+                if let Err(err) = only_keys(object, &["name", "description", "body"]) {
+                    return Ok(err);
+                }
+                let name = match required_string(object, "name") {
+                    Ok(name) => name,
+                    Err(err) => return Ok(err),
+                };
+                let patch = match skill_patch(object) {
+                    Ok(patch) => patch,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.update_skill(&name, patch).await {
+                    Ok(skill) => Ok(tool_result(json!(skill), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "delete_skill" => {
+                if let Err(err) = only_keys(object, &["name"]) {
+                    return Ok(err);
+                }
+                let name = match required_string(object, "name") {
+                    Ok(name) => name,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.delete_skill(&name).await {
+                    Ok(skill) => Ok(tool_result(json!(skill), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "list_triggers" => {
+                if let Err(err) = only_keys(object, &[]) {
+                    return Ok(err);
+                }
+                match self.factory.list_triggers().await {
+                    Ok(triggers) => Ok(tool_result(json!(triggers), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "create_trigger" => {
+                if let Err(err) = only_keys(
+                    object,
+                    &[
+                        "name",
+                        "agent",
+                        "provider",
+                        "event",
+                        "actions",
+                        "repositories",
+                        "prompt",
+                        "enabled",
+                    ],
+                ) {
+                    return Ok(err);
+                }
+                let trigger = match trigger_from_args(object) {
+                    Ok(trigger) => trigger,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.create_trigger(trigger).await {
+                    Ok(trigger) => Ok(tool_result(json!(trigger), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_trigger" => {
+                if let Err(err) = only_keys(object, &["id"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.get_trigger(id).await {
+                    Ok(trigger) => Ok(tool_result(json!(trigger), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "update_trigger" => {
+                if let Err(err) = only_keys(
+                    object,
+                    &[
+                        "id",
+                        "name",
+                        "agent",
+                        "provider",
+                        "event",
+                        "actions",
+                        "repositories",
+                        "prompt",
+                        "enabled",
+                    ],
+                ) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let patch = match trigger_patch(object) {
+                    Ok(patch) => patch,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.update_trigger(id, patch).await {
+                    Ok(trigger) => Ok(tool_result(json!(trigger), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "delete_trigger" => {
+                if let Err(err) = only_keys(object, &["id"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.delete_trigger(id).await {
+                    Ok(trigger) => Ok(tool_result(json!(trigger), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "list_runs" => {
+                if let Err(err) = only_keys(object, &[]) {
+                    return Ok(err);
+                }
+                match self.factory.list_runs().await {
+                    Ok(runs) => Ok(tool_result(json!(runs), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_run" => {
+                if let Err(err) = only_keys(object, &["id"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.get_run(id).await {
+                    Ok(run) => Ok(tool_result(json!(run), false)),
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
@@ -735,6 +1033,145 @@ pub async fn handle_message(factory: &Arc<Factory>, message: Value) -> Option<Va
     Toolset::new(Arc::clone(factory))
         .handle_message(message)
         .await
+}
+
+fn required_string(object: &Map<String, Value>, key: &str) -> std::result::Result<String, Value> {
+    match object.get(key) {
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value.clone()),
+        _ => Err(tool_error(format!("`{key}` must be a non-empty string"))),
+    }
+}
+
+fn optional_string(
+    object: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<String>, Value> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.clone())),
+        Some(_) => Err(tool_error(format!("`{key}` must be a non-empty string"))),
+    }
+}
+
+fn string_list(object: &Map<String, Value>, key: &str) -> std::result::Result<Vec<String>, Value> {
+    match object.get(key) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| tool_error(format!("`{key}` must contain strings")))
+            })
+            .collect(),
+        Some(_) => Err(tool_error(format!("`{key}` must be an array"))),
+    }
+}
+
+fn optional_string_list(
+    object: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<Vec<String>>, Value> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Array(_)) => string_list(object, key).map(Some),
+        Some(_) => Err(tool_error(format!("`{key}` must be an array"))),
+    }
+}
+
+fn optional_u8(object: &Map<String, Value>, key: &str) -> std::result::Result<Option<u8>, Value> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| tool_error(format!("`{key}` must be an integer"))),
+        Some(_) => Err(tool_error(format!("`{key}` must be an integer"))),
+    }
+}
+
+fn optional_bool(
+    object: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<bool>, Value> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(tool_error(format!("`{key}` must be a boolean"))),
+    }
+}
+
+fn forge_arg(value: &str) -> std::result::Result<Forge, Value> {
+    Forge::parse(value).ok_or_else(|| tool_error(format!("unknown provider `{value}`")))
+}
+
+fn event_arg(value: &str) -> std::result::Result<WebhookEventKind, Value> {
+    WebhookEventKind::parse(value).ok_or_else(|| tool_error(format!("unknown event `{value}`")))
+}
+
+fn agent_from_args(object: &Map<String, Value>) -> std::result::Result<AgentDefinition, Value> {
+    Ok(AgentDefinition::new(
+        required_string(object, "name")?,
+        required_string(object, "description")?,
+        required_string(object, "system_prompt")?,
+        string_list(object, "tools")?,
+        string_list(object, "skills")?,
+        optional_u8(object, "max_turns")?,
+    ))
+}
+
+fn agent_patch(object: &Map<String, Value>) -> std::result::Result<AgentPatch, Value> {
+    Ok(AgentPatch {
+        description: optional_string(object, "description")?,
+        system_prompt: optional_string(object, "system_prompt")?,
+        tools: optional_string_list(object, "tools")?,
+        skills: optional_string_list(object, "skills")?,
+        max_turns: optional_u8(object, "max_turns")?,
+    })
+}
+
+fn skill_patch(object: &Map<String, Value>) -> std::result::Result<SkillPatch, Value> {
+    Ok(SkillPatch {
+        description: optional_string(object, "description")?,
+        body: optional_string(object, "body")?,
+    })
+}
+
+fn trigger_from_args(object: &Map<String, Value>) -> std::result::Result<Trigger, Value> {
+    let provider = forge_arg(&required_string(object, "provider")?)?;
+    let event = event_arg(&required_string(object, "event")?)?;
+    Ok(Trigger::new(
+        required_string(object, "name")?,
+        required_string(object, "agent")?,
+        provider,
+        event,
+        string_list(object, "actions")?,
+        string_list(object, "repositories")?,
+        required_string(object, "prompt")?,
+        optional_bool(object, "enabled")?.unwrap_or(true),
+    ))
+}
+
+fn trigger_patch(object: &Map<String, Value>) -> std::result::Result<TriggerPatch, Value> {
+    let provider = optional_string(object, "provider")?
+        .as_deref()
+        .map(forge_arg)
+        .transpose()?;
+    let event = optional_string(object, "event")?
+        .as_deref()
+        .map(event_arg)
+        .transpose()?;
+    Ok(TriggerPatch {
+        name: optional_string(object, "name")?,
+        agent: optional_string(object, "agent")?,
+        provider,
+        event,
+        actions: optional_string_list(object, "actions")?,
+        repositories: optional_string_list(object, "repositories")?,
+        prompt: optional_string(object, "prompt")?,
+        enabled: optional_bool(object, "enabled")?,
+    })
 }
 
 fn arguments(args: &Value) -> std::result::Result<&Map<String, Value>, ()> {
