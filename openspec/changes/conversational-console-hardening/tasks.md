@@ -7,7 +7,7 @@
 - [x] 4.3 Add `@assistant-ui/react-markdown` and render assistant text with `MarkdownTextPrimitive`, fenced code blocks, and links that open top-level; verify emphasis, lists, code, and a `<script>` payload render inert.
 - [x] 4.4 Replace the `as never` casts in `App.tsx` and `runtime.tsx` with `ChatModelRunResult`/tool-component types and add a runtime guard for `ChatPart`; verify `pnpm build` type-checks without casts.
 - [x] 4.5 Add Vitest + jsdom + Testing Library and a mocked-runtime harness; verify component tests cover a successful tool card, a failed tool card, a result arriving for an existing tool call in place, and Markdown.
-- [ ] 4.6 Set `maxSteps` and add a guard/test proving a completed run invokes the adapter once and a partial tool call cannot duplicate a write; verify a scripted run calls the adapter once.
+- [x] 4.6 Set `maxSteps` and add a guard/test proving a completed run invokes the adapter once and a partial tool call cannot duplicate a write; verify a scripted run calls the adapter once.
 
 ## 5. Conversation controls and accessibility
 
@@ -20,7 +20,7 @@
 - [x] 5.7 Set `unstable_insertNewlineOnTouchEnter` and an explicit Send button on touch; verify Enter inserts a newline on a coarse pointer.
 - [x] 5.8 Move the CSS to light/dark palettes and ensure status is not color-only; verify both schemes render readable cards and badges.
 - [ ] 5.9 Add a project-scope context with `refreshProjects`/`selectProject`/`selectThread`; verify a project created in an unscoped thread is selected, and switching projects reloads the per-project thread list without reassigning the active thread.
-- [ ] 5.10 Split the Markdown and tool renderers with lazy imports or Vite manual chunks; verify the initial chunk warning is gone and the console still renders.
+- [x] 5.10 Split the Markdown and tool renderers with lazy imports or Vite manual chunks; verify the initial chunk warning is gone and the console still renders.
 
 ## 6. Reasoning
 
@@ -51,7 +51,7 @@
 
 ## 9. Verification and documentation
 
-- [ ] 9.1 Add a Playwright smoke test with mocked `/api/projects` and `/api/chat` that renders the console, a tool card, and an error card; verify it runs in CI or is explicitly skipped when browsers are unavailable.
+- [x] 9.1 Add a Playwright smoke test with mocked `/api/projects` and `/api/chat` that renders the console, a tool card, and an error card; verify it runs in CI or is explicitly skipped when browsers are unavailable.
 - [ ] 9.2 Update `.opencode/skills/verify/SKILL.md` with thread create/list/reload/delete, tool error, approval, and Markdown checks; verify the skill against a local instance.
 - [ ] 9.3 Update `docs/architecture.md` and `README.md` with the additive conversation tables in `workbench.db`, per-project thread API, approval flow, and the active-branch limitation; verify the documented routes and env names.
 - [ ] 9.4 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cd ui && pnpm test && pnpm build`, and `python3 scripts/test_deploy_truenas.py`; verify all pass.
