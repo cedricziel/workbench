@@ -836,7 +836,7 @@ impl BoardStore for PostgresStore {
         target_ids.insert(index, item);
         moved.board_stage_id = stage;
         moved.position = index as i32;
-        moved.updated_at = Utc::now();
+        moved.updated_at = crate::domain::now();
         sqlx::query(
             "UPDATE work_items SET board_stage_id = $1, position = $2, updated_at = $3
              WHERE id = $4",
@@ -869,7 +869,7 @@ impl BoardStore for PostgresStore {
              WHERE id = $3 AND project_id = $4",
         )
         .bind(count.max(0))
-        .bind(Utc::now())
+        .bind(crate::domain::now())
         .bind(item)
         .bind(project)
         .execute(&self.pool)

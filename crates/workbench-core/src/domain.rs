@@ -235,7 +235,7 @@ pub struct BoardStage {
 
 impl BoardStage {
     pub fn new(project_id: ProjectId, name: impl Into<String>, position: i32) -> Self {
-        let now = Utc::now();
+        let now = now();
         Self {
             id: Uuid::new_v4(),
             project_id,

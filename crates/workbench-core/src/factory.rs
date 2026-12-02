@@ -301,7 +301,7 @@ impl Factory {
             }
             stage.max_retries = max_retries;
         }
-        stage.updated_at = chrono::Utc::now();
+        stage.updated_at = crate::domain::now();
         let stage = self.board.update_stage(stage).await?;
         self.publish(Event::BoardUpdated {
             project_id: project,
@@ -342,7 +342,7 @@ impl Factory {
         if title.is_empty() {
             return Err(Error::InvalidRequest("title must not be empty".into()));
         }
-        let now = chrono::Utc::now();
+        let now = crate::domain::now();
         let item = WorkItem {
             id: uuid::Uuid::new_v4(),
             project_id: project,
@@ -400,7 +400,7 @@ impl Factory {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty());
         }
-        item.updated_at = chrono::Utc::now();
+        item.updated_at = crate::domain::now();
         let item = self.board.update_work_item(item).await?;
         self.publish(Event::BoardUpdated {
             project_id: project,
