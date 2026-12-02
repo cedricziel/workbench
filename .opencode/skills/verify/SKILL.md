@@ -109,7 +109,7 @@ assert attempt["stage"] == "queued", attempt
 assert tool("get_project", {"id": project["id"]})["slug"] == "mcp-smoke"
 assert [a["id"] for a in tool("list_attempts", {"id": project["id"]})] == [attempt["id"]]
 assert tool("get_attempt", {"id": attempt["id"]})["project_id"] == project["id"]
-assert tool("list_projects")[0]["id"] == project["id"]
+assert tool("list_projects", {})[0]["id"] == project["id"]
 
 process.stdin.close()
 process.wait(timeout=10)
