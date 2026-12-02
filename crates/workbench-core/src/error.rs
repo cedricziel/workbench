@@ -6,6 +6,10 @@ pub enum Error {
     ProjectNotFound(Uuid),
     #[error("attempt not found: {0}")]
     AttemptNotFound(Uuid),
+    #[error("board stage not found: {0}")]
+    BoardStageNotFound(Uuid),
+    #[error("work item not found: {0}")]
+    WorkItemNotFound(Uuid),
     #[error("agent failed: {0}")]
     Agent(String),
     #[error("build failed: {0}")]
@@ -18,6 +22,8 @@ pub enum Error {
     Store(String),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("configuration error: {0}")]
     Config(String),
     #[error("chat failed: {0}")]

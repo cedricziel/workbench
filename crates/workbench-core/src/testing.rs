@@ -375,7 +375,11 @@ pub struct InsertFailingStore {
 
 #[async_trait]
 impl Store for InsertFailingStore {
-    async fn insert_project(&self, _project: Project) -> Result<()> {
+    async fn insert_project(
+        &self,
+        _project: Project,
+        _stages: Vec<crate::domain::BoardStage>,
+    ) -> Result<()> {
         Err(Error::Store(self.message.clone()))
     }
 
@@ -423,7 +427,7 @@ impl Store for InsertFailingStore {
         self.inner.update_attempt(attempt).await
     }
 
-    async fn fail_running_attempts(&self, reason: &str) -> Result<usize> {
+    async fn fail_running_attempts(&self, reason: &str) -> Result<Vec<Attempt>> {
         self.inner.fail_running_attempts(reason).await
     }
 

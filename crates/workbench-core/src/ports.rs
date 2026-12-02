@@ -1,6 +1,7 @@
 use crate::domain::{
-    Artifact, Attempt, AttemptId, ChatDelta, ChatMessage, ChatTurn, Counts, Deployment,
-    GeneratedProject, GenerationRequest, Project, ProjectId, ToolDefinition,
+    Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId, ChatDelta, ChatMessage,
+    ChatTurn, Counts, Deployment, GeneratedProject, GenerationRequest, Overview, Project,
+    ProjectId, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId,
 };
 use crate::Result;
 use async_trait::async_trait;
@@ -81,7 +82,8 @@ pub trait Repository: Send + Sync {
 /// Persistence boundary for projects and attempts.
 #[async_trait]
 pub trait Store: Send + Sync {
-    async fn insert_project(&self, project: Project) -> Result<()>;
+    /// Writes a project and its initial board stages in one transaction.
+    async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()>;
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>>;
     async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>>;
     async fn list_projects(&self) -> Result<Vec<Project>>;
@@ -104,7 +106,43 @@ pub trait Store: Send + Sync {
     async fn update_attempt(&self, attempt: Attempt) -> Result<()>;
     /// Marks attempts interrupted mid-pipeline as failed after a restart.
     /// Queued attempts are left alone: they are owned by dispatch, not recovery.
-    async fn fail_running_attempts(&self, reason: &str) -> Result<usize>;
+    /// Returns the attempts that were changed so the board can settle them.
+    async fn fail_running_attempts(&self, reason: &str) -> Result<Vec<Attempt>>;
 
     async fn counts(&self) -> Result<Counts>;
+}
+
+/// Persistence boundary for board state. Implemented by the same store as
+/// [`Store`], but kept separate so the project/attempt contract stays narrow.
+#[async_trait]
+pub trait BoardStore: Send + Sync {
+    async fn list_stages(&self, project: ProjectId) -> Result<Vec<BoardStage>>;
+    /// Inserts a stage at its `position`, renumbering the project's stages.
+    async fn insert_stage(&self, stage: BoardStage) -> Result<BoardStage>;
+    /// Updates a stage and its position, rejecting a success-route cycle.
+    async fn update_stage(&self, stage: BoardStage) -> Result<BoardStage>;
+    async fn delete_stage(&self, project: ProjectId, stage: BoardStageId) -> Result<()>;
+
+    async fn board(&self, project: ProjectId) -> Result<Board>;
+    async fn work_item(
+        &self,
+        project: ProjectId,
+        item: WorkItemId,
+    ) -> Result<Option<WorkItemDetail>>;
+    /// Inserts an item at its `position`, renumbering the target stage.
+    async fn create_work_item(&self, item: WorkItem) -> Result<WorkItem>;
+    async fn update_work_item(&self, item: WorkItem) -> Result<WorkItem>;
+    async fn delete_work_item(&self, project: ProjectId, item: WorkItemId) -> Result<()>;
+    /// Moves an item to `stage` at `position`, or the end when `None`.
+    async fn move_work_item(
+        &self,
+        project: ProjectId,
+        item: WorkItemId,
+        stage: BoardStageId,
+        position: Option<i32>,
+    ) -> Result<WorkItem>;
+    async fn set_retry_count(&self, project: ProjectId, item: WorkItemId, count: i32)
+        -> Result<()>;
+    async fn active_attempt(&self, item: WorkItemId) -> Result<Option<Attempt>>;
+    async fn overview(&self) -> Result<Overview>;
 }
