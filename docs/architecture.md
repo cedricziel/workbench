@@ -267,6 +267,7 @@ and write every project. That remains on the roadmap.
 | GET    | `/auth/me`                                              | Current identity, or anonymous local state.          |
 | GET    | `/api/health`                                           | Liveness plus project and attempt counts.            |
 | POST   | `/api/chat`                                             | `{ messages, project_id? }` → SSE stream.            |
+| GET    | `/api/events`                                           | Factory changes as an SSE stream.                    |
 | GET    | `/openapi.json`                                         | OpenAPI 3.1 document for the API.                    |
 | POST   | `/api/projects`                                         | `{ "name"? }` → `201` project.                       |
 | GET    | `/api/projects`                                         | Live projects, newest first.                         |
@@ -291,7 +292,9 @@ request and response schema names, MCP tool name and input schema, and a
 read-only flag. `GET /openapi.json` publishes those operations as an OpenAPI 3.1
 document, and the MCP `tools/list` response is built from the same registry.
 `wait_for_attempt` is the only MCP-only tool; it is a client convenience over
-`get_attempt` rather than a factory operation.
+`get_attempt` rather than a factory operation. Streaming transports such as
+`GET /api/events` are deliberately outside the registry: they have no JSON
+request/response pair and no MCP tool equivalent.
 
 An integration test walks the registry, calls every HTTP route with real ids and
 every MCP tool, and compares the JSON payload keys with the published component
@@ -321,6 +324,35 @@ The loop is capped at eight model turns. A missing model configuration returns
 arrive as an `error` event. The model key stays server-side. Conversations are
 not persisted: the browser owns the thread, while projects and attempts remain
 durable in the store.
+
+### Live updates
+
+`Factory` publishes a domain event after every persisted project, attempt, and
+deployment change. `GET /api/events` forwards those events to the console over
+server-sent events:
+
+| Event                  | Payload                                          |
+| ---------------------- | ------------------------------------------------ |
+| `project.created`      | project JSON                                     |
+| `project.updated`      | project JSON                                     |
+| `project.deleted`      | project JSON with `deleted_at` set               |
+| `attempt.queued`       | attempt JSON                                     |
+| `attempt.updated`      | attempt JSON with stage, logs, error, deployment |
+| `deployment.activated` | `{ project_id, attempt_id, url }`                |
+
+Each frame is `event: <type>`, `id: <sequence>`, `data: <JSON>`. The sequence is
+process-local and resets on restart. Every connection starts with `resync`, and
+a subscriber that falls behind the in-process broadcast gets another `resync`
+instead of a silent gap. There is no event log or replay: `resync` tells the
+client to refetch projects and the attempts it holds. A 15-second comment
+keep-alive defeats idle proxy timeouts, and the route inherits the same auth
+middleware and session cookie as the rest of `/api`.
+
+Events exist only in process today. A later out-of-process worker can feed the
+same publisher from `LISTEN/NOTIFY`; the endpoint and the console client do not
+change. The console mounts one `LiveProvider` in `ui/src/main.tsx` and renders
+live entities over assistant-ui tool snapshots, falling back to the snapshot
+when no event has arrived.
 
 ### MCP (stdio and HTTP)
 

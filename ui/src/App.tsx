@@ -2,10 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { requireOk } from "./auth";
 import { ChatPage } from "./ChatPage";
 import { ProjectSidebar } from "./ProjectSidebar";
+import { useLiveProjects } from "./live";
 import {
   createProject,
   deleteProject,
-  listProjects,
   renameProject,
   type Project,
 } from "./projects";
@@ -32,29 +32,18 @@ type Identity = {
 };
 
 export default function App() {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [projectsLoaded, setProjectsLoaded] = useState(false);
-  const [projectsError, setProjectsError] = useState<string | null>(null);
+  const {
+    projects,
+    loaded: projectsLoaded,
+    error: liveError,
+    refreshProjects,
+    rememberProject,
+    clearError,
+  } = useLiveProjects();
+  const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [projectId, setProjectId] = useState(storedProjectId);
   const [identity, setIdentity] = useState<Identity | null>(null);
-
-  const refreshProjects = useCallback(async () => {
-    try {
-      setProjects(await listProjects());
-      setProjectsError(null);
-    } catch (error) {
-      setProjectsError(
-        error instanceof Error ? error.message : "failed to load projects",
-      );
-    } finally {
-      setProjectsLoaded(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshProjects();
-  }, [refreshProjects]);
 
   useEffect(() => {
     try {
@@ -95,11 +84,11 @@ export default function App() {
 
   const run = useCallback(async (action: () => Promise<void>) => {
     setBusy(true);
-    setProjectsError(null);
+    setActionError(null);
     try {
       await action();
     } catch (error) {
-      setProjectsError(
+      setActionError(
         error instanceof Error ? error.message : "the request failed",
       );
     } finally {
@@ -127,14 +116,13 @@ export default function App() {
       setProjectId((current) => (current === id ? "" : current));
     });
 
-  const selectProject = useCallback((project: Project) => {
-    setProjects((current) =>
-      current.some((item) => item.id === project.id)
-        ? current
-        : [project, ...current],
-    );
-    setProjectId(project.id);
-  }, []);
+  const selectProject = useCallback(
+    (project: Project) => {
+      rememberProject(project);
+      setProjectId(project.id);
+    },
+    [rememberProject],
+  );
 
   return (
     <ShellContext.Provider value={{ projectId, projects, selectProject }}>
@@ -173,12 +161,15 @@ export default function App() {
             projects={projects}
             activeId={projectId}
             busy={busy}
-            error={projectsError}
+            error={actionError ?? liveError}
             onSelect={setProjectId}
             onCreate={handleCreate}
             onRename={handleRename}
             onDelete={handleDelete}
-            onDismissError={() => setProjectsError(null)}
+            onDismissError={() => {
+              setActionError(null);
+              clearError();
+            }}
           />
 
           <main>

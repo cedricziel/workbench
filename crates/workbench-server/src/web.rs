@@ -13,11 +13,13 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_stream::wrappers::{BroadcastStream, IntervalStream, ReceiverStream};
 use tokio_stream::StreamExt;
 use uuid::Uuid;
-use workbench_core::{AuthService, ChatRole, Error, Factory, Manifest};
+use workbench_core::{AuthService, ChatRole, Error, Factory, Manifest, PublishedEvent};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 static UI_ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
@@ -43,6 +45,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/logout", get(auth::logout))
         .route("/auth/me", get(auth::me))
         .route("/api/health", get(health))
+        .route("/api/events", get(events))
         .route("/api/chat", post(chat_turn))
         .route("/api/projects", post(create_project).get(list_projects))
         .route(
@@ -231,6 +234,59 @@ async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
         "projects": counts.projects,
         "attempts": counts.attempts,
     })))
+}
+
+/// Streams factory changes as server-sent events. Every connection starts with
+/// `resync` so the client can snapshot after subscribing; a lagging subscriber
+/// gets another `resync` instead of a silent gap. There is no replay.
+async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !origin_allowed(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "cross-origin request rejected" })),
+        )
+            .into_response();
+    }
+
+    let factory = Arc::clone(&state.factory);
+    let receiver = factory.subscribe();
+    let seq = factory.current_sequence();
+
+    let initial = tokio_stream::once(Ok::<_, Infallible>(live_frame(
+        "resync",
+        seq,
+        json!({ "seq": seq }),
+    )));
+    let changes = BroadcastStream::new(receiver)
+        .map(move |item| Ok::<_, Infallible>(event_frame(item, factory.current_sequence())));
+    let keepalive = IntervalStream::new(tokio::time::interval(Duration::from_secs(15)))
+        .map(|_| Ok::<_, Infallible>(Bytes::from_static(b": keep-alive\n\n")));
+
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(initial.chain(changes.merge(keepalive))))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn event_frame(
+    item: Result<PublishedEvent, BroadcastStreamRecvError>,
+    current_sequence: u64,
+) -> Bytes {
+    match item {
+        Ok(event) => live_frame(event.name(), event.seq, event.payload()),
+        Err(BroadcastStreamRecvError::Lagged(_)) => live_frame(
+            "resync",
+            current_sequence,
+            json!({ "seq": current_sequence }),
+        ),
+    }
+}
+
+fn live_frame(name: &str, seq: u64, payload: Value) -> Bytes {
+    let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    Bytes::from(format!("event: {name}\nid: {seq}\ndata: {data}\n\n"))
 }
 
 async fn create_project(
@@ -528,5 +584,38 @@ impl IntoResponse for ApiError {
             }
         };
         (status, Json(json!({ "error": message }))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::broadcast;
+    use workbench_core::Event;
+
+    fn deployment_event(seq: u64) -> PublishedEvent {
+        PublishedEvent {
+            seq,
+            event: Event::DeploymentActivated {
+                project_id: Uuid::new_v4(),
+                attempt_id: Uuid::new_v4(),
+                url: format!("/apps/projects/lag-{seq}/"),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lagging_subscriber_is_told_to_resync() {
+        let (sender, receiver) = broadcast::channel(1);
+        sender.send(deployment_event(1)).unwrap();
+        sender.send(deployment_event(2)).unwrap();
+
+        let mut stream = BroadcastStream::new(receiver);
+        let item = stream.next().await.expect("a lag report");
+        assert!(matches!(item, Err(BroadcastStreamRecvError::Lagged(_))));
+
+        let frame = String::from_utf8(event_frame(item, 2).to_vec()).unwrap();
+        assert!(frame.starts_with("event: resync\nid: 2\n"), "{frame}");
+        assert!(frame.contains(r#""seq":2"#), "{frame}");
     }
 }

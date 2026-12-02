@@ -1,3 +1,4 @@
+import type { Attempt } from "./attempts";
 import { requireOk } from "./auth";
 
 export type Project = {
@@ -10,6 +11,21 @@ export type Project = {
   updated_at: string;
   deleted_at: string | null;
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export function isProject(value: unknown): value is Project {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.slug === "string" &&
+    typeof value.name === "string" &&
+    typeof value.url === "string" &&
+    typeof value.repository_url === "string"
+  );
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = requireOk(await fetch(path, init));
@@ -35,6 +51,10 @@ function jsonInit(method: string, body: unknown): RequestInit {
 
 export function listProjects(): Promise<Project[]> {
   return request<Project[]>("/api/projects");
+}
+
+export function getAttempt(id: string): Promise<Attempt> {
+  return request<Attempt>(`/api/attempts/${id}`);
 }
 
 export function createProject(name: string): Promise<Project> {

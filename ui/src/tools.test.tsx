@@ -8,6 +8,7 @@ import {
   ToolBoundary,
   ToolFallback,
 } from "./ChatPage";
+import { LiveStateContext, type LiveContextValue } from "./live";
 
 const attempt = {
   id: "attempt-1",
@@ -30,6 +31,21 @@ const project = {
   url: "/apps/projects/coffee-shop/",
   repository_url: "file:///data/repos/coffee-shop.git",
 };
+
+function liveValue(overrides: Partial<LiveContextValue> = {}): LiveContextValue {
+  return {
+    projects: [],
+    attempts: {},
+    deleted: new Set(),
+    loaded: true,
+    error: null,
+    connected: true,
+    refreshProjects: async () => {},
+    rememberProject: () => {},
+    clearError: () => {},
+    ...overrides,
+  };
+}
 
 describe("tool cards", () => {
   it("renders a failed attempt as an error card", () => {
@@ -103,5 +119,39 @@ describe("tool cards", () => {
       "This tool card failed to render",
     );
     vi.restoreAllMocks();
+  });
+
+  it("renders a live attempt over the tool snapshot", () => {
+    render(
+      <LiveStateContext.Provider
+        value={liveValue({
+          attempts: {
+            "attempt-1": {
+              ...attempt,
+              stage: "building",
+              deployment: null,
+            },
+          },
+        })}
+      >
+        <AttemptTool toolName="submit_attempt" result={attempt} />
+      </LiveStateContext.Provider>,
+    );
+
+    expect(screen.getByText("Attempt building")).toBeInTheDocument();
+    expect(screen.queryByText("Open deployment")).not.toBeInTheDocument();
+  });
+
+  it("shows a deleted project instead of stale links", () => {
+    render(
+      <LiveStateContext.Provider value={liveValue({ deleted: new Set(["project-1"]) })}>
+        <ProjectTool toolName="get_project" result={project} />
+      </LiveStateContext.Provider>,
+    );
+
+    expect(screen.getByText("This project was deleted.")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: project.url }),
+    ).not.toBeInTheDocument();
   });
 });
