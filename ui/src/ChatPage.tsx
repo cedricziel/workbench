@@ -19,21 +19,11 @@ import {
   useAuiState,
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
-import type { Project } from "./projects";
+import { isAttempt, type Attempt } from "./attempts";
+import { useLiveAttempt, useLiveProject, useProjectDeleted } from "./live";
+import { isProject, type Project } from "./projects";
 import { useFactoryRuntime } from "./runtime";
 import { useShell } from "./shell";
-
-type LogLine = { at: string; message: string };
-
-export type Attempt = {
-  id: string;
-  project_id: string;
-  prompt: string;
-  stage: string;
-  logs: LogLine[];
-  error?: string | null;
-  deployment?: { url: string; adapter: string; target: string } | null;
-};
 
 type ToolProps = {
   toolName: string;
@@ -50,28 +40,6 @@ type ToolProps = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
-}
-
-function isProject(value: unknown): value is Project {
-  return (
-    isRecord(value) &&
-    typeof value.id === "string" &&
-    typeof value.slug === "string" &&
-    typeof value.name === "string" &&
-    typeof value.url === "string" &&
-    typeof value.repository_url === "string"
-  );
-}
-
-function isAttempt(value: unknown): value is Attempt {
-  return (
-    isRecord(value) &&
-    typeof value.id === "string" &&
-    typeof value.project_id === "string" &&
-    typeof value.prompt === "string" &&
-    typeof value.stage === "string" &&
-    Array.isArray(value.logs)
-  );
 }
 
 function itemsOf<T>(
@@ -169,15 +137,26 @@ function ProjectLink({ project }: { project: Project }) {
 }
 
 function ProjectCard({ project }: { project: Project }) {
+  const live = useLiveProject(project.id);
+  const deleted = useProjectDeleted(project.id);
+  if (deleted) {
+    return (
+      <Card title={`Project ${project.slug}`} tone="failed">
+        <p className="failure">This project was deleted.</p>
+        <p className="muted">{project.name}</p>
+      </Card>
+    );
+  }
+  const current = live ?? project;
   return (
-    <Card title={`Project ${project.slug}`}>
+    <Card title={`Project ${current.slug}`}>
       <div className="card-meta">
-        <span>{project.name}</span>
-        <ProjectLink project={project} />
+        <span>{current.name}</span>
+        <ProjectLink project={current} />
       </div>
       <a
         className="subtle"
-        href={project.repository_url}
+        href={current.repository_url}
         target="_blank"
         rel="noreferrer"
       >
@@ -188,14 +167,16 @@ function ProjectCard({ project }: { project: Project }) {
 }
 
 function AttemptCard({ attempt }: { attempt: Attempt }) {
+  const live = useLiveAttempt(attempt.id);
+  const current = live ?? attempt;
   return (
-    <Card title={`Attempt ${attempt.stage}`} tone={attempt.stage}>
-      <p className="prompt">{attempt.prompt}</p>
-      {attempt.error ? <p className="failure">{attempt.error}</p> : null}
-      {attempt.deployment ? (
+    <Card title={`Attempt ${current.stage}`} tone={current.stage}>
+      <p className="prompt">{current.prompt}</p>
+      {current.error ? <p className="failure">{current.error}</p> : null}
+      {current.deployment ? (
         <a
           className="deploy-link"
-          href={attempt.deployment.url}
+          href={current.deployment.url}
           target="_blank"
           rel="noreferrer"
         >
@@ -203,9 +184,9 @@ function AttemptCard({ attempt }: { attempt: Attempt }) {
         </a>
       ) : null}
       <details>
-        <summary>Logs ({attempt.logs.length})</summary>
+        <summary>Logs ({current.logs.length})</summary>
         <pre>
-          {attempt.logs
+          {current.logs
             .map(
               (line) =>
                 `${new Date(line.at).toLocaleTimeString()}  ${line.message}`,
@@ -214,6 +195,33 @@ function AttemptCard({ attempt }: { attempt: Attempt }) {
         </pre>
       </details>
     </Card>
+  );
+}
+
+function ProjectRow({ project }: { project: Project }) {
+  const live = useLiveProject(project.id);
+  const deleted = useProjectDeleted(project.id);
+  const current = live ?? project;
+  return (
+    <li>
+      <span className="slug">{current.slug}</span>
+      {deleted ? (
+        <span className="stage failed">deleted</span>
+      ) : (
+        <ProjectLink project={current} />
+      )}
+    </li>
+  );
+}
+
+function AttemptRow({ attempt }: { attempt: Attempt }) {
+  const live = useLiveAttempt(attempt.id);
+  const current = live ?? attempt;
+  return (
+    <li>
+      <span className={`stage ${current.stage}`}>{current.stage}</span>
+      <span className="attempt-prompt">{current.prompt}</span>
+    </li>
   );
 }
 
@@ -304,10 +312,7 @@ export function ProjectsTool({ toolName, args, result, isError }: ToolProps) {
       ) : (
         <ul className="compact-list">
           {projects.map((project) => (
-            <li key={project.id}>
-              <span className="slug">{project.slug}</span>
-              <ProjectLink project={project} />
-            </li>
+            <ProjectRow key={project.id} project={project} />
           ))}
         </ul>
       )}
@@ -358,10 +363,7 @@ export function AttemptsTool({ toolName, args, result, isError }: ToolProps) {
       ) : (
         <ul className="compact-list">
           {attempts.map((attempt) => (
-            <li key={attempt.id}>
-              <span className={`stage ${attempt.stage}`}>{attempt.stage}</span>
-              <span className="attempt-prompt">{attempt.prompt}</span>
-            </li>
+            <AttemptRow key={attempt.id} attempt={attempt} />
           ))}
         </ul>
       )}
