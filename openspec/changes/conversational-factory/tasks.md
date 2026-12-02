@@ -34,6 +34,6 @@
 - [x] 3.6 Add error and empty states for model-unavailable, stream failure, and no projects; verify each state is reachable in the app and shows a readable message.
 - [x] 3.7 Replace the static index with an SPA fallback in `web.rs` that serves embedded assets and still routes `/apps/projects/*` to deployments; verify tests assert `/` returns the app shell and a deployed file is still served.
 - [x] 3.8 Add a Node 22/pnpm `ui` job to CI that runs install, typecheck, tests, and build; verify the workflow runs the job on a pull request.
-- [ ] 3.9 Add a Node builder stage to the `Dockerfile` that builds `ui/` before the Rust stage, and remove the old static page; verify `docker build` succeeds and the runtime image contains no Node.
+- [x] 3.9 Add a Node builder stage to the `Dockerfile` that builds `ui/` before the Rust stage, and remove the old static page; verify `docker build` succeeds and the runtime image contains no Node.
 - [x] 3.10 Update `.opencode/skills/verify/SKILL.md` with the UI build, chat smoke test, and MCP HTTP checks; verify the skill runs end to end against a local instance.
 - [x] 3.11 Document the new console and the trusted-local exposure warning in `README.md` and `docs/architecture.md`; verify the docs name the required model variables and the auth prerequisite for public exposure.
