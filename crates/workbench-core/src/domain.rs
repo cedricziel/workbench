@@ -162,6 +162,12 @@ pub struct Attempt {
     pub logs: Vec<LogLine>,
     pub deployment: Option<Deployment>,
     pub error: Option<String>,
+    /// Work item this attempt builds, when it came from a board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<Uuid>,
+    /// Board stage the attempt started from, when it came from a board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_stage_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -181,6 +187,8 @@ impl Attempt {
             }],
             deployment: None,
             error: None,
+            work_item_id: None,
+            origin_stage_id: None,
             created_at: now,
             updated_at: now,
         }

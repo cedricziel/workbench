@@ -475,15 +475,17 @@ async fn work(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDatabase;
     use crate::testing::{
         FakeAgent, FakeBuilder, FakeDeployer, FakeRepository, InsertFailingStore,
     };
-    use crate::SqliteStore;
+    use crate::PostgresStore;
     use std::time::Duration;
 
     struct Harness {
         _dir: tempfile::TempDir,
-        store: Arc<SqliteStore>,
+        _db: TestDatabase,
+        store: Arc<PostgresStore>,
         repository: Arc<FakeRepository>,
         agent: Arc<FakeAgent>,
         builder: Arc<FakeBuilder>,
@@ -491,18 +493,19 @@ mod tests {
         factory: Arc<Factory>,
     }
 
-    fn harness() -> Harness {
-        harness_with_store(|store| store)
+    async fn harness() -> Harness {
+        harness_with_store(|store| store).await
     }
 
-    fn harness_with_store<F>(wrap: F) -> Harness
+    async fn harness_with_store<F>(wrap: F) -> Harness
     where
-        F: FnOnce(Arc<SqliteStore>) -> Arc<dyn Store>,
+        F: FnOnce(Arc<PostgresStore>) -> Arc<dyn Store>,
     {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("data"));
         paths.create_all().unwrap();
-        let store = Arc::new(SqliteStore::open(paths.db_path()).unwrap());
+        let db = TestDatabase::start().await;
+        let store = Arc::new(PostgresStore::connect(db.url()).await.unwrap());
         let repository = FakeRepository::new();
         let agent = FakeAgent::new();
         let builder = FakeBuilder::new();
@@ -517,6 +520,7 @@ mod tests {
         ));
         Harness {
             _dir: dir,
+            _db: db,
             store,
             repository,
             agent,
@@ -552,7 +556,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_project_allocates_a_slug_and_provisions() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("Coffee Shop")).await.unwrap();
         assert_eq!(project.slug, "coffee-shop");
         assert_eq!(project.name, "Coffee Shop");
@@ -564,7 +568,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_project_defaults_the_slug_to_project() {
-        let h = harness();
+        let h = harness().await;
         let first = h.factory.create_project(None).await.unwrap();
         assert_eq!(first.slug, "project");
         assert_eq!(first.name, "project");
@@ -576,7 +580,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_names_get_numeric_suffixes() {
-        let h = harness();
+        let h = harness().await;
         let first = h.factory.create_project(Some("notes")).await.unwrap();
         let second = h.factory.create_project(Some("notes")).await.unwrap();
         assert_eq!(first.slug, "notes");
@@ -591,7 +595,8 @@ mod tests {
                 inner: store,
                 message: "injected insert failure".into(),
             })
-        });
+        })
+        .await;
         let err = h.factory.create_project(Some("notes")).await.unwrap_err();
         assert!(matches!(err, Error::Store(_)), "{err:?}");
         assert_eq!(h.repository.removed(), vec!["notes".to_string()]);
@@ -600,7 +605,7 @@ mod tests {
 
     #[tokio::test]
     async fn provisioning_failure_records_no_project() {
-        let h = harness();
+        let h = harness().await;
         h.repository.fail_provision();
         let err = h.factory.create_project(Some("notes")).await.unwrap_err();
         assert!(matches!(err, Error::Repository(_)), "{err:?}");
@@ -610,7 +615,7 @@ mod tests {
 
     #[tokio::test]
     async fn push_failure_fails_the_attempt_without_deploying() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         h.repository.fail_push();
         let submitted = h
@@ -629,7 +634,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_prompt_is_rejected_without_an_attempt() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         let err = h
             .factory
@@ -642,7 +647,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_project_is_rejected_without_an_attempt() {
-        let h = harness();
+        let h = harness().await;
         let unknown = uuid::Uuid::new_v4();
         let err = h
             .factory
@@ -655,7 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn submit_returns_while_the_attempt_is_still_queued() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         let gate = h.agent.gate();
         let attempt = h
@@ -680,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn same_project_attempts_run_in_submission_order() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         let gate = h.agent.gate();
 
@@ -704,7 +709,7 @@ mod tests {
 
     #[tokio::test]
     async fn successful_attempt_reaches_deployed_with_one_log_per_transition() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         let submitted = h
             .factory
@@ -743,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn checkout_failure_fails_the_attempt_and_skips_later_stages() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         h.repository.fail_checkout();
         let submitted = h
@@ -763,7 +768,7 @@ mod tests {
 
     #[tokio::test]
     async fn generate_failure_fails_the_attempt_and_skips_later_stages() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         h.agent.fail();
         let submitted = h
@@ -782,7 +787,7 @@ mod tests {
 
     #[tokio::test]
     async fn build_failure_fails_the_attempt_and_skips_deploy() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         h.builder.fail();
         let submitted = h
@@ -800,7 +805,7 @@ mod tests {
 
     #[tokio::test]
     async fn stage_failure_fails_the_attempt_without_activating() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         h.deployer.fail_stage();
         let submitted = h
@@ -818,7 +823,7 @@ mod tests {
 
     #[tokio::test]
     async fn different_projects_run_concurrently() {
-        let h = harness();
+        let h = harness().await;
         let first = h.factory.create_project(Some("one")).await.unwrap();
         let second = h.factory.create_project(Some("two")).await.unwrap();
         h.agent.barrier(2);
@@ -840,7 +845,7 @@ mod tests {
 
     #[tokio::test]
     async fn same_project_attempts_never_overlap_and_newer_wins() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         h.agent.hold_for(Duration::from_millis(20));
 
@@ -855,7 +860,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_transitions_touch_the_project() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
         let submitted = h
@@ -864,6 +869,9 @@ mod tests {
             .await
             .unwrap();
         wait_terminal(h.store.as_ref(), submitted.id).await;
+        // The worker records the terminal stage before touching the project,
+        // so the touch is only observable once the worker has retired.
+        wait_workers_idle(&h.factory).await;
 
         let touched = h.store.get_project(project.id).await.unwrap().unwrap();
         assert!(touched.updated_at > project.updated_at);
@@ -871,7 +879,7 @@ mod tests {
 
     #[tokio::test]
     async fn failure_touches_the_project_too() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
         h.agent.fail();
@@ -881,6 +889,9 @@ mod tests {
             .await
             .unwrap();
         wait_terminal(h.store.as_ref(), submitted.id).await;
+        // The worker records the terminal stage before touching the project,
+        // so the touch is only observable once the worker has retired.
+        wait_workers_idle(&h.factory).await;
 
         let touched = h.store.get_project(project.id).await.unwrap().unwrap();
         assert!(touched.updated_at > project.updated_at);
@@ -888,7 +899,7 @@ mod tests {
 
     #[tokio::test]
     async fn reads_are_project_scoped() {
-        let h = harness();
+        let h = harness().await;
         let first = h.factory.create_project(Some("one")).await.unwrap();
         let second = h.factory.create_project(Some("two")).await.unwrap();
         let a = h.factory.submit_attempt(first.id, "one").await.unwrap();
@@ -905,7 +916,7 @@ mod tests {
 
     #[tokio::test]
     async fn rename_changes_only_the_display_name() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("Coffee Shop")).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
 
@@ -930,7 +941,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_hides_the_project_and_its_attempts() {
-        let h = harness();
+        let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
         let attempt = h
             .factory
@@ -977,11 +988,10 @@ mod tests {
 
         // The rows are still stored for a future restore.
         assert!(h.store.get_project(project.id).await.unwrap().is_none());
-        let counts: i64 = {
-            let conn = rusqlite::Connection::open(h.store.path()).unwrap();
-            conn.query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
-                .unwrap()
-        };
+        let counts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects")
+            .fetch_one(h.store.pool())
+            .await
+            .unwrap();
         assert_eq!(counts, 1);
     }
 
@@ -1132,7 +1142,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_reads_map_to_not_found_errors() {
-        let h = harness();
+        let h = harness().await;
         let id = uuid::Uuid::new_v4();
         assert!(matches!(
             h.factory.get_project(id).await.unwrap_err(),

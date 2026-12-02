@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use workbench_adapters::LocalDeployer;
 use workbench_core::{
-    reconcile_deployments, Artifact, Attempt, AttemptId, Deployer, Manifest, Project, SqliteStore,
-    Stage, Store,
+    reconcile_deployments, test_support::TestDatabase, Artifact, Attempt, AttemptId, Deployer,
+    Manifest, PostgresStore, Project, Stage, Store,
 };
 
 fn artifact(dir: &Path, content: &str) -> Artifact {
@@ -27,7 +27,8 @@ fn pointer_path(deployments: &Path, project: &Project) -> PathBuf {
 async fn reconciliation_repairs_actual_deployment_pointers() {
     let dir = tempfile::tempdir().unwrap();
     let deployments = dir.path().join("deployments");
-    let store = SqliteStore::open(dir.path().join("workbench.db")).unwrap();
+    let db = TestDatabase::start().await;
+    let store = PostgresStore::connect(db.url()).await.unwrap();
     let deployer = LocalDeployer::new(&deployments);
 
     let project = Project::new("notes", "notes", "file:///repos/notes.git");

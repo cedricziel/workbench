@@ -102,8 +102,9 @@ pub trait Store: Send + Sync {
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>>;
     async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>>;
     async fn update_attempt(&self, attempt: Attempt) -> Result<()>;
-    /// Marks every non-terminal attempt as failed after a restart.
-    async fn fail_non_terminal_attempts(&self, reason: &str) -> Result<usize>;
+    /// Marks attempts interrupted mid-pipeline as failed after a restart.
+    /// Queued attempts are left alone: they are owned by dispatch, not recovery.
+    async fn fail_running_attempts(&self, reason: &str) -> Result<usize>;
 
     async fn counts(&self) -> Result<Counts>;
 }
