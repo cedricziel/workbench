@@ -35,6 +35,23 @@ All deploys use the same script, locally or in CI:
 - The Forgejo container registry at `code.58lab.org` (already reachable).
 - The Forgejo instance that will host generated project repositories.
 
+## CI job images
+
+The test job runs in `code.58lab.org/workbench/rust-ci:stable`, a stable Rust
+image with `rustfmt`, `clippy`, and `git` baked in. That avoids downloading a
+toolchain on every run (the runner cannot reliably reach `static.rust-lang.org`).
+Rebuild it when the toolchain should move:
+
+```sh
+docker build --platform linux/amd64 \
+  -f docker/rust-ci.Dockerfile \
+  -t code.58lab.org/workbench/rust-ci:stable --push .
+```
+
+The job pulls it with `REGISTRY_USER`/`REGISTRY_TOKEN` from the `container`
+credentials block. Checkout is a plain `git fetch` against the internal Forgejo
+address, because the public host redirects git through the SSO proxy.
+
 ## One-time setup
 
 ### 1. Registry credentials
