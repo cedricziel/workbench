@@ -164,7 +164,7 @@ async fn unknown_slugs_and_missing_pointers_are_not_found() {
 
 #[tokio::test]
 async fn deleting_a_project_stops_serving_it_but_not_siblings() {
-    let (server, _dir, coffee_id, version) = deployed_project().await;
+    let (server, _dir, _db, coffee_id, version) = deployed_project().await;
     let router = server.router();
 
     tokio::fs::write(version.join("asset.txt"), "coffee asset")

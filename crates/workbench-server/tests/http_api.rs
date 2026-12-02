@@ -372,7 +372,7 @@ async fn attempts_are_scoped_and_listed_newest_first() {
 
 #[tokio::test]
 async fn openapi_describes_every_registered_operation() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let router = server.router();
 
     let response = call(&router, Method::GET, "/openapi.json", None).await;
@@ -406,7 +406,7 @@ async fn openapi_describes_every_registered_operation() {
 
 #[tokio::test]
 async fn project_management_renames_and_soft_deletes() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let router = server.router();
     let project = create_project(&router, Some("Coffee Shop")).await;
     let project_id = project["id"].as_str().unwrap().to_string();

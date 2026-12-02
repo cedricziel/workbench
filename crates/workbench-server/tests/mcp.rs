@@ -380,7 +380,7 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
 
 #[tokio::test]
 async fn project_management_tools_rename_and_soft_delete() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let project =
         payload(&tool_call(&server, "create_project", json!({ "name": "Coffee Shop" })).await);
     let project_id = project["id"].as_str().unwrap().to_string();

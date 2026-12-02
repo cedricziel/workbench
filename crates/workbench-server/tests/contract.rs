@@ -50,7 +50,7 @@ fn assert_status(actual: StatusCode, operation: &api::Operation) {
 
 #[tokio::test]
 async fn registry_operations_exist_on_http_mcp_and_openapi() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let router = server.router();
 
     let document = json(call(&router, Method::GET, "/openapi.json", None).await).await;
@@ -97,7 +97,7 @@ async fn registry_operations_exist_on_http_mcp_and_openapi() {
 
 #[tokio::test]
 async fn every_registry_operation_answers_over_http() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let router = server.router();
 
     let created = call(
@@ -212,7 +212,7 @@ async fn every_registry_operation_answers_over_http() {
 
 #[tokio::test]
 async fn every_registry_operation_is_callable_over_mcp() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
 
     let created = tool(&server, "create_project", json!({ "name": "MCP Contract" })).await;
     assert_eq!(created["isError"], false);
