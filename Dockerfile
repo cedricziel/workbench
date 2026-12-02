@@ -3,7 +3,7 @@
 FROM --platform=$BUILDPLATFORM node:22-bookworm AS ui
 WORKDIR /src
 
-RUN corepack enable && corepack prepare pnpm@12.15.0 --activate
+RUN corepack enable && corepack prepare pnpm@12.25.1 --activate
 
 COPY ui/package.json ui/pnpm-lock.yaml ui/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
