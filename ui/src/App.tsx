@@ -9,14 +9,24 @@ import {
   ThreadPrimitive,
 } from "@assistant-ui/react";
 import { useFactoryRuntime } from "./runtime";
+import { ProjectSidebar } from "./ProjectSidebar";
+import {
+  createProject,
+  deleteProject,
+  listProjects,
+  renameProject,
+  type Project,
+} from "./projects";
 
-type Project = {
-  id: string;
-  slug: string;
-  name: string;
-  url: string;
-  repository_url: string;
-};
+const STORAGE_KEY = "workbench.project";
+
+function storedProjectId(): string {
+  try {
+    return localStorage.getItem(STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
 
 type LogLine = { at: string; message: string };
 
@@ -280,28 +290,81 @@ function Welcome() {
 
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [projectsError, setProjectsError] = useState<string | null>(null);
-  const [projectId, setProjectId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [projectId, setProjectId] = useState(storedProjectId);
   const runtime = useFactoryRuntime(projectId || null);
 
   const refreshProjects = useCallback(async () => {
     try {
-      const response = await fetch("/api/projects");
-      if (!response.ok) throw new Error(`projects failed (${response.status})`);
-      setProjects((await response.json()) as Project[]);
+      setProjects(await listProjects());
       setProjectsError(null);
     } catch (error) {
       setProjectsError(
         error instanceof Error ? error.message : "failed to load projects",
       );
+    } finally {
+      setProjectsLoaded(true);
     }
   }, []);
 
   useEffect(() => {
-    refreshProjects();
+    void refreshProjects();
   }, [refreshProjects]);
 
-  const selected = projects.find((project) => project.id === projectId);
+  useEffect(() => {
+    try {
+      if (projectId) {
+        localStorage.setItem(STORAGE_KEY, projectId);
+      } else {
+        localStorage.removeItem(STORAGE_KEY);
+      }
+    } catch {
+      // Storage can be unavailable; selection still works for this session.
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!projectsLoaded) return;
+    if (projectId && !projects.some((project) => project.id === projectId)) {
+      setProjectId("");
+    }
+  }, [projectId, projects, projectsLoaded]);
+
+  const run = useCallback(async (action: () => Promise<void>) => {
+    setBusy(true);
+    setProjectsError(null);
+    try {
+      await action();
+    } catch (error) {
+      setProjectsError(
+        error instanceof Error ? error.message : "the request failed",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const handleCreate = (name: string) =>
+    run(async () => {
+      const project = await createProject(name);
+      await refreshProjects();
+      setProjectId(project.id);
+    });
+
+  const handleRename = (id: string, name: string) =>
+    run(async () => {
+      await renameProject(id, name);
+      await refreshProjects();
+    });
+
+  const handleDelete = (id: string) =>
+    run(async () => {
+      await deleteProject(id);
+      await refreshProjects();
+      setProjectId((current) => (current === id ? "" : current));
+    });
 
   return (
     <AssistantRuntimeProvider runtime={runtime}>
@@ -311,78 +374,60 @@ export default function App() {
             <h1>workbench</h1>
             <p>Software factory. One conversation, one repository, one URL.</p>
           </div>
-          <div className="scope">
-            <label htmlFor="project-scope">Project</label>
-            <select
-              id="project-scope"
-              value={projectId}
-              onChange={(event) => setProjectId(event.target.value)}
-            >
-              <option value="">Auto — let the assistant choose</option>
-              {projects.map((project) => (
-                <option key={project.id} value={project.id}>
-                  {project.slug}
-                </option>
-              ))}
-            </select>
-            {selected ? (
-              <a
-                className="scope-link"
-                href={selected.url}
-                target="_blank"
-                rel="noreferrer"
-              >
-                open app
-              </a>
-            ) : null}
-            <button
-              type="button"
-              className="ghost"
-              onClick={refreshProjects}
-              title="Reload projects"
-            >
-              refresh
-            </button>
-          </div>
+          <a className="api-hint" href="/openapi.json" target="_blank" rel="noreferrer">
+            OpenAPI
+          </a>
         </header>
 
-        {projectsError ? <p className="banner">{projectsError}</p> : null}
+        <div className="layout">
+          <ProjectSidebar
+            projects={projects}
+            activeId={projectId}
+            busy={busy}
+            error={projectsError}
+            onSelect={setProjectId}
+            onCreate={handleCreate}
+            onRename={handleRename}
+            onDelete={handleDelete}
+            onDismissError={() => setProjectsError(null)}
+          />
 
-        <main>
-          <ThreadPrimitive.Root className="thread">
-            <ThreadPrimitive.Viewport className="viewport" turnAnchor="top">
-              <AuiIf condition={(state) => state.thread.isEmpty}>
-                <Welcome />
-              </AuiIf>
-              <ThreadPrimitive.Messages>
-                {({ message }) =>
-                  message.role === "user" ? (
-                    <UserMessage />
-                  ) : (
-                    <AssistantMessage />
-                  )
-                }
-              </ThreadPrimitive.Messages>
-              <ThreadPrimitive.ViewportFooter className="footer">
-                <ComposerPrimitive.Root className="composer">
-                  <ComposerPrimitive.Input
-                    className="composer-input"
-                    placeholder="Describe the app or the change…"
-                    rows={2}
-                  />
-                  <div className="composer-actions">
-                    <ComposerPrimitive.Cancel className="stop">
-                      Stop
-                    </ComposerPrimitive.Cancel>
-                    <ComposerPrimitive.Send className="send">
-                      Send
-                    </ComposerPrimitive.Send>
-                  </div>
-                </ComposerPrimitive.Root>
-              </ThreadPrimitive.ViewportFooter>
-            </ThreadPrimitive.Viewport>
-          </ThreadPrimitive.Root>
-        </main>
+          <main>
+            <ThreadPrimitive.Root className="thread">
+              <ThreadPrimitive.Viewport className="viewport" turnAnchor="top">
+                <AuiIf condition={(state) => state.thread.isEmpty}>
+                  <Welcome />
+                </AuiIf>
+                <ThreadPrimitive.Messages>
+                  {({ message }) =>
+                    message.role === "user" ? (
+                      <UserMessage />
+                    ) : (
+                      <AssistantMessage />
+                    )
+                  }
+                </ThreadPrimitive.Messages>
+                <ThreadPrimitive.ViewportFooter className="footer">
+                  <ComposerPrimitive.Root className="composer">
+                    <ComposerPrimitive.Input
+                      className="composer-input"
+                      placeholder="Describe the app or the change…"
+                      rows={2}
+                    />
+                    <div className="composer-actions">
+                      <ComposerPrimitive.Cancel className="stop">
+                        Stop
+                      </ComposerPrimitive.Cancel>
+                      <ComposerPrimitive.Send className="send">
+                        Send
+                      </ComposerPrimitive.Send>
+                    </div>
+                  </ComposerPrimitive.Root>
+                </ThreadPrimitive.ViewportFooter>
+              </ThreadPrimitive.Viewport>
+            </ThreadPrimitive.Root>
+          </main>
+        </div>
       </div>
     </AssistantRuntimeProvider>
   );
