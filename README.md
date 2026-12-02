@@ -24,6 +24,11 @@ The console needs a model to hold a conversation; set
 but `/api/chat` returns `503` and the HTTP/MCP surfaces keep working. Without a
 built UI, `/` serves a placeholder with the build command above.
 
+Authentication is off by default for local use. Set `WORKBENCH_AUTH=oidc` with
+an issuer, client credentials, and a redirect URL to protect the console, API,
+MCP, and deployed apps behind Kanidm or any OIDC provider. See
+[Authentication](#authentication).
+
 Or run the container, which builds the UI during the image build:
 
 ```sh
@@ -91,7 +96,8 @@ both surfaces.
 
 The same toolset is served over Streamable HTTP at `POST /mcp`, so remote agents
 can use `http://<host>:8787/mcp` instead of spawning the binary. The endpoint is
-stateless and unauthenticated: keep it on a trusted network.
+stateless. When authentication is enabled it accepts the browser session or a
+bearer token; without auth it is open like the rest of the local surfaces.
 
 ## Console
 
@@ -105,25 +111,65 @@ in memory only; projects and attempts are durable.
 Do not expose the console publicly without auth: it spends model tokens and can
 start builds.
 
+## Authentication
+
+Authentication is disabled unless `WORKBENCH_AUTH=oidc`. When enabled, every
+HTTP route except `GET /api/health` and the `/auth/*` login routes requires a
+credential:
+
+- **Browser** — OIDC authorization code with PKCE. `/auth/login` redirects to
+  the provider, `/auth/callback` validates the state and ID token and sets an
+  `HttpOnly`, `SameSite=Lax` session cookie. Sessions are stored in SQLite and
+  survive restarts. `/auth/logout` deletes the session and, when the provider
+  advertises an end-session endpoint, logs out of the provider too.
+- **API, CI, MCP** — `Authorization: Bearer <token>` using the static tokens in
+  `WORKBENCH_AUTH_API_TOKENS`. They never create a session cookie.
+
+The provider is selected in the composition root and discovered from its
+issuer, so Kanidm, Keycloak, Authentik, or a hosted provider all work by
+configuration. There is no Kanidm-specific code. Authentication only: every
+signed-in user can see and act on every project. Per-user ownership is not part
+of this change.
+
+With no auth configured, `/` and the API stay open for local development and
+tests. Health checks use `/api/health`, which is always public.
+
+Kanidm setup for the deployed instance is in
+[docs/deployment.md](docs/deployment.md#4-authentication-with-kanidm).
+
 ## Configuration
 
-| Variable                        | Default          | Purpose                                                                                   |
-| ------------------------------- | ---------------- | ----------------------------------------------------------------------------------------- |
-| `WORKBENCH_ADDR`                | `127.0.0.1:8787` | HTTP bind address (`serve`).                                                              |
-| `WORKBENCH_DATA_DIR`            | `.workbench`     | SQLite database, repositories, worktrees, builds, deployments.                            |
-| `WORKBENCH_FORGEJO_HOST`        | unset            | Forgejo base URL reachable for API and git; unset selects local bare repositories.        |
-| `WORKBENCH_FORGEJO_OWNER`       | —                | Organization that owns generated repositories; it must already exist. Required with host. |
-| `WORKBENCH_FORGEJO_REPO_PREFIX` | `workbench-`     | Repository name prefix; the final name is `<prefix><slug>`.                               |
-| `WORKBENCH_FORGEJO_TOKEN`       | —                | Forgejo API and push token. Required with host; never logged.                             |
-| `WORKBENCH_MODEL_BASE_URL`      | unset            | OpenAI-compatible base URL, e.g. `https://ai.example.com/v1`.                             |
-| `WORKBENCH_MODEL`               | —                | Model ID that supports tool calling.                                                      |
-| `WORKBENCH_MODEL_API_KEY`       | —                | Model API key; kept server-side and never logged.                                         |
-| `WORKBENCH_MODEL_TIMEOUT`       | `60`             | Model request timeout in seconds.                                                         |
-| `RUST_LOG`                      | `info`           | Log filter (logs go to stderr).                                                           |
+| Variable                                  | Default                       | Purpose                                                                                                |
+| ----------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `WORKBENCH_ADDR`                          | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                           |
+| `WORKBENCH_DATA_DIR`                      | `.workbench`                  | SQLite database, repositories, worktrees, builds, deployments.                                         |
+| `WORKBENCH_FORGEJO_HOST`                  | unset                         | Forgejo base URL reachable for API and git; unset selects local bare repositories.                     |
+| `WORKBENCH_FORGEJO_OWNER`                 | —                             | Organization that owns generated repositories; it must already exist. Required with host.              |
+| `WORKBENCH_FORGEJO_REPO_PREFIX`           | `workbench-`                  | Repository name prefix; the final name is `<prefix><slug>`.                                            |
+| `WORKBENCH_FORGEJO_TOKEN`                 | —                             | Forgejo API and push token. Required with host; never logged.                                          |
+| `WORKBENCH_MODEL_BASE_URL`                | unset                         | OpenAI-compatible base URL, e.g. `https://ai.example.com/v1`.                                          |
+| `WORKBENCH_MODEL`                         | —                             | Model ID that supports tool calling.                                                                   |
+| `WORKBENCH_MODEL_API_KEY`                 | —                             | Model API key; kept server-side and never logged.                                                      |
+| `WORKBENCH_MODEL_TIMEOUT`                 | `60`                          | Model request timeout in seconds.                                                                      |
+| `WORKBENCH_AUTH`                          | `disabled`                    | `disabled` or `oidc`. Any other auth variable requires `oidc`.                                         |
+| `WORKBENCH_AUTH_ISSUER`                   | —                             | OIDC issuer, e.g. `https://idm.example.com/oauth2/openid/workbench`. Do not append the discovery path. |
+| `WORKBENCH_AUTH_CLIENT_ID`                | —                             | OIDC client id.                                                                                        |
+| `WORKBENCH_AUTH_CLIENT_SECRET`            | —                             | OIDC client secret; kept server-side and never logged.                                                 |
+| `WORKBENCH_AUTH_REDIRECT_URL`             | —                             | Callback URL registered with the provider, e.g. `https://workbench.example.com/auth/callback`.         |
+| `WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL` | —                             | Optional post-logout URL registered with the provider.                                                 |
+| `WORKBENCH_AUTH_SCOPES`                   | `openid profile email groups` | Space- or comma-separated scopes.                                                                      |
+| `WORKBENCH_AUTH_SESSION_TTL`              | `28800`                       | Session lifetime in seconds.                                                                           |
+| `WORKBENCH_AUTH_COOKIE_SECURE`            | `true`                        | Set `false` only for plain-HTTP development; production must keep `Secure`.                            |
+| `WORKBENCH_AUTH_API_TOKENS`               | unset                         | Optional `name=token` pairs, comma-separated, for API and MCP clients.                                 |
+| `RUST_LOG`                                | `info`                        | Log filter (logs go to stderr).                                                                        |
 
 The three `WORKBENCH_MODEL_*` credentials must be set together or not at all. With
 no model configured, the console still loads but `POST /api/chat` returns `503`.
 The model must implement OpenAI-compatible chat completions with tool calls.
+
+Generate a bearer token with `openssl rand -hex 32` and register it as
+`name=<token>`. Rotate by replacing the entry and restarting. The token is
+compared in constant time and never appears in logs or responses.
 
 Setting `WORKBENCH_FORGEJO_HOST` without an organization or token fails startup
 rather than silently falling back to local repositories. Repositories are

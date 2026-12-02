@@ -5,6 +5,7 @@ import {
   type ChatModelRunResult,
   type ThreadMessage,
 } from "@assistant-ui/react";
+import { requireOk } from "./auth";
 import { readChatStream, type ServerPart } from "./sse";
 
 type ServerMessage = {
@@ -43,15 +44,17 @@ export function useFactoryRuntime(projectId: string | null) {
   const adapter = useMemo<ChatModelAdapter>(
     () => ({
       async *run({ messages, abortSignal }) {
-        const response = await fetch("/api/chat", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            messages: toServerMessages(messages),
-            ...(projectId ? { project_id: projectId } : {}),
+        const response = requireOk(
+          await fetch("/api/chat", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              messages: toServerMessages(messages),
+              ...(projectId ? { project_id: projectId } : {}),
+            }),
+            signal: abortSignal,
           }),
-          signal: abortSignal,
-        });
+        );
 
         if (!response.ok) {
           const body = (await response.json().catch(() => ({}))) as {

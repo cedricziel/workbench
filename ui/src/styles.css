@@ -321,6 +321,33 @@ select {
   font-size: 0.78rem;
 }
 
+.account {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding-left: 0.6rem;
+  margin-left: 0.2rem;
+  border-left: 1px solid var(--line);
+  font-size: 0.78rem;
+}
+
+.account-name {
+  color: var(--fg);
+  max-width: 10rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-link {
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.account-link:hover {
+  color: var(--accent);
+}
+
 .ghost {
   background: transparent;
   border: 1px solid var(--line);

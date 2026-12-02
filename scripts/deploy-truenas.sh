@@ -21,6 +21,16 @@
 #   WORKBENCH_MODEL               model id with tool calling
 #   WORKBENCH_MODEL_API_KEY       model API key, never printed
 #   WORKBENCH_MODEL_TIMEOUT       model timeout seconds, default: 60
+#   WORKBENCH_AUTH                disabled (default) or oidc
+#   WORKBENCH_AUTH_ISSUER         per-client OIDC issuer
+#   WORKBENCH_AUTH_CLIENT_ID      OIDC client id
+#   WORKBENCH_AUTH_CLIENT_SECRET  OIDC client secret, never printed
+#   WORKBENCH_AUTH_REDIRECT_URL   registered callback URL
+#   WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL  optional registered post-logout URL
+#   WORKBENCH_AUTH_SCOPES         default: openid profile email groups
+#   WORKBENCH_AUTH_SESSION_TTL    session seconds, default: 28800
+#   WORKBENCH_AUTH_COOKIE_SECURE  true (default) or false for plain HTTP
+#   WORKBENCH_AUTH_API_TOKENS     comma-separated name=token pairs, never printed
 set -euo pipefail
 
 die() {
@@ -68,6 +78,16 @@ export WORKBENCH_MODEL_BASE_URL="${WORKBENCH_MODEL_BASE_URL:-}"
 export WORKBENCH_MODEL="${WORKBENCH_MODEL:-}"
 export WORKBENCH_MODEL_API_KEY="${WORKBENCH_MODEL_API_KEY:-}"
 export WORKBENCH_MODEL_TIMEOUT="${WORKBENCH_MODEL_TIMEOUT:-}"
+export WORKBENCH_AUTH="${WORKBENCH_AUTH:-}"
+export WORKBENCH_AUTH_ISSUER="${WORKBENCH_AUTH_ISSUER:-}"
+export WORKBENCH_AUTH_CLIENT_ID="${WORKBENCH_AUTH_CLIENT_ID:-}"
+export WORKBENCH_AUTH_CLIENT_SECRET="${WORKBENCH_AUTH_CLIENT_SECRET:-}"
+export WORKBENCH_AUTH_REDIRECT_URL="${WORKBENCH_AUTH_REDIRECT_URL:-}"
+export WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL="${WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL:-}"
+export WORKBENCH_AUTH_SCOPES="${WORKBENCH_AUTH_SCOPES:-}"
+export WORKBENCH_AUTH_SESSION_TTL="${WORKBENCH_AUTH_SESSION_TTL:-}"
+export WORKBENCH_AUTH_COOKIE_SECURE="${WORKBENCH_AUTH_COOKIE_SECURE:-}"
+export WORKBENCH_AUTH_API_TOKENS="${WORKBENCH_AUTH_API_TOKENS:-}"
 
 python3 - <<'PY'
 import json
@@ -92,6 +112,16 @@ MODEL_BASE_URL = os.environ.get("WORKBENCH_MODEL_BASE_URL", "")
 MODEL = os.environ.get("WORKBENCH_MODEL", "")
 MODEL_API_KEY = os.environ.get("WORKBENCH_MODEL_API_KEY", "")
 MODEL_TIMEOUT = os.environ.get("WORKBENCH_MODEL_TIMEOUT", "")
+AUTH_MODE = os.environ.get("WORKBENCH_AUTH", "")
+AUTH_ISSUER = os.environ.get("WORKBENCH_AUTH_ISSUER", "")
+AUTH_CLIENT_ID = os.environ.get("WORKBENCH_AUTH_CLIENT_ID", "")
+AUTH_CLIENT_SECRET = os.environ.get("WORKBENCH_AUTH_CLIENT_SECRET", "")
+AUTH_REDIRECT_URL = os.environ.get("WORKBENCH_AUTH_REDIRECT_URL", "")
+AUTH_POST_LOGOUT_REDIRECT_URL = os.environ.get("WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL", "")
+AUTH_SCOPES = os.environ.get("WORKBENCH_AUTH_SCOPES", "")
+AUTH_SESSION_TTL = os.environ.get("WORKBENCH_AUTH_SESSION_TTL", "")
+AUTH_COOKIE_SECURE = os.environ.get("WORKBENCH_AUTH_COOKIE_SECURE", "")
+AUTH_API_TOKENS = os.environ.get("WORKBENCH_AUTH_API_TOKENS", "")
 
 
 def fail(message):
@@ -241,6 +271,16 @@ def compose_config():
                     "WORKBENCH_MODEL": MODEL,
                     "WORKBENCH_MODEL_API_KEY": MODEL_API_KEY,
                     "WORKBENCH_MODEL_TIMEOUT": MODEL_TIMEOUT,
+                    "WORKBENCH_AUTH": AUTH_MODE,
+                    "WORKBENCH_AUTH_ISSUER": AUTH_ISSUER,
+                    "WORKBENCH_AUTH_CLIENT_ID": AUTH_CLIENT_ID,
+                    "WORKBENCH_AUTH_CLIENT_SECRET": AUTH_CLIENT_SECRET,
+                    "WORKBENCH_AUTH_REDIRECT_URL": AUTH_REDIRECT_URL,
+                    "WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL": AUTH_POST_LOGOUT_REDIRECT_URL,
+                    "WORKBENCH_AUTH_SCOPES": AUTH_SCOPES,
+                    "WORKBENCH_AUTH_SESSION_TTL": AUTH_SESSION_TTL,
+                    "WORKBENCH_AUTH_COOKIE_SECURE": AUTH_COOKIE_SECURE,
+                    "WORKBENCH_AUTH_API_TOKENS": AUTH_API_TOKENS,
                 },
                 "volumes": ["workbench-data:/data"],
                 "healthcheck": {

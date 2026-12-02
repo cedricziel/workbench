@@ -20,7 +20,7 @@ pipeline.
 
 ## Non-goals (for now)
 
-- Authentication, multi-tenancy, quotas.
+- Authorization, multi-tenancy, per-user project ownership, quotas.
 - Multi-process workers, a durable queue, resuming interrupted attempts.
 - Migrating the earlier job-based data layout.
 - A real model-backed agent (the current agent is deterministic).
@@ -150,15 +150,16 @@ never replace live content.
 
 Current adapters:
 
-| Port         | Adapter             | Behavior                                                                   |
-| ------------ | ------------------- | -------------------------------------------------------------------------- |
-| `Store`      | `SqliteStore`       | WAL SQLite at `$DATA/workbench.db`; one mutexed connection.                |
-| `Repository` | `LocalRepository`   | Bare repos under `$DATA/repos/`; no credentials or network.                |
-| `Repository` | `ForgejoRepository` | Forgejo HTTP API for creation/delete, git CLI for clone/commit/push.       |
-| `Agent`      | `TemplateAgent`     | Writes a static page from the prompt. Deterministic, no API key.           |
-| `Builder`    | `StaticBuilder`     | Copies to a clean artifact tree, validates `app.json` + entry.             |
-| `Deployer`   | `LocalDeployer`     | Stages `$DATA/deployments/<project-id>/<attempt-id>/`, switches `current`. |
-| `ChatModel`  | `OpenAiChatModel`   | OpenAI-compatible streaming chat completions with tool calls.              |
+| Port           | Adapter             | Behavior                                                                   |
+| -------------- | ------------------- | -------------------------------------------------------------------------- |
+| `Store`        | `SqliteStore`       | WAL SQLite at `$DATA/workbench.db`; one mutexed connection.                |
+| `Repository`   | `LocalRepository`   | Bare repos under `$DATA/repos/`; no credentials or network.                |
+| `Repository`   | `ForgejoRepository` | Forgejo HTTP API for creation/delete, git CLI for clone/commit/push.       |
+| `Agent`        | `TemplateAgent`     | Writes a static page from the prompt. Deterministic, no API key.           |
+| `Builder`      | `StaticBuilder`     | Copies to a clean artifact tree, validates `app.json` + entry.             |
+| `Deployer`     | `LocalDeployer`     | Stages `$DATA/deployments/<project-id>/<attempt-id>/`, switches `current`. |
+| `ChatModel`    | `OpenAiChatModel`   | OpenAI-compatible streaming chat completions with tool calls.              |
+| `AuthProvider` | `OidcProvider`      | Discovery, PKCE, code exchange, ID token validation, RP logout.            |
 
 Repository operations shell out to the `git` CLI. A shared `GitRunner` sets
 `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`, strips `GIT_TRACE*`, and uses
@@ -186,10 +187,11 @@ change there; no surface or pipeline code moves.
    restart" and append a log line; terminal attempts are untouched.
 3. Point each live project's `current` at its newest `deployed` attempt, or
    delete the pointer when there is none.
-4. Build adapters; fail fast on invalid configuration, a missing `git` binary,
+4. Prune expired auth sessions when authentication is enabled.
+5. Build adapters; fail fast on invalid configuration, a missing `git` binary,
    or an unsupported database `user_version`. The current schema version is `2`,
-   which adds `projects.deleted_at`; older directories are abandoned rather than
-   migrated.
+   which adds `projects.deleted_at`; the same schema also creates the auth
+   `sessions` table. Older directories are abandoned rather than migrated.
 
 There is no migration path. An older data directory is abandoned; use a fresh
 one.
@@ -210,24 +212,72 @@ absolute; the local adapter returns a path served by the factory itself.
 
 All surfaces share one `Factory` instance and the same adapters.
 
+### Authentication
+
+`Config::auth` is `None` unless `WORKBENCH_AUTH=oidc`. When it is set,
+`Server::build` constructs an `AuthService` with:
+
+- an `OidcProvider` selected by the composition root;
+- a `BearerAuthenticator` for `WORKBENCH_AUTH_API_TOKENS`;
+- a `SessionAuthenticator` backed by the `sessions` table in the same SQLite
+  database.
+
+`workbench-server/src/auth.rs` owns the flow and one router-wide middleware:
+
+```
+GET /auth/login     state + nonce + PKCE -> provider redirect
+GET /auth/callback  state check -> code exchange -> ID token check -> cookie
+GET /auth/logout    delete session -> provider end-session, or /
+GET /auth/me        identity JSON (401 when anonymous)
+```
+
+Everything else requires a credential except `/api/health` and the login
+routes. Browser navigation redirects to `/auth/login?return_to=<path>`; API and
+MCP requests get `401` with `WWW-Authenticate: Bearer`. Both credential types
+run through the same middleware; handlers only see an `Identity` extension.
+Deployed apps under `/apps/projects/*` are behind the same check.
+
+Sessions are opaque 64-character tokens; only their SHA-256 digests are stored.
+The cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` by default. Pending login
+state is in memory for ten minutes and consumed once. Return paths are stored
+with the state and must be local absolute paths, so the login route cannot be
+used as an open redirect.
+
+The OIDC adapter uses discovery from the configured issuer and caches provider
+metadata for five minutes (a callback rediscovers so key rotation is picked up).
+It validates the ID token through the `openidconnect` crate's verifier:
+signature, issuer, audience, expiry, and nonce. Kanidm's default ES256 signing
+is read from discovery, so no vendor-specific code is needed.
+
+Bearer tokens are named static secrets: `name=token` maps to
+`Identity { subject: "api:name", groups: ["api"] }`. They do not create sessions
+and are never logged. This is how CI and remote MCP agents authenticate.
+
+Authorization is deliberately absent: every authenticated principal can read
+and write every project. That remains on the roadmap.
+
 ### HTTP API + UI
 
-| Method | Path                                                    | Purpose                                   |
-| ------ | ------------------------------------------------------- | ----------------------------------------- |
-| GET    | `/`                                                     | Conversational console (assistant-ui).    |
-| GET    | `/api/health`                                           | Liveness plus project and attempt counts. |
-| POST   | `/api/chat`                                             | `{ messages, project_id? }` → SSE stream. |
-| GET    | `/openapi.json`                                         | OpenAPI 3.1 document for the API.         |
-| POST   | `/api/projects`                                         | `{ "name"? }` → `201` project.            |
-| GET    | `/api/projects`                                         | Live projects, newest first.              |
-| GET    | `/api/projects/:id`                                     | One live project.                         |
-| PATCH  | `/api/projects/:id`                                     | `{ "name" }` → renamed project.           |
-| DELETE | `/api/projects/:id`                                     | Soft-delete; returns the deleted project. |
-| POST   | `/api/projects/:id/attempts`                            | `{ "prompt" }` → `201` queued attempt.    |
-| GET    | `/api/projects/:id/attempts`                            | That project's attempts, newest first.    |
-| GET    | `/api/attempts/:id`                                     | One attempt with stage, logs, deployment. |
-| GET    | `/apps/projects/:slug`                                  | `308` to the trailing-slash URL.          |
-| GET    | `/apps/projects/:slug/`, `/apps/projects/:slug/{*path}` | Serve the current deployment, or `404`.   |
+| Method | Path                                                    | Purpose                                              |
+| ------ | ------------------------------------------------------- | ---------------------------------------------------- |
+| GET    | `/`                                                     | Conversational console (assistant-ui).               |
+| GET    | `/auth/login`                                           | Start OIDC login; redirects to the provider.         |
+| GET    | `/auth/callback`                                        | Validate state and ID token; set session cookie.     |
+| GET    | `/auth/logout`                                          | Delete the session; redirect to the provider or `/`. |
+| GET    | `/auth/me`                                              | Current identity, or anonymous local state.          |
+| GET    | `/api/health`                                           | Liveness plus project and attempt counts.            |
+| POST   | `/api/chat`                                             | `{ messages, project_id? }` → SSE stream.            |
+| GET    | `/openapi.json`                                         | OpenAPI 3.1 document for the API.                    |
+| POST   | `/api/projects`                                         | `{ "name"? }` → `201` project.                       |
+| GET    | `/api/projects`                                         | Live projects, newest first.                         |
+| GET    | `/api/projects/:id`                                     | One live project.                                    |
+| PATCH  | `/api/projects/:id`                                     | `{ "name" }` → renamed project.                      |
+| DELETE | `/api/projects/:id`                                     | Soft-delete; returns the deleted project.            |
+| POST   | `/api/projects/:id/attempts`                            | `{ "prompt" }` → `201` queued attempt.               |
+| GET    | `/api/projects/:id/attempts`                            | That project's attempts, newest first.               |
+| GET    | `/api/attempts/:id`                                     | One attempt with stage, logs, deployment.            |
+| GET    | `/apps/projects/:slug`                                  | `308` to the trailing-slash URL.                     |
+| GET    | `/apps/projects/:slug/`, `/apps/projects/:slug/{*path}` | Serve the current deployment, or `404`.              |
 
 There is no projectless request endpoint and no per-attempt app URL. Former
 request-shaped routes and UUID app paths return `404`. A deleted project keeps
@@ -323,14 +373,16 @@ Example MCP client config (stdio):
 ```
 
 Remote clients can use `http://<host>:8787/mcp` with any Streamable HTTP MCP
-client. The endpoint has no authentication; keep it on a trusted network until
-auth lands.
+client. When authentication is enabled, send `Authorization: Bearer <token>`
+using a token from `WORKBENCH_AUTH_API_TOKENS`, or share the browser session
+cookie. The stdio transport (`workbench mcp`) is a local child process and is
+not affected by HTTP authentication.
 
 ## On-disk layout
 
 ```
 $WORKBENCH_DATA_DIR/
-  workbench.db                     projects and attempts (WAL)
+  workbench.db                     projects, attempts, and auth sessions (WAL)
   workbench.db-wal, workbench.db-shm
   git-askpass.sh                   mode 0700, no secret
   repos/<slug>.git/                local bare repositories (default adapter)
@@ -379,21 +431,30 @@ in [deployment.md](deployment.md).
 
 ## Security posture
 
-The skeleton assumes trusted local use. Before exposing it:
+Authentication is available but authorization is not. With `WORKBENCH_AUTH=oidc`
+the HTTP surfaces require a session or bearer token; without it the skeleton
+still assumes trusted local use. Before exposing it:
 
 - Sandbox the agent and build steps (no host credentials, resource limits).
-- Add auth to HTTP and MCP, and authorization per project.
-- Put deploys behind the same auth and review generated content.
+- Turn on OIDC and add per-project authorization; every authenticated user can
+  currently see and act on every project.
 - Protect the Forgejo token; it grants repository write access and is kept out
   of logs, URLs, and argv.
 - Protect the model API key; it is read from the environment, redacted from
   `Debug`, and never sent to the browser. `/api/chat` spends money and triggers
-  builds, so add auth before exposing the console.
+  builds.
+- Protect bearer tokens and the OIDC client secret; both are redacted from
+  `Debug`, never logged, and sent only to their configured endpoints.
+- Terminate TLS at the edge. Session cookies are `Secure` by default, and OIDC
+  redirect URLs must be HTTPS outside local development.
+- There is no CSP yet. Generated apps are served from the same origin behind
+  auth, so a malicious generated page can issue same-origin requests; treat
+  generated content as untrusted and add a CSP before broad exposure.
 
 ## Roadmap
 
 1. Model-backed agent emitting the standard contract.
 2. Container builder + Docker deploy adapter.
 3. Bounded and durable attempt queue with cancellation.
-4. Auth, quotas, per-user namespaces.
+4. Per-user ownership, roles, quotas, and per-user namespaces.
 5. Deployment history, rollback, and per-app logs.

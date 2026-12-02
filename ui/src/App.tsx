@@ -23,6 +23,7 @@ import {
   useAuiState,
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
+import { requireOk } from "./auth";
 import { useFactoryRuntime } from "./runtime";
 import { ProjectSidebar } from "./ProjectSidebar";
 import {
@@ -42,6 +43,16 @@ function storedProjectId(): string {
     return "";
   }
 }
+
+type Identity = {
+  authenticated: boolean;
+  mode?: string;
+  subject?: string;
+  username?: string;
+  email?: string | null;
+  display_name?: string | null;
+  groups?: string[];
+};
 
 type LogLine = { at: string; message: string };
 
@@ -611,6 +622,7 @@ export default function App() {
   const [projectsError, setProjectsError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [projectId, setProjectId] = useState(storedProjectId);
+  const [identity, setIdentity] = useState<Identity | null>(null);
   const runtime = useFactoryRuntime(projectId || null);
 
   const refreshProjects = useCallback(async () => {
@@ -648,6 +660,24 @@ export default function App() {
       setProjectId("");
     }
   }, [projectId, projects, projectsLoaded]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const response = requireOk(await fetch("/auth/me"));
+        if (!response.ok) return;
+        const me = (await response.json()) as Identity;
+        if (!cancelled) setIdentity(me);
+      } catch {
+        // A 401 is already redirecting to login; other failures keep the
+        // console usable with the local/anonymous label.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const run = useCallback(async (action: () => Promise<void>) => {
     setBusy(true);
@@ -711,6 +741,20 @@ export default function App() {
             >
               OpenAPI
             </a>
+            <span className="account" title={identity?.email ?? undefined}>
+              {identity?.authenticated ? (
+                <>
+                  <span className="account-name">
+                    {identity.display_name || identity.username}
+                  </span>
+                  <a className="account-link" href="/auth/logout">
+                    log out
+                  </a>
+                </>
+              ) : (
+                <span className="account-name muted">local</span>
+              )}
+            </span>
           </header>
 
           <div className="layout">
