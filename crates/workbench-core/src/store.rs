@@ -36,14 +36,12 @@ CREATE TABLE IF NOT EXISTS board_stages (
   position            integer NOT NULL,
   auto_start          boolean NOT NULL DEFAULT false,
   on_success_stage_id uuid,
-  on_failure_stage_id uuid,
+  max_retries         integer NOT NULL DEFAULT 3 CHECK (max_retries >= 0),
   created_at          timestamptz NOT NULL,
   updated_at          timestamptz NOT NULL,
   UNIQUE (project_id, id),
   FOREIGN KEY (project_id, on_success_stage_id)
-    REFERENCES board_stages(project_id, id) ON DELETE SET NULL (on_success_stage_id),
-  FOREIGN KEY (project_id, on_failure_stage_id)
-    REFERENCES board_stages(project_id, id) ON DELETE SET NULL (on_failure_stage_id)
+    REFERENCES board_stages(project_id, id) ON DELETE SET NULL (on_success_stage_id)
 );
 
 CREATE TABLE IF NOT EXISTS work_items (
@@ -58,6 +56,7 @@ CREATE TABLE IF NOT EXISTS work_items (
   labels         text[] NOT NULL DEFAULT '{}',
   assignee       text,
   position       integer NOT NULL,
+  retry_count    integer NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
   created_at     timestamptz NOT NULL,
   updated_at     timestamptz NOT NULL,
   UNIQUE (project_id, id),
@@ -1074,6 +1073,35 @@ mod tests {
         .execute(&store.pool)
         .await;
         assert!(err.is_err(), "a cross-project route was accepted");
+    }
+
+    #[tokio::test]
+    async fn retry_budgets_default_and_reject_negative_values() {
+        let (_db, store) = store().await;
+        let project = new_project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let stage = board_stage(&store, &project, "In progress").await;
+        let item = work_item(&store, &project, stage, "Ship it").await;
+
+        let stage_row = sqlx::query("SELECT max_retries FROM board_stages WHERE id = $1")
+            .bind(stage)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(stage_row.get::<i32, _>("max_retries"), 3);
+
+        let item_row = sqlx::query("SELECT retry_count FROM work_items WHERE id = $1")
+            .bind(item)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(item_row.get::<i32, _>("retry_count"), 0);
+
+        let negative = sqlx::query("UPDATE work_items SET retry_count = -1 WHERE id = $1")
+            .bind(item)
+            .execute(&store.pool)
+            .await;
+        assert!(negative.is_err(), "a negative retry count was accepted");
     }
 
     #[tokio::test]

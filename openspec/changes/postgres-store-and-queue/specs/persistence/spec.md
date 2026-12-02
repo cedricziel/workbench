@@ -91,10 +91,11 @@ delete its messages and approvals in the same operation. Message order within a
 thread SHALL be stable and independent of timestamp resolution.
 
 A board stage and a work item SHALL belong to exactly one project. A work item's
-stage, a stage's success and failure targets, and an attempt's work item and
-origin stage SHALL belong to the same project as the row that references them. An
-attempt SHALL reference at most one work item, and a work item SHALL NOT have more
-than one attempt in flight at a time, counting a queued attempt as in flight.
+stage, a stage's success target, and an attempt's work item and origin stage
+SHALL belong to the same project as the row that references them. An attempt
+SHALL reference at most one work item, and a work item SHALL NOT have more than
+one attempt in flight at a time, counting a queued attempt as in flight. A retry
+budget SHALL NOT be negative on either a stage or a work item.
 
 #### Scenario: One schema covers factory, conversation, and board state
 
