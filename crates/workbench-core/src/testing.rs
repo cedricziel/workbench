@@ -2,8 +2,8 @@
 //! sees this module.
 
 use crate::domain::{
-    AppKind, Artifact, Attempt, AttemptId, ChatMessage, ChatToolCall, ChatTurn, Counts, Deployment,
-    GeneratedProject, GenerationRequest, Manifest, Project, ProjectId, ToolDefinition,
+    AppKind, Artifact, Attempt, AttemptId, ChatDelta, ChatMessage, ChatToolCall, ChatTurn, Counts,
+    Deployment, GeneratedProject, GenerationRequest, Manifest, Project, ProjectId, ToolDefinition,
 };
 use crate::ports::{Agent, Builder, ChatModel, Deployer, Repository, Store};
 use crate::{Error, Result};
@@ -489,17 +489,22 @@ impl ChatModel for ScriptedChatModel {
         &self,
         _messages: Vec<ChatMessage>,
         _tools: Vec<ToolDefinition>,
-        deltas: mpsc::Sender<String>,
+        deltas: mpsc::Sender<ChatDelta>,
     ) -> Result<ChatTurn> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let turn = self.next_turn();
         for character in turn.text.chars() {
-            if deltas.send(character.to_string()).await.is_err() {
+            if deltas
+                .send(ChatDelta::Text(character.to_string()))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
         Ok(ChatTurn {
             text: turn.text,
+            reasoning: String::new(),
             tool_calls: turn.tool_calls,
         })
     }
@@ -523,7 +528,9 @@ mod chat_model_tests {
 
         let mut streamed = String::new();
         while let Some(delta) = rx.recv().await {
-            streamed.push_str(&delta);
+            if let ChatDelta::Text(text) = delta {
+                streamed.push_str(&text);
+            }
         }
         assert_eq!(streamed, "done");
         assert_eq!(turn.text, "done");

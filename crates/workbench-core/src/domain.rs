@@ -294,7 +294,25 @@ pub struct ToolDefinition {
 pub struct ChatTurn {
     pub text: String,
     #[serde(default)]
+    pub reasoning: String,
+    #[serde(default)]
     pub tool_calls: Vec<ChatToolCall>,
+}
+
+/// Streaming delta from the model. Reasoning stays separate from the answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "text", rename_all = "snake_case")]
+pub enum ChatDelta {
+    Text(String),
+    Reasoning(String),
+}
+
+/// A decision request for a write tool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatApproval {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<bool>,
 }
 
 /// A part of the assistant message streamed to the browser. Field names match
@@ -303,6 +321,9 @@ pub struct ChatTurn {
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ChatPart {
     Text {
+        text: String,
+    },
+    Reasoning {
         text: String,
     },
     ToolCall {
@@ -316,14 +337,17 @@ pub enum ChatPart {
         result: Option<serde_json::Value>,
         #[serde(default, rename = "isError")]
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<ChatApproval>,
     },
 }
 
 /// Streaming state of one assistant message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ChatStatus {
     Running,
+    RequiresAction,
     Complete,
 }
 
@@ -504,5 +528,33 @@ mod tests {
         let slug = allocate_slug(Some(&base), &existing);
         assert_eq!(slug.len(), MAX_SLUG_LEN, "unexpected length: {slug}");
         assert_eq!(slug, format!("{}-10", "c".repeat(MAX_SLUG_LEN - 3)));
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+
+    #[test]
+    fn approval_parts_and_requires_action_serialize() {
+        let approval = ChatApproval {
+            id: "approval-1".into(),
+            approved: None,
+        };
+        let part = ChatPart::ToolCall {
+            tool_call_id: "call-1".into(),
+            tool_name: "create_project".into(),
+            args: serde_json::json!({ "name": "Coffee" }),
+            result: None,
+            is_error: false,
+            approval: Some(approval),
+        };
+        let value = serde_json::to_value(part).unwrap();
+        assert_eq!(value["type"], "tool-call");
+        assert_eq!(value["approval"]["id"], "approval-1");
+        assert!(value["approval"].get("approved").is_none());
+
+        let status = serde_json::to_value(ChatStatus::RequiresAction).unwrap();
+        assert_eq!(status, "requires_action");
     }
 }

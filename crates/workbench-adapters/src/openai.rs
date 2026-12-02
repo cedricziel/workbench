@@ -4,8 +4,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
 use workbench_core::{
-    ChatMessage, ChatModel, ChatRole, ChatToolCall, ChatTurn, Error, ModelConfig, Result,
-    ToolDefinition,
+    ChatDelta, ChatMessage, ChatModel, ChatRole, ChatToolCall, ChatTurn, Error, ModelConfig,
+    Result, ToolDefinition,
 };
 
 /// OpenAI-compatible streaming chat completions. Works with OpenAI, vLLM,
@@ -42,7 +42,7 @@ impl ChatModel for OpenAiChatModel {
         &self,
         messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
-        deltas: mpsc::Sender<String>,
+        deltas: mpsc::Sender<ChatDelta>,
     ) -> Result<ChatTurn> {
         let mut body = json!({
             "model": self.model,
@@ -85,6 +85,7 @@ impl ChatModel for OpenAiChatModel {
         let mut stream = response.bytes_stream();
         let mut buffer: Vec<u8> = Vec::new();
         let mut text = String::new();
+        let mut reasoning = String::new();
         let mut calls: BTreeMap<usize, PartialCall> = BTreeMap::new();
 
         'stream: while let Some(chunk) = stream.next().await {
@@ -119,12 +120,38 @@ impl ChatModel for OpenAiChatModel {
                     continue;
                 };
 
+                let reasoning_delta = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(Value::as_str);
+                if let Some(content) = reasoning_delta {
+                    if !content.is_empty() {
+                        reasoning.push_str(content);
+                        if deltas
+                            .send(ChatDelta::Reasoning(content.to_string()))
+                            .await
+                            .is_err()
+                        {
+                            return Ok(ChatTurn {
+                                text,
+                                reasoning,
+                                tool_calls: Vec::new(),
+                            });
+                        }
+                    }
+                }
+
                 if let Some(content) = delta.get("content").and_then(Value::as_str) {
                     if !content.is_empty() {
                         text.push_str(content);
-                        if deltas.send(content.to_string()).await.is_err() {
+                        if deltas
+                            .send(ChatDelta::Text(content.to_string()))
+                            .await
+                            .is_err()
+                        {
                             return Ok(ChatTurn {
                                 text,
+                                reasoning,
                                 tool_calls: Vec::new(),
                             });
                         }
@@ -185,7 +212,11 @@ impl ChatModel for OpenAiChatModel {
             })
             .collect();
 
-        Ok(ChatTurn { text, tool_calls })
+        Ok(ChatTurn {
+            text,
+            reasoning,
+            tool_calls,
+        })
     }
 }
 
@@ -296,6 +327,7 @@ mod tests {
     #[tokio::test]
     async fn streams_text_and_assembles_tool_call_fragments() {
         let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Think\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"list_projects\",\"arguments\":\"{}\"}}]}}]}\n\n",
@@ -309,10 +341,15 @@ mod tests {
         let turn = model.chat(Vec::new(), Vec::new(), tx).await.unwrap();
 
         let mut streamed = String::new();
+        let mut streamed_reasoning = String::new();
         while let Some(delta) = rx.recv().await {
-            streamed.push_str(&delta);
+            match delta {
+                ChatDelta::Text(text) => streamed.push_str(&text),
+                ChatDelta::Reasoning(text) => streamed_reasoning.push_str(&text),
+            }
         }
         assert_eq!(streamed, "Hello");
+        assert_eq!(streamed_reasoning, "Think");
         assert_eq!(turn.text, "Hello");
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].name, "list_projects");
