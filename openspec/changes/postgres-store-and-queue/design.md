@@ -157,6 +157,13 @@ Alternative considered: make claims event-driven with no poll. Rejected;
 notifications are dropped when no listener is connected, and the spec requires a
 missed wakeup to be recoverable.
 
+This channel is a queue wakeup, not a domain event feed. It carries no payload,
+it is delivered at commit, and it is lossy by design, so nothing user-facing may
+depend on it. A live UI feed belongs in the process that writes the row — the
+factory's own broadcast — which every surface shares. Workers run in that same
+process, so in-process events stay complete without a second transport; only a
+future out-of-process worker would need one, and that is a separate decision.
+
 ### Recovery narrows to running stages
 
 `Store::fail_non_terminal_attempts` becomes `fail_running_attempts`, which
