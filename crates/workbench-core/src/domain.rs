@@ -565,6 +565,56 @@ pub struct ChatTranscript {
     pub status: ChatStatus,
 }
 
+pub type ThreadId = Uuid;
+
+/// A durable conversation. `project_id` is the scope the thread was created in;
+/// it is cleared by the database when the project is deleted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: ThreadId,
+    pub title: String,
+    pub project_id: Option<ProjectId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Whether a persisted assistant message finished or was interrupted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageStatus {
+    Complete,
+    Incomplete,
+}
+
+/// One persisted conversation message. `content` holds the same parts the
+/// browser renders, so a reload restores text, reasoning, and tool results.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadMessage {
+    pub id: Uuid,
+    pub thread_id: ThreadId,
+    pub role: ChatRole,
+    pub content: Vec<ChatPart>,
+    pub status: MessageStatus,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A thread together with its messages, returned by the detail route.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadDetail {
+    #[serde(flatten)]
+    pub thread: Thread,
+    pub messages: Vec<ThreadMessage>,
+}
+
+/// A message about to be written. The store assigns the id and timestamp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewThreadMessage {
+    pub role: ChatRole,
+    #[serde(default)]
+    pub content: Vec<ChatPart>,
+    pub status: MessageStatus,
+}
+
 /// Lowercase, hyphen-separated ASCII. Falls back to nothing rather than
 /// emitting invalid path characters.
 pub fn slugify(input: &str) -> String {

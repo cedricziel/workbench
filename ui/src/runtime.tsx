@@ -3,8 +3,11 @@ import {
   useLocalRuntime,
   type ChatModelAdapter,
   type ChatModelRunResult,
+  type ThreadAssistantMessagePart,
   type ThreadMessage,
+  type ThreadUserMessagePart,
 } from "@assistant-ui/react";
+import type { ThreadMessage as StoredThreadMessage } from "./threads";
 import { requireOk } from "./auth";
 import { readChatStream, type ServerPart } from "./sse";
 
@@ -47,7 +50,62 @@ export const runtimeOptions = {
   unstable_enableMessageQueue: true,
 } as const;
 
-export function useFactoryRuntime(projectId: string | null) {
+function toInitialMessages(
+  messages: readonly StoredThreadMessage[],
+): ThreadMessage[] {
+  return messages.map((message): ThreadMessage => {
+    const createdAt = new Date(message.created_at);
+    if (message.role === "user") {
+      const content: ThreadUserMessagePart[] = message.content.flatMap((part) =>
+        part.type === "text" ? [{ type: "text" as const, text: part.text }] : [],
+      );
+      return {
+        id: message.id,
+        createdAt,
+        role: "user",
+        content,
+        attachments: [],
+        metadata: { custom: {} },
+      };
+    }
+    const content: ThreadAssistantMessagePart[] = message.content.map((part) => {
+      if (part.type === "tool-call") {
+        return {
+          type: "tool-call" as const,
+          toolCallId: part.toolCallId,
+          toolName: part.toolName,
+          args: (part.args ?? {}) as Record<string, unknown>,
+          argsText: JSON.stringify(part.args ?? {}),
+          result: part.result,
+          isError: part.isError,
+        } as ThreadAssistantMessagePart;
+      }
+      return part;
+    });
+    return {
+      id: message.id,
+      createdAt,
+      role: "assistant",
+      content,
+      status:
+        message.status === "complete"
+          ? { type: "complete", reason: "stop" }
+          : { type: "incomplete", reason: "cancelled" },
+      metadata: {
+        unstable_state: null,
+        unstable_annotations: [],
+        unstable_data: [],
+        steps: [],
+        custom: {},
+      },
+    };
+  });
+}
+
+export function useFactoryRuntime(
+  threadId: string,
+  storedMessages: readonly StoredThreadMessage[] = [],
+) {
   const adapter = useMemo<ChatModelAdapter>(
     () => ({
       async *run({ messages, abortSignal }) {
@@ -56,8 +114,8 @@ export function useFactoryRuntime(projectId: string | null) {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
+              thread_id: threadId,
               messages: toServerMessages(messages),
-              ...(projectId ? { project_id: projectId } : {}),
             }),
             signal: abortSignal,
           }),
@@ -85,8 +143,11 @@ export function useFactoryRuntime(projectId: string | null) {
         }
       },
     }),
-    [projectId],
+    [threadId],
   );
 
-  return useLocalRuntime(adapter, runtimeOptions);
+  return useLocalRuntime(adapter, {
+    ...runtimeOptions,
+    initialMessages: toInitialMessages(storedMessages),
+  });
 }

@@ -11,7 +11,7 @@ projects and attempts in the same durable database.
 ### Requirement: Durable thread and message storage
 
 The system SHALL store conversation threads, messages, and approvals in additive
-tables in `$WORKBENCH_DATA_DIR/workbench.db`. Existing project and attempt rows
+tables in the shared Postgres schema. Existing project and attempt rows
 SHALL be preserved and SHALL NOT be rewritten. A thread SHALL have an id, title,
 optional project id, and created/updated timestamps. A message SHALL have an id,
 thread id, role, content parts, status, and created timestamp. The thread's
@@ -188,10 +188,9 @@ leave the thread readable with its association cleared.
 
 ### Requirement: Additive conversation schema
 
-On startup the system SHALL create missing conversation tables in
-`workbench.db`. Creation SHALL be idempotent and SHALL NOT import conversations
-from any other store or file. Existing rows and `user_version` SHALL remain
-valid.
+On startup the system SHALL create missing conversation tables in the Postgres
+schema. Creation SHALL be idempotent and SHALL NOT import conversations from any
+other store or file. Existing rows SHALL remain valid.
 
 #### Scenario: Empty database initializes
 

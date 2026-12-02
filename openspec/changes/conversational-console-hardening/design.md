@@ -14,7 +14,7 @@ console and its persistence.
 - Make tool cards correct and non-fatal for every `isError` result.
 - Use assistant-ui's Markdown, action, branch, queue, and thread primitives
   instead of bespoke partial versions.
-- Persist conversations without touching `workbench.db` or its data.
+- Persist conversations in the same Postgres store as projects and attempts.
 - Pause write tools for an explicit decision and resume the same thread.
 - Keep the UI type-checked and covered by component tests.
 
@@ -27,19 +27,18 @@ console and its persistence.
 
 ## Decisions
 
-### 1. One `workbench.db`, additive conversation tables
+### 1. One Postgres schema, additive conversation tables
 
-Conversation tables live in the existing `$DATA/workbench.db`. `SqliteStore`
-already applies its `CREATE TABLE IF NOT EXISTS` schema on open for
-`user_version = 1`, so adding `threads`, `messages`, and `approvals` there
-creates them on existing databases without rewriting rows or bumping the
-version. One connection keeps one backup/restore story and lets
-`threads.project_id REFERENCES projects(id) ON DELETE SET NULL` enforce the
-per-project relationship in SQLite.
+Conversation tables live in the existing Postgres schema. `PostgresStore`
+already applies its `CREATE TABLE IF NOT EXISTS` schema under an advisory lock,
+so adding `threads`, `messages`, and `approvals` there creates them on existing
+databases without rewriting rows. One database keeps one backup/restore story
+and lets `threads.project_id REFERENCES projects(id) ON DELETE SET NULL`
+enforce the per-project relationship.
 
-`ConversationStore` is a separate port implemented by the same `SqliteStore`,
+`ConversationStore` is a separate port implemented by the same `PostgresStore`,
 so the chat service gets thread methods without widening the project/attempt
-`Store` trait. Both traits share the same mutexed connection.
+`Store` trait. Both traits share the same connection pool.
 
 Alternative: a separate `conversations.db`. Rejected: two files to back up, no
 cross-database foreign key for project association, and more wiring. The write
@@ -188,18 +187,17 @@ types. Add a runtime shape guard for `ChatPart`. Tests:
   and test a `<script>` payload.
 - **Thread list adapter API churn** → pin `@assistant-ui/react` and cover the
   adapter with a component test.
-- **Separate SQLite connection** → one mutexed connection like `SqliteStore`;
-  conversation writes never block the attempt pipeline beyond SQLite's own
-  serialization.
+- **Separate Postgres pool** → share the `PostgresStore` pool; conversation
+  writes never bypass the schema or its constraints.
 - **Playwright in CI** → keep it to one mocked smoke test and cache browsers; if
   the runner cannot install browsers, the component tests remain the gate.
 
 ## Migration Plan
 
-The conversation tables are created additively in `workbench.db` on first start
-through the existing `CREATE TABLE IF NOT EXISTS` schema. Existing projects and
-attempts are not copied or rewritten, and `user_version` stays valid. This is
-additive schema creation, not a data migration. Rolling back the image leaves
+The conversation tables are created additively in the Postgres schema on first
+start through the existing `CREATE TABLE IF NOT EXISTS` schema. Existing
+projects and attempts are not copied or rewritten. This is additive schema
+creation, not a data migration. Rolling back the image leaves
 the unused tables in place; deleting threads removes only conversation rows.
 
 ## Open Questions

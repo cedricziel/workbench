@@ -25,7 +25,7 @@ inventory.
   navigation, queued steering messages, grouped tool calls, scroll-to-bottom,
   and explicit running/disabled states.
 - **Durable history:** store threads and messages in additive tables in the
-  existing `$DATA/workbench.db`, expose a thread API, show a per-project thread
+  existing Postgres schema, expose a thread API, show a per-project thread
   list, rehydrate on reload, associate a thread with a project, and delete
   threads.
 - **Per-project threads:** a thread is created inside a project scope, the
@@ -47,7 +47,7 @@ inventory.
 
 ### New Capabilities
 
-- `conversation-history`: durable threads and messages in `workbench.db`,
+- `conversation-history`: durable threads and messages in Postgres,
   per-project thread lists, thread list and CRUD, project association,
   rehydration, and pending-approval persistence.
 
@@ -65,8 +65,8 @@ inventory.
   (`chat.rs`, `web.rs`, new conversation store and thread routes, approval
   resume), `workbench-core` (chat/thread/approval types), `workbench-adapters`
   (reasoning deltas).
-- **Storage:** additive `threads`, `messages`, and `approvals` tables in
-  `workbench.db`; existing project and attempt rows are preserved and no data
+- **Storage:** additive `threads`, `messages`, and `approvals` tables in the
+  Postgres schema; existing project and attempt rows are preserved and no data
   is rewritten.
 - **Dependencies:** `@assistant-ui/react-markdown`, UI test dependencies.
 - **Docs:** architecture, README, verify skill.

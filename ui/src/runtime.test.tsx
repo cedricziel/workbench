@@ -25,7 +25,7 @@ function Start({ text }: { text: string }) {
 }
 
 function Harness({ text }: { text: string }) {
-  const runtime = useFactoryRuntime(null);
+  const runtime = useFactoryRuntime("thread-1");
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <Start text={text} />

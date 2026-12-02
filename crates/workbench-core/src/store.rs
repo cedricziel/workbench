@@ -1,10 +1,11 @@
 use crate::auth::{Identity, Session, SessionStore};
 use crate::domain::{
-    Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId, Counts,
-    Deployment, LogLine, Overview, Priority, Project, ProjectId, ProjectOverview, Stage,
-    StageCount, WorkItem, WorkItemDetail, WorkItemId,
+    Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId, ChatRole,
+    Counts, Deployment, LogLine, MessageStatus, NewThreadMessage, Overview, Priority, Project,
+    ProjectId, ProjectOverview, Stage, StageCount, Thread, ThreadDetail, ThreadId, ThreadMessage,
+    WorkItem, WorkItemDetail, WorkItemId,
 };
-use crate::ports::{BoardStore, Store};
+use crate::ports::{BoardStore, ConversationStore, Store};
 use crate::{Error, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -314,15 +315,26 @@ impl Store for PostgresStore {
     }
 
     async fn soft_delete_project(&self, id: ProjectId, deleted_at: DateTime<Utc>) -> Result<bool> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let changed = sqlx::query(
             "UPDATE projects SET deleted_at = $1, updated_at = $1
              WHERE id = $2 AND deleted_at IS NULL",
         )
         .bind(deleted_at)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if changed.rows_affected() == 1 {
+            // A soft delete keeps the project row, so the foreign key's
+            // ON DELETE SET NULL never fires. Clear the scope explicitly.
+            sqlx::query("UPDATE threads SET project_id = NULL WHERE project_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
         Ok(changed.rows_affected() == 1)
     }
 
@@ -1161,6 +1173,240 @@ impl SessionStore for PostgresStore {
             .await
             .map_err(db_err)?;
         Ok(deleted.rows_affected() as usize)
+    }
+}
+
+#[async_trait]
+impl ConversationStore for PostgresStore {
+    async fn create_thread(&self, title: &str, project_id: Option<ProjectId>) -> Result<Thread> {
+        let thread = Thread {
+            id: Uuid::new_v4(),
+            title: title.to_owned(),
+            project_id,
+            created_at: crate::domain::now(),
+            updated_at: crate::domain::now(),
+        };
+        sqlx::query(
+            "INSERT INTO threads (id, title, project_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(thread.id)
+        .bind(&thread.title)
+        .bind(thread.project_id)
+        .bind(thread.created_at)
+        .bind(thread.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(constraint_err)?;
+        Ok(thread)
+    }
+
+    async fn list_threads(&self, project_id: Option<ProjectId>) -> Result<Vec<Thread>> {
+        let rows = match project_id {
+            Some(project) => {
+                sqlx::query(
+                    "SELECT id, title, project_id, created_at, updated_at
+                     FROM threads WHERE project_id = $1
+                     ORDER BY updated_at DESC, seq DESC",
+                )
+                .bind(project)
+                .fetch_all(&self.pool)
+                .await
+            }
+            None => {
+                sqlx::query(
+                    "SELECT id, title, project_id, created_at, updated_at
+                     FROM threads ORDER BY updated_at DESC, seq DESC",
+                )
+                .fetch_all(&self.pool)
+                .await
+            }
+        }
+        .map_err(db_err)?;
+        rows.iter().map(thread_from_row).collect()
+    }
+
+    async fn get_thread(&self, id: ThreadId) -> Result<Option<Thread>> {
+        let row = sqlx::query(
+            "SELECT id, title, project_id, created_at, updated_at FROM threads WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.as_ref().map(thread_from_row).transpose()
+    }
+
+    async fn get_thread_detail(&self, id: ThreadId) -> Result<Option<ThreadDetail>> {
+        let Some(thread) = self.get_thread(id).await? else {
+            return Ok(None);
+        };
+        let rows = sqlx::query(
+            "SELECT id, thread_id, role, parts, status, created_at
+             FROM messages WHERE thread_id = $1 ORDER BY seq",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let messages = rows
+            .iter()
+            .map(message_from_row)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(ThreadDetail { thread, messages }))
+    }
+
+    async fn update_thread(
+        &self,
+        id: ThreadId,
+        title: Option<&str>,
+        project_id: Option<ProjectId>,
+    ) -> Result<Thread> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT id, title, project_id, created_at, updated_at
+             FROM threads WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(existing) = row.as_ref().map(thread_from_row).transpose()? else {
+            return Err(Error::ThreadNotFound(id));
+        };
+
+        let project = match (existing.project_id, project_id) {
+            (Some(current), Some(requested)) if current != requested => {
+                return Err(Error::Conflict(
+                    "a scoped thread cannot move to another project".into(),
+                ));
+            }
+            (Some(current), _) => Some(current),
+            (None, requested) => requested,
+        };
+        let title = title.unwrap_or(&existing.title);
+        let updated_at = crate::domain::now();
+        let row = sqlx::query(
+            "UPDATE threads SET title = $2, project_id = $3, updated_at = $4
+             WHERE id = $1
+             RETURNING id, title, project_id, created_at, updated_at",
+        )
+        .bind(id)
+        .bind(title)
+        .bind(project)
+        .bind(updated_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(constraint_err)?;
+        tx.commit().await.map_err(db_err)?;
+        thread_from_row(&row)
+    }
+
+    async fn delete_thread(&self, id: ThreadId) -> Result<bool> {
+        let deleted = sqlx::query("DELETE FROM threads WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(deleted.rows_affected() > 0)
+    }
+
+    async fn replace_messages(&self, id: ThreadId, messages: Vec<NewThreadMessage>) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let exists = sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if exists.is_none() {
+            return Err(Error::ThreadNotFound(id));
+        }
+        sqlx::query("DELETE FROM messages WHERE thread_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        for message in messages {
+            sqlx::query(
+                "INSERT INTO messages (id, thread_id, role, parts, status, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(id)
+            .bind(role_name(message.role))
+            .bind(Json(message.content))
+            .bind(status_name(message.status))
+            .bind(crate::domain::now())
+            .execute(&mut *tx)
+            .await
+            .map_err(constraint_err)?;
+        }
+        sqlx::query("UPDATE threads SET updated_at = $2 WHERE id = $1")
+            .bind(id)
+            .bind(crate::domain::now())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+}
+
+fn thread_from_row(row: &PgRow) -> Result<Thread> {
+    Ok(Thread {
+        id: row.try_get("id").map_err(db_err)?,
+        title: row.try_get("title").map_err(db_err)?,
+        project_id: row.try_get("project_id").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        updated_at: row.try_get("updated_at").map_err(db_err)?,
+    })
+}
+
+fn message_from_row(row: &PgRow) -> Result<ThreadMessage> {
+    let parts: Json<Vec<crate::domain::ChatPart>> = row.try_get("parts").map_err(db_err)?;
+    let role: String = row.try_get("role").map_err(db_err)?;
+    let status: String = row.try_get("status").map_err(db_err)?;
+    Ok(ThreadMessage {
+        id: row.try_get("id").map_err(db_err)?,
+        thread_id: row.try_get("thread_id").map_err(db_err)?,
+        role: role_from_name(&role)?,
+        content: parts.0,
+        status: status_from_name(&status)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+    })
+}
+
+fn role_name(role: ChatRole) -> &'static str {
+    match role {
+        ChatRole::System => "system",
+        ChatRole::User => "user",
+        ChatRole::Assistant => "assistant",
+        ChatRole::Tool => "tool",
+    }
+}
+
+fn role_from_name(name: &str) -> Result<ChatRole> {
+    match name {
+        "system" => Ok(ChatRole::System),
+        "user" => Ok(ChatRole::User),
+        "assistant" => Ok(ChatRole::Assistant),
+        "tool" => Ok(ChatRole::Tool),
+        other => Err(Error::Store(format!("unknown message role: {other}"))),
+    }
+}
+
+fn status_name(status: MessageStatus) -> &'static str {
+    match status {
+        MessageStatus::Complete => "complete",
+        MessageStatus::Incomplete => "incomplete",
+    }
+}
+
+fn status_from_name(name: &str) -> Result<MessageStatus> {
+    match name {
+        "complete" => Ok(MessageStatus::Complete),
+        "incomplete" => Ok(MessageStatus::Incomplete),
+        other => Err(Error::Store(format!("unknown message status: {other}"))),
     }
 }
 

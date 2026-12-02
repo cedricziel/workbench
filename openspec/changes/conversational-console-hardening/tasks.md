@@ -29,12 +29,12 @@
 
 ## 7. Durable conversation history
 
-- [ ] 7.1 Add `Thread`, `ThreadMessage`, and `ConversationStore` types/port in `workbench-core` and implement it for `SqliteStore` with additive `threads`, `messages`, and `approvals` tables in `workbench.db`; verify store tests create, list, filter, update, replace messages, and delete, and existing project/attempt rows are unchanged.
-- [ ] 7.2 Wire the conversation store in `Server::build`; verify an existing data directory gains the tables without a `user_version` change or data rewrite, and no separate conversation database is created.
-- [ ] 7.3 Add `GET/POST /api/threads` and `GET/PATCH/DELETE /api/threads/:id` with `project_id` filtering, validation, project existence checks, and `409` for moving a scoped thread; verify API tests for create, list order/filter, rename, adoption, delete, and errors.
-- [ ] 7.4 Require `thread_id` on `POST /api/chat`, replace the thread's active message path each turn, and persist the assistant result; verify a reload returns the same transcript.
+- [x] 7.1 Add `Thread`, `ThreadMessage`, and `ConversationStore` types/port in `workbench-core` and implement it for `PostgresStore` with additive `threads`, `messages`, and `approvals` tables in the shared schema; verify store tests create, list, filter, update, replace messages, and delete, and existing project/attempt rows are unchanged.
+- [x] 7.2 Wire the conversation store in `Server::build`; verify the schema is created idempotently, existing project/attempt rows are unchanged, and no separate conversation database is created.
+- [x] 7.3 Add `GET/POST /api/threads` and `GET/PATCH/DELETE /api/threads/:id` with `project_id` filtering, validation, project existence checks, and `409` for moving a scoped thread; verify API tests for create, list order/filter, rename, adoption, delete, and errors.
+- [x] 7.4 Require `thread_id` on `POST /api/chat`, replace the thread's active message path each turn, and persist the assistant result; verify a reload returns the same transcript.
 - [ ] 7.5 Persist a partial assistant message as `incomplete` on client disconnect and mark in-flight messages `incomplete` on restart; verify both paths.
-- [ ] 7.6 Derive and edit thread titles; verify the first user message titles an untitled thread and an explicit title is preserved.
+- [x] 7.6 Derive and edit thread titles; verify the first user message titles an untitled thread and an explicit title is preserved.
 - [ ] 7.7 Implement the assistant-ui thread-list and history adapters and a per-project sidebar using `ThreadListPrimitive`; verify new thread, project filter, switch, rename, delete, and reload.
 - [ ] 7.8 Associate a thread with the selected project at creation, adopt a project created in an unscoped thread, reject moving a scoped thread, and clear the association when the project disappears; verify each path.
 - [ ] 7.9 Switch projects through the selector: reload the project's thread list and open its most recent thread or a new one; verify the previous thread keeps its project and is still listed there.
@@ -53,5 +53,5 @@
 
 - [x] 9.1 Add a Playwright smoke test with mocked `/api/projects` and `/api/chat` that renders the console, a tool card, and an error card; verify it runs in CI or is explicitly skipped when browsers are unavailable.
 - [ ] 9.2 Update `.opencode/skills/verify/SKILL.md` with thread create/list/reload/delete, tool error, approval, and Markdown checks; verify the skill against a local instance.
-- [ ] 9.3 Update `docs/architecture.md` and `README.md` with the additive conversation tables in `workbench.db`, per-project thread API, approval flow, and the active-branch limitation; verify the documented routes and env names.
+- [ ] 9.3 Update `docs/architecture.md` and `README.md` with the additive conversation tables in Postgres, per-project thread API, approval flow, and the active-branch limitation; verify the documented routes and env names.
 - [ ] 9.4 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cd ui && pnpm test && pnpm build`, and `python3 scripts/test_deploy_truenas.py`; verify all pass.

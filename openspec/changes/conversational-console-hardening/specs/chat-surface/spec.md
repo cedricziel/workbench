@@ -195,8 +195,8 @@ as an error result and SHALL NOT abort the run.
 thread switch does not lose the conversation, and pending approvals survive.
 
 **Migration**: Existing in-memory conversations are discarded. Persistence adds
-conversation tables to the existing `$DATA/workbench.db`; its projects and
-attempts are preserved and no data is rewritten.
+conversation tables to the existing Postgres schema; its projects and attempts
+are preserved and no data is rewritten.
 
 ## ADDED Requirements
 
