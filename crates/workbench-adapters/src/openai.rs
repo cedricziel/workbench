@@ -19,6 +19,7 @@ pub struct OpenAiChatModel {
 
 impl OpenAiChatModel {
     pub fn new(config: &ModelConfig) -> Result<Self> {
+        crate::crypto::install_provider();
         let client = reqwest::Client::builder()
             .timeout(config.timeout())
             .build()
