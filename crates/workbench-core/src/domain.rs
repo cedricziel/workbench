@@ -1,19 +1,62 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub type JobId = Uuid;
+pub type ProjectId = Uuid;
+pub type AttemptId = Uuid;
 
-/// What a caller asks the factory to build.
+/// Longest slug a project may own, including any numeric disambiguation suffix.
+pub const MAX_SLUG_LEN: usize = 48;
+pub const DEFAULT_SLUG: &str = "project";
+
+/// A named app that owns one git repository and one stable deployment URL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BuildRequest {
+pub struct Project {
+    pub id: ProjectId,
+    pub slug: String,
+    pub name: String,
+    pub repository_url: String,
+    pub url: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Project {
+    pub fn new(
+        slug: impl Into<String>,
+        name: impl Into<String>,
+        repository_url: impl Into<String>,
+    ) -> Self {
+        let slug = slug.into();
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4(),
+            url: app_url(&slug),
+            slug,
+            name: name.into(),
+            repository_url: repository_url.into(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+/// Stable app URL for a project slug.
+pub fn app_url(slug: &str) -> String {
+    format!("/apps/projects/{slug}/")
+}
+
+/// What a caller asks the agent to generate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerationRequest {
     pub prompt: String,
     #[serde(default)]
     pub name: Option<String>,
 }
 
-/// Pipeline position of a job. `Failed` is terminal; so is `Deployed`.
+/// Pipeline position of an attempt. `Failed` is terminal; so is `Deployed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
@@ -28,6 +71,30 @@ pub enum Stage {
 impl Stage {
     pub fn is_terminal(self) -> bool {
         matches!(self, Stage::Deployed | Stage::Failed)
+    }
+
+    /// Wire value, also used as the stored `stage` column.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stage::Queued => "queued",
+            Stage::Generating => "generating",
+            Stage::Building => "building",
+            Stage::Deploying => "deploying",
+            Stage::Deployed => "deployed",
+            Stage::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "queued" => Stage::Queued,
+            "generating" => Stage::Generating,
+            "building" => Stage::Building,
+            "deploying" => Stage::Deploying,
+            "deployed" => Stage::Deployed,
+            "failed" => Stage::Failed,
+            _ => return None,
+        })
     }
 }
 
@@ -79,9 +146,12 @@ pub struct Deployment {
     pub adapter: String,
 }
 
+/// One build run inside a project.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Job {
-    pub id: JobId,
+pub struct Attempt {
+    pub id: AttemptId,
+    pub project_id: ProjectId,
+    /// Manifest name handed to the agent; the project slug by default.
     pub name: String,
     pub prompt: String,
     pub stage: Stage,
@@ -92,30 +162,18 @@ pub struct Job {
     pub updated_at: DateTime<Utc>,
 }
 
-impl Job {
-    pub fn new(request: &BuildRequest) -> Self {
+impl Attempt {
+    pub fn new(project: &Project, prompt: impl Into<String>) -> Self {
         let now = Utc::now();
-        let name = request
-            .name
-            .as_deref()
-            .map(slugify)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                let from_prompt = slugify(&request.prompt);
-                if from_prompt.is_empty() {
-                    "app".to_string()
-                } else {
-                    from_prompt
-                }
-            });
         Self {
             id: Uuid::new_v4(),
-            name,
-            prompt: request.prompt.clone(),
+            project_id: project.id,
+            name: project.slug.clone(),
+            prompt: prompt.into(),
             stage: Stage::Queued,
             logs: vec![LogLine {
                 at: now,
-                message: "request queued".to_string(),
+                message: "attempt queued".to_string(),
             }],
             deployment: None,
             error: None,
@@ -132,13 +190,13 @@ impl Job {
         });
         self.updated_at = now;
     }
+}
 
-    pub fn to_request(&self) -> BuildRequest {
-        BuildRequest {
-            prompt: self.prompt.clone(),
-            name: Some(self.name.clone()),
-        }
-    }
+/// Row counts reported by the health endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counts {
+    pub projects: i64,
+    pub attempts: i64,
 }
 
 /// Lowercase, hyphen-separated ASCII. Falls back to nothing rather than
@@ -156,7 +214,7 @@ pub fn slugify(input: &str) -> String {
         } else {
             pending_dash = true;
         }
-        if out.len() >= 48 {
+        if out.len() >= MAX_SLUG_LEN {
             break;
         }
     }
@@ -166,9 +224,49 @@ pub fn slugify(input: &str) -> String {
     out
 }
 
+/// Picks the first free slug derived from `name`, appending `-2`, `-3`, ... and
+/// truncating the base so the result never exceeds [`MAX_SLUG_LEN`].
+pub fn allocate_slug(name: Option<&str>, taken: &HashSet<String>) -> String {
+    let base = name
+        .map(slugify)
+        .filter(|slug| !slug.is_empty())
+        .unwrap_or_else(|| DEFAULT_SLUG.to_string());
+    if !taken.contains(&base) {
+        return base;
+    }
+    for suffix_number in 2u64.. {
+        let suffix = format!("-{suffix_number}");
+        let stem = truncate_slug(&base, MAX_SLUG_LEN.saturating_sub(suffix.len()));
+        let candidate = format!("{stem}{suffix}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("u64 slug suffixes exhausted")
+}
+
+fn truncate_slug(base: &str, max_len: usize) -> &str {
+    if base.len() <= max_len {
+        return base;
+    }
+    let mut end = max_len;
+    while end > 0 && !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut stem = &base[..end];
+    while stem.ends_with('-') {
+        stem = &stem[..stem.len() - 1];
+    }
+    stem
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn taken(slugs: &[&str]) -> HashSet<String> {
+        slugs.iter().map(|slug| slug.to_string()).collect()
+    }
 
     #[test]
     fn slugify_normalizes_prompts() {
@@ -178,12 +276,89 @@ mod tests {
     }
 
     #[test]
-    fn job_name_falls_back_when_prompt_has_no_ascii() {
-        let job = Job::new(&BuildRequest {
-            prompt: "✨".into(),
-            name: None,
-        });
-        assert_eq!(job.name, "app");
-        assert_eq!(job.stage, Stage::Queued);
+    fn project_new_derives_identity_and_url() {
+        let project = Project::new("coffee-shop", "Coffee Shop", "file:///repos/coffee-shop");
+        assert_eq!(project.slug, "coffee-shop");
+        assert_eq!(project.url, "/apps/projects/coffee-shop/");
+        assert_eq!(project.created_at, project.updated_at);
+    }
+
+    #[test]
+    fn attempt_new_belongs_to_project_and_starts_queued() {
+        let project = Project::new("notes", "Notes", "file:///repos/notes.git");
+        let attempt = Attempt::new(&project, "add a page");
+        assert_eq!(attempt.project_id, project.id);
+        assert_eq!(attempt.name, "notes");
+        assert_eq!(attempt.stage, Stage::Queued);
+        assert_eq!(attempt.logs.len(), 1);
+        assert!(attempt.deployment.is_none());
+    }
+
+    #[test]
+    fn attempt_log_appends_and_bumps_updated_at() {
+        let project = Project::new("notes", "Notes", "file:///repos/notes.git");
+        let mut attempt = Attempt::new(&project, "add a page");
+        let before = attempt.updated_at;
+        attempt.log("generating");
+        assert_eq!(attempt.logs.len(), 2);
+        assert!(attempt.updated_at >= before);
+    }
+
+    #[test]
+    fn stage_round_trips_through_wire_value() {
+        for stage in [
+            Stage::Queued,
+            Stage::Generating,
+            Stage::Building,
+            Stage::Deploying,
+            Stage::Deployed,
+            Stage::Failed,
+        ] {
+            assert_eq!(Stage::parse(stage.as_str()), Some(stage));
+            assert_eq!(
+                serde_json::to_string(&stage).unwrap(),
+                format!("\"{}\"", stage.as_str())
+            );
+        }
+        assert_eq!(Stage::parse("unknown"), None);
+    }
+
+    #[test]
+    fn allocate_slug_defaults_and_applies_suffixes() {
+        assert_eq!(allocate_slug(None, &taken(&[])), "project");
+        assert_eq!(allocate_slug(Some("   "), &taken(&[])), "project");
+        assert_eq!(allocate_slug(Some("Notes"), &taken(&[])), "notes");
+        assert_eq!(allocate_slug(Some("Notes"), &taken(&["notes"])), "notes-2");
+        assert_eq!(
+            allocate_slug(Some("Notes"), &taken(&["notes", "notes-2", "notes-3"])),
+            "notes-4"
+        );
+    }
+
+    #[test]
+    fn allocate_slug_truncates_at_48_characters() {
+        let long = "a".repeat(60);
+        let slug = allocate_slug(Some(&long), &taken(&[]));
+        assert_eq!(slug.len(), MAX_SLUG_LEN);
+        assert!(slug.chars().all(|ch| ch == 'a'));
+    }
+
+    #[test]
+    fn allocate_slug_truncates_base_to_fit_suffix() {
+        let long = "b".repeat(MAX_SLUG_LEN);
+        let slug = allocate_slug(Some(&long), &taken(&[long.as_str()]));
+        assert_eq!(slug.len(), MAX_SLUG_LEN);
+        assert!(slug.ends_with("-2"));
+
+        // Two-digit suffixes need a three-character suffix, so the stem shrinks
+        // from 46 to 45 characters for the tenth candidate.
+        let base = "c".repeat(MAX_SLUG_LEN);
+        let mut existing: HashSet<String> = std::iter::once(base.clone()).collect();
+        for n in 2..=9 {
+            existing.insert(format!("{}-{n}", "c".repeat(MAX_SLUG_LEN - 2)));
+        }
+        let slug = allocate_slug(Some(&base), &existing);
+        assert_eq!(slug.len(), MAX_SLUG_LEN, "unexpected length: {slug}");
+        assert_eq!(slug, format!("{}-10", "c".repeat(MAX_SLUG_LEN - 3)));
     }
 }

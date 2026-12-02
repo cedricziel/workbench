@@ -1,8 +1,10 @@
-# TrueNAS SCALE custom app (24.10+, Docker apps).
+# TrueNAS SCALE custom app (Docker apps).
 #
-# deploy-truenas.sh fills in __IMAGE__ and __PORT__ before creating the app.
-# The same file works for a manual "Install via YAML" in the TrueNAS UI: replace
-# both placeholders first.
+# Manual installs use this file: replace every __PLACEHOLDER__ before installing.
+# The deploy script creates the app through the TrueNAS MCP server and builds the
+# equivalent structured compose object from the same values, so keep the two in
+# sync. For the optional Forgejo variables use a quoted value or "" to leave them
+# unset; workbench treats an empty value as unset.
 services:
   workbench:
     image: __IMAGE__
@@ -13,6 +15,12 @@ services:
       WORKBENCH_ADDR: 0.0.0.0:8787
       WORKBENCH_DATA_DIR: /data
       RUST_LOG: info
+      # The owner is the organization that owns generated repositories; it must
+      # already exist on the configured host.
+      WORKBENCH_FORGEJO_HOST: "__FORGEJO_HOST__"
+      WORKBENCH_FORGEJO_OWNER: "__FORGEJO_OWNER__"
+      WORKBENCH_FORGEJO_REPO_PREFIX: "__FORGEJO_REPO_PREFIX__"
+      WORKBENCH_FORGEJO_TOKEN: "__FORGEJO_TOKEN__"
     volumes:
       - workbench-data:/data
     healthcheck:

@@ -13,6 +13,7 @@
         --card: #fff;
         --line: #e4e4e4;
         --accent: #2d6a4f;
+        --danger: #c1121f;
       }
       @media (prefers-color-scheme: dark) {
         :root {
@@ -22,6 +23,7 @@
           --card: #1c1c1c;
           --line: #2c2c2c;
           --accent: #74c69d;
+          --danger: #ff6b74;
         }
       }
       * {
@@ -46,17 +48,24 @@
         font-size: 1.15rem;
         letter-spacing: 0.02em;
       }
+      h2 {
+        margin: 0;
+        font-size: 0.8rem;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+      }
       header p {
         margin: 0.35rem 0 0;
         color: var(--muted);
         font-size: 0.9rem;
       }
       main {
-        max-width: 52rem;
+        max-width: 56rem;
         margin: 0 auto;
         padding: 1.5rem;
         display: grid;
-        gap: 1.5rem;
+        gap: 1.25rem;
       }
       form {
         background: var(--card);
@@ -84,7 +93,7 @@
         padding: 0.6rem 0.7rem;
       }
       textarea {
-        min-height: 5.5rem;
+        min-height: 4.5rem;
         resize: vertical;
       }
       .row {
@@ -108,7 +117,7 @@
         cursor: progress;
       }
       #error {
-        color: #c1121f;
+        color: var(--danger);
         font-size: 0.9rem;
         min-height: 1.2rem;
       }
@@ -117,13 +126,20 @@
         margin: 0;
         padding: 0;
         display: grid;
-        gap: 0.9rem;
+        gap: 0.75rem;
       }
       li {
         background: var(--card);
         border: 1px solid var(--line);
         border-radius: 0.75rem;
-        padding: 1rem;
+        padding: 0.9rem 1rem;
+      }
+      li.project {
+        cursor: pointer;
+      }
+      li.project.selected {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 1px var(--accent) inset;
       }
       .top {
         display: flex;
@@ -131,8 +147,19 @@
         align-items: baseline;
         flex-wrap: wrap;
       }
-      .name {
-        font-weight: 600;
+      .slug {
+        font-weight: 700;
+      }
+      .muted {
+        color: var(--muted);
+        font-size: 0.85rem;
+      }
+      .meta {
+        display: grid;
+        gap: 0.15rem;
+        margin-top: 0.4rem;
+        font-size: 0.82rem;
+        word-break: break-all;
       }
       .stage {
         font-size: 0.72rem;
@@ -149,13 +176,19 @@
         border-color: var(--accent);
       }
       .stage.failed {
-        color: #c1121f;
-        border-color: #c1121f;
+        color: var(--danger);
+        border-color: var(--danger);
       }
       .prompt {
         margin: 0.55rem 0 0;
         color: var(--muted);
         font-size: 0.9rem;
+        white-space: pre-wrap;
+      }
+      .failure {
+        margin: 0.55rem 0 0;
+        color: var(--danger);
+        font-size: 0.85rem;
         white-space: pre-wrap;
       }
       a {
@@ -181,6 +214,10 @@
       .empty {
         color: var(--muted);
         font-size: 0.9rem;
+        margin: 0;
+      }
+      [hidden] {
+        display: none !important;
       }
     </style>
   </head>
@@ -188,99 +225,164 @@
     <header>
       <h1>workbench</h1>
       <p>
-        Software factory. Describe an app; it gets generated, built, and
-        deployed the standard way.
+        Software factory. A project owns a repository and a stable app URL;
+        every attempt builds and deploys to that URL.
       </p>
     </header>
     <main>
-      <form id="request-form">
+      <form id="project-form">
         <div>
-          <label for="prompt">What should be built?</label>
-          <textarea
-            id="prompt"
-            name="prompt"
-            required
-            placeholder="A landing page for a coffee shop in Lisbon"
-          ></textarea>
+          <label for="project-name">New project</label>
+          <input id="project-name" placeholder="Coffee Shop (optional)" />
         </div>
         <div class="row">
-          <div>
-            <label for="name">Name (optional)</label>
-            <input id="name" name="name" placeholder="coffee-shop" />
-          </div>
-          <button type="submit">Build</button>
+          <span class="muted"
+            >The slug and app URL are derived from the name.</span
+          >
+          <button type="submit">Create project</button>
         </div>
         <div id="error"></div>
       </form>
+
       <section>
-        <h2 class="empty" id="empty">No builds yet.</h2>
-        <ul id="jobs"></ul>
+        <h2>Projects</h2>
+        <p class="empty" id="projects-empty">No projects yet.</p>
+        <ul id="projects"></ul>
+      </section>
+
+      <section id="detail" hidden>
+        <h2>Attempts</h2>
+        <div class="meta" id="detail-meta"></div>
+        <form id="attempt-form">
+          <div>
+            <label for="prompt">What should change?</label>
+            <textarea
+              id="prompt"
+              required
+              placeholder="Add a contact page with opening hours"
+            ></textarea>
+          </div>
+          <div class="row">
+            <span class="muted" id="detail-slug"></span>
+            <button type="submit">Submit attempt</button>
+          </div>
+        </form>
+        <p class="empty" id="attempts-empty">No attempts yet.</p>
+        <ul id="attempts"></ul>
       </section>
     </main>
-    <script>
-      const form = document.getElementById("request-form");
-      const errorBox = document.getElementById("error");
-      const jobsEl = document.getElementById("jobs");
-      const emptyEl = document.getElementById("empty");
 
-      form.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        errorBox.textContent = "";
-        const button = form.querySelector("button");
-        button.disabled = true;
-        const payload = {
-          prompt: form.prompt.value,
-          name: form.name.value.trim() || null,
-        };
-        try {
-          const response = await fetch("/api/requests", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(payload),
-          });
-          if (!response.ok) {
-            const body = await response.json().catch(() => ({}));
-            throw new Error(
-              body.error || `request failed (${response.status})`,
-            );
-          }
-          form.reset();
-          await refresh();
-        } catch (error) {
-          errorBox.textContent = error.message;
-        } finally {
-          button.disabled = false;
-        }
-      });
+    <script>
+      const projectForm = document.getElementById("project-form");
+      const attemptForm = document.getElementById("attempt-form");
+      const errorBox = document.getElementById("error");
+      const projectsEl = document.getElementById("projects");
+      const projectsEmptyEl = document.getElementById("projects-empty");
+      const detailEl = document.getElementById("detail");
+      const detailMetaEl = document.getElementById("detail-meta");
+      const detailSlugEl = document.getElementById("detail-slug");
+      const attemptsEl = document.getElementById("attempts");
+      const attemptsEmptyEl = document.getElementById("attempts-empty");
+
+      let selectedProjectId = null;
+      let projectsById = new Map();
+      let refreshing = false;
 
       function el(tag, className, text) {
         const node = document.createElement(tag);
         if (className) node.className = className;
-        if (text) node.textContent = text;
+        if (text !== undefined) node.textContent = text;
         return node;
       }
 
-      function renderJob(job) {
+      function showError(message) {
+        errorBox.textContent = message || "";
+      }
+
+      async function api(path, options) {
+        const response = await fetch(path, options);
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(body.error || `${path} failed (${response.status})`);
+        }
+        return body;
+      }
+
+      function renderProjects(projects) {
+        projectsById = new Map(
+          projects.map((project) => [project.id, project]),
+        );
+        projectsEl.replaceChildren(...projects.map(renderProject));
+        projectsEmptyEl.hidden = projects.length > 0;
+      }
+
+      function renderProject(project) {
+        const item = el("li", "project");
+        if (project.id === selectedProjectId) item.classList.add("selected");
+        item.addEventListener("click", () => selectProject(project.id));
+
+        const top = el("div", "top");
+        top.append(
+          el("span", "slug", project.slug),
+          el("span", "muted", project.name),
+        );
+        item.append(top);
+
+        const meta = el("div", "meta");
+        const repo = el("a", "", project.repository_url);
+        repo.href = project.repository_url;
+        repo.target = "_blank";
+        repo.rel = "noreferrer";
+        const app = el("a", "", project.url);
+        app.href = project.url;
+        app.target = "_blank";
+        app.rel = "noreferrer";
+        const repoRow = el("div");
+        repoRow.append("repository: ", repo);
+        const appRow = el("div");
+        appRow.append("app: ", app);
+        meta.append(repoRow, appRow);
+        item.append(meta);
+        return item;
+      }
+
+      function renderDetailMeta(project) {
+        detailMetaEl.replaceChildren();
+        if (!project) return;
+        const app = el("a", "", project.url);
+        app.href = project.url;
+        app.target = "_blank";
+        app.rel = "noreferrer";
+        const row = el("div");
+        row.append("app URL: ", app);
+        detailMetaEl.append(row);
+        detailSlugEl.textContent = `project ${project.slug}`;
+      }
+
+      function renderAttempt(attempt) {
         const item = el("li");
         const top = el("div", "top");
         top.append(
-          el("span", "name", job.name),
-          el("span", `stage ${job.stage}`, job.stage),
+          el("span", "stage " + attempt.stage, attempt.stage),
+          el("span", "muted", new Date(attempt.created_at).toLocaleString()),
         );
-        if (job.deployment) {
+        if (attempt.deployment) {
           const link = el("a", "", "open deployment");
-          link.href = job.deployment.url;
+          link.href = attempt.deployment.url;
           link.target = "_blank";
+          link.rel = "noreferrer";
           top.append(link);
         }
-        item.append(top, el("p", "prompt", job.prompt));
+        item.append(top, el("p", "prompt", attempt.prompt));
 
-        if (job.error) item.append(el("p", "stage failed", job.error));
+        if (attempt.error) {
+          item.append(el("p", "failure", attempt.error));
+        }
 
         const details = el("details");
-        details.append(el("summary", "", `logs (${job.logs.length})`));
+        details.append(el("summary", "", `logs (${attempt.logs.length})`));
         const pre = el("pre");
-        pre.textContent = job.logs
+        pre.textContent = attempt.logs
           .map(
             (line) =>
               `${new Date(line.at).toLocaleTimeString()}  ${line.message}`,
@@ -291,17 +393,102 @@
         return item;
       }
 
-      async function refresh() {
+      function selectProject(id) {
+        selectedProjectId = id;
+        detailEl.hidden = false;
+        renderDetailMeta(projectsById.get(id));
+        attemptsEl.replaceChildren();
+        attemptsEmptyEl.hidden = false;
+        refreshProjects();
+        refreshAttempts();
+      }
+
+      async function createProject(event) {
+        event.preventDefault();
+        showError("");
+        const button = projectForm.querySelector("button");
+        button.disabled = true;
+        const name = projectForm.querySelector("#project-name").value.trim();
         try {
-          const response = await fetch("/api/requests");
-          if (!response.ok) return;
-          const jobs = await response.json();
-          jobsEl.replaceChildren(...jobs.map(renderJob));
-          emptyEl.hidden = jobs.length > 0;
-        } catch {
-          // Transient network errors during polling are not worth surfacing.
+          const project = await api("/api/projects", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(name ? { name } : {}),
+          });
+          projectForm.reset();
+          await refreshProjects();
+          selectProject(project.id);
+        } catch (error) {
+          showError(error.message);
+        } finally {
+          button.disabled = false;
         }
       }
+
+      async function submitAttempt(event) {
+        event.preventDefault();
+        showError("");
+        if (!selectedProjectId) return;
+        const button = attemptForm.querySelector("button");
+        button.disabled = true;
+        const prompt = attemptForm.querySelector("#prompt").value;
+        try {
+          await api(`/api/projects/${selectedProjectId}/attempts`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ prompt }),
+          });
+          attemptForm.reset();
+          await refreshAttempts();
+        } catch (error) {
+          showError(error.message);
+        } finally {
+          button.disabled = false;
+        }
+      }
+
+      async function refreshProjects() {
+        try {
+          const projects = await api("/api/projects");
+          renderProjects(projects);
+          if (selectedProjectId && !projectsById.has(selectedProjectId)) {
+            selectedProjectId = null;
+            detailEl.hidden = true;
+          }
+          if (selectedProjectId) {
+            renderDetailMeta(projectsById.get(selectedProjectId));
+          }
+        } catch (error) {
+          showError(error.message);
+        }
+      }
+
+      async function refreshAttempts() {
+        if (!selectedProjectId) return;
+        try {
+          const attempts = await api(
+            `/api/projects/${selectedProjectId}/attempts`,
+          );
+          attemptsEl.replaceChildren(...attempts.map(renderAttempt));
+          attemptsEmptyEl.hidden = attempts.length > 0;
+        } catch (error) {
+          showError(error.message);
+        }
+      }
+
+      async function refresh() {
+        if (refreshing) return;
+        refreshing = true;
+        try {
+          await refreshProjects();
+          await refreshAttempts();
+        } finally {
+          refreshing = false;
+        }
+      }
+
+      projectForm.addEventListener("submit", createProject);
+      attemptForm.addEventListener("submit", submitAttempt);
 
       refresh();
       setInterval(refresh, 1500);

@@ -1,0 +1,96 @@
+# Spec Delta
+
+## Purpose
+
+Defines how workbench serves generated apps: each project's current deployment
+is published at a stable path based on its slug, with strict path containment.
+
+## ADDED Requirements
+
+### Requirement: Project app URL
+
+The system SHALL serve a project's current deployment at
+`/apps/projects/<slug>/`, using the entry file from the generated manifest as
+the document root. Requests for nested paths SHALL serve the matching file from
+that deployment. A request for `/apps/projects/<slug>` SHALL redirect to
+`/apps/projects/<slug>/`.
+
+#### Scenario: Serve the project entry page
+
+- **WHEN** a project's attempt has reached `deployed` and a client requests
+  `/apps/projects/<slug>/`
+- **THEN** the response is `200` with the manifest entry file, normally
+  `index.html`
+
+#### Scenario: Redirect to the trailing slash
+
+- **WHEN** a client requests `/apps/projects/<slug>` without a trailing slash
+- **THEN** the response redirects to `/apps/projects/<slug>/`
+
+#### Scenario: Serve nested assets
+
+- **WHEN** a deployed project contains `style.css` and a client requests
+  `/apps/projects/<slug>/style.css`
+- **THEN** the response is `200` with the file's contents and a CSS content type
+
+### Requirement: Deployment URL is stable across attempts
+
+The serving path for a project SHALL depend only on its slug. A successful
+attempt SHALL replace the content served at that path. At any time the path
+SHALL serve the newest attempt that reached `deployed`, and content from an
+attempt SHALL NOT be served before that attempt reports `deployed`.
+
+#### Scenario: Second deployment replaces the first
+
+- **WHEN** a project's first attempt deploys content A and a second attempt
+  deploys content B
+- **THEN** `/apps/projects/<slug>/` serves content B
+- **AND** the URL is unchanged
+
+#### Scenario: Content appears only when deployed
+
+- **WHEN** an attempt is still in `generating`, `building`, or `deploying`
+- **THEN** `/apps/projects/<slug>/` does not serve that attempt's content
+
+### Requirement: Failed attempts preserve the published app
+
+A failed attempt SHALL NOT replace or delete the content already published for
+its project.
+
+#### Scenario: Failure leaves previous deployment intact
+
+- **WHEN** a project has deployed content A and a later attempt fails
+- **THEN** `/apps/projects/<slug>/` still serves content A
+
+### Requirement: Path containment
+
+Serving SHALL reject absolute paths, parent traversal, and symlinks that resolve
+outside the project's deployment directory. Unknown slugs and missing files
+SHALL return `404`.
+
+#### Scenario: Traversal is rejected
+
+- **WHEN** a client requests `/apps/projects/<slug>/../secret`
+- **THEN** the response is `404` and no file outside the deployment is returned
+
+#### Scenario: Symlink escape is rejected
+
+- **WHEN** a deployed project contains a symlink pointing outside its deployment
+  directory and a client requests that path
+- **THEN** the response is `404`
+
+#### Scenario: Unknown project slug
+
+- **WHEN** a client requests `/apps/projects/<unknown-slug>/`
+- **THEN** the response is `404`
+
+### Requirement: No job-shaped app routes
+
+The system SHALL NOT serve apps under job or attempt UUID paths. A request to
+`/apps/<uuid>/` or any other per-attempt app path SHALL return `404`.
+
+#### Scenario: Legacy job URL is gone
+
+- **WHEN** a client requests `/apps/<attempt-uuid>/`
+- **THEN** the response is `404`
+- **AND** no deployed content is returned

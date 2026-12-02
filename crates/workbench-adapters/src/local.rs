@@ -1,13 +1,34 @@
 use async_trait::async_trait;
 use std::path::{Component, Path, PathBuf};
+use workbench_core::util::copy_dir;
 use workbench_core::{
-    util::copy_dir, Artifact, Builder, Deployer, Deployment, Error, GeneratedProject, JobId, Result,
+    Artifact, AttemptId, Builder, Deployer, Deployment, Error, GeneratedProject, Project, Result,
 };
 
 /// Copies the generated project into a clean artifact tree and validates the
 /// standard contract. A container builder can replace this without touching
 /// the pipeline.
-pub struct StaticBuilder;
+pub struct StaticBuilder {
+    root: PathBuf,
+}
+
+impl StaticBuilder {
+    /// `root` is the builds directory. The worktree directory name is the
+    /// attempt id, so artifacts land in `<root>/<attempt-id>` beside the
+    /// worktree rather than inside it.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    fn artifact_dir(&self, project: &GeneratedProject) -> PathBuf {
+        let key = project
+            .dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("build");
+        self.root.join(key)
+    }
+}
 
 #[async_trait]
 impl Builder for StaticBuilder {
@@ -26,11 +47,7 @@ impl Builder for StaticBuilder {
             )));
         }
 
-        let build_dir = project
-            .dir
-            .parent()
-            .unwrap_or(project.dir.as_path())
-            .join("build");
+        let build_dir = self.artifact_dir(project);
         if build_dir.exists() {
             tokio::fs::remove_dir_all(&build_dir)
                 .await
@@ -40,6 +57,15 @@ impl Builder for StaticBuilder {
             .await
             .map_err(|err| Error::Build(err.to_string()))?;
 
+        // The agent writes into a git checkout; repository metadata is never
+        // part of the artifact.
+        let git_dir = build_dir.join(".git");
+        if git_dir.exists() {
+            tokio::fs::remove_dir_all(&git_dir)
+                .await
+                .map_err(|err| Error::Build(err.to_string()))?;
+        }
+
         Ok(Artifact {
             dir: build_dir,
             manifest: project.manifest.clone(),
@@ -47,16 +73,33 @@ impl Builder for StaticBuilder {
     }
 }
 
-/// Publishes artifacts under a directory the web server exposes at `/apps/`.
-/// The Docker/Kubernetes/PaaS adapters implement the same trait and report
-/// their own URL.
+/// Publishes artifacts under the deployments root. Each attempt gets an
+/// immutable version directory and a project-level `current` pointer selects
+/// which version is served.
 pub struct LocalDeployer {
     root: PathBuf,
 }
 
 impl LocalDeployer {
+    /// `root` is the deployments directory.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn project_dir(&self, project: &Project) -> PathBuf {
+        self.root.join(project.id.to_string())
+    }
+
+    fn version_dir(&self, project: &Project, attempt: AttemptId) -> PathBuf {
+        self.project_dir(project).join(attempt.to_string())
+    }
+
+    fn pointer_path(&self, project: &Project) -> PathBuf {
+        self.project_dir(project).join("current")
     }
 }
 
@@ -66,25 +109,69 @@ impl Deployer for LocalDeployer {
         "local"
     }
 
-    async fn deploy(&self, artifact: &Artifact, job: JobId) -> Result<Deployment> {
-        let dest = self.root.join(job.to_string());
-        if dest.exists() {
-            tokio::fs::remove_dir_all(&dest)
+    async fn stage(
+        &self,
+        artifact: &Artifact,
+        project: &Project,
+        attempt: AttemptId,
+    ) -> Result<Deployment> {
+        let project_dir = self.project_dir(project);
+        let version_dir = self.version_dir(project, attempt);
+        let staging_dir = project_dir.join(format!("{attempt}.tmp"));
+
+        tokio::fs::create_dir_all(&project_dir)
+            .await
+            .map_err(|err| Error::Deploy(err.to_string()))?;
+        if staging_dir.exists() {
+            tokio::fs::remove_dir_all(&staging_dir)
                 .await
                 .map_err(|err| Error::Deploy(err.to_string()))?;
         }
-        copy_dir(&artifact.dir, &dest)
+        if version_dir.exists() {
+            tokio::fs::remove_dir_all(&version_dir)
+                .await
+                .map_err(|err| Error::Deploy(err.to_string()))?;
+        }
+        copy_dir(&artifact.dir, &staging_dir)
             .await
             .map_err(|err| Error::Deploy(err.to_string()))?;
-        tokio::fs::create_dir_all(&self.root)
+        tokio::fs::rename(&staging_dir, &version_dir)
             .await
             .map_err(|err| Error::Deploy(err.to_string()))?;
 
         Ok(Deployment {
-            url: format!("/apps/{job}/"),
-            target: dest.display().to_string(),
+            url: project.url.clone(),
+            target: version_dir.display().to_string(),
             adapter: self.name().to_string(),
         })
+    }
+
+    async fn activate(
+        &self,
+        project: &Project,
+        attempt: AttemptId,
+        _deployment: &Deployment,
+    ) -> Result<()> {
+        let project_dir = self.project_dir(project);
+        tokio::fs::create_dir_all(&project_dir)
+            .await
+            .map_err(|err| Error::Deploy(err.to_string()))?;
+        let temporary = project_dir.join("current.tmp");
+        tokio::fs::write(&temporary, attempt.to_string())
+            .await
+            .map_err(|err| Error::Deploy(err.to_string()))?;
+        tokio::fs::rename(&temporary, self.pointer_path(project))
+            .await
+            .map_err(|err| Error::Deploy(err.to_string()))?;
+        Ok(())
+    }
+
+    async fn deactivate(&self, project: &Project) -> Result<()> {
+        match tokio::fs::remove_file(self.pointer_path(project)).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(Error::Deploy(err.to_string())),
+        }
     }
 }
 
@@ -105,30 +192,190 @@ fn safe_join(base: &Path, relative: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workbench_core::AppKind;
+    use workbench_core::{AppKind, Manifest};
 
-    fn project(dir: &Path) -> GeneratedProject {
+    fn manifest() -> Manifest {
+        Manifest {
+            name: "demo".into(),
+            kind: AppKind::Static,
+            entry: "index.html".into(),
+            description: None,
+        }
+    }
+
+    fn generated(dir: &Path) -> GeneratedProject {
         GeneratedProject {
             dir: dir.to_path_buf(),
-            manifest: workbench_core::Manifest {
-                name: "demo".into(),
-                kind: AppKind::Static,
-                entry: "index.html".into(),
-                description: None,
-            },
+            manifest: manifest(),
         }
+    }
+
+    fn artifact(dir: &Path) -> Artifact {
+        Artifact {
+            dir: dir.to_path_buf(),
+            manifest: manifest(),
+        }
+    }
+
+    fn project() -> Project {
+        Project::new(
+            "coffee-shop",
+            "Coffee Shop",
+            "file:///repos/coffee-shop.git",
+        )
     }
 
     #[tokio::test]
     async fn build_rejects_traversal_entries() {
         let dir = tempfile::tempdir().unwrap();
-        let mut project = project(dir.path());
+        let mut project = generated(&dir.path().join("attempt"));
+        tokio::fs::create_dir_all(&project.dir).await.unwrap();
         project.manifest.entry = "../secret".into();
-        tokio::fs::write(dir.path().join("index.html"), "hi")
+        tokio::fs::write(project.dir.join("index.html"), "hi")
             .await
             .unwrap();
 
-        let err = StaticBuilder.build(&project).await.unwrap_err();
+        let err = StaticBuilder::new(dir.path().join("builds"))
+            .build(&project)
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::Build(_)));
+    }
+
+    #[tokio::test]
+    async fn build_copies_agent_files_without_git_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempt_dir = dir.path().join("worktrees").join("attempt-1");
+        tokio::fs::create_dir_all(attempt_dir.join(".git"))
+            .await
+            .unwrap();
+        tokio::fs::write(attempt_dir.join("index.html"), "hi")
+            .await
+            .unwrap();
+        tokio::fs::write(attempt_dir.join(".git/HEAD"), "ref")
+            .await
+            .unwrap();
+
+        let artifact = StaticBuilder::new(dir.path().join("builds"))
+            .build(&generated(&attempt_dir))
+            .await
+            .unwrap();
+        assert_eq!(artifact.dir, dir.path().join("builds").join("attempt-1"));
+        assert!(artifact.dir.join("index.html").is_file());
+        assert!(!artifact.dir.join(".git").exists());
+    }
+
+    #[tokio::test]
+    async fn stage_creates_an_immutable_version_without_activating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let deployer = LocalDeployer::new(dir.path().join("deployments"));
+        let project = project();
+        let attempt = AttemptId::new_v4();
+        let artifact_dir = dir.path().join("artifact");
+        tokio::fs::create_dir_all(&artifact_dir).await.unwrap();
+        tokio::fs::write(artifact_dir.join("index.html"), "content A")
+            .await
+            .unwrap();
+
+        let deployment = deployer
+            .stage(&artifact(&artifact_dir), &project, attempt)
+            .await
+            .unwrap();
+        assert_eq!(deployment.url, "/apps/projects/coffee-shop/");
+        assert_eq!(deployment.adapter, "local");
+        assert_eq!(
+            Path::new(&deployment.target),
+            deployer.version_dir(&project, attempt)
+        );
+        assert!(Path::new(&deployment.target).join("index.html").is_file());
+
+        let project_dir = deployer.project_dir(&project);
+        assert!(!project_dir.join("current").exists());
+        assert!(!project_dir.join(format!("{attempt}.tmp")).exists());
+    }
+
+    #[tokio::test]
+    async fn activate_switches_the_pointer_and_keeps_older_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let deployer = LocalDeployer::new(dir.path().join("deployments"));
+        let project = project();
+
+        let older = AttemptId::new_v4();
+        let newer = AttemptId::new_v4();
+        for (attempt, content) in [(older, "content A"), (newer, "content B")] {
+            let artifact_dir = dir.path().join(format!("artifact-{attempt}"));
+            tokio::fs::create_dir_all(&artifact_dir).await.unwrap();
+            tokio::fs::write(artifact_dir.join("index.html"), content)
+                .await
+                .unwrap();
+            let deployment = deployer
+                .stage(&artifact(&artifact_dir), &project, attempt)
+                .await
+                .unwrap();
+            deployer
+                .activate(&project, attempt, &deployment)
+                .await
+                .unwrap();
+        }
+
+        let current = tokio::fs::read_to_string(deployer.pointer_path(&project))
+            .await
+            .unwrap();
+        assert_eq!(current, newer.to_string());
+        assert_eq!(
+            tokio::fs::read_to_string(deployer.version_dir(&project, older).join("index.html"))
+                .await
+                .unwrap(),
+            "content A"
+        );
+    }
+
+    #[tokio::test]
+    async fn staging_a_new_version_leaves_the_pointer_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let deployer = LocalDeployer::new(dir.path().join("deployments"));
+        let project = project();
+        let artifact_dir = dir.path().join("artifact");
+        tokio::fs::create_dir_all(&artifact_dir).await.unwrap();
+        tokio::fs::write(artifact_dir.join("index.html"), "A")
+            .await
+            .unwrap();
+
+        let first = AttemptId::new_v4();
+        let deployment = deployer
+            .stage(&artifact(&artifact_dir), &project, first)
+            .await
+            .unwrap();
+        deployer
+            .activate(&project, first, &deployment)
+            .await
+            .unwrap();
+
+        let second = AttemptId::new_v4();
+        deployer
+            .stage(&artifact(&artifact_dir), &project, second)
+            .await
+            .unwrap();
+        let current = tokio::fs::read_to_string(deployer.pointer_path(&project))
+            .await
+            .unwrap();
+        assert_eq!(current, first.to_string());
+    }
+
+    #[tokio::test]
+    async fn deactivate_removes_the_pointer_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let deployer = LocalDeployer::new(dir.path().join("deployments"));
+        let project = project();
+        tokio::fs::create_dir_all(deployer.project_dir(&project))
+            .await
+            .unwrap();
+        tokio::fs::write(deployer.pointer_path(&project), "old")
+            .await
+            .unwrap();
+
+        deployer.deactivate(&project).await.unwrap();
+        assert!(!deployer.pointer_path(&project).exists());
+        deployer.deactivate(&project).await.unwrap();
     }
 }

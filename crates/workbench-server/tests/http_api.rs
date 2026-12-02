@@ -1,0 +1,369 @@
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::*;
+use serde_json::json;
+use uuid::Uuid;
+
+#[tokio::test]
+async fn route_status_matrix() {
+    let (server, _dir) = test_server().await;
+    let router = server.router();
+
+    assert_eq!(
+        call(&router, Method::GET, "/", None).await.status(),
+        StatusCode::OK
+    );
+
+    let project = create_project(&router, Some("Coffee Shop")).await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+    assert_eq!(project["slug"], "coffee-shop");
+    assert_eq!(project["url"], "/apps/projects/coffee-shop/");
+
+    let health = call(&router, Method::GET, "/api/health", None).await;
+    assert_eq!(health.status(), StatusCode::OK);
+    let health = json(health).await;
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["projects"], 1);
+    assert_eq!(health["attempts"], 0);
+
+    let list = call(&router, Method::GET, "/api/projects", None).await;
+    assert_eq!(list.status(), StatusCode::OK);
+    assert_eq!(json(list).await.as_array().unwrap().len(), 1);
+
+    let read = call(
+        &router,
+        Method::GET,
+        &format!("/api/projects/{project_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(json(read).await["id"], project_id.clone());
+
+    let invalid = call(&router, Method::GET, "/api/projects/not-a-uuid", None).await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert!(json(invalid).await["error"].is_string());
+
+    let unknown = call(
+        &router,
+        Method::GET,
+        &format!("/api/projects/{}", Uuid::new_v4()),
+        None,
+    )
+    .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert!(json(unknown).await["error"].is_string());
+
+    let attempt = submit_attempt(&router, &project_id, "add a contact page").await;
+    let attempt_id = attempt["id"].as_str().unwrap().to_string();
+    assert_eq!(attempt["project_id"], project_id.clone());
+    assert_eq!(attempt["stage"], "queued");
+    assert!(!attempt["logs"].as_array().unwrap().is_empty());
+
+    let attempts = call(
+        &router,
+        Method::GET,
+        &format!("/api/projects/{project_id}/attempts"),
+        None,
+    )
+    .await;
+    assert_eq!(attempts.status(), StatusCode::OK);
+    assert_eq!(json(attempts).await.as_array().unwrap().len(), 1);
+
+    let attempt_read = call(
+        &router,
+        Method::GET,
+        &format!("/api/attempts/{attempt_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(attempt_read.status(), StatusCode::OK);
+    assert_eq!(json(attempt_read).await["id"], attempt_id.clone());
+
+    let bad_attempt = call(&router, Method::GET, "/api/attempts/not-a-uuid", None).await;
+    assert_eq!(bad_attempt.status(), StatusCode::BAD_REQUEST);
+
+    let missing_attempt = call(
+        &router,
+        Method::GET,
+        &format!("/api/attempts/{}", Uuid::new_v4()),
+        None,
+    )
+    .await;
+    assert_eq!(missing_attempt.status(), StatusCode::NOT_FOUND);
+
+    let bad_project_id = call(
+        &router,
+        Method::POST,
+        "/api/projects/not-a-uuid/attempts",
+        Some(json!({ "prompt": "x" })),
+    )
+    .await;
+    assert_eq!(bad_project_id.status(), StatusCode::BAD_REQUEST);
+
+    let unknown_project = call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{}/attempts", Uuid::new_v4()),
+        Some(json!({ "prompt": "x" })),
+    )
+    .await;
+    assert_eq!(unknown_project.status(), StatusCode::NOT_FOUND);
+    assert!(json(unknown_project).await["error"].is_string());
+
+    let bad_list = call(
+        &router,
+        Method::GET,
+        "/api/projects/not-a-uuid/attempts",
+        None,
+    )
+    .await;
+    assert_eq!(bad_list.status(), StatusCode::BAD_REQUEST);
+
+    let unknown_list = call(
+        &router,
+        Method::GET,
+        &format!("/api/projects/{}/attempts", Uuid::new_v4()),
+        None,
+    )
+    .await;
+    assert_eq!(unknown_list.status(), StatusCode::NOT_FOUND);
+
+    let redirect = call(&router, Method::GET, "/apps/projects/coffee-shop", None).await;
+    assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        redirect.headers()["location"],
+        "/apps/projects/coffee-shop/"
+    );
+
+    let unknown_slug = call(&router, Method::GET, "/apps/projects/nope/", None).await;
+    assert_eq!(unknown_slug.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn removed_routes_are_gone() {
+    let (server, _dir) = test_server().await;
+    let router = server.router();
+    let project = create_project(&router, Some("notes")).await;
+    let project_id = project["id"].as_str().unwrap();
+    let attempt_id = submit_attempt(&router, project_id, "hello").await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (method, uri) in [
+        (Method::GET, "/api/requests".to_string()),
+        (Method::POST, "/api/requests".to_string()),
+        (Method::GET, format!("/api/requests/{attempt_id}")),
+        (Method::GET, format!("/apps/{attempt_id}")),
+        (Method::GET, format!("/apps/{attempt_id}/")),
+        (Method::GET, format!("/apps/{attempt_id}/index.html")),
+    ] {
+        let response = call(&router, method.clone(), &uri, None).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "{method} {uri} should be removed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_creation_parses_and_validates_the_body() {
+    let (server, _dir) = test_server().await;
+    let router = server.router();
+
+    let default = create_project(&router, None).await;
+    assert_eq!(default["slug"], "project");
+    assert_eq!(default["url"], "/apps/projects/project/");
+
+    let named = create_project(&router, Some("Coffee Shop")).await;
+    assert_eq!(named["slug"], "coffee-shop");
+    assert_eq!(named["name"], "Coffee Shop");
+    assert_eq!(named["url"], "/apps/projects/coffee-shop/");
+    assert!(!named["repository_url"].as_str().unwrap().is_empty());
+
+    for body in [
+        json!({ "name": 42 }),
+        json!({ "name": null }),
+        json!({ "name": ["x"] }),
+        json!({ "name": "x", "unknown": true }),
+        json!([{ "name": "x" }]),
+    ] {
+        let response = call(&router, Method::POST, "/api/projects", Some(body.clone())).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "body {body} should be rejected"
+        );
+        assert!(json(response).await["error"].is_string());
+    }
+
+    let malformed = call_raw(
+        &router,
+        Method::POST,
+        "/api/projects",
+        Some("application/json"),
+        axum::body::Body::from("{\"name\":"),
+    )
+    .await;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert!(json(malformed).await["error"].is_string());
+
+    // Nothing above created a project besides the two valid ones.
+    let list = json(call(&router, Method::GET, "/api/projects", None).await).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn duplicate_names_receive_distinct_slugs_and_identities() {
+    let (server, _dir) = test_server().await;
+    let router = server.router();
+
+    let first = create_project(&router, Some("notes")).await;
+    let second = create_project(&router, Some("notes")).await;
+
+    assert_eq!(first["slug"], "notes");
+    assert_eq!(second["slug"], "notes-2");
+    assert_ne!(first["id"], second["id"]);
+    assert_ne!(first["repository_url"], second["repository_url"]);
+    assert_ne!(first["url"], second["url"]);
+
+    // Newest first.
+    let list = json(call(&router, Method::GET, "/api/projects", None).await).await;
+    let list = list.as_array().unwrap();
+    assert_eq!(list[0]["id"], second["id"]);
+    assert_eq!(list[1]["id"], first["id"]);
+}
+
+#[tokio::test]
+async fn attempt_submission_validates_prompt_and_project() {
+    let (server, _dir) = test_server().await;
+    let router = server.router();
+    let project = create_project(&router, Some("notes")).await;
+    let project_id = project["id"].as_str().unwrap();
+
+    for body in [
+        json!({}),
+        json!({ "prompt": "" }),
+        json!({ "prompt": "   " }),
+        json!({ "prompt": 42 }),
+        json!({ "prompt": "x", "unknown": true }),
+    ] {
+        let response = call(
+            &router,
+            Method::POST,
+            &format!("/api/projects/{project_id}/attempts"),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "body {body} should be rejected"
+        );
+        assert!(json(response).await["error"].is_string());
+    }
+
+    let missing_project = call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{}/attempts", Uuid::new_v4()),
+        Some(json!({ "prompt": "add a page" })),
+    )
+    .await;
+    assert_eq!(missing_project.status(), StatusCode::NOT_FOUND);
+
+    let attempts = json(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/attempts"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(attempts.as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn attempts_are_scoped_and_listed_newest_first() {
+    let (server, _dir) = test_server().await;
+    let router = server.router();
+
+    let alpha = create_project(&router, Some("alpha")).await;
+    let beta = create_project(&router, Some("beta")).await;
+    let alpha_id = alpha["id"].as_str().unwrap();
+    let beta_id = beta["id"].as_str().unwrap();
+
+    let first = submit_attempt(&router, alpha_id, "first alpha attempt").await;
+    let second = submit_attempt(&router, alpha_id, "second alpha attempt").await;
+    let other = submit_attempt(&router, beta_id, "only beta attempt").await;
+
+    let alpha_attempts = json(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{alpha_id}/attempts"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let alpha_attempts = alpha_attempts.as_array().unwrap();
+    assert_eq!(alpha_attempts.len(), 2);
+    assert_eq!(alpha_attempts[0]["id"], second["id"]);
+    assert_eq!(alpha_attempts[1]["id"], first["id"]);
+    assert!(alpha_attempts
+        .iter()
+        .all(|attempt| attempt["project_id"] == alpha_id));
+
+    let beta_attempts = json(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{beta_id}/attempts"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let beta_attempts = beta_attempts.as_array().unwrap();
+    assert_eq!(beta_attempts.len(), 1);
+    assert_eq!(beta_attempts[0]["id"], other["id"]);
+
+    let read = json(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/attempts/{}", other["id"].as_str().unwrap()),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(read["project_id"], beta_id);
+    assert!(read["logs"].is_array());
+}
+
+#[tokio::test]
+async fn health_counts_projects_and_attempts() {
+    let (server, _dir) = test_server().await;
+    let router = server.router();
+
+    let empty = json(call(&router, Method::GET, "/api/health", None).await).await;
+    assert_eq!(empty["projects"], 0);
+    assert_eq!(empty["attempts"], 0);
+
+    let project = create_project(&router, Some("notes")).await;
+    submit_attempt(&router, project["id"].as_str().unwrap(), "hello").await;
+
+    let health = json(call(&router, Method::GET, "/api/health", None).await).await;
+    assert_eq!(
+        health,
+        json!({ "status": "ok", "projects": 1, "attempts": 1 }),
+        "health reports stored counts"
+    );
+}

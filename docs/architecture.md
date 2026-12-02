@@ -1,14 +1,19 @@
 # Architecture
 
 Workbench is a software factory: a request goes in, a running deployment comes
-out. Every request follows the same pipeline, and every adapter boundary is a
-trait so local stubs can be replaced with real infrastructure without changing
-the surfaces or the pipeline.
+out. A request is always an **attempt** on a durable **project**; the project
+owns one git repository and one stable URL, and every attempt is a commit in
+that repository. Every adapter boundary is a trait, so local stubs can be
+replaced with real infrastructure without changing the surfaces or the
+pipeline.
 
 ## Goals
 
 - One standard path for every build: **generate → build → deploy**.
-- Two equivalent entry points: a web UI/HTTP API and an MCP server.
+- Two equivalent entry points: a web UI/HTTP API and an MCP server, sharing
+  the project/attempt JSON contract and the same pipeline.
+- Durable projects and attempts that survive restarts, with history kept as
+  repository commits.
 - Deployment behind adapters, so Docker, Kubernetes, or a PaaS can be added
   without touching callers.
 - A walking skeleton that runs with no credentials and no external services.
@@ -16,7 +21,8 @@ the surfaces or the pipeline.
 ## Non-goals (for now)
 
 - Authentication, multi-tenancy, quotas.
-- Durable job storage and horizontal workers.
+- Multi-process workers, a durable queue, resuming interrupted attempts.
+- Migrating the earlier job-based data layout.
 - A real model-backed agent (the current agent is deterministic).
 - Container image builds and remote deploys **for generated apps** (the traits
   exist; adapters are next). Workbench itself is already containerized and
@@ -25,37 +31,51 @@ the surfaces or the pipeline.
 ## Pipeline
 
 ```
-client (web / MCP)
-      │  submit prompt
-      ▼
-  FactoryService ──► JobStore (status, logs)
+client (web / HTTP / MCP)
+      │  create project (once)               │ submit attempt (prompt)
+      ▼                                      ▼
+  Factory ──► Store (SQLite: projects, attempts, logs, deployments)
       │
-      ├─ Generating : Agent   ─► project on disk (app.json + files)
-      ├─ Building   : Builder ─► immutable artifact tree
-      └─ Deploying  : Deployer─► running app + URL
-                                     │
-                                     ▼
-                              Deployed (terminal)
+      │  per-project FIFO queue
+      ▼
+  attempt: generating ─► building ─► deploying ─► deployed
+      │         │            │            │
+      │         │            │            └─ Deployer::stage  (immutable version)
+      │         │            └─ Builder     (artifact tree)
+      │         └─ Repository::checkout + Agent, then commit and push
+      └─ on any error: failed (no deployment, published app untouched)
 ```
 
-A job moves `queued → generating → building → deploying → deployed`, or ends in
-`failed` with the error recorded. Each transition appends a log line and
-persists the job, so any surface sees the same progress.
+An attempt moves `queued → generating → building → deploying → deployed`, or
+ends in `failed` with the error recorded. `deployed` and `failed` are terminal.
+Each transition appends a log line and updates `updated_at`, so any surface sees
+the same progress. `Factory` records the attempt as `deployed` before the
+deployment pointer is switched; content is never served before that point.
+
+Attempts on one project run one at a time in submission order through a
+per-project channel; attempts on different projects run concurrently. The queue
+is in memory, so an attempt interrupted by a restart is marked `failed` on
+startup (see _Startup and recovery_).
 
 The pipeline lives in `workbench-core::Factory`; surfaces never call adapters
-directly. That is what makes "standard fashion" enforceable: adding a new
+directly. That is what makes the standard path enforceable: adding a new
 surface cannot skip stages.
 
 ## Domain model
 
-| Type               | Meaning                                                  |
-| ------------------ | -------------------------------------------------------- |
-| `BuildRequest`     | `prompt` plus optional `name`.                           |
-| `Job`              | Identity, stage, logs, deployment, error, timestamps.    |
-| `Manifest`         | Standard app contract written by the agent (`app.json`). |
-| `GeneratedProject` | Agent output: directory + manifest.                      |
-| `Artifact`         | Build output: immutable directory + manifest.            |
-| `Deployment`       | URL, adapter-specific target, adapter name.              |
+| Type                | Meaning                                                                 |
+| ------------------- | ----------------------------------------------------------------------- |
+| `Project`           | Stable UUID, unique slug, repository URL, deployment URL, timestamps.   |
+| `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment. |
+| `GenerationRequest` | `prompt` plus the project `name` passed to the agent.                   |
+| `Manifest`          | Standard app contract written by the agent (`app.json`).                |
+| `GeneratedProject`  | Agent output: directory + manifest.                                     |
+| `Artifact`          | Build output: immutable directory + manifest.                           |
+| `Deployment`        | URL, adapter-specific target, adapter name.                             |
+
+A project's `url` is assigned at creation as `/apps/projects/<slug>/` and never
+changes. Slugs are lowercase ASCII, hyphen-separated, at most 48 characters;
+duplicates get the smallest free numeric suffix (`-2`, `-3`, …).
 
 ### App contract
 
@@ -71,8 +91,8 @@ Every generated project contains `app.json`:
 ```
 
 Builders and deployers validate the contract (entry exists, path stays inside
-the project) instead of guessing from file names. New runtimes add a
-`kind` (e.g. `server`) with their own builder.
+the project) instead of guessing from file names. New runtimes add a `kind`
+(e.g. `server`) with their own builder.
 
 ## Ports and adapters
 
@@ -80,9 +100,23 @@ Traits in `workbench-core::ports`:
 
 ```rust
 #[async_trait]
+pub trait Store: Send + Sync {
+    // project + attempt CRUD, fail_non_terminal_attempts, counts
+}
+
+#[async_trait]
+pub trait Repository: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn provision(&self, slug: &str) -> Result<String>; // clone URL
+    async fn checkout(&self, project: &Project, dir: &Path) -> Result<()>;
+    async fn commit_and_push(&self, project: &Project, attempt: AttemptId, dir: &Path, summary: &str) -> Result<()>;
+    async fn remove(&self, slug: &str) -> Result<()>; // rollback after a failed insert
+}
+
+#[async_trait]
 pub trait Agent {
     fn name(&self) -> &'static str;
-    async fn generate(&self, request: &BuildRequest, dir: &Path) -> Result<GeneratedProject>;
+    async fn generate(&self, request: &GenerationRequest, dir: &Path) -> Result<GeneratedProject>;
 }
 
 #[async_trait]
@@ -92,33 +126,67 @@ pub trait Builder {
 }
 
 #[async_trait]
-pub trait Deployer {
+pub trait Deployer: Send + Sync {
     fn name(&self) -> &'static str;
-    async fn deploy(&self, artifact: &Artifact, job: JobId) -> Result<Deployment>;
+    async fn stage(&self, artifact: &Artifact, project: &Project, attempt: AttemptId) -> Result<Deployment>;
+    async fn activate(&self, project: &Project, attempt: AttemptId, deployment: &Deployment) -> Result<()>;
 }
-
-pub trait JobStore { /* insert, get, list, update */ }
 ```
+
+`Deployer` is two-phase: `stage` writes an immutable version tree and `activate`
+switches the project's `current` pointer, so a failed or in-flight attempt can
+never replace live content.
 
 Current adapters:
 
-| Port       | Adapter         | Behavior                                                           |
-| ---------- | --------------- | ------------------------------------------------------------------ |
-| `Agent`    | `TemplateAgent` | Writes a static page from the prompt. Deterministic, no API key.   |
-| `Builder`  | `StaticBuilder` | Copies to a clean artifact tree, validates `app.json` + entry.     |
-| `Deployer` | `LocalDeployer` | Publishes under `$DATA_DIR/apps/<job-id>/`, served by the web app. |
-| `JobStore` | `InMemoryStore` | Process-local. Jobs are lost on restart.                           |
+| Port         | Adapter             | Behavior                                                                   |
+| ------------ | ------------------- | -------------------------------------------------------------------------- |
+| `Store`      | `SqliteStore`       | WAL SQLite at `$DATA/workbench.db`; one mutexed connection.                |
+| `Repository` | `LocalRepository`   | Bare repos under `$DATA/repos/`; no credentials or network.                |
+| `Repository` | `ForgejoRepository` | Forgejo HTTP API for creation/delete, git CLI for clone/commit/push.       |
+| `Agent`      | `TemplateAgent`     | Writes a static page from the prompt. Deterministic, no API key.           |
+| `Builder`    | `StaticBuilder`     | Copies to a clean artifact tree, validates `app.json` + entry.             |
+| `Deployer`   | `LocalDeployer`     | Stages `$DATA/deployments/<project-id>/<attempt-id>/`, switches `current`. |
 
-Wiring lives in `workbench-server::build_factory`. Replacing an adapter is a
-one-line change there; no surface or pipeline code moves.
+Repository operations shell out to the `git` CLI. A shared `GitRunner` sets
+`GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`, strips `GIT_TRACE*`, and uses
+an askpass script at `$DATA/git-askpass.sh` for Forgejo credentials, so the
+token never appears in the remote URL, argv, or `.git/config`.
+
+`ForgejoRepository::provision` always targets the configured organization:
+repositories are created at `https://<host>/<organization>/<prefix><slug>`
+using the Forgejo organization API. There is no user-namespace fallback, so
+generated projects stay segregated from personal repositories. The organization
+must already exist; a missing organization or a token without
+`write:organization` fails project creation with a repository error rather than
+falling back.
+
+Wiring lives in `workbench_server::Server::build`, the composition root. It
+creates the data directories, opens the store, runs startup recovery and
+pointer reconciliation, selects the repository adapter from configuration, and
+returns the factory plus the deployment root. Replacing an adapter is a one-line
+change there; no surface or pipeline code moves.
+
+### Startup and recovery
+
+1. Create `$WORKBENCH_DATA_DIR`, open `workbench.db`, create the schema.
+2. Mark every non-terminal attempt `failed` with "attempt interrupted by
+   restart" and append a log line; terminal attempts are untouched.
+3. Point each project's `current` at its newest `deployed` attempt, or delete
+   the pointer when there is none.
+4. Build adapters; fail fast on invalid configuration, a missing `git` binary,
+   or an unsupported database `user_version`.
+
+There is no migration path. An older data directory is abandoned; use a fresh
+one.
 
 ### Planned adapters
 
-- **Agent:** model-backed generation (tool loop + repository checkout),
-  emitting projects that satisfy the same contract.
+- **Agent:** model-backed generation, emitting projects that satisfy the same
+  contract.
 - **Builder:** container image builds; per-kind buildpacks.
+- **Repository:** other forges behind the same trait.
 - **Deployer:** Docker/Podman local runtime, Kubernetes, Fly/Render-style PaaS.
-- **JobStore:** SQLite/Postgres with a job queue for external workers.
 
 Deployers return a URL the client can open. For remote adapters that URL is
 absolute; the local adapter returns a path served by the factory itself.
@@ -129,28 +197,45 @@ Both surfaces share one `Factory` instance and the same adapters.
 
 ### HTTP API + UI
 
-| Method | Path                | Purpose                              |
-| ------ | ------------------- | ------------------------------------ |
-| GET    | `/`                 | Minimal build console (polling UI).  |
-| GET    | `/api/health`       | Liveness + job count.                |
-| POST   | `/api/requests`     | `{ "prompt", "name"? }` → `201 Job`. |
-| GET    | `/api/requests`     | All jobs, newest first.              |
-| GET    | `/api/requests/:id` | One job.                             |
-| GET    | `/apps/:id/*`       | Serve a locally deployed app.        |
+| Method | Path                                                    | Purpose                                   |
+| ------ | ------------------------------------------------------- | ----------------------------------------- |
+| GET    | `/`                                                     | Project-first console (polling UI).       |
+| GET    | `/api/health`                                           | Liveness plus project and attempt counts. |
+| POST   | `/api/projects`                                         | `{ "name"? }` → `201` project.            |
+| GET    | `/api/projects`                                         | All projects, newest first.               |
+| GET    | `/api/projects/:id`                                     | One project.                              |
+| POST   | `/api/projects/:id/attempts`                            | `{ "prompt" }` → `201` queued attempt.    |
+| GET    | `/api/projects/:id/attempts`                            | That project's attempts, newest first.    |
+| GET    | `/api/attempts/:id`                                     | One attempt with stage, logs, deployment. |
+| GET    | `/apps/projects/:slug`                                  | `308` to the trailing-slash URL.          |
+| GET    | `/apps/projects/:slug/`, `/apps/projects/:slug/{*path}` | Serve the current deployment, or `404`.   |
+
+There is no projectless request endpoint and no per-attempt app URL. Former
+request-shaped routes and UUID app paths return `404`.
+
+Serving resolves the slug through the store, reads the project's `current`
+pointer, and only then serves files from that version directory. Absolute
+paths, `..`, and symlinks that canonicalize outside the version directory are
+rejected.
 
 ### MCP (stdio)
 
 Tools:
 
-| Tool             | Arguments         | Result                        |
-| ---------------- | ----------------- | ----------------------------- |
-| `submit_request` | `prompt`, `name?` | Job JSON (queued).            |
-| `get_request`    | `id`              | Job JSON with stage/logs/URL. |
-| `list_requests`  | —                 | Job array, newest first.      |
+| Tool             | Arguments              | Result                        |
+| ---------------- | ---------------------- | ----------------------------- |
+| `create_project` | `name?`                | Project JSON.                 |
+| `list_projects`  | —                      | Project array, newest first.  |
+| `get_project`    | `id`                   | Project JSON.                 |
+| `submit_attempt` | `project_id`, `prompt` | Queued attempt JSON.          |
+| `list_attempts`  | `id` (project)         | Attempt array, newest first.  |
+| `get_attempt`    | `id` (attempt)         | Attempt JSON with stage/logs. |
 
-Transport is line-delimited JSON-RPC 2.0 (`initialize`, `tools/list`,
-`tools/call`; notifications are not answered). Logs go to stderr so stdout
-stays protocol-clean. The server reports protocol version `2024-11-05`.
+Argument problems return a tool result with `isError: true`; an unknown tool
+name is a JSON-RPC error `-32602`. Transport is line-delimited JSON-RPC 2.0
+(`initialize`, `ping`, `tools/list`, `tools/call`; notifications are not
+answered). Logs go to stderr so stdout stays protocol-clean. The server reports
+protocol version `2024-11-05`.
 
 Example MCP client config:
 
@@ -170,46 +255,65 @@ Example MCP client config:
 
 ```
 $WORKBENCH_DATA_DIR/
-  jobs/<job-id>/app/      generated project
-  jobs/<job-id>/build/    build artifact
-  apps/<job-id>/          deployed app served at /apps/<job-id>/
+  workbench.db                     projects and attempts (WAL)
+  workbench.db-wal, workbench.db-shm
+  git-askpass.sh                   mode 0700, no secret
+  repos/<slug>.git/                local bare repositories (default adapter)
+  worktrees/<attempt-id>/          one fresh clone per attempt
+  builds/<attempt-id>/             builder artifact
+  deployments/<project-id>/<attempt-id>/   immutable staged version
+  deployments/<project-id>/current         pointer file with an attempt id
 ```
+
+Worktrees, builds, and deployments are siblings, never inside a worktree, so
+`git add --all` cannot pick up build or deployment output. Old `jobs/` and
+`apps/<uuid>/` trees are ignored and never read.
+
+## Failure semantics
+
+- Adapter errors are wrapped per stage and stored on the attempt; the attempt
+  ends `failed` with `deployment` absent.
+- A failed attempt never touches the project's `current` pointer, so the last
+  deployed content stays live.
+- Empty prompts are rejected before an attempt is created (HTTP `400`, MCP tool
+  error).
+- If the repository push fails, the attempt fails and the project stays
+  readable and usable for later attempts.
+- Artifact and deployment paths are validated against traversal; symlinks are
+  not followed outside the version directory.
+- An attempt interrupted by a restart becomes `failed` with an interruption log
+  line; a crash between recording `deployed` and switching the pointer is
+  repaired at startup.
 
 ## Deploying workbench itself
 
 Workbench is a container image built from the repository `Dockerfile`, served
-by a TrueNAS SCALE custom app on hive. CI runs on every push to `main`:
-tests, image build, push to the Forgejo registry, then
-`app.redeploy` followed by a wait for `RUNNING`.
+by a TrueNAS SCALE custom app on hive. Hive no longer exposes the REST API, so
+CI talks to the TrueNAS MCP server at `https://hive-mcp.58lab.org/mcp`
+(JSON-RPC over HTTPS). On every push to `main`: tests, image build, push to the
+Forgejo registry, `app_pull_images` for an existing app (or `app.create` with a
+structured `custom_compose_config` for the first install), then a wait for the
+job and for `RUNNING`.
 
 This is deliberately separate from the `Deployer` port: the port deploys
-_factory output_, while this pipeline deploys _the factory_. They share the
-same principle — one standard path, configured in one place. Details and
-secrets are in [deployment.md](deployment.md).
-
-## Failure semantics
-
-- Adapter errors are wrapped per stage (`Agent`, `Build`, `Deploy`) and stored
-  on the job; the job ends `failed`.
-- Empty prompts are rejected before a job is created (HTTP `400`, MCP tool
-  error).
-- Artifact paths are validated against traversal; symlinks are not followed in
-  the served tree (`canonicalize` + prefix check).
-- A failed job never reports a deployment.
+_factory output_, while this pipeline deploys _the factory_. They share the same
+principle — one standard path, configured in one place. Details and secrets are
+in [deployment.md](deployment.md).
 
 ## Security posture
 
 The skeleton assumes trusted local use. Before exposing it:
 
 - Sandbox the agent and build steps (no host credentials, resource limits).
-- Add auth to HTTP and MCP, and authorization per job.
-- Replace in-memory storage with durable, access-checked storage.
+- Add auth to HTTP and MCP, and authorization per project.
 - Put deploys behind the same auth and review generated content.
+- Protect the Forgejo token; it grants repository write access and is kept out
+  of logs, URLs, and argv.
 
 ## Roadmap
 
 1. Model-backed agent emitting the standard contract.
 2. Container builder + Docker deploy adapter.
-3. Durable store and a real queue (workers, retries, cancellation).
+3. Bounded and durable attempt queue with cancellation.
 4. Auth, quotas, per-user namespaces.
 5. Deployment history, rollback, and per-app logs.

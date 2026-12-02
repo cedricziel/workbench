@@ -1,0 +1,305 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::Command;
+use workbench_core::util::redact;
+use workbench_core::Result;
+
+/// Git tracing variables are removed from every child process so a debug build
+/// of the runtime cannot write commands, including headers, to a trace file.
+pub const REMOVED_GIT_ENV: &[&str] = &[
+    "GIT_TRACE",
+    "GIT_TRACE_PACKET",
+    "GIT_TRACE_SETUP",
+    "GIT_TRACE_PERFORMANCE",
+    "GIT_TRACE_CURL",
+    "GIT_TRACE_CURL_NO_DATA",
+    "GIT_TRACE_REDACT",
+    "GIT_TRACE2",
+    "GIT_TRACE2_BRIEF",
+    "GIT_TRACE2_CONFIG_PARAMS",
+    "GIT_TRACE2_DST_DEBUG",
+    "GIT_TRACE2_EVENT",
+    "GIT_TRACE2_PERF",
+];
+
+/// Askpass helper. It contains no secret: git passes the prompt as `$1`, and
+/// the helper reads the username or token from its environment. This keeps the
+/// token out of the remote URL, `.git/config`, and argv.
+pub const ASKPASS_SCRIPT: &str = r#"#!/bin/sh
+case "$1" in
+  *Username*|*username*) printf '%s\n' "${WORKBENCH_GIT_USERNAME}" ;;
+  *) printf '%s\n' "${WORKBENCH_GIT_TOKEN}" ;;
+esac
+"#;
+
+pub fn write_askpass_script(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, ASKPASS_SCRIPT)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Shared `git` CLI runner for repository adapters.
+#[derive(Clone, Default)]
+pub struct GitRunner {
+    askpass: Option<PathBuf>,
+    username: Option<String>,
+    token: Option<String>,
+}
+
+impl GitRunner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_credentials(
+        askpass: impl Into<PathBuf>,
+        username: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Self {
+        Self {
+            askpass: Some(askpass.into()),
+            username: Some(username.into()),
+            token: Some(token.into()),
+        }
+    }
+
+    /// Environment variables applied to every git child. Exposed for tests so
+    /// they can inspect the command contract without running `Command`.
+    pub fn env_pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = vec![
+            ("GIT_TERMINAL_PROMPT", "0".to_string()),
+            ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
+        ];
+        if let Some(askpass) = &self.askpass {
+            pairs.push(("GIT_ASKPASS", askpass.display().to_string()));
+        }
+        if let Some(username) = &self.username {
+            pairs.push(("WORKBENCH_GIT_USERNAME", username.clone()));
+        }
+        if let Some(token) = &self.token {
+            pairs.push(("WORKBENCH_GIT_TOKEN", token.clone()));
+        }
+        pairs
+    }
+
+    pub fn command(&self, dir: Option<&Path>) -> Command {
+        let mut command = Command::new("git");
+        for (key, value) in self.env_pairs() {
+            command.env(key, value);
+        }
+        for key in REMOVED_GIT_ENV {
+            command.env_remove(key);
+        }
+        if let Some(dir) = dir {
+            command.current_dir(dir);
+        }
+        command
+    }
+
+    pub async fn run(&self, dir: Option<&Path>, args: &[&str], what: &str) -> Result<String> {
+        let mut command = self.command(dir);
+        command.args(args);
+        let output = command.output().await.map_err(|err| {
+            workbench_core::Error::Repository(format!("git {what} failed to start: {err}"))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(workbench_core::Error::Repository(
+                self.redact(&format!("git {what} failed: {}", stderr.trim())),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    pub async fn succeeds(&self, dir: Option<&Path>, args: &[&str]) -> bool {
+        let mut command = self.command(dir);
+        command
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        matches!(command.status().await, Ok(status) if status.success())
+    }
+
+    /// Removes the credential from captured git or HTTP output.
+    pub fn redact(&self, text: &str) -> String {
+        match &self.token {
+            Some(token) => redact(token, text),
+            None => text.to_string(),
+        }
+    }
+}
+
+/// Clones `url` into a fresh directory. Empty repositories are left on an
+/// unborn `HEAD`, so a branch has to be created before the first commit.
+pub(crate) async fn clone_into(runner: &GitRunner, url: &str, dir: &Path) -> Result<()> {
+    if dir.exists() {
+        tokio::fs::remove_dir_all(dir).await?;
+    }
+    if let Some(parent) = dir.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let dir = dir.to_str().ok_or_else(|| {
+        workbench_core::Error::Repository(format!("worktree path is not utf-8: {}", dir.display()))
+    })?;
+    runner
+        .run(None, &["clone", "--quiet", url, dir], "clone")
+        .await?;
+    if !runner
+        .succeeds(
+            Some(Path::new(dir)),
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+        )
+        .await
+    {
+        runner
+            .run(
+                Some(Path::new(dir)),
+                &["checkout", "-b", "main"],
+                "checkout",
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// Commits the whole working tree once (even when nothing changed) and pushes
+/// it to the repository's `main`.
+pub(crate) async fn commit_and_push(
+    runner: &GitRunner,
+    dir: &Path,
+    attempt: workbench_core::AttemptId,
+    summary: &str,
+) -> Result<()> {
+    let summary = summary.lines().next().unwrap_or_default().trim();
+    let message = if summary.is_empty() {
+        format!("attempt {attempt}")
+    } else {
+        format!("attempt {attempt}: {summary}")
+    };
+    runner.run(Some(dir), &["add", "--all"], "add").await?;
+    runner
+        .run(
+            Some(dir),
+            &[
+                "-c",
+                "user.name=workbench",
+                "-c",
+                "user.email=workbench@localhost",
+                "commit",
+                "--allow-empty",
+                "-m",
+                &message,
+            ],
+            "commit",
+        )
+        .await?;
+    runner
+        .run(
+            Some(dir),
+            &["push", "origin", "HEAD:refs/heads/main"],
+            "push",
+        )
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_env_sets_safety_variables_and_credentials() {
+        let runner = GitRunner::with_credentials("/data/git-askpass.sh", "acme", "tok-123");
+        let env = runner.env_pairs();
+        assert!(env.contains(&("GIT_TERMINAL_PROMPT", "0".to_string())));
+        assert!(env.contains(&("GIT_CONFIG_NOSYSTEM", "1".to_string())));
+        assert!(env.contains(&("GIT_ASKPASS", "/data/git-askpass.sh".to_string())));
+        assert!(env.contains(&("WORKBENCH_GIT_USERNAME", "acme".to_string())));
+        assert!(env.contains(&("WORKBENCH_GIT_TOKEN", "tok-123".to_string())));
+    }
+
+    #[test]
+    fn plain_git_env_has_no_credentials() {
+        let env = GitRunner::new().env_pairs();
+        assert!(!env.iter().any(|(key, _)| *key == "GIT_ASKPASS"));
+        assert!(!env.iter().any(|(key, _)| *key == "WORKBENCH_GIT_TOKEN"));
+    }
+
+    #[test]
+    fn every_trace_variable_is_removed() {
+        for key in [
+            "GIT_TRACE",
+            "GIT_TRACE_PACKET",
+            "GIT_TRACE_CURL",
+            "GIT_TRACE2",
+            "GIT_TRACE2_EVENT",
+        ] {
+            assert!(REMOVED_GIT_ENV.contains(&key), "{key} is not removed");
+        }
+    }
+
+    #[test]
+    fn redaction_hides_the_token() {
+        let runner = GitRunner::with_credentials("/tmp/askpass", "acme", "tok-123");
+        let stderr = "fatal: https://tok-123@code.example/acme/x.git rejected";
+        let redacted = runner.redact(stderr);
+        assert!(!redacted.contains("tok-123"));
+        assert!(redacted.contains("<redacted>"));
+    }
+
+    #[tokio::test]
+    async fn run_redacts_the_token_from_git_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = GitRunner::with_credentials(dir.path().join("askpass"), "acme", "tok-123");
+        let url = format!(
+            "file://{}/tok-123.git",
+            dir.path().join("missing").display()
+        );
+
+        let err = runner
+            .run(None, &["ls-remote", &url], "ls-remote")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, workbench_core::Error::Repository(_)));
+        let message = err.to_string();
+        assert!(!message.contains("tok-123"), "{message}");
+        assert!(message.contains("<redacted>"), "{message}");
+    }
+
+    #[test]
+    fn askpass_script_answers_username_and_password_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("git-askpass.sh");
+        write_askpass_script(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        let output = std::process::Command::new(&path)
+            .arg("Username for 'https://code.example': ")
+            .env("WORKBENCH_GIT_USERNAME", "acme")
+            .env("WORKBENCH_GIT_TOKEN", "tok-123")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "acme\n");
+
+        let output = std::process::Command::new(&path)
+            .arg("Password for 'https://acme@code.example': ")
+            .env("WORKBENCH_GIT_USERNAME", "acme")
+            .env("WORKBENCH_GIT_TOKEN", "tok-123")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "tok-123\n");
+    }
+}

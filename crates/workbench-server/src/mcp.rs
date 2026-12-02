@@ -1,8 +1,8 @@
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use uuid::Uuid;
-use workbench_core::{BuildRequest, Factory};
+use workbench_core::Factory;
 
 /// MCP stdio transport: one JSON-RPC message per line, responses on stdout,
 /// logs on stderr. Any MCP client can drive the factory through these tools.
@@ -51,7 +51,7 @@ pub async fn handle_message(factory: &Arc<Factory>, message: Value) -> Option<Va
                 "name": "workbench",
                 "version": env!("CARGO_PKG_VERSION"),
             },
-            "instructions": "Submit build requests to the software factory and poll them until deployed."
+            "instructions": "Create a project, submit attempts to it, and poll the attempts until they deploy."
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tools()),
@@ -78,54 +78,134 @@ async fn call_tool(factory: &Arc<Factory>, params: Value) -> ToolResult {
         .get("name")
         .and_then(Value::as_str)
         .ok_or((-32602, "missing tool name".to_string()))?;
-    let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     match name {
-        "submit_request" => {
-            let Some(prompt) = args
+        "create_project" => {
+            let Ok(object) = arguments(&args) else {
+                return Ok(tool_error("arguments must be a JSON object"));
+            };
+            if let Err(err) = only_keys(object, &["name"]) {
+                return Ok(err);
+            }
+            let name = match object.get("name") {
+                None => None,
+                Some(Value::String(name)) => Some(name.clone()),
+                Some(_) => return Ok(tool_error("`name` must be a string")),
+            };
+            match factory.create_project(name.as_deref()).await {
+                Ok(project) => Ok(tool_result(json!(project), false)),
+                Err(err) => Ok(tool_error(err.to_string())),
+            }
+        }
+        "list_projects" => {
+            let Ok(object) = arguments(&args) else {
+                return Ok(tool_error("arguments must be a JSON object"));
+            };
+            if let Err(err) = only_keys(object, &[]) {
+                return Ok(err);
+            }
+            match factory.list_projects().await {
+                Ok(projects) => Ok(tool_result(json!(projects), false)),
+                Err(err) => Ok(tool_error(err.to_string())),
+            }
+        }
+        "get_project" => {
+            let Ok(object) = arguments(&args) else {
+                return Ok(tool_error("arguments must be a JSON object"));
+            };
+            if let Err(err) = only_keys(object, &["id"]) {
+                return Ok(err);
+            }
+            let id = match uuid_arg(object, "id") {
+                Ok(id) => id,
+                Err(err) => return Ok(err),
+            };
+            match factory.get_project(id).await {
+                Ok(project) => Ok(tool_result(json!(project), false)),
+                Err(err) => Ok(tool_error(err.to_string())),
+            }
+        }
+        "submit_attempt" => {
+            let Ok(object) = arguments(&args) else {
+                return Ok(tool_error("arguments must be a JSON object"));
+            };
+            if let Err(err) = only_keys(object, &["project_id", "prompt"]) {
+                return Ok(err);
+            }
+            let project_id = match uuid_arg(object, "project_id") {
+                Ok(id) => id,
+                Err(err) => return Ok(err),
+            };
+            let Some(prompt) = object
                 .get("prompt")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|prompt| !prompt.is_empty())
             else {
-                return Ok(tool_result(
-                    json!({ "error": "`prompt` must be a non-empty string" }),
-                    true,
-                ));
+                return Ok(tool_error("`prompt` must be a non-empty string"));
             };
-            let app_name = args.get("name").and_then(Value::as_str).map(str::to_string);
-
-            match factory
-                .submit(BuildRequest {
-                    prompt: prompt.to_string(),
-                    name: app_name,
-                })
-                .await
-            {
-                Ok(job) => Ok(tool_result(json!(job), false)),
-                Err(err) => Ok(tool_result(json!({ "error": err.to_string() }), true)),
+            match factory.submit_attempt(project_id, prompt).await {
+                Ok(attempt) => Ok(tool_result(json!(attempt), false)),
+                Err(err) => Ok(tool_error(err.to_string())),
             }
         }
-        "get_request" => {
-            let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
-            let Ok(id) = Uuid::parse_str(id) else {
-                return Ok(tool_result(json!({ "error": "`id` must be a UUID" }), true));
+        "list_attempts" => {
+            let Ok(object) = arguments(&args) else {
+                return Ok(tool_error("arguments must be a JSON object"));
             };
-            match factory.store().get(id).await {
-                Ok(Some(job)) => Ok(tool_result(json!(job), false)),
-                Ok(None) => Ok(tool_result(
-                    json!({ "error": format!("job not found: {id}") }),
-                    true,
-                )),
-                Err(err) => Ok(tool_result(json!({ "error": err.to_string() }), true)),
+            if let Err(err) = only_keys(object, &["id"]) {
+                return Ok(err);
+            }
+            let id = match uuid_arg(object, "id") {
+                Ok(id) => id,
+                Err(err) => return Ok(err),
+            };
+            match factory.list_attempts(id).await {
+                Ok(attempts) => Ok(tool_result(json!(attempts), false)),
+                Err(err) => Ok(tool_error(err.to_string())),
             }
         }
-        "list_requests" => match factory.store().list().await {
-            Ok(jobs) => Ok(tool_result(json!(jobs), false)),
-            Err(err) => Ok(tool_result(json!({ "error": err.to_string() }), true)),
-        },
+        "get_attempt" => {
+            let Ok(object) = arguments(&args) else {
+                return Ok(tool_error("arguments must be a JSON object"));
+            };
+            if let Err(err) = only_keys(object, &["id"]) {
+                return Ok(err);
+            }
+            let id = match uuid_arg(object, "id") {
+                Ok(id) => id,
+                Err(err) => return Ok(err),
+            };
+            match factory.get_attempt(id).await {
+                Ok(attempt) => Ok(tool_result(json!(attempt), false)),
+                Err(err) => Ok(tool_error(err.to_string())),
+            }
+        }
         other => Err((-32602, format!("unknown tool: {other}"))),
     }
+}
+
+fn arguments(args: &Value) -> std::result::Result<&Map<String, Value>, ()> {
+    args.as_object().ok_or(())
+}
+
+/// Rejects properties outside the tool's declared schema.
+fn only_keys(object: &Map<String, Value>, allowed: &[&str]) -> std::result::Result<(), Value> {
+    match object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Some(unknown) => Err(tool_error(format!("unexpected argument `{unknown}`"))),
+        None => Ok(()),
+    }
+}
+
+fn uuid_arg(object: &Map<String, Value>, key: &str) -> std::result::Result<Uuid, Value> {
+    let Some(raw) = object.get(key).and_then(Value::as_str) else {
+        return Err(tool_error(format!("`{key}` must be a UUID string")));
+    };
+    Uuid::parse_str(raw).map_err(|_| tool_error(format!("`{key}` must be a UUID")))
 }
 
 fn tool_result(value: Value, is_error: bool) -> Value {
@@ -134,6 +214,10 @@ fn tool_result(value: Value, is_error: bool) -> Value {
         "content": [{ "type": "text", "text": text }],
         "isError": is_error,
     })
+}
+
+fn tool_error(message: impl Into<String>) -> Value {
+    tool_result(json!({ "error": message.into() }), true)
 }
 
 fn error_response(id: Value, code: i64, message: &str) -> Value {
@@ -148,230 +232,70 @@ fn tools() -> Value {
     json!({
         "tools": [
             {
-                "name": "submit_request",
-                "description": "Submit a build request to the factory. Returns the queued job; poll it with get_request.",
+                "name": "create_project",
+                "description": "Create a project with a git repository and a stable app URL. Returns the project JSON.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "prompt": { "type": "string", "description": "What to build." },
-                        "name": { "type": "string", "description": "Optional short app name/slug." }
+                        "name": { "type": "string", "description": "Optional display name; the slug is derived from it." }
                     },
-                    "required": ["prompt"],
                     "additionalProperties": false
                 }
             },
             {
-                "name": "get_request",
-                "description": "Fetch one build job, including stage, logs, and deployment URL.",
+                "name": "list_projects",
+                "description": "List all projects, newest first.",
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            },
+            {
+                "name": "get_project",
+                "description": "Fetch one project by UUID.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "id": { "type": "string", "description": "Job UUID returned by submit_request." }
+                        "id": { "type": "string", "description": "Project UUID." }
                     },
                     "required": ["id"],
                     "additionalProperties": false
                 }
             },
             {
-                "name": "list_requests",
-                "description": "List build jobs, newest first.",
-                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+                "name": "submit_attempt",
+                "description": "Start a build attempt on a project. Returns the queued attempt; poll it with get_attempt.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string", "description": "Project UUID to build." },
+                        "prompt": { "type": "string", "description": "What to build." }
+                    },
+                    "required": ["project_id", "prompt"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "list_attempts",
+                "description": "List a project's attempts, newest first.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Project UUID." }
+                    },
+                    "required": ["id"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "get_attempt",
+                "description": "Fetch one attempt, including stage, logs, error, and deployment.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Attempt UUID returned by submit_attempt." }
+                    },
+                    "required": ["id"],
+                    "additionalProperties": false
+                }
             }
         ]
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::future::Future;
-    use std::path::PathBuf;
-    use std::time::{Duration, Instant};
-    use workbench_core::Stage;
-
-    /// Generous default because CI containers can be much slower than a dev
-    /// machine; override with `WORKBENCH_TEST_TIMEOUT_SECS` when needed.
-    const DEFAULT_TEST_TIMEOUT_SECS: u64 = 60;
-    const TEST_POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-    fn test_timeout() -> Duration {
-        let secs = std::env::var("WORKBENCH_TEST_TIMEOUT_SECS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(DEFAULT_TEST_TIMEOUT_SECS);
-        Duration::from_secs(secs)
-    }
-
-    async fn wait_for_deployed<F, Fut>(job_id: &str, mut observe: F)
-    where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = (Stage, Option<String>)>,
-    {
-        let timeout = test_timeout();
-        let started = Instant::now();
-        loop {
-            let (stage, error) = observe().await;
-            match stage {
-                Stage::Deployed => return,
-                Stage::Failed => panic!(
-                    "job {job_id} failed after {:?}: {}",
-                    started.elapsed(),
-                    error.unwrap_or_default()
-                ),
-                _ => {}
-            }
-            if started.elapsed() >= timeout {
-                panic!(
-                    "job {job_id} did not reach deployed within {timeout:?} \
-                     (elapsed: {:?}, last observed stage: {stage:?})",
-                    started.elapsed()
-                );
-            }
-            tokio::time::sleep(TEST_POLL_INTERVAL).await;
-        }
-    }
-
-    fn test_factory() -> (Arc<Factory>, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let factory =
-            crate::build_factory(&PathBuf::from(dir.path())).expect("factory should build");
-        (factory, dir)
-    }
-
-    async fn tool_call(factory: &Arc<Factory>, name: &str, args: Value) -> Value {
-        let response = handle_message(
-            factory,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": { "name": name, "arguments": args }
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response["jsonrpc"], "2.0");
-        response["result"].clone()
-    }
-
-    #[tokio::test]
-    async fn initialize_and_list_tools() {
-        let (factory, _dir) = test_factory();
-
-        let init = handle_message(
-            &factory,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test" } }
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(init["result"]["serverInfo"]["name"], "workbench");
-
-        let list = handle_message(
-            &factory,
-            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
-        )
-        .await
-        .unwrap();
-        let names: Vec<&str> = list["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, ["submit_request", "get_request", "list_requests"]);
-    }
-
-    #[tokio::test]
-    async fn notifications_are_not_answered() {
-        let (factory, _dir) = test_factory();
-        let response = handle_message(
-            &factory,
-            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-        )
-        .await;
-        assert!(response.is_none());
-    }
-
-    #[tokio::test]
-    async fn submit_request_builds_and_deploys() {
-        let (factory, _dir) = test_factory();
-        let result = tool_call(
-            &factory,
-            "submit_request",
-            json!({ "prompt": "a landing page for a coffee shop", "name": "coffee" }),
-        )
-        .await;
-        assert_eq!(result["isError"], false);
-
-        let job: Value =
-            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        let id = job["id"].as_str().unwrap().to_string();
-
-        wait_for_deployed(&id, || {
-            let (factory, id) = (factory.clone(), id.clone());
-            async move {
-                let current = tool_call(&factory, "get_request", json!({ "id": id })).await;
-                let job: Value =
-                    serde_json::from_str(current["content"][0]["text"].as_str().unwrap()).unwrap();
-                let stage = serde_json::from_value(job["stage"].clone()).unwrap();
-                let error = job["error"].as_str().map(str::to_owned);
-                (stage, error)
-            }
-        })
-        .await;
-
-        let current = tool_call(&factory, "get_request", json!({ "id": id })).await;
-        let job: Value =
-            serde_json::from_str(current["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert!(job["deployment"]["url"].as_str().unwrap().contains(&id));
-    }
-
-    #[tokio::test]
-    async fn invalid_prompt_is_a_tool_error() {
-        let (factory, _dir) = test_factory();
-        let result = tool_call(&factory, "submit_request", json!({ "prompt": "   " })).await;
-        assert_eq!(result["isError"], true);
-    }
-
-    #[tokio::test]
-    async fn unknown_tool_is_a_protocol_error() {
-        let (factory, _dir) = test_factory();
-        let response = handle_message(
-            &factory,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": { "name": "nope", "arguments": {} }
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response["error"]["code"], -32602);
-    }
-
-    #[tokio::test]
-    async fn pipeline_reaches_deployed() {
-        let (factory, _dir) = test_factory();
-        let job = factory
-            .submit(BuildRequest {
-                prompt: "hello".into(),
-                name: Some("hello".into()),
-            })
-            .await
-            .unwrap();
-        wait_for_deployed(&job.id.to_string(), || {
-            let factory = factory.clone();
-            async move {
-                let current = factory.store().get(job.id).await.unwrap().unwrap();
-                (current.stage, current.error)
-            }
-        })
-        .await;
-    }
 }

@@ -1,44 +1,732 @@
-use crate::domain::{Job, JobId};
-use crate::ports::JobStore;
-use crate::Result;
+use crate::domain::{Attempt, AttemptId, Counts, LogLine, Project, ProjectId, Stage};
+use crate::ports::Store;
+use crate::{Error, Result};
 use async_trait::async_trait;
-use std::collections::HashMap;
-use tokio::sync::RwLock;
+use chrono::Utc;
+use rusqlite::types::Type;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
-/// Process-local store. Jobs are lost on restart; swap for Postgres/SQLite
-/// behind `JobStore` when persistence matters.
-#[derive(Default)]
-pub struct InMemoryStore {
-    jobs: RwLock<HashMap<JobId, Job>>,
+const USER_VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS projects (
+  seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+  id             TEXT NOT NULL UNIQUE,
+  slug           TEXT NOT NULL UNIQUE,
+  name           TEXT NOT NULL,
+  repository_url TEXT NOT NULL,
+  url            TEXT NOT NULL,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS attempts (
+  seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+  id          TEXT NOT NULL UNIQUE,
+  project_id  TEXT NOT NULL REFERENCES projects(id),
+  name        TEXT NOT NULL,
+  prompt      TEXT NOT NULL,
+  stage       TEXT NOT NULL,
+  logs        TEXT NOT NULL,
+  error       TEXT,
+  deployment  TEXT,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS attempts_by_project ON attempts(project_id, seq DESC);
+"#;
+
+/// SQLite-backed store. One mutexed connection is enough for a handful of
+/// writes per attempt; every call hops to a blocking thread.
+pub struct SqliteStore {
+    conn: Arc<Mutex<Connection>>,
+    path: PathBuf,
 }
 
-impl InMemoryStore {
-    pub fn new() -> Self {
-        Self::default()
+impl SqliteStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(&path).map_err(db_err)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA synchronous = NORMAL;",
+        )
+        .map_err(db_err)?;
+
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(db_err)?;
+        match version {
+            0 => {
+                conn.execute_batch(SCHEMA).map_err(db_err)?;
+                conn.pragma_update(None, "user_version", USER_VERSION)
+                    .map_err(db_err)?;
+            }
+            USER_VERSION => conn.execute_batch(SCHEMA).map_err(db_err)?,
+            other => {
+                return Err(Error::Store(format!(
+                    "unsupported database user_version {other} at {}; use a fresh data directory",
+                    path.display()
+                )));
+            }
+        }
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            path,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    async fn with_conn<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|_| Error::Store("database mutex poisoned".into()))?;
+            f(&mut guard)
+        })
+        .await
+        .map_err(|err| Error::Store(format!("database task failed: {err}")))?
     }
 }
 
 #[async_trait]
-impl JobStore for InMemoryStore {
-    async fn insert(&self, job: Job) -> Result<()> {
-        self.jobs.write().await.insert(job.id, job);
-        Ok(())
+impl Store for SqliteStore {
+    async fn insert_project(&self, project: Project) -> Result<()> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO projects (id, slug, name, repository_url, url, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    project.id.to_string(),
+                    project.slug,
+                    project.name,
+                    project.repository_url,
+                    project.url,
+                    project.created_at,
+                    project.updated_at,
+                ],
+            )
+            .map_err(constraint_err)?;
+            Ok(())
+        })
+        .await
     }
 
-    async fn get(&self, id: JobId) -> Result<Option<Job>> {
-        Ok(self.jobs.read().await.get(&id).cloned())
+    async fn get_project(&self, id: ProjectId) -> Result<Option<Project>> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, slug, name, repository_url, url, created_at, updated_at
+                 FROM projects WHERE id = ?1",
+                params![id.to_string()],
+                project_from_row,
+            )
+            .optional()
+            .map_err(db_err)
+        })
+        .await
     }
 
-    async fn list(&self) -> Result<Vec<Job>> {
-        let jobs = self.jobs.read().await;
-        let mut jobs: Vec<Job> = jobs.values().cloned().collect();
-        jobs.sort_by_key(|job| std::cmp::Reverse(job.created_at));
-        Ok(jobs)
+    async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
+        let slug = slug.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, slug, name, repository_url, url, created_at, updated_at
+                 FROM projects WHERE slug = ?1",
+                params![slug],
+                project_from_row,
+            )
+            .optional()
+            .map_err(db_err)
+        })
+        .await
     }
 
-    async fn update(&self, job: Job) -> Result<()> {
-        let mut jobs = self.jobs.write().await;
-        jobs.insert(job.id, job);
-        Ok(())
+    async fn list_projects(&self) -> Result<Vec<Project>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, slug, name, repository_url, url, created_at, updated_at
+                     FROM projects ORDER BY seq DESC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], project_from_row)
+                .map_err(db_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn touch_project(&self, id: ProjectId) -> Result<()> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+                params![Utc::now(), id.to_string()],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
+        self.with_conn(move |conn| {
+            let logs = encode_json(&attempt.logs)?;
+            let deployment = encode_optional_json(&attempt.deployment)?;
+            conn.execute(
+                "INSERT INTO attempts
+                 (id, project_id, name, prompt, stage, logs, error, deployment, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    attempt.id.to_string(),
+                    attempt.project_id.to_string(),
+                    attempt.name,
+                    attempt.prompt,
+                    attempt.stage.as_str(),
+                    logs,
+                    attempt.error,
+                    deployment,
+                    attempt.created_at,
+                    attempt.updated_at,
+                ],
+            )
+            .map_err(constraint_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
+                        created_at, updated_at
+                 FROM attempts WHERE id = ?1",
+                params![id.to_string()],
+                attempt_from_row,
+            )
+            .optional()
+            .map_err(db_err)
+        })
+        .await
+    }
+
+    async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
+                            created_at, updated_at
+                     FROM attempts WHERE project_id = ?1 ORDER BY seq DESC",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![project.to_string()], attempt_from_row)
+                .map_err(db_err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn update_attempt(&self, attempt: Attempt) -> Result<()> {
+        self.with_conn(move |conn| {
+            let logs = encode_json(&attempt.logs)?;
+            let deployment = encode_optional_json(&attempt.deployment)?;
+            conn.execute(
+                "UPDATE attempts
+                 SET name = ?1, prompt = ?2, stage = ?3, logs = ?4, error = ?5,
+                     deployment = ?6, updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    attempt.name,
+                    attempt.prompt,
+                    attempt.stage.as_str(),
+                    logs,
+                    attempt.error,
+                    deployment,
+                    attempt.updated_at,
+                    attempt.id.to_string(),
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn fail_non_terminal_attempts(&self, reason: &str) -> Result<usize> {
+        let reason = reason.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn.transaction().map_err(db_err)?;
+            let pending: Vec<(String, String)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, logs FROM attempts
+                         WHERE stage NOT IN ('deployed', 'failed')",
+                    )
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(db_err)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                rows
+            };
+
+            let now = Utc::now();
+            for (id, logs) in &pending {
+                let mut logs: Vec<LogLine> = decode_json(logs).map_err(db_err)?;
+                logs.push(LogLine {
+                    at: now,
+                    message: format!("failed: {reason}"),
+                });
+                let logs = encode_json(&logs)?;
+                tx.execute(
+                    "UPDATE attempts SET stage = 'failed', error = ?1, logs = ?2, updated_at = ?3
+                     WHERE id = ?4",
+                    params![reason, logs, now, id],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(pending.len())
+        })
+        .await
+    }
+
+    async fn counts(&self) -> Result<Counts> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM projects), (SELECT COUNT(*) FROM attempts)",
+                [],
+                |row| {
+                    Ok(Counts {
+                        projects: row.get(0)?,
+                        attempts: row.get(1)?,
+                    })
+                },
+            )
+            .map_err(db_err)
+        })
+        .await
+    }
+}
+
+fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: parse_uuid(row.get(0)?)?,
+        slug: row.get(1)?,
+        name: row.get(2)?,
+        repository_url: row.get(3)?,
+        url: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+fn attempt_from_row(row: &Row<'_>) -> rusqlite::Result<Attempt> {
+    let stage: String = row.get(4)?;
+    let logs: String = row.get(5)?;
+    let deployment: Option<String> = row.get(7)?;
+    Ok(Attempt {
+        id: parse_uuid(row.get(0)?)?,
+        project_id: parse_uuid(row.get(1)?)?,
+        name: row.get(2)?,
+        prompt: row.get(3)?,
+        stage: parse_stage(&stage)?,
+        logs: decode_json(&logs)?,
+        error: row.get(6)?,
+        deployment: deployment.map(|raw| decode_json(&raw)).transpose()?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+fn parse_uuid(raw: String) -> rusqlite::Result<Uuid> {
+    Uuid::parse_str(&raw)
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(err)))
+}
+
+fn parse_stage(value: &str) -> rusqlite::Result<Stage> {
+    Stage::parse(value).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown attempt stage {value:?}"),
+            )),
+        )
+    })
+}
+
+fn encode_json<T: serde::Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|err| Error::Store(format!("json encode failed: {err}")))
+}
+
+fn encode_optional_json<T: serde::Serialize>(value: &Option<T>) -> Result<Option<String>> {
+    value.as_ref().map(encode_json).transpose()
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(raw: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(raw)
+        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(err)))
+}
+
+fn db_err(err: rusqlite::Error) -> Error {
+    Error::Store(err.to_string())
+}
+
+fn constraint_err(err: rusqlite::Error) -> Error {
+    match &err {
+        rusqlite::Error::SqliteFailure(inner, _)
+            if inner.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            Error::Store(format!("database constraint violated: {err}"))
+        }
+        _ => db_err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{AppKind, Deployment};
+    use std::time::Duration;
+
+    fn project(slug: &str) -> Project {
+        Project::new(slug, slug, format!("file:///repos/{slug}.git"))
+    }
+
+    async fn store() -> (tempfile::TempDir, SqliteStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("workbench.db")).unwrap();
+        (dir, store)
+    }
+
+    fn sqlite(path: &Path) -> Connection {
+        Connection::open(path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn open_configures_pragmas_and_reopens_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.db");
+        let store = SqliteStore::open(&path).unwrap();
+        let conn = sqlite(&path);
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, USER_VERSION);
+        drop(store);
+
+        let reopened = SqliteStore::open(&path).unwrap();
+        assert_eq!(reopened.counts().await.unwrap().projects, 0);
+    }
+
+    #[tokio::test]
+    async fn rejects_an_unsupported_user_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.db");
+        {
+            let conn = sqlite(&path);
+            conn.pragma_update(None, "user_version", 99i64).unwrap();
+        }
+        let err = match SqliteStore::open(&path) {
+            Ok(_) => panic!("unsupported user_version was accepted"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Store(_)));
+        assert!(err.to_string().contains("fresh data directory"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn project_round_trips_every_field() {
+        let (_dir, store) = store().await;
+        let project = project("coffee-shop");
+        store.insert_project(project.clone()).await.unwrap();
+
+        let by_id = store.get_project(project.id).await.unwrap().unwrap();
+        let by_slug = store
+            .get_project_by_slug("coffee-shop")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_id.slug, by_slug.slug);
+        assert_eq!(by_id.repository_url, project.repository_url);
+        assert_eq!(by_id.url, "/apps/projects/coffee-shop/");
+        assert_eq!(by_id.created_at, project.created_at);
+        assert_eq!(by_id.updated_at, project.updated_at);
+
+        assert!(store
+            .get_project(uuid::Uuid::new_v4())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn project_lists_newest_first_even_for_same_millisecond_inserts() {
+        let (_dir, store) = store().await;
+        let mut first = project("first");
+        let mut second = project("second");
+        let same = Utc::now();
+        for project in [&mut first, &mut second] {
+            project.created_at = same;
+            project.updated_at = same;
+            store.insert_project(project.clone()).await.unwrap();
+        }
+        let listed = store.list_projects().await.unwrap();
+        assert_eq!(listed[0].slug, "second");
+        assert_eq!(listed[1].slug, "first");
+    }
+
+    #[tokio::test]
+    async fn duplicate_slug_is_a_store_error() {
+        let (_dir, store) = store().await;
+        let first = project("notes");
+        store.insert_project(first.clone()).await.unwrap();
+        let mut duplicate = project("notes");
+        duplicate.id = uuid::Uuid::new_v4();
+        let err = store.insert_project(duplicate).await.unwrap_err();
+        assert!(matches!(err, Error::Store(_)), "{err:?}");
+        assert!(err.to_string().contains("constraint"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn touch_project_advances_updated_at_only() {
+        let (_dir, store) = store().await;
+        let project = project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        store.touch_project(project.id).await.unwrap();
+        let touched = store.get_project(project.id).await.unwrap().unwrap();
+        assert!(touched.updated_at > project.updated_at);
+        assert_eq!(touched.created_at, project.created_at);
+    }
+
+    fn deployment() -> Deployment {
+        Deployment {
+            url: "/apps/projects/notes/".into(),
+            target: "/data/deployments/project/attempt".into(),
+            adapter: "local".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn deployed_attempt_round_trips_logs_and_deployment() {
+        let (_dir, store) = store().await;
+        let project = project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+
+        let mut attempt = Attempt::new(&project, "add a page");
+        attempt.log("generating");
+        attempt.log("deploying");
+        attempt.stage = Stage::Deployed;
+        attempt.deployment = Some(deployment());
+        store.insert_attempt(attempt.clone()).await.unwrap();
+
+        let loaded = store.get_attempt(attempt.id).await.unwrap().unwrap();
+        assert_eq!(loaded.logs.len(), 3);
+        assert_eq!(loaded.logs[0].message, "attempt queued");
+        assert_eq!(loaded.logs[2].message, "deploying");
+        assert_eq!(
+            loaded.deployment.as_ref().unwrap().url,
+            "/apps/projects/notes/"
+        );
+        assert!(loaded.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_attempt_round_trips_a_null_deployment() {
+        let (_dir, store) = store().await;
+        let project = project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+
+        let mut attempt = Attempt::new(&project, "add a page");
+        attempt.stage = Stage::Failed;
+        attempt.error = Some("build failed: boom".into());
+        attempt.log("failed: build failed: boom");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+
+        let loaded = store.get_attempt(attempt.id).await.unwrap().unwrap();
+        assert_eq!(loaded.stage, Stage::Failed);
+        assert!(loaded.deployment.is_none());
+        assert_eq!(loaded.error.as_deref(), Some("build failed: boom"));
+    }
+
+    #[tokio::test]
+    async fn attempts_are_listed_per_project_newest_first() {
+        let (_dir, store) = store().await;
+        let first_project = project("first");
+        let second_project = project("second");
+        store.insert_project(first_project.clone()).await.unwrap();
+        store.insert_project(second_project.clone()).await.unwrap();
+
+        let old = Attempt::new(&first_project, "one");
+        let new = Attempt::new(&first_project, "two");
+        let other = Attempt::new(&second_project, "three");
+        store.insert_attempt(old.clone()).await.unwrap();
+        store.insert_attempt(new.clone()).await.unwrap();
+        store.insert_attempt(other.clone()).await.unwrap();
+
+        let listed = store.list_attempts(first_project.id).await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, new.id);
+        assert_eq!(listed[1].id, old.id);
+        assert_eq!(
+            store.list_attempts(second_project.id).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn update_attempt_replaces_mutable_fields() {
+        let (_dir, store) = store().await;
+        let project = project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let mut attempt = Attempt::new(&project, "add a page");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+
+        attempt.stage = Stage::Building;
+        attempt.log("building");
+        store.update_attempt(attempt.clone()).await.unwrap();
+        let loaded = store.get_attempt(attempt.id).await.unwrap().unwrap();
+        assert_eq!(loaded.stage, Stage::Building);
+        assert_eq!(loaded.logs.len(), 2);
+        assert_eq!(loaded.updated_at, attempt.updated_at);
+    }
+
+    #[tokio::test]
+    async fn recovery_fails_only_non_terminal_attempts() {
+        let (_dir, store) = store().await;
+        let project = project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+
+        let mut queued = Attempt::new(&project, "queued");
+        queued.stage = Stage::Queued;
+        let mut generating = Attempt::new(&project, "generating");
+        generating.stage = Stage::Generating;
+        let mut deployed = Attempt::new(&project, "deployed");
+        deployed.stage = Stage::Deployed;
+        deployed.deployment = Some(deployment());
+        let mut failed = Attempt::new(&project, "failed");
+        failed.stage = Stage::Failed;
+        failed.error = Some("earlier failure".into());
+
+        for attempt in [&queued, &generating, &deployed, &failed] {
+            store.insert_attempt(attempt.clone()).await.unwrap();
+        }
+
+        let changed = store
+            .fail_non_terminal_attempts("attempt interrupted by restart")
+            .await
+            .unwrap();
+        assert_eq!(changed, 2);
+
+        let queued = store.get_attempt(queued.id).await.unwrap().unwrap();
+        assert_eq!(queued.stage, Stage::Failed);
+        assert_eq!(
+            queued.error.as_deref(),
+            Some("attempt interrupted by restart")
+        );
+        assert_eq!(queued.logs.len(), 2);
+        assert!(queued.logs[1].message.contains("interrupted by restart"));
+
+        let generating = store.get_attempt(generating.id).await.unwrap().unwrap();
+        assert_eq!(generating.stage, Stage::Failed);
+        assert_eq!(generating.logs.len(), 2);
+
+        let deployed = store.get_attempt(deployed.id).await.unwrap().unwrap();
+        assert_eq!(deployed.stage, Stage::Deployed);
+        assert_eq!(deployed.logs.len(), 1);
+        assert!(deployed.deployment.is_some());
+
+        let failed = store.get_attempt(failed.id).await.unwrap().unwrap();
+        assert_eq!(failed.stage, Stage::Failed);
+        assert_eq!(failed.error.as_deref(), Some("earlier failure"));
+        assert_eq!(failed.logs.len(), 1);
+
+        assert_eq!(
+            store
+                .fail_non_terminal_attempts("second restart")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn counts_track_inserts_and_recovery() {
+        let (_dir, store) = store().await;
+        let project = project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "one");
+        store.insert_attempt(attempt).await.unwrap();
+
+        let counts = store.counts().await.unwrap();
+        assert_eq!(
+            counts,
+            Counts {
+                projects: 1,
+                attempts: 1
+            }
+        );
+
+        let inflight = Attempt::new(&project, "two");
+        store.insert_attempt(inflight).await.unwrap();
+        store
+            .fail_non_terminal_attempts("attempt interrupted by restart")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.counts().await.unwrap(),
+            Counts {
+                projects: 1,
+                attempts: 2
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn app_kind_is_still_serializable_in_manifests() {
+        // Guards the manifest shape shared with adapters.
+        let manifest = crate::domain::Manifest {
+            name: "notes".into(),
+            kind: AppKind::Static,
+            entry: "index.html".into(),
+            description: None,
+        };
+        assert!(serde_json::to_string(&manifest).unwrap().contains("static"));
     }
 }

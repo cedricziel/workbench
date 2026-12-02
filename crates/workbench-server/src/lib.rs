@@ -1,24 +1,77 @@
 pub mod mcp;
 pub mod web;
 
-use std::path::Path;
+use anyhow::Context;
+use std::path::PathBuf;
 use std::sync::Arc;
-use workbench_adapters::{LocalDeployer, StaticBuilder, TemplateAgent};
-use workbench_core::{Factory, InMemoryStore};
+use workbench_adapters::{
+    write_askpass_script, ForgejoRepository, LocalDeployer, LocalRepository, StaticBuilder,
+    TemplateAgent,
+};
+use workbench_core::{Config, Factory, Repository, SqliteStore};
 
-/// Wires the standard adapter set. Replace individual adapters here (LLM
-/// agent, container builder, Docker/K8s/PaaS deployer) without changing the
-/// surfaces or the pipeline.
-pub fn build_factory(data_dir: &Path) -> anyhow::Result<Arc<Factory>> {
-    let data_dir = data_dir.to_path_buf();
-    std::fs::create_dir_all(&data_dir)?;
+/// Composition root: everything the surfaces need, built once at startup.
+///
+/// HTTP and MCP share the same [`Factory`]; only this module chooses adapters.
+pub struct Server {
+    pub factory: Arc<Factory>,
+    pub deployments_dir: PathBuf,
+}
 
-    let store = Arc::new(InMemoryStore::new());
-    let agent = Arc::new(TemplateAgent);
-    let builder = Arc::new(StaticBuilder);
-    let deployer = Arc::new(LocalDeployer::new(data_dir.join("apps")));
+impl Server {
+    /// Reads configuration from the environment and builds the server.
+    pub async fn build() -> anyhow::Result<Self> {
+        Self::build_with_config(Config::from_env()?).await
+    }
 
-    Ok(Arc::new(Factory::new(
-        store, agent, builder, deployer, data_dir,
-    )))
+    /// Builds on an explicit configuration. Tests use this with
+    /// [`Config::local`] so they never depend on process environment.
+    pub async fn build_with_config(config: Config) -> anyhow::Result<Self> {
+        let paths = config.paths();
+        paths
+            .create_all()
+            .context("failed to create the workbench data directories")?;
+        config.check_git()?;
+
+        let db_path = paths.db_path();
+        let store = Arc::new(
+            SqliteStore::open(&db_path)
+                .with_context(|| format!("failed to open {}", db_path.display()))?,
+        );
+        write_askpass_script(&paths.askpass_path())?;
+
+        let repository: Arc<dyn Repository> = match config.forgejo() {
+            Some(forgejo) => Arc::new(ForgejoRepository::new(forgejo, paths.askpass_path())?),
+            None => Arc::new(LocalRepository::new(paths.repos_dir())),
+        };
+        let agent = Arc::new(TemplateAgent);
+        let builder = Arc::new(StaticBuilder::new(paths.builds_dir()));
+        let deployments_dir = paths.deployments_dir();
+        let deployer = Arc::new(LocalDeployer::new(deployments_dir.clone()));
+
+        let factory = Arc::new(Factory::new(
+            store, repository, agent, builder, deployer, paths,
+        ));
+        factory.recover().await?;
+
+        tracing::info!(
+            deployments = %deployments_dir.display(),
+            "workbench server initialized"
+        );
+        Ok(Self {
+            factory,
+            deployments_dir,
+        })
+    }
+
+    pub fn state(&self) -> web::AppState {
+        web::AppState {
+            factory: Arc::clone(&self.factory),
+            deployments_dir: self.deployments_dir.clone(),
+        }
+    }
+
+    pub fn router(&self) -> axum::Router {
+        web::router(self.state())
+    }
 }

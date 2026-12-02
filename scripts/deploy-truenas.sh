@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# Creates or updates the workbench custom app on TrueNAS SCALE and waits until
-# it is RUNNING. Requires TrueNAS 24.10+ (Docker-based apps).
+# Creates or updates the workbench custom app on hive and waits until it is
+# RUNNING. The TrueNAS control plane is the hive MCP server (JSON-RPC 2.0 over
+# HTTPS), not the removed REST API.
 #
 # Required:
-#   TRUENAS_URL       e.g. https://hive.lan.58lab.org:8443
-#   TRUENAS_API_KEY   API key with the APPS_WRITE role
+#   TRUENAS_API_KEY   TrueNAS API key with the APPS_WRITE role
 #   IMAGE             e.g. code.58lab.org/cedricziel/workbench:latest
 #
 # Optional:
-#   APP_NAME            default: workbench
-#   WORKBENCH_PORT      host port, default: 30087
+#   WORKBENCH_DEPLOY_URL  default: https://hive-mcp.58lab.org/mcp
+#   APP_NAME              default: workbench
+#   WORKBENCH_PORT        host port, default: 30087
 #   WORKBENCH_PUBLIC_URL  health-checked at <url>/api/health after deploy
-#   TRUENAS_INSECURE    1 to skip TLS verification
-#   DEPLOY_TIMEOUT      seconds to wait for RUNNING, default: 300
+#   DEPLOY_TIMEOUT        seconds per wait phase, default: 300
+#   WORKBENCH_FORGEJO_HOST        Forgejo base URL, empty selects local repositories
+#   WORKBENCH_FORGEJO_OWNER       organization that owns generated repositories
+#   WORKBENCH_FORGEJO_REPO_PREFIX repository name prefix, default: workbench-
+#   WORKBENCH_FORGEJO_TOKEN       Forgejo API/push token, never printed
 set -euo pipefail
 
 die() {
@@ -24,15 +28,13 @@ log() {
     printf 'deploy: %s\n' "$*" >&2
 }
 
-[ -n "${TRUENAS_URL:-}" ] || die "set TRUENAS_URL, e.g. https://hive.lan.58lab.org:8443"
 [ -n "${TRUENAS_API_KEY:-}" ] || die "set TRUENAS_API_KEY (TrueNAS API key with APPS_WRITE)"
 [ -n "${IMAGE:-}" ] || die "set IMAGE, e.g. code.58lab.org/cedricziel/workbench:latest"
 
+WORKBENCH_DEPLOY_URL="${WORKBENCH_DEPLOY_URL:-https://hive-mcp.58lab.org/mcp}"
 APP_NAME="${APP_NAME:-workbench}"
 WORKBENCH_PORT="${WORKBENCH_PORT:-30087}"
-TRUENAS_INSECURE="${TRUENAS_INSECURE:-0}"
 DEPLOY_TIMEOUT="${DEPLOY_TIMEOUT:-300}"
-TRUENAS_URL="${TRUENAS_URL%/}"
 
 case "$WORKBENCH_PORT" in
     *[!0-9]* | '') die "WORKBENCH_PORT must be numeric, got '$WORKBENCH_PORT'" ;;
@@ -40,148 +42,326 @@ esac
 case "$APP_NAME" in
     *[!a-z0-9-]* | '' | -* | *-) die "APP_NAME must be lowercase alphanumeric with hyphens, got '$APP_NAME'" ;;
 esac
-
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-TEMPLATE="${SCRIPT_DIR}/../deploy/truenas/compose.yaml"
-[ -f "$TEMPLATE" ] || die "compose template not found: $TEMPLATE"
-
-BODY_FILE="$(mktemp)"
-trap 'rm -f "$BODY_FILE"' EXIT
-
-CURL=(curl -sS -m 300)
-if [ "$TRUENAS_INSECURE" = "1" ]; then
-    CURL+=(-k)
-fi
-
-show_body() {
-    if [ -s "$BODY_FILE" ]; then
-        head -c 800 "$BODY_FILE" >&2
-        printf '\n' >&2
-    fi
-}
-
-request() {
-    local method="$1" path="$2" body="${3:-}"
-    local args=(
-        "${CURL[@]}"
-        -o "$BODY_FILE"
-        -w '%{http_code}'
-        -X "$method"
-        "$TRUENAS_URL/api/v2.0$path"
-        -H "Authorization: Bearer $TRUENAS_API_KEY"
-    )
-    if [ -n "$body" ]; then
-        args+=(-H 'Content-Type: application/json' --data "$body")
-    fi
-    "${args[@]}"
-}
-
-auth_error() {
-    die "TrueNAS rejected the API key (HTTP $1). Create an API key with the APPS_WRITE role."
-}
-
-compose_yaml="$(
-    python3 - "$TEMPLATE" "$IMAGE" "$WORKBENCH_PORT" <<'PY'
-import pathlib
-import sys
-
-template, image, port = sys.argv[1], sys.argv[2], sys.argv[3]
-text = pathlib.Path(template).read_text()
-for placeholder, value in (("__IMAGE__", image), ("__PORT__", str(port))):
-    if placeholder not in text:
-        raise SystemExit(f"missing {placeholder} in {template}")
-    text = text.replace(placeholder, value)
-sys.stdout.write(text)
-PY
-)" || die "failed to render $TEMPLATE"
-
-status="$(request GET "/app/id/$APP_NAME")"
-case "$status" in
-    200)
-        log "app '$APP_NAME' exists; pulling $IMAGE and redeploying"
-        status="$(request POST "/app/id/$APP_NAME/redeploy")"
-        case "$status" in
-            200 | 201 | 202) ;;
-            401 | 403) auth_error "$status" ;;
-            404) die "this TrueNAS version has no app redeploy endpoint; requires 24.10+" ;;
-            *) show_body; die "redeploy failed with HTTP $status" ;;
-        esac
-        ;;
-    404)
-        log "app '$APP_NAME' not found; creating it"
-        create_body="$(
-            python3 - "$APP_NAME" "$compose_yaml" <<'PY'
-import json
-import sys
-
-print(json.dumps({
-    "app_name": sys.argv[1],
-    "custom_app": True,
-    "custom_compose_config_string": sys.argv[2],
-}))
-PY
-        )" || die "failed to build the create payload"
-        status="$(request POST "/app" "$create_body")"
-        case "$status" in
-            200 | 201 | 202) ;;
-            400 | 422) show_body; die "TrueNAS rejected the app definition (HTTP $status)" ;;
-            401 | 403) auth_error "$status" ;;
-            409) log "app was created concurrently; continuing" ;;
-            *) show_body; die "app creation failed with HTTP $status" ;;
-        esac
-        ;;
-    401 | 403) auth_error "$status" ;;
-    *) show_body; die "cannot query app '$APP_NAME' (HTTP $status)" ;;
+case "$DEPLOY_TIMEOUT" in
+    *[!0-9]* | '' | 0) die "DEPLOY_TIMEOUT must be a positive number of seconds, got '$DEPLOY_TIMEOUT'" ;;
 esac
 
-log "waiting for '$APP_NAME' to become RUNNING (timeout ${DEPLOY_TIMEOUT}s)"
-deadline=$((SECONDS + DEPLOY_TIMEOUT))
-last_state=""
-while [ "$SECONDS" -lt "$deadline" ]; do
-    status="$(request GET "/app/id/$APP_NAME")"
-    case "$status" in
-        200)
-            state="$(
-                python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("state", ""))' "$BODY_FILE"
-            )"
-            if [ "$state" != "$last_state" ]; then
-                log "state: ${state:-unknown}"
-                last_state="$state"
-            fi
-            case "$state" in
-                RUNNING)
-                    log "app '$APP_NAME' is RUNNING"
-                    break
-                    ;;
-                CRASHED)
-                    show_body
-                    die "app '$APP_NAME' crashed; check the TrueNAS app logs"
-                    ;;
-                STOPPED)
-                    # Can be transient while compose recreates containers.
-                    ;;
-            esac
-            ;;
-        401 | 403) auth_error "$status" ;;
-        404)
-            log "app not visible yet"
-            ;;
-        *) show_body; die "cannot query app '$APP_NAME' (HTTP $status)" ;;
-    esac
-    sleep 3
-done
+# Values for the create payload. Exported so the Python client reads them from
+# the environment; the API key and Forgejo token never appear on a command line
+# and are never printed.
+export WB_DEPLOY_URL="$WORKBENCH_DEPLOY_URL"
+export WB_API_KEY="$TRUENAS_API_KEY"
+export WB_APP="$APP_NAME"
+export WB_PORT="$WORKBENCH_PORT"
+export WB_IMAGE="$IMAGE"
+export WB_TIMEOUT="$DEPLOY_TIMEOUT"
+export WB_PUBLIC_URL="${WORKBENCH_PUBLIC_URL:-}"
+export WORKBENCH_FORGEJO_HOST="${WORKBENCH_FORGEJO_HOST:-}"
+export WORKBENCH_FORGEJO_OWNER="${WORKBENCH_FORGEJO_OWNER:-}"
+export WORKBENCH_FORGEJO_REPO_PREFIX="${WORKBENCH_FORGEJO_REPO_PREFIX:-}"
+export WORKBENCH_FORGEJO_TOKEN="${WORKBENCH_FORGEJO_TOKEN:-}"
 
-if [ "$last_state" != "RUNNING" ]; then
-    show_body
-    die "timed out after ${DEPLOY_TIMEOUT}s waiting for '$APP_NAME' to become RUNNING"
-fi
+python3 - <<'PY'
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
 
-if [ -n "${WORKBENCH_PUBLIC_URL:-}" ]; then
-    health_url="${WORKBENCH_PUBLIC_URL%/}/api/health"
-    health=(curl -fsS -m 10 --retry 10 --retry-delay 3 --retry-connrefused)
-    if [ "$TRUENAS_INSECURE" = "1" ]; then
-        health+=(-k)
-    fi
-    "${health[@]}" "$health_url" >/dev/null || die "health check failed: $health_url"
-    log "health check passed: $health_url"
-fi
+URL = os.environ["WB_DEPLOY_URL"]
+API_KEY = os.environ["WB_API_KEY"]
+APP = os.environ["WB_APP"]
+PORT = os.environ["WB_PORT"]
+IMAGE = os.environ["WB_IMAGE"]
+TIMEOUT = int(os.environ["WB_TIMEOUT"])
+PUBLIC_URL = os.environ.get("WB_PUBLIC_URL", "").rstrip("/")
+FORGEJO_HOST = os.environ.get("WORKBENCH_FORGEJO_HOST", "")
+FORGEJO_OWNER = os.environ.get("WORKBENCH_FORGEJO_OWNER", "")
+FORGEJO_PREFIX = os.environ.get("WORKBENCH_FORGEJO_REPO_PREFIX", "")
+FORGEJO_TOKEN = os.environ.get("WORKBENCH_FORGEJO_TOKEN", "")
+
+
+def fail(message):
+    print(f"deploy: error: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def log(message):
+    print(f"deploy: {message}", file=sys.stderr)
+
+
+class ToolError(Exception):
+    pass
+
+
+def parse_response(body):
+    body = body.strip()
+    if not body:
+        return None
+    if body.startswith("{"):
+        return json.loads(body)
+    messages = []
+    for line in body.splitlines():
+        if not line.startswith("data:"):
+            continue
+        payload = line[len("data:") :].strip()
+        if not payload:
+            continue
+        try:
+            messages.append(json.loads(payload))
+        except json.JSONDecodeError:
+            continue
+    return messages[-1] if messages else None
+
+
+def decode_text(text):
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+class McpClient:
+    def __init__(self, url, api_key):
+        self.url = url
+        self.api_key = api_key
+        self.session_id = None
+        self.next_id = 0
+        self.initialize()
+
+    def _request(self, payload):
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        request = urllib.request.Request(
+            self.url,
+            data=json.dumps(payload).encode(),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                body = response.read().decode(errors="replace")
+                session_id = response.headers.get("Mcp-Session-Id")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:500]
+            fail(f"deploy endpoint returned HTTP {exc.code}: {detail}")
+        except urllib.error.URLError as exc:
+            fail(f"cannot reach deploy endpoint {self.url}: {exc.reason}")
+        if session_id and not self.session_id:
+            self.session_id = session_id
+        return parse_response(body)
+
+    def _message(self, method, params):
+        self.next_id += 1
+        return {
+            "jsonrpc": "2.0",
+            "id": self.next_id,
+            "method": method,
+            "params": params,
+        }
+
+    def initialize(self):
+        response = self._request(
+            self._message(
+                "initialize",
+                {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "workbench-ci", "version": "1"},
+                },
+            )
+        )
+        if isinstance(response, dict) and "error" in response:
+            error = response["error"]
+            message = error.get("message") if isinstance(error, dict) else error
+            fail(f"initialize failed: {message}")
+        if not isinstance(response, dict) or "result" not in response:
+            fail("deploy endpoint did not answer the MCP initialize handshake")
+        if not self.session_id:
+            fail("deploy endpoint did not return an Mcp-Session-Id")
+
+    def call(self, name, arguments):
+        response = self._request(
+            self._message("tools/call", {"name": name, "arguments": arguments})
+        )
+        if not isinstance(response, dict):
+            fail(f"deploy endpoint returned no result for tool '{name}'")
+        if "error" in response:
+            error = response["error"]
+            message = error.get("message") if isinstance(error, dict) else error
+            raise ToolError(str(message))
+        result = response.get("result") or {}
+        text = "\n".join(
+            item.get("text", "")
+            for item in result.get("content", [])
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        if result.get("isError"):
+            raise ToolError(text or f"tool '{name}' failed")
+        return decode_text(text)
+
+
+def compose_config():
+    return {
+        "services": {
+            "workbench": {
+                "image": IMAGE,
+                "restart": "unless-stopped",
+                "ports": [f"{PORT}:8787"],
+                "environment": {
+                    "WORKBENCH_ADDR": "0.0.0.0:8787",
+                    "WORKBENCH_DATA_DIR": "/data",
+                    "RUST_LOG": "info",
+                    "WORKBENCH_FORGEJO_HOST": FORGEJO_HOST,
+                    "WORKBENCH_FORGEJO_OWNER": FORGEJO_OWNER,
+                    "WORKBENCH_FORGEJO_REPO_PREFIX": FORGEJO_PREFIX,
+                    "WORKBENCH_FORGEJO_TOKEN": FORGEJO_TOKEN,
+                },
+                "volumes": ["workbench-data:/data"],
+                "healthcheck": {
+                    "test": ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"],
+                    "interval": "30s",
+                    "timeout": "5s",
+                    "retries": 3,
+                    "start_period": "10s",
+                },
+            }
+        },
+        "volumes": {"workbench-data": {}},
+    }
+
+
+def job_id_of(result):
+    if isinstance(result, dict):
+        value = result.get("job_id")
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+    return None
+
+
+def job_state(job):
+    if isinstance(job, dict):
+        record = job.get("job")
+        if not isinstance(record, dict):
+            record = job.get("result")
+        if not isinstance(record, dict):
+            record = job
+        return str(record.get("state", "")), record.get("error")
+    return "", None
+
+
+def wait_for_job(client, job_id):
+    log(f"waiting for job {job_id} (timeout {TIMEOUT}s)")
+    deadline = time.monotonic() + TIMEOUT
+    while True:
+        state, error = job_state(client.call("jobs", {"op": "show", "job_id": job_id}))
+        if state == "SUCCESS":
+            log(f"job {job_id} succeeded")
+            return
+        if state in ("FAILED", "ABORTED"):
+            fail(f"job {job_id} ended {state}: {error or 'no error reported'}")
+        if time.monotonic() >= deadline:
+            fail(f"timed out after {TIMEOUT}s waiting for job {job_id}")
+        time.sleep(2)
+
+
+def app_state(info):
+    if isinstance(info, dict):
+        if "state" in info:
+            return str(info["state"])
+        result = info.get("result")
+        if isinstance(result, dict) and "state" in result:
+            return str(result["state"])
+    return ""
+
+
+def app_exists(client):
+    try:
+        client.call("apps", {"op": "show", "name": APP})
+    except ToolError as exc:
+        if "ENOENT" in str(exc).upper():
+            return False
+        fail(str(exc))
+    return True
+
+
+def wait_for_running(client):
+    log(f"waiting for '{APP}' to become RUNNING (timeout {TIMEOUT}s)")
+    deadline = time.monotonic() + TIMEOUT
+    last_state = None
+    while time.monotonic() < deadline:
+        state = app_state(client.call("apps", {"op": "show", "name": APP}))
+        if state != last_state:
+            log(f"state: {state or 'unknown'}")
+            last_state = state
+        if state == "RUNNING":
+            log(f"app '{APP}' is RUNNING")
+            return
+        if state == "CRASHED":
+            fail(f"app '{APP}' crashed; check the TrueNAS app logs")
+        time.sleep(3)
+    fail(f"timed out after {TIMEOUT}s waiting for '{APP}' to become RUNNING")
+
+
+def health_check():
+    if not PUBLIC_URL:
+        return
+    url = f"{PUBLIC_URL}/api/health"
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                if response.status == 200:
+                    log(f"health check passed: {url}")
+                    return
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+            pass
+        time.sleep(3)
+    fail(f"health check failed: {url}")
+
+
+def main():
+    client = McpClient(URL, API_KEY)
+    if app_exists(client):
+        log(f"app '{APP}' exists; pulling {IMAGE} and redeploying")
+        result = client.call("app_pull_images", {"target": APP, "redeploy": True})
+        job_id = job_id_of(result)
+        if job_id is None:
+            fail("app_pull_images did not return a job id")
+        wait_for_job(client, job_id)
+    else:
+        log(f"app '{APP}' not found; creating it")
+        payload = {
+            "app_name": APP,
+            "custom_app": True,
+            "custom_compose_config": compose_config(),
+        }
+        result = client.call(
+            "call_method",
+            {"method": "app.create", "params": [payload]},
+        )
+        if isinstance(result, dict) and "error" in result:
+            fail(f"app.create failed: {result['error']}")
+        job_id = job_id_of(result)
+        if job_id is not None:
+            wait_for_job(client, job_id)
+    wait_for_running(client)
+    health_check()
+
+
+try:
+    main()
+except ToolError as exc:
+    fail(str(exc))
+PY

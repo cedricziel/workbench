@@ -51,15 +51,19 @@ jobs:
         env:
           REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
-          TRUENAS_URL: ${{ secrets.TRUENAS_URL }}
           TRUENAS_API_KEY: ${{ secrets.TRUENAS_API_KEY }}
+          WORKBENCH_FORGEJO_HOST: ${{ secrets.WORKBENCH_FORGEJO_HOST }}
+          WORKBENCH_FORGEJO_OWNER: ${{ secrets.WORKBENCH_FORGEJO_OWNER }}
+          WORKBENCH_FORGEJO_TOKEN: ${{ secrets.WORKBENCH_FORGEJO_TOKEN }}
         run: |
           set -eu
           missing=""
           [ -n "${REGISTRY_USER:-}" ] || missing="$missing REGISTRY_USER"
           [ -n "${REGISTRY_TOKEN:-}" ] || missing="$missing REGISTRY_TOKEN"
-          [ -n "${TRUENAS_URL:-}" ] || missing="$missing TRUENAS_URL"
           [ -n "${TRUENAS_API_KEY:-}" ] || missing="$missing TRUENAS_API_KEY"
+          [ -n "${WORKBENCH_FORGEJO_HOST:-}" ] || missing="$missing WORKBENCH_FORGEJO_HOST"
+          [ -n "${WORKBENCH_FORGEJO_OWNER:-}" ] || missing="$missing WORKBENCH_FORGEJO_OWNER"
+          [ -n "${WORKBENCH_FORGEJO_TOKEN:-}" ] || missing="$missing WORKBENCH_FORGEJO_TOKEN"
           if [ -n "$missing" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Deploy secrets not configured (missing:$missing); skipping image build/push and deployment."
@@ -81,9 +85,11 @@ jobs:
       - name: Deploy to hive
         if: steps.secrets.outputs.ready == 'true'
         env:
-          TRUENAS_URL: ${{ secrets.TRUENAS_URL }}
           TRUENAS_API_KEY: ${{ secrets.TRUENAS_API_KEY }}
-          TRUENAS_INSECURE: ${{ secrets.TRUENAS_INSECURE }}
+          WORKBENCH_DEPLOY_URL: https://hive-mcp.58lab.org/mcp
+          WORKBENCH_FORGEJO_HOST: ${{ secrets.WORKBENCH_FORGEJO_HOST }}
+          WORKBENCH_FORGEJO_OWNER: ${{ secrets.WORKBENCH_FORGEJO_OWNER }}
+          WORKBENCH_FORGEJO_TOKEN: ${{ secrets.WORKBENCH_FORGEJO_TOKEN }}
           WORKBENCH_PUBLIC_URL: ${{ secrets.WORKBENCH_PUBLIC_URL }}
         run: |
           IMAGE="$REGISTRY/${{ github.repository }}:latest" scripts/deploy-truenas.sh

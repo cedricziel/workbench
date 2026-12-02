@@ -1,0 +1,40 @@
+schema: spec-driven
+
+context: |
+  Rust workspace (edition 2021, Rust 1.89). Three crates:
+  workbench-core (domain, ports, pipeline), workbench-adapters
+  (template agent, static builder, local deployer), workbench-server
+  (axum HTTP + UI, MCP stdio, binary).
+  Use conventional commits, keep PRs small, add tests with behavior changes.
+  The factory is a walking skeleton; adapters are the extension point.
+
+# Project context (optional)
+# This is shown to AI when creating artifacts.
+# Add your tech stack, conventions, style guides, domain knowledge, etc.
+# Example:
+#   context: |
+#     Tech stack: TypeScript, React, Node.js
+#     We use conventional commits
+#     Domain: e-commerce platform
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always include a "Non-goals" section
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing

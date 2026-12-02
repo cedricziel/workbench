@@ -1,130 +1,840 @@
-use crate::domain::{BuildRequest, Job, JobId, Stage};
-use crate::ports::{Agent, Builder, Deployer, JobStore};
+use crate::config::Paths;
+use crate::domain::{
+    allocate_slug, Attempt, AttemptId, Counts, GenerationRequest, Project, ProjectId, Stage,
+};
+use crate::ports::{Agent, Builder, Deployer, Repository, Store};
 use crate::{Error, Result};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::mpsc;
 
-/// Orchestrates the standard pipeline: generate -> build -> deploy.
+/// Orchestrates the standard pipeline: checkout + generate -> commit -> build
+/// -> stage deploy -> persist `deployed` -> activate.
 ///
-/// Every surface (HTTP, MCP, CLI) talks to this type, so all builds follow the
+/// Every surface (HTTP, MCP, CLI) talks to this type, so all attempts follow the
 /// same path regardless of how the request arrived.
 pub struct Factory {
-    store: Arc<dyn JobStore>,
+    store: Arc<dyn Store>,
+    repository: Arc<dyn Repository>,
     agent: Arc<dyn Agent>,
     builder: Arc<dyn Builder>,
     deployer: Arc<dyn Deployer>,
-    workspace_root: PathBuf,
+    paths: Paths,
+    creation: tokio::sync::Mutex<()>,
+    queue: TaskQueue,
 }
 
 impl Factory {
     pub fn new(
-        store: Arc<dyn JobStore>,
+        store: Arc<dyn Store>,
+        repository: Arc<dyn Repository>,
         agent: Arc<dyn Agent>,
         builder: Arc<dyn Builder>,
         deployer: Arc<dyn Deployer>,
-        workspace_root: PathBuf,
+        paths: Paths,
     ) -> Self {
         Self {
             store,
+            repository,
             agent,
             builder,
             deployer,
-            workspace_root,
+            paths,
+            creation: tokio::sync::Mutex::new(()),
+            queue: TaskQueue::new(),
         }
     }
 
-    pub fn store(&self) -> Arc<dyn JobStore> {
+    pub fn store(&self) -> Arc<dyn Store> {
         Arc::clone(&self.store)
     }
 
-    /// Validates, records, and starts a job. Returns as soon as the job is
-    /// queued; callers poll the job for progress.
-    pub async fn submit(self: &Arc<Self>, request: BuildRequest) -> Result<Job> {
-        if request.prompt.trim().is_empty() {
-            return Err(Error::InvalidRequest("prompt must not be empty".into()));
-        }
-        let job = Job::new(&request);
-        self.store.insert(job.clone()).await?;
-        tracing::info!(job = %job.id, name = %job.name, "job queued");
-
-        let factory = Arc::clone(self);
-        let id = job.id;
-        tokio::spawn(async move {
-            if let Err(err) = factory.run_job(id).await {
-                tracing::error!(job = %id, error = %err, "job failed");
-            }
-        });
-        Ok(job)
+    pub fn paths(&self) -> &Paths {
+        &self.paths
     }
 
-    /// Runs the pipeline synchronously. `submit` calls this from a task; it is
-    /// public so tests and future workers can drive a job directly.
-    pub async fn run_job(&self, id: JobId) -> Result<()> {
-        let mut job = self.store.get(id).await?.ok_or(Error::NotFound(id))?;
-        let app_dir = self
-            .workspace_root
-            .join("jobs")
-            .join(id.to_string())
-            .join("app");
-        tokio::fs::create_dir_all(&app_dir).await?;
+    /// Marks in-flight attempts failed and repairs deployment pointers. Startup
+    /// calls this once before serving traffic.
+    pub async fn recover(&self) -> Result<usize> {
+        crate::recovery::recover(self.store.as_ref(), self.deployer.as_ref()).await
+    }
 
-        match self.execute(&mut job, &app_dir).await {
-            Ok(()) => Ok(()),
+    /// Validates the name, allocates a slug, provisions the repository, and
+    /// records the project. Creation is serialized so two projects cannot race
+    /// for the same slug; a failed insert deletes the provisioned repository.
+    pub async fn create_project(&self, name: Option<&str>) -> Result<Project> {
+        let _guard = self.creation.lock().await;
+        let taken: HashSet<String> = self
+            .store
+            .list_projects()
+            .await?
+            .into_iter()
+            .map(|project| project.slug)
+            .collect();
+        let slug = allocate_slug(name, &taken);
+
+        let repository_url = self.repository.provision(&slug).await?;
+        let display_name = name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| slug.clone());
+        let project = Project::new(slug.clone(), display_name, repository_url);
+
+        if let Err(err) = self.store.insert_project(project.clone()).await {
+            if let Err(rollback) = self.repository.remove(&slug).await {
+                tracing::error!(
+                    slug = %slug,
+                    error = %rollback,
+                    "repository rollback after failed project insert failed"
+                );
+            }
+            return Err(err);
+        }
+
+        tracing::info!(project = %project.id, slug = %project.slug, "project created");
+        Ok(project)
+    }
+
+    /// Records an attempt as queued and hands it to the project's FIFO worker.
+    /// Returns before the attempt starts generating.
+    pub async fn submit_attempt(
+        self: &Arc<Self>,
+        project_id: ProjectId,
+        prompt: &str,
+    ) -> Result<Attempt> {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return Err(Error::InvalidRequest("prompt must not be empty".into()));
+        }
+        let project = self.get_project(project_id).await?;
+        let attempt = Attempt::new(&project, prompt);
+        self.store.insert_attempt(attempt.clone()).await?;
+        tracing::info!(attempt = %attempt.id, project = %project_id, "attempt queued");
+        self.queue
+            .enqueue(Arc::clone(self), project_id, attempt.id)
+            .await;
+        Ok(attempt)
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<Project>> {
+        self.store.list_projects().await
+    }
+
+    pub async fn get_project(&self, id: ProjectId) -> Result<Project> {
+        self.store
+            .get_project(id)
+            .await?
+            .ok_or(Error::ProjectNotFound(id))
+    }
+
+    pub async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>> {
+        self.get_project(project).await?;
+        self.store.list_attempts(project).await
+    }
+
+    pub async fn get_attempt(&self, id: AttemptId) -> Result<Attempt> {
+        self.store
+            .get_attempt(id)
+            .await?
+            .ok_or(Error::AttemptNotFound(id))
+    }
+
+    pub async fn counts(&self) -> Result<Counts> {
+        self.store.counts().await
+    }
+
+    /// Runs one attempt to a terminal stage. Failures are recorded on the
+    /// attempt and returned; the queue worker only logs them.
+    pub async fn run_attempt(&self, id: AttemptId) -> Result<()> {
+        let mut attempt = self.get_attempt(id).await?;
+        if attempt.stage.is_terminal() {
+            return Ok(());
+        }
+        let project = self.get_project(attempt.project_id).await?;
+
+        match self.execute(&mut attempt, &project).await {
+            Ok(()) => {
+                self.touch_project(project.id).await?;
+                Ok(())
+            }
             Err(err) => {
-                job.stage = Stage::Failed;
-                job.error = Some(err.to_string());
-                job.log(format!("failed: {err}"));
-                self.store.update(job).await?;
+                attempt.stage = Stage::Failed;
+                attempt.error = Some(err.to_string());
+                attempt.deployment = None;
+                attempt.log(format!("failed: {err}"));
+                if let Err(store_err) = self.store.update_attempt(attempt.clone()).await {
+                    tracing::error!(
+                        attempt = %attempt.id,
+                        error = %store_err,
+                        "failed to persist attempt failure"
+                    );
+                }
+                if let Err(touch_err) = self.touch_project(project.id).await {
+                    tracing::error!(
+                        project = %project.id,
+                        error = %touch_err,
+                        "failed to touch project after attempt failure"
+                    );
+                }
                 Err(err)
             }
         }
     }
 
-    async fn execute(&self, job: &mut Job, app_dir: &Path) -> Result<()> {
+    async fn touch_project(&self, id: ProjectId) -> Result<()> {
+        self.store.touch_project(id).await
+    }
+
+    async fn execute(&self, attempt: &mut Attempt, project: &Project) -> Result<()> {
+        let worktree = self.paths.worktrees_dir().join(attempt.id.to_string());
+        if worktree.exists() {
+            tokio::fs::remove_dir_all(&worktree).await?;
+        }
+
         self.transition(
-            job,
+            attempt,
             Stage::Generating,
             format!("generating with `{}` agent", self.agent.name()),
         )
         .await?;
-        let project = self.agent.generate(&job.to_request(), app_dir).await?;
-        job.log(format!(
-            "generated {:?} project at {}",
-            project.manifest.kind,
-            project.dir.display()
+        self.repository.checkout(project, &worktree).await?;
+        let request = GenerationRequest {
+            prompt: attempt.prompt.clone(),
+            name: Some(attempt.name.clone()),
+        };
+        let generated = self.agent.generate(&request, &worktree).await?;
+        let summary = attempt.prompt.lines().next().unwrap_or_default().trim();
+        self.repository
+            .commit_and_push(project, attempt.id, &worktree, summary)
+            .await?;
+        attempt.log(format!(
+            "committed and pushed to {}",
+            project.repository_url
         ));
-        self.store.update(job.clone()).await?;
+        self.store.update_attempt(attempt.clone()).await?;
 
         self.transition(
-            job,
+            attempt,
             Stage::Building,
             format!("building with `{}`", self.builder.name()),
         )
         .await?;
-        let artifact = self.builder.build(&project).await?;
-        job.log(format!("artifact ready at {}", artifact.dir.display()));
-        self.store.update(job.clone()).await?;
+        let artifact = self.builder.build(&generated).await?;
 
         self.transition(
-            job,
+            attempt,
             Stage::Deploying,
             format!("deploying with `{}`", self.deployer.name()),
         )
         .await?;
-        let deployment = self.deployer.deploy(&artifact, job.id).await?;
-        job.log(format!(
-            "deployed via `{}` to {}",
-            deployment.adapter, deployment.url
-        ));
-        job.deployment = Some(deployment);
+        let deployment = self.deployer.stage(&artifact, project, attempt.id).await?;
 
-        self.transition(job, Stage::Deployed, "job deployed".to_string())
+        // Persist `deployed` before the pointer moves: content must never be
+        // served before the attempt reports itself deployed.
+        attempt.deployment = Some(deployment.clone());
+        self.transition(attempt, Stage::Deployed, "attempt deployed")
+            .await?;
+
+        if let Err(err) = self
+            .deployer
+            .activate(project, attempt.id, &deployment)
             .await
+        {
+            tracing::error!(
+                attempt = %attempt.id,
+                project = %project.id,
+                error = %err,
+                "deployment pointer update failed; startup reconciliation will repair it"
+            );
+        }
+        Ok(())
     }
 
-    async fn transition(&self, job: &mut Job, stage: Stage, message: String) -> Result<()> {
-        job.stage = stage;
-        job.log(message);
-        self.store.update(job.clone()).await
+    async fn transition(
+        &self,
+        attempt: &mut Attempt,
+        stage: Stage,
+        message: impl Into<String>,
+    ) -> Result<()> {
+        if attempt.stage.is_terminal() {
+            return Err(Error::InvalidRequest(format!(
+                "attempt is already {}; cannot move to {}",
+                attempt.stage.as_str(),
+                stage.as_str()
+            )));
+        }
+        attempt.stage = stage;
+        attempt.log(message);
+        self.store.update_attempt(attempt.clone()).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_worker_count(&self) -> usize {
+        self.queue.active_workers()
+    }
+}
+
+/// One unbounded channel per project. Channels are FIFO, so attempts execute in
+/// submission order; different projects have different workers and run in
+/// parallel.
+struct TaskQueue {
+    workers: Mutex<HashMap<ProjectId, Worker>>,
+    generations: AtomicU64,
+}
+
+struct Worker {
+    sender: mpsc::UnboundedSender<AttemptId>,
+    generation: u64,
+}
+
+impl TaskQueue {
+    fn new() -> Self {
+        Self {
+            workers: Mutex::new(HashMap::new()),
+            generations: AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<ProjectId, Worker>> {
+        self.workers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.generations.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    async fn enqueue(&self, factory: Arc<Factory>, project: ProjectId, attempt: AttemptId) {
+        let mut workers = self.lock();
+        if let Some(worker) = workers.get(&project) {
+            if worker.sender.send(attempt).is_ok() {
+                return;
+            }
+        }
+
+        let generation = self.next_generation();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        workers.insert(
+            project,
+            Worker {
+                sender: sender.clone(),
+                generation,
+            },
+        );
+        let _ = sender.send(attempt);
+        drop(workers);
+
+        tokio::spawn(work(factory, project, generation, sender, receiver));
+    }
+
+    #[cfg(test)]
+    fn active_workers(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+/// Drains a project's queue, then retires its worker. Retirement happens under
+/// the queue mutex, so an enqueue either lands in this channel before the
+/// worker retires or spawns a fresh worker afterwards; the generation check
+/// keeps a stale worker from removing a replacement.
+async fn work(
+    factory: Arc<Factory>,
+    project: ProjectId,
+    mut generation: u64,
+    sender: mpsc::UnboundedSender<AttemptId>,
+    mut receiver: mpsc::UnboundedReceiver<AttemptId>,
+) {
+    loop {
+        while let Ok(attempt) = receiver.try_recv() {
+            if let Err(err) = factory.run_attempt(attempt).await {
+                tracing::error!(attempt = %attempt, error = %err, "attempt failed");
+            }
+        }
+
+        let next = {
+            let queue = &factory.queue;
+            let mut workers = queue.lock();
+            let current = workers
+                .get(&project)
+                .is_some_and(|worker| worker.generation == generation);
+            if !current {
+                None
+            } else {
+                workers.remove(&project);
+                match receiver.try_recv() {
+                    Ok(attempt) => {
+                        generation = queue.next_generation();
+                        workers.insert(
+                            project,
+                            Worker {
+                                sender: sender.clone(),
+                                generation,
+                            },
+                        );
+                        Some(attempt)
+                    }
+                    Err(_) => None,
+                }
+            }
+        };
+
+        match next {
+            Some(attempt) => {
+                if let Err(err) = factory.run_attempt(attempt).await {
+                    tracing::error!(attempt = %attempt, error = %err, "attempt failed");
+                }
+            }
+            None => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{
+        FakeAgent, FakeBuilder, FakeDeployer, FakeRepository, InsertFailingStore,
+    };
+    use crate::SqliteStore;
+    use std::time::Duration;
+
+    struct Harness {
+        _dir: tempfile::TempDir,
+        store: Arc<SqliteStore>,
+        repository: Arc<FakeRepository>,
+        agent: Arc<FakeAgent>,
+        builder: Arc<FakeBuilder>,
+        deployer: Arc<FakeDeployer>,
+        factory: Arc<Factory>,
+    }
+
+    fn harness() -> Harness {
+        harness_with_store(|store| store)
+    }
+
+    fn harness_with_store<F>(wrap: F) -> Harness
+    where
+        F: FnOnce(Arc<SqliteStore>) -> Arc<dyn Store>,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("data"));
+        paths.create_all().unwrap();
+        let store = Arc::new(SqliteStore::open(paths.db_path()).unwrap());
+        let repository = FakeRepository::new();
+        let agent = FakeAgent::new();
+        let builder = FakeBuilder::new();
+        let deployer = FakeDeployer::new();
+        let factory = Arc::new(Factory::new(
+            wrap(Arc::clone(&store)),
+            repository.clone(),
+            agent.clone(),
+            builder.clone(),
+            deployer.clone(),
+            paths,
+        ));
+        Harness {
+            _dir: dir,
+            store,
+            repository,
+            agent,
+            builder,
+            deployer,
+            factory,
+        }
+    }
+
+    async fn wait_terminal(store: &dyn Store, id: AttemptId) -> Attempt {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let attempt = store.get_attempt(id).await.unwrap().unwrap();
+                if attempt.stage.is_terminal() {
+                    return attempt;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("attempt did not reach a terminal stage")
+    }
+
+    async fn wait_workers_idle(factory: &Factory) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while factory.active_worker_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("workers did not retire");
+    }
+
+    #[tokio::test]
+    async fn create_project_allocates_a_slug_and_provisions() {
+        let h = harness();
+        let project = h.factory.create_project(Some("Coffee Shop")).await.unwrap();
+        assert_eq!(project.slug, "coffee-shop");
+        assert_eq!(project.name, "Coffee Shop");
+        assert_eq!(project.url, "/apps/projects/coffee-shop/");
+        assert_eq!(h.repository.provisioned(), vec!["coffee-shop".to_string()]);
+        assert!(h.repository.provisioned_url().starts_with("file://"));
+        assert_eq!(h.factory.list_projects().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_project_defaults_the_slug_to_project() {
+        let h = harness();
+        let first = h.factory.create_project(None).await.unwrap();
+        assert_eq!(first.slug, "project");
+        assert_eq!(first.name, "project");
+
+        let second = h.factory.create_project(Some("   ")).await.unwrap();
+        assert_eq!(second.slug, "project-2");
+        assert_eq!(second.url, "/apps/projects/project-2/");
+    }
+
+    #[tokio::test]
+    async fn duplicate_names_get_numeric_suffixes() {
+        let h = harness();
+        let first = h.factory.create_project(Some("notes")).await.unwrap();
+        let second = h.factory.create_project(Some("notes")).await.unwrap();
+        assert_eq!(first.slug, "notes");
+        assert_eq!(second.slug, "notes-2");
+        assert_ne!(first.id, second.id);
+    }
+
+    #[tokio::test]
+    async fn failed_insert_rolls_back_the_repository() {
+        let h = harness_with_store(|store| {
+            Arc::new(InsertFailingStore {
+                inner: store,
+                message: "injected insert failure".into(),
+            })
+        });
+        let err = h.factory.create_project(Some("notes")).await.unwrap_err();
+        assert!(matches!(err, Error::Store(_)), "{err:?}");
+        assert_eq!(h.repository.removed(), vec!["notes".to_string()]);
+        assert!(h.factory.list_projects().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn provisioning_failure_records_no_project() {
+        let h = harness();
+        h.repository.fail_provision();
+        let err = h.factory.create_project(Some("notes")).await.unwrap_err();
+        assert!(matches!(err, Error::Repository(_)), "{err:?}");
+        assert!(h.factory.list_projects().await.unwrap().is_empty());
+        assert!(h.repository.removed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn push_failure_fails_the_attempt_without_deploying() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        h.repository.fail_push();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let attempt = wait_terminal(h.store.as_ref(), submitted.id).await;
+
+        assert_eq!(attempt.stage, Stage::Failed);
+        assert!(attempt.deployment.is_none());
+        assert!(attempt.error.as_deref().unwrap().contains("push"));
+        assert_eq!(h.builder.calls(), 0);
+        assert!(h.deployer.staged().is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_prompt_is_rejected_without_an_attempt() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let err = h
+            .factory
+            .submit_attempt(project.id, "   \n ")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)));
+        assert!(h.store.list_attempts(project.id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_project_is_rejected_without_an_attempt() {
+        let h = harness();
+        let unknown = uuid::Uuid::new_v4();
+        let err = h
+            .factory
+            .submit_attempt(unknown, "add a page")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::ProjectNotFound(_)), "{err:?}");
+        assert_eq!(h.store.counts().await.unwrap().attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn submit_returns_while_the_attempt_is_still_queued() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let gate = h.agent.gate();
+        let attempt = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        assert_eq!(attempt.stage, Stage::Queued);
+        assert_eq!(attempt.project_id, project.id);
+        assert_eq!(attempt.logs[0].message, "attempt queued");
+
+        h.agent.wait_until_generating().await;
+        let queued = h.store.get_attempt(attempt.id).await.unwrap().unwrap();
+        assert!(
+            queued.stage == Stage::Generating || queued.stage == Stage::Queued,
+            "unexpected stage {:?}",
+            queued.stage
+        );
+        gate.notify_one();
+        wait_terminal(h.store.as_ref(), attempt.id).await;
+    }
+
+    #[tokio::test]
+    async fn same_project_attempts_run_in_submission_order() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let gate = h.agent.gate();
+
+        let first = h.factory.submit_attempt(project.id, "one").await.unwrap();
+        let second = h.factory.submit_attempt(project.id, "two").await.unwrap();
+        let third = h.factory.submit_attempt(project.id, "three").await.unwrap();
+
+        h.agent.wait_until_generating().await;
+        assert_eq!(h.agent.prompts(), vec!["one".to_string()]);
+        gate.notify_one();
+
+        for attempt in [&first, &second, &third] {
+            wait_terminal(h.store.as_ref(), attempt.id).await;
+        }
+        assert_eq!(
+            h.agent.prompts(),
+            vec!["one".to_string(), "two".to_string(), "three".to_string()]
+        );
+        wait_workers_idle(&h.factory).await;
+    }
+
+    #[tokio::test]
+    async fn successful_attempt_reaches_deployed_with_one_log_per_transition() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let attempt = wait_terminal(h.store.as_ref(), submitted.id).await;
+
+        assert_eq!(attempt.stage, Stage::Deployed);
+        let deployment = attempt.deployment.as_ref().unwrap();
+        assert_eq!(deployment.url, project.url);
+        assert_eq!(deployment.adapter, "fake");
+
+        let messages: Vec<&str> = attempt.logs.iter().map(|l| l.message.as_str()).collect();
+        for expected in [
+            "generating with `fake` agent",
+            "building with `fake`",
+            "deploying with `fake`",
+            "attempt deployed",
+        ] {
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|message| **message == expected)
+                    .count(),
+                1,
+                "missing or duplicated {expected:?} in {messages:?}"
+            );
+        }
+        assert_eq!(h.repository.commits(), 1);
+        assert_eq!(h.deployer.activated(), vec![attempt.id]);
+    }
+
+    #[tokio::test]
+    async fn checkout_failure_fails_the_attempt_and_skips_later_stages() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        h.repository.fail_checkout();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let attempt = wait_terminal(h.store.as_ref(), submitted.id).await;
+
+        assert_eq!(attempt.stage, Stage::Failed);
+        assert!(attempt.deployment.is_none());
+        assert!(attempt.error.as_deref().unwrap().contains("repository"));
+        assert_eq!(h.agent.calls(), 0);
+        assert_eq!(h.builder.calls(), 0);
+        assert_eq!(h.deployer.staged(), Vec::<AttemptId>::new());
+    }
+
+    #[tokio::test]
+    async fn generate_failure_fails_the_attempt_and_skips_later_stages() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        h.agent.fail();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let attempt = wait_terminal(h.store.as_ref(), submitted.id).await;
+
+        assert_eq!(attempt.stage, Stage::Failed);
+        assert!(attempt.deployment.is_none());
+        assert!(attempt.error.as_deref().unwrap().contains("agent"));
+        assert_eq!(h.builder.calls(), 0);
+        assert_eq!(h.deployer.staged(), Vec::<AttemptId>::new());
+    }
+
+    #[tokio::test]
+    async fn build_failure_fails_the_attempt_and_skips_deploy() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        h.builder.fail();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let attempt = wait_terminal(h.store.as_ref(), submitted.id).await;
+
+        assert_eq!(attempt.stage, Stage::Failed);
+        assert!(attempt.deployment.is_none());
+        assert!(attempt.error.as_deref().unwrap().contains("build"));
+        assert_eq!(h.deployer.staged(), Vec::<AttemptId>::new());
+    }
+
+    #[tokio::test]
+    async fn stage_failure_fails_the_attempt_without_activating() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        h.deployer.fail_stage();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let attempt = wait_terminal(h.store.as_ref(), submitted.id).await;
+
+        assert_eq!(attempt.stage, Stage::Failed);
+        assert!(attempt.deployment.is_none());
+        assert!(attempt.error.as_deref().unwrap().contains("deploy"));
+        assert!(h.deployer.activated().is_empty());
+    }
+
+    #[tokio::test]
+    async fn different_projects_run_concurrently() {
+        let h = harness();
+        let first = h.factory.create_project(Some("one")).await.unwrap();
+        let second = h.factory.create_project(Some("two")).await.unwrap();
+        h.agent.barrier(2);
+
+        let a = h.factory.submit_attempt(first.id, "one").await.unwrap();
+        let b = h.factory.submit_attempt(second.id, "two").await.unwrap();
+
+        let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+            (
+                wait_terminal(h.store.as_ref(), a.id).await,
+                wait_terminal(h.store.as_ref(), b.id).await,
+            )
+        })
+        .await
+        .expect("projects did not run concurrently");
+        assert_eq!(a.stage, Stage::Deployed);
+        assert_eq!(b.stage, Stage::Deployed);
+    }
+
+    #[tokio::test]
+    async fn same_project_attempts_never_overlap_and_newer_wins() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        h.agent.hold_for(Duration::from_millis(20));
+
+        let first = h.factory.submit_attempt(project.id, "older").await.unwrap();
+        let second = h.factory.submit_attempt(project.id, "newer").await.unwrap();
+        wait_terminal(h.store.as_ref(), first.id).await;
+        wait_terminal(h.store.as_ref(), second.id).await;
+
+        assert_eq!(h.agent.max_concurrent(), 1);
+        assert_eq!(h.deployer.activated(), vec![first.id, second.id]);
+    }
+
+    #[tokio::test]
+    async fn terminal_transitions_touch_the_project() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        wait_terminal(h.store.as_ref(), submitted.id).await;
+
+        let touched = h.store.get_project(project.id).await.unwrap().unwrap();
+        assert!(touched.updated_at > project.updated_at);
+    }
+
+    #[tokio::test]
+    async fn failure_touches_the_project_too() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        h.agent.fail();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        wait_terminal(h.store.as_ref(), submitted.id).await;
+
+        let touched = h.store.get_project(project.id).await.unwrap().unwrap();
+        assert!(touched.updated_at > project.updated_at);
+    }
+
+    #[tokio::test]
+    async fn reads_are_project_scoped() {
+        let h = harness();
+        let first = h.factory.create_project(Some("one")).await.unwrap();
+        let second = h.factory.create_project(Some("two")).await.unwrap();
+        let a = h.factory.submit_attempt(first.id, "one").await.unwrap();
+        let b = h.factory.submit_attempt(second.id, "two").await.unwrap();
+        wait_terminal(h.store.as_ref(), a.id).await;
+        wait_terminal(h.store.as_ref(), b.id).await;
+
+        let listed = h.factory.list_attempts(first.id).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, a.id);
+        assert_eq!(h.factory.get_attempt(b.id).await.unwrap().id, b.id);
+        assert_eq!(h.factory.get_project(second.id).await.unwrap().slug, "two");
+    }
+
+    #[tokio::test]
+    async fn unknown_reads_map_to_not_found_errors() {
+        let h = harness();
+        let id = uuid::Uuid::new_v4();
+        assert!(matches!(
+            h.factory.get_project(id).await.unwrap_err(),
+            Error::ProjectNotFound(_)
+        ));
+        assert!(matches!(
+            h.factory.get_attempt(id).await.unwrap_err(),
+            Error::AttemptNotFound(_)
+        ));
+        assert!(matches!(
+            h.factory.list_attempts(id).await.unwrap_err(),
+            Error::ProjectNotFound(_)
+        ));
     }
 }

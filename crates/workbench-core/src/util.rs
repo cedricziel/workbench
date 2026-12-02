@@ -15,3 +15,48 @@ pub async fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// Replaces every occurrence of `secret` so captured command output can be
+/// stored or logged.
+pub fn redact(secret: &str, text: &str) -> String {
+    if secret.is_empty() {
+        return text.to_string();
+    }
+    text.replace(secret, "<redacted>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_removes_every_occurrence() {
+        let text = "https://token-123@host token-123 failed";
+        assert_eq!(
+            redact("token-123", text),
+            "https://<redacted>@host <redacted> failed"
+        );
+    }
+
+    #[test]
+    fn redact_without_a_secret_is_a_no_op() {
+        assert_eq!(redact("", "unchanged"), "unchanged");
+    }
+
+    #[tokio::test]
+    async fn copy_dir_skips_symlinks() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        tokio::fs::write(src.path().join("file.txt"), "hello")
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hostname", src.path().join("link")).unwrap();
+
+        copy_dir(src.path(), &dst.path().join("copy"))
+            .await
+            .unwrap();
+        assert!(dst.path().join("copy/file.txt").is_file());
+        assert!(!dst.path().join("copy/link").exists());
+    }
+}

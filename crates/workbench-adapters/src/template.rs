@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use std::path::Path;
-use workbench_core::{slugify, Agent, AppKind, BuildRequest, GeneratedProject, Manifest, Result};
+use workbench_core::{
+    slugify, Agent, AppKind, GeneratedProject, GenerationRequest, Manifest, Result,
+};
 
 /// Deterministic placeholder for a real LLM agent. It produces a static page
 /// from the prompt so the pipeline is runnable end to end without credentials.
@@ -14,7 +16,7 @@ impl Agent for TemplateAgent {
         "template"
     }
 
-    async fn generate(&self, request: &BuildRequest, dir: &Path) -> Result<GeneratedProject> {
+    async fn generate(&self, request: &GenerationRequest, dir: &Path) -> Result<GeneratedProject> {
         let name = request
             .name
             .as_deref()
@@ -110,7 +112,7 @@ mod tests {
         let agent = TemplateAgent;
         let project = agent
             .generate(
-                &BuildRequest {
+                &GenerationRequest {
                     prompt: "<script>alert('x')</script>".into(),
                     name: Some("My App".into()),
                 },

@@ -1,7 +1,8 @@
 # Deployment
 
 Workbench deploys itself to **hive**, a TrueNAS SCALE box, on every push to
-`main`.
+`main`. Hive runs TrueNAS 27, which no longer exposes the REST API, so the
+deploy script drives the **hive MCP server** (JSON-RPC 2.0 over HTTPS) instead.
 
 ```
 push to main
@@ -9,9 +10,16 @@ push to main
   ├─ CI: fmt, clippy, tests
   ├─ build container image
   ├─ push code.58lab.org/cedricziel/workbench:latest (+ commit sha)
-  └─ POST /api/v2.0/app/id/workbench/redeploy
-        │
-        └─ poll app state until RUNNING → optional /api/health check
+  └─ scripts/deploy-truenas.sh → https://hive-mcp.58lab.org/mcp
+        ├─ initialize → Mcp-Session-Id
+        ├─ apps(op="show")            → exists?
+        ├─ app_pull_images(redeploy)  → poll jobs(op="show")
+
+        │  (or, first install)
+        ├─ call_method("app.create", custom_app + structured compose config)
+        │        → poll job
+        ├─ apps(op="show") until RUNNING
+        └─ optional /api/health check on WORKBENCH_PUBLIC_URL
 ```
 
 All deploys use the same script, locally or in CI:
@@ -19,12 +27,13 @@ All deploys use the same script, locally or in CI:
 
 ## Requirements
 
-- TrueNAS SCALE **24.10 or newer** (Docker-based apps; older k3s releases are
-  not supported by this path).
+- TrueNAS SCALE with the MCP control plane, reachable at
+  `https://hive-mcp.58lab.org/mcp` (override with `WORKBENCH_DEPLOY_URL`).
 - An apps pool configured on hive.
 - A Forgejo Actions runner with Docker available and the `ubuntu-latest` label
   (change `runs-on` in `.forgejo/workflows/ci.yml` to match your runner).
 - The Forgejo container registry at `code.58lab.org` (already reachable).
+- The Forgejo instance that will host generated project repositories.
 
 ## One-time setup
 
@@ -39,74 +48,129 @@ repository. Add these repository secrets (Settings → Actions → Secrets):
 | `REGISTRY_TOKEN` | Token with `write:package`. |
 
 The workflow pushes `code.58lab.org/<owner>/<repo>:latest` and `:<commit-sha>`.
-
 If the package is private, hive must authenticate to pull it: in TrueNAS, add
-the registry under **Apps → Configuration → Registries** (or
-`app.registry.create`) with the same credentials. Making the package public
-avoids this.
+the registry under **Apps → Configuration → Registries** with the same
+credentials. Making the package public avoids this.
 
 ### 2. TrueNAS API key
 
-In hive's UI: **Settings → API Keys → Add**, role `APPS_WRITE`. Add the
-following repository secrets:
+In hive's UI: **Settings → API Keys → Add**, role `APPS_WRITE`. Add:
 
-| Secret                 | Value                                                                 |
-| ---------------------- | --------------------------------------------------------------------- |
-| `TRUENAS_URL`          | API base, e.g. `https://hive.lan.58lab.org:8443` (no trailing slash). |
-| `TRUENAS_API_KEY`      | The API key.                                                          |
-| `TRUENAS_INSECURE`     | `1` if the UI uses a self-signed certificate.                         |
-| `WORKBENCH_PUBLIC_URL` | Optional. Checked at `<url>/api/health` after deploy.                 |
+| Secret            | Value                                                           |
+| ----------------- | --------------------------------------------------------------- |
+| `TRUENAS_API_KEY` | The API key. Sent as `Authorization: Bearer` to the MCP server. |
 
-The key is sent as `Authorization: Bearer <key>`.
+The key is only sent to `WORKBENCH_DEPLOY_URL`; it never appears in argv or
+deploy logs. The MCP session is created with a JSON-RPC `initialize` call, and
+the returned `Mcp-Session-Id` header is sent on every `tools/call`.
 
-### 3. Port
+### 3. Forgejo repository access
+
+Generated projects are repositories in the organization named by
+`WORKBENCH_FORGEJO_OWNER`, at `<host>/<organization>/<prefix><slug>`.
+
+`WORKBENCH_FORGEJO_HOST` must serve both the API and git to the workbench
+container. A public Forgejo URL can work for API calls but still redirect git
+requests to an SSO page; in that case use the instance's internal URL. On hive
+that is `http://192.168.178.6:30142`.
+The organization must already exist — the `workbench` organization on
+`code.58lab.org` is provisioned for this. Workbench always creates repositories
+in that organization; there is no fallback to a personal namespace.
+
+Create an organization token with:
+
+- `write:organization` — create and delete repositories in the organization.
+- `write:repository` — push commits to them.
+
+Add the secrets:
+
+| Secret                    | Value                                                                                                                      |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `WORKBENCH_FORGEJO_HOST`  | Base URL reachable from the workbench container for API and git, no trailing slash. On hive: `http://192.168.178.6:30142`. |
+| `WORKBENCH_FORGEJO_OWNER` | Organization that owns generated repositories; must exist.                                                                 |
+| `WORKBENCH_FORGEJO_TOKEN` | Organization token with `write:organization` and `write:repository`.                                                       |
+
+The workflow skips the deploy when any of `REGISTRY_USER`, `REGISTRY_TOKEN`,
+`TRUENAS_API_KEY`, or the three Forgejo secrets is missing; workbench needs all
+of them in production. `WORKBENCH_FORGEJO_REPO_PREFIX` is optional and defaults
+to `workbench-`; set it as a repository variable if you need another prefix.
+
+The token is passed to the container through the generated app configuration
+and used by workbench's repository adapter for the Forgejo API and git push. It
+is never serialized into project or attempt responses.
+
+### 4. Port and public URL
 
 The app binds host port `30087` by default (`WORKBENCH_PORT` overrides it when
 running the script manually). Change the workflow env or the variable if that
 port is taken on hive.
 
+`WORKBENCH_PUBLIC_URL` is optional; when set, the script polls
+`<url>/api/health` after the app is RUNNING.
+
 ## First deploy
 
 Push to `main`, or run the **ci** workflow manually from Forgejo Actions. If the
-app does not exist, the deploy script creates a custom app named `workbench`
-from [`deploy/truenas/compose.yaml`](../deploy/truenas/compose.yaml) with the
-image tag substituted, then waits for `RUNNING`.
+app does not exist, the script creates a custom app named `workbench` via
+`call_method("app.create")` with `custom_app: true` and a structured
+`custom_compose_config` object (services, volumes, image, port, environment,
+healthcheck), then waits for the create job and for `RUNNING`. The same values
+are mirrored in [`deploy/truenas/compose.yaml`](../deploy/truenas/compose.yaml)
+for manual installs.
 
 Alternatively, install it once by hand: copy the compose file, replace
-`__IMAGE__` with `code.58lab.org/cedricziel/workbench:latest` and `__PORT__`
-with `30087`, then use **Apps → Discover → Custom App → Install via YAML**.
-Later pushes still redeploy it.
+`__IMAGE__`, `__PORT__`, and the four `__FORGEJO_*__` placeholders, then use
+**Apps → Discover → Custom App → Install via YAML**. Use `""` for a Forgejo
+value you want to leave unset. Later pushes redeploy it through MCP.
 
 The factory is then reachable at `http://<hive>:30087/`, with the MCP endpoint
-at `workbench mcp` (stdio).
+served by `workbench mcp` (stdio).
 
 ## Manual deploy
 
 ```sh
-TRUENAS_URL=https://hive.lan.58lab.org:8443 \
 TRUENAS_API_KEY=... \
 IMAGE=code.58lab.org/cedricziel/workbench:latest \
+WORKBENCH_FORGEJO_HOST=http://192.168.178.6:30142 \
+WORKBENCH_FORGEJO_OWNER=workbench \
+WORKBENCH_FORGEJO_TOKEN=... \
 scripts/deploy-truenas.sh
 ```
 
-Useful optional variables: `APP_NAME` (default `workbench`), `WORKBENCH_PORT`
-(default `30087`), `WORKBENCH_PUBLIC_URL`, `DEPLOY_TIMEOUT` (default 300s).
+Useful optional variables: `WORKBENCH_DEPLOY_URL` (default
+`https://hive-mcp.58lab.org/mcp`), `APP_NAME` (default `workbench`),
+`WORKBENCH_PORT` (default `30087`), `WORKBENCH_FORGEJO_REPO_PREFIX` (default
+`workbench-`), `WORKBENCH_PUBLIC_URL`, and `DEPLOY_TIMEOUT` (default 300s per
+wait phase).
 
 ## Behavior and limits
 
 - **Persistence:** the compose file uses the named volume `workbench-data`
-  mounted at `/data`. Job history is still in memory and resets on every
-  redeploy; generated apps and artifacts under `/data` survive.
-- **Rollback:** each build is also tagged with its commit SHA, but the app
-  runs `:latest`. Revert the commit and push to roll back.
-- **Image pull failures** show up as a `CRASHED` or stuck `DEPLOYING` state;
-  the script prints the app JSON and exits non-zero.
-- **Compose changes** (ports, env, volumes) after the app exists are not
-  applied automatically. Update the app in the TrueNAS UI or delete and let CI
+  mounted at `/data`. Projects, attempts, logs, and deployment pointers live in
+  SQLite at `/data/workbench.db` plus git repositories and deployment trees
+  under the same volume. They survive image pulls and redeploys.
+- **Fresh data, no migration:** workbench never imports the earlier job-based
+  layout (`jobs/`, `apps/<uuid>/`, in-memory history). Point it at a fresh
+  `WORKBENCH_DATA_DIR` — or remove the volume — when upgrading from that
+  layout, and keep it fresh on rollback too.
+- **Image updates:** an existing app is updated with `app_pull_images` and
+  `redeploy: true`, so `:latest` is actually pulled. The script polls the
+  returned job and fails if it ends `FAILED` or `ABORTED`.
+- **Compose changes:** `app_pull_images` only pulls images and redeploys. Port,
+  environment, or volume changes after the app exists are not applied
+  automatically; update the app in the TrueNAS UI or delete it and let CI
   recreate it.
-- **Security:** the HTTP API and MCP have no authentication. Bind it to the
-  LAN or put it behind an authenticating proxy before exposing it. Generated
-  apps are served from the same unauthenticated surface.
+- **Failure handling:** a failed create or pull job, an `apps` tool error other
+  than `ENOENT`, or a `CRASHED` app state aborts the deploy non-zero. `STOPPED`
+  is treated as transient while compose recreates containers.
+- **Rollback:** each build is also tagged with its commit SHA, but the app runs
+  `:latest`. Revert the commit and push to roll back; the data directory from
+  the newer version is not compatible with the older job-based model, so start
+  fresh.
+- **Security:** the HTTP API and MCP have no authentication. Bind it to the LAN
+  or put it behind an authenticating proxy before exposing it. Generated apps
+  are served from the same unauthenticated surface. Keep `TRUENAS_API_KEY` and
+  `WORKBENCH_FORGEJO_TOKEN` in secrets only.
 
 ## Verifying the deploy path without hive
 
@@ -114,5 +178,7 @@ Useful optional variables: `APP_NAME` (default `workbench`), `WORKBENCH_PORT`
 python3 scripts/test_deploy_truenas.py
 ```
 
-This runs the deploy script against a mock TrueNAS API and asserts the create
-payload, the redeploy call, authorization, and argument validation.
+This runs the deploy script against a local mock MCP server and asserts the
+initialize/session handshake, authorization header, app lookup, image pull and
+job polling for an existing app, the structured `app.create` payload for a
+missing app, tool-error handling, and argument validation.

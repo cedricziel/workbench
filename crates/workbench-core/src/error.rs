@@ -2,20 +2,56 @@ use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("job not found: {0}")]
-    NotFound(Uuid),
+    #[error("project not found: {0}")]
+    ProjectNotFound(Uuid),
+    #[error("attempt not found: {0}")]
+    AttemptNotFound(Uuid),
     #[error("agent failed: {0}")]
     Agent(String),
     #[error("build failed: {0}")]
     Build(String),
     #[error("deploy failed: {0}")]
     Deploy(String),
+    #[error("repository failed: {0}")]
+    Repository(String),
     #[error("store failed: {0}")]
     Store(String),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("configuration error: {0}")]
+    Config(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_text_is_stable_for_surfaces() {
+        let id = Uuid::nil();
+        assert_eq!(
+            Error::ProjectNotFound(id).to_string(),
+            format!("project not found: {id}")
+        );
+        assert_eq!(
+            Error::AttemptNotFound(id).to_string(),
+            format!("attempt not found: {id}")
+        );
+        assert_eq!(
+            Error::Repository("push rejected".into()).to_string(),
+            "repository failed: push rejected"
+        );
+        assert_eq!(
+            Error::Config("WORKBENCH_FORGEJO_OWNER is required".into()).to_string(),
+            "configuration error: WORKBENCH_FORGEJO_OWNER is required"
+        );
+        assert_eq!(
+            Error::InvalidRequest("prompt must not be empty".into()).to_string(),
+            "invalid request: prompt must not be empty"
+        );
+    }
+}

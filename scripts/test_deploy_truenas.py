@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise deploy-truenas.sh against a mock TrueNAS API.
+"""Exercise deploy-truenas.sh against a mock hive MCP server.
 
 Run from the repository root: python3 scripts/test_deploy_truenas.py
 """
@@ -15,62 +15,155 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "deploy-truenas.sh")
 IMAGE = "registry.example/cedricziel/workbench:latest"
+API_KEY = "test-key"
+FORGEJO_TOKEN = "secret-token"
 
 
 class MockState:
     def __init__(self, mode):
         self.mode = mode
-        self.exists = mode == "existing"
+        self.session_id = "mock-session"
+        self.created = False
+        self.job_polls = {}
         self.requests = []
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *args):
         pass
 
-    def _send(self, code, payload=None):
-        body = b"" if payload is None else json.dumps(payload).encode()
+    def _send_sse(self, payload, session=None):
+        body = ("event: message\ndata: " + json.dumps(payload) + "\n\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body)))
+        if session:
+            self.send_header("Mcp-Session-Id", session)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, code, payload):
+        body = json.dumps(payload).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def _record(self, body):
-        self.server.state.requests.append(
-            {
-                "method": self.command,
-                "path": self.path,
-                "authorization": self.headers.get("Authorization"),
-                "body": json.loads(body) if body else None,
-            }
-        )
-
-    def do_GET(self):
-        state = self.server.state
-        if state.mode == "unauthorized":
-            return self._send(401, {"message": "unauthorized"})
-        if self.path == "/api/v2.0/app/id/workbench":
-            if not state.exists:
-                return self._send(404, {"message": "not found"})
-            return self._send(
-                200,
-                {"id": "workbench", "name": "workbench", "state": "RUNNING"},
-            )
-        return self._send(404, {"message": "not found"})
+    def _text_result(self, request_id, value, is_error=False):
+        text = value if isinstance(value, str) else json.dumps(value)
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "content": [{"type": "text", "text": text}],
+                "isError": is_error,
+            },
+        }
 
     def do_POST(self):
         state = self.server.state
-        length = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(length) if length else b""
-        self._record(body)
+        if self.path != "/mcp":
+            return self._send_json(404, {"message": "not found"})
 
-        if self.path == "/api/v2.0/app":
-            state.exists = True
-            return self._send(200, {"id": "workbench"})
-        if self.path == "/api/v2.0/app/id/workbench/redeploy":
-            return self._send(200, None)
-        return self._send(404, {"message": "not found"})
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            body = json.loads(raw)
+        except json.JSONDecodeError:
+            return self._send_json(400, {"message": "invalid JSON"})
+
+        state.requests.append(
+            {
+                "authorization": self.headers.get("Authorization"),
+                "accept": self.headers.get("Accept"),
+                "session": self.headers.get("Mcp-Session-Id"),
+                "body": body,
+            }
+        )
+
+        if state.mode == "unauthorized":
+            return self._send_json(401, {"message": "unauthorized"})
+        if self.headers.get("Authorization") != f"Bearer {API_KEY}":
+            return self._send_json(401, {"message": "unauthorized"})
+
+        if body.get("method") == "initialize":
+            return self._send_sse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body.get("id"),
+                    "result": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "mock", "version": "1"},
+                    },
+                },
+                session=state.session_id,
+            )
+
+        if body.get("method") != "tools/call":
+            return self._send_json(400, {"message": "unsupported method"})
+        if self.headers.get("Mcp-Session-Id") != state.session_id:
+            return self._send_json(400, {"message": "missing session"})
+
+        params = body.get("params") or {}
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+        request_id = body.get("id")
+
+        if name == "apps":
+            if state.mode == "denied":
+                return self._send_sse(
+                    self._text_result(request_id, "permission denied", is_error=True)
+                )
+            if state.mode == "missing" and not state.created:
+                return self._send_sse(
+                    self._text_result(
+                        request_id,
+                        f"ENOENT: app '{arguments.get('name')}' not found",
+                        is_error=True,
+                    )
+                )
+            return self._send_sse(
+                self._text_result(
+                    request_id,
+                    {
+                        "op": "show",
+                        "result": {"name": "workbench", "state": "RUNNING"},
+                    },
+                )
+            )
+
+        if name == "app_pull_images":
+            return self._send_sse(
+                self._text_result(
+                    request_id,
+                    {"job_id": 100, "method": "app.pull_images", "target": "workbench"},
+                )
+            )
+
+        if name == "call_method":
+            state.created = True
+            return self._send_sse(
+                self._text_result(request_id, {"job_id": 200, "method": "app.create"})
+            )
+
+        if name == "jobs":
+            job_id = arguments.get("job_id")
+            state.job_polls[job_id] = state.job_polls.get(job_id, 0) + 1
+            if state.mode == "job_failed" and job_id == 100:
+                job = {"id": 100, "state": "FAILED", "error": "pull failed"}
+            elif state.job_polls[job_id] == 1:
+                job = {"id": job_id, "state": "RUNNING"}
+            else:
+                job = {"id": job_id, "state": "SUCCESS"}
+            return self._send_sse(
+                self._text_result(request_id, {"op": "show", "job": job})
+            )
+
+        return self._send_json(400, {"message": f"unknown tool {name}"})
 
 
 def run_script(mode):
@@ -83,12 +176,16 @@ def run_script(mode):
         env = dict(os.environ)
         env.update(
             {
-                "TRUENAS_URL": f"http://127.0.0.1:{server.server_port}",
-                "TRUENAS_API_KEY": "test-key",
+                "TRUENAS_API_KEY": API_KEY,
+                "WORKBENCH_DEPLOY_URL": f"http://127.0.0.1:{server.server_port}/mcp",
                 "IMAGE": IMAGE,
                 "APP_NAME": "workbench",
                 "WORKBENCH_PORT": "30087",
                 "DEPLOY_TIMEOUT": "10",
+                "WORKBENCH_FORGEJO_HOST": "https://code.example",
+                "WORKBENCH_FORGEJO_OWNER": "cedric",
+                "WORKBENCH_FORGEJO_REPO_PREFIX": "workbench-",
+                "WORKBENCH_FORGEJO_TOKEN": FORGEJO_TOKEN,
             }
         )
         env.pop("WORKBENCH_PUBLIC_URL", None)
@@ -97,7 +194,7 @@ def run_script(mode):
             env=env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
         )
     finally:
         server.shutdown()
@@ -105,56 +202,133 @@ def run_script(mode):
     return result, state
 
 
+def tool_calls(state, name):
+    return [
+        request["body"]["params"]["arguments"]
+        for request in state.requests
+        if request["body"].get("params", {}).get("name") == name
+    ]
+
+
 class DeployScriptTest(unittest.TestCase):
     def test_creates_missing_app(self):
         result, state = run_script("missing")
         self.assertEqual(result.returncode, 0, result.stderr)
 
-        create = next(
-            request for request in state.requests if request["path"] == "/api/v2.0/app"
-        )
-        self.assertEqual(create["authorization"], "Bearer test-key")
-        payload = create["body"]
-        self.assertTrue(payload["custom_app"])
+        methods = [request["body"].get("method") for request in state.requests]
+        self.assertEqual(methods[0], "initialize")
+        for request in state.requests:
+            self.assertEqual(request["authorization"], f"Bearer {API_KEY}")
+            self.assertIn("application/json", request["accept"])
+            self.assertIn("text/event-stream", request["accept"])
+        for request in state.requests[1:]:
+            self.assertEqual(request["session"], "mock-session")
+
+        self.assertFalse(tool_calls(state, "app_pull_images"))
+        calls = tool_calls(state, "call_method")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["method"], "app.create")
+        payload = calls[0]["params"][0]
         self.assertEqual(payload["app_name"], "workbench")
-        compose = payload["custom_compose_config_string"]
-        self.assertIn(f"image: {IMAGE}", compose)
-        self.assertIn('"30087:8787"', compose)
-        self.assertIn("workbench-data:/data", compose)
+        self.assertTrue(payload["custom_app"])
+
+        config = payload["custom_compose_config"]
+        service = config["services"]["workbench"]
+        self.assertEqual(service["image"], IMAGE)
+        self.assertEqual(service["ports"], ["30087:8787"])
+        self.assertEqual(service["volumes"], ["workbench-data:/data"])
+        self.assertEqual(service["environment"]["WORKBENCH_DATA_DIR"], "/data")
+        self.assertEqual(
+            service["environment"]["WORKBENCH_FORGEJO_HOST"], "https://code.example"
+        )
+        self.assertEqual(
+            service["environment"]["WORKBENCH_FORGEJO_OWNER"], "cedric"
+        )
+        self.assertEqual(
+            service["environment"]["WORKBENCH_FORGEJO_REPO_PREFIX"], "workbench-"
+        )
+        self.assertEqual(
+            service["environment"]["WORKBENCH_FORGEJO_TOKEN"], FORGEJO_TOKEN
+        )
+        self.assertIn("/api/health", " ".join(service["healthcheck"]["test"]))
+        self.assertIn("workbench-data", config["volumes"])
+
+        self.assertTrue(tool_calls(state, "jobs"))
+        self.assertNotIn(API_KEY, result.stdout + result.stderr)
+        self.assertNotIn(FORGEJO_TOKEN, result.stdout + result.stderr)
 
     def test_redeploys_existing_app(self):
         result, state = run_script("existing")
         self.assertEqual(result.returncode, 0, result.stderr)
 
-        paths = [request["path"] for request in state.requests]
-        self.assertNotIn("/api/v2.0/app", paths)
-        self.assertIn("/api/v2.0/app/id/workbench/redeploy", paths)
-        redeploy = next(
-            request
-            for request in state.requests
-            if request["path"].endswith("/redeploy")
-        )
-        self.assertIsNone(redeploy["body"])
+        calls = tool_calls(state, "app_pull_images")
+        self.assertEqual(calls, [{"target": "workbench", "redeploy": True}])
+        self.assertFalse(tool_calls(state, "call_method"))
+        self.assertTrue(tool_calls(state, "jobs"))
+
+    def test_failed_job_aborts(self):
+        result, _ = run_script("job_failed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ended FAILED", result.stderr)
+        self.assertIn("pull failed", result.stderr)
+
+    def test_tool_error_other_than_enoent_aborts(self):
+        result, _ = run_script("denied")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("permission denied", result.stderr)
 
     def test_rejects_bad_api_key(self):
         result, _ = run_script("unauthorized")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("rejected the API key", result.stderr)
+        self.assertIn("HTTP 401", result.stderr)
+
+    def test_requires_api_key(self):
+        env = self._base_env()
+        env.pop("TRUENAS_API_KEY")
+        result = self._run_direct(env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("set TRUENAS_API_KEY", result.stderr)
 
     def test_requires_image(self):
-        env = dict(os.environ)
-        env.update(
-            {
-                "TRUENAS_URL": "http://127.0.0.1:1",
-                "TRUENAS_API_KEY": "test-key",
-            }
-        )
-        env.pop("IMAGE", None)
-        result = subprocess.run(
-            ["bash", SCRIPT], env=env, capture_output=True, text=True, timeout=10
-        )
+        env = self._base_env()
+        env.pop("IMAGE")
+        result = self._run_direct(env)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("set IMAGE", result.stderr)
+
+    def test_rejects_bad_port(self):
+        env = self._base_env()
+        env["WORKBENCH_PORT"] = "not-a-port"
+        result = self._run_direct(env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("WORKBENCH_PORT must be numeric", result.stderr)
+
+    def test_rejects_bad_app_name(self):
+        env = self._base_env()
+        env["APP_NAME"] = "Workbench App"
+        result = self._run_direct(env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("APP_NAME must be lowercase", result.stderr)
+
+    def _base_env(self):
+        env = dict(os.environ)
+        for variable in (
+            "TRUENAS_API_KEY",
+            "IMAGE",
+            "WORKBENCH_PORT",
+            "APP_NAME",
+            "WORKBENCH_DEPLOY_URL",
+            "WORKBENCH_PUBLIC_URL",
+        ):
+            env.pop(variable, None)
+        env["TRUENAS_API_KEY"] = API_KEY
+        env["IMAGE"] = IMAGE
+        return env
+
+    def _run_direct(self, env):
+        return subprocess.run(
+            ["bash", SCRIPT], env=env, capture_output=True, text=True, timeout=10
+        )
 
 
 if __name__ == "__main__":

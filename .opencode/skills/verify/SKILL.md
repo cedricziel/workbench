@@ -32,36 +32,95 @@ PID=$!
 trap 'kill $PID 2>/dev/null || true; rm -rf "$DATA"' EXIT
 sleep 0.7
 
-JOB=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/requests" \
+PROJECT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects" \
   -H 'content-type: application/json' \
-  -d '{"prompt":"smoke test page","name":"smoke"}')
-ID=$(printf '%s' "$JOB" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+  -d '{"name":"Smoke Test"}')
+PROJECT_ID=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+SLUG=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["slug"])')
 
-for _ in $(seq 1 50); do
-  STAGE=$(curl -sS "http://127.0.0.1:$PORT/api/requests/$ID" \
+ATTEMPT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/attempts" \
+  -H 'content-type: application/json' \
+  -d '{"prompt":"smoke test page"}')
+ATTEMPT_ID=$(printf '%s' "$ATTEMPT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+
+for _ in $(seq 1 100); do
+  STAGE=$(curl -sS "http://127.0.0.1:$PORT/api/attempts/$ATTEMPT_ID" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["stage"])')
-  if [ "$STAGE" = "deployed" ] || [ "$STAGE" = "failed" ]; then break; fi
+  case "$STAGE" in
+    deployed | failed) break ;;
+  esac
   sleep 0.1
 done
 [ "$STAGE" = "deployed" ]
-curl -fsS "http://127.0.0.1:$PORT/apps/$ID/" | grep -q "smoke test page"
+
+curl -fsS "http://127.0.0.1:$PORT/apps/projects/$SLUG/" | grep -q "smoke test page"
+curl -fsS "http://127.0.0.1:$PORT/api/health"
 ```
+
+`/api/health` must report `status: ok` with one project and one attempt.
+`GET /apps/projects/<slug>/` must serve the generated page.
 
 ## 3. MCP smoke test
 
 ```sh
 MCP_DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-mcp.XXXXXX")
-printf '%s\n' \
- '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify"}}}' \
- '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
- '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
- '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"submit_request","arguments":{"prompt":"mcp smoke"}}}' \
- | WORKBENCH_DATA_DIR="$MCP_DATA" ./target/debug/workbench mcp 2>/dev/null
+python3 - "$MCP_DATA" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+env = dict(os.environ, WORKBENCH_DATA_DIR=sys.argv[1])
+process = subprocess.Popen(
+    ["./target/debug/workbench", "mcp"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    text=True,
+    env=env,
+)
+next_id = 0
+
+
+def call(method, params=None):
+    global next_id
+    next_id += 1
+    process.stdin.write(
+        json.dumps({"jsonrpc": "2.0", "id": next_id, "method": method, "params": params or {}}) + "\n"
+    )
+    process.stdin.flush()
+    return json.loads(process.stdout.readline())
+
+
+def tool(name, arguments):
+    result = call("tools/call", {"name": name, "arguments": arguments})["result"]
+    assert not result.get("isError"), result
+    return json.loads(result["content"][0]["text"])
+
+
+assert call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "verify"}})["result"]["serverInfo"]["name"] == "workbench"
+names = sorted(item["name"] for item in call("tools/list")["result"]["tools"])
+assert names == sorted(["create_project", "list_projects", "get_project", "submit_attempt", "list_attempts", "get_attempt"]), names
+
+project = tool("create_project", {"name": "MCP Smoke"})
+assert project["url"] == "/apps/projects/mcp-smoke/", project
+attempt = tool("submit_attempt", {"project_id": project["id"], "prompt": "mcp smoke"})
+assert attempt["stage"] == "queued", attempt
+assert tool("get_project", {"id": project["id"]})["slug"] == "mcp-smoke"
+assert [a["id"] for a in tool("list_attempts", {"id": project["id"]})] == [attempt["id"]]
+assert tool("get_attempt", {"id": attempt["id"]})["project_id"] == project["id"]
+assert tool("list_projects")[0]["id"] == project["id"]
+
+process.stdin.close()
+process.wait(timeout=10)
+print("MCP OK")
+PY
 rm -rf "$MCP_DATA"
 ```
 
-Expect `serverInfo.name == "workbench"`, three tools, and a queued job from
-`submit_request`. MCP stdout must contain only JSON-RPC lines.
+Expect all six tools, a project with a repository URL and slug URL, and a
+queued attempt. MCP stdout must contain only JSON-RPC lines; the driver reads
+one line per request.
 
 ## 4. Container smoke test (requires Docker)
 
@@ -69,6 +128,7 @@ Expect `serverInfo.name == "workbench"`, three tools, and a queued job from
 set -euo pipefail
 IMAGE=workbench:verify
 docker build -t "$IMAGE" .
+docker run --rm --entrypoint git "$IMAGE" --version
 docker run -d --rm --name workbench-verify -p 18789:8787 "$IMAGE"
 trap 'docker rm -f workbench-verify >/dev/null 2>&1 || true' EXIT
 for _ in $(seq 1 30); do
@@ -78,21 +138,28 @@ done
 curl -fsS http://127.0.0.1:18789/api/health
 ```
 
-The container must report healthy and serve `/api/health`. Submission and
-deployment behave as in step 2.
+The image must include `git` (the repository adapter shells out to it), report
+healthy, and serve `/api/health`. Create a project and submit an attempt as in
+step 2; the local bare-repository adapter needs no Forgejo variables.
 
 ## 5. Deployment script
 
-`python3 scripts/test_deploy_truenas.py` (step 1) covers the TrueNAS API
-contract with a mock: create payload, redeploy call, auth failures, and
-required arguments. A live deploy needs `TRUENAS_URL` and `TRUENAS_API_KEY`;
-see `docs/deployment.md`. Do not run a live deploy as part of routine checks.
+`python3 scripts/test_deploy_truenas.py` (step 1) covers the hive MCP deploy
+contract with a mock: initialize and session header, authorization, `apps`
+lookup, `app_pull_images` plus job polling for an existing app, the structured
+`app.create` payload for a missing app, tool-error handling, and argument
+validation. A live deploy needs `TRUENAS_API_KEY` and network access to
+`https://hive-mcp.58lab.org/mcp`; see `docs/deployment.md`. Do not run a live
+deploy as part of routine checks.
 
 ## What this covers
 
-- Pipeline transitions and terminal state (unit tests).
+- Pipeline transitions, per-project ordering, and terminal state (unit tests).
+- SQLite persistence and restart recovery (unit tests).
+- Repository commit/push and deployment pointer behavior (unit tests).
 - Artifact validation and HTML escaping (unit tests).
-- MCP handshake, tool listing, submission, invalid input (unit tests).
-- Real binary: HTTP submit, deploy, served page, MCP stdio (steps 2-3).
-- Container image builds, becomes healthy, serves the API (step 4).
+- MCP handshake, six-tool inventory, submission, invalid input (unit tests).
+- Real binary: create project, submit attempt, deploy, served page, MCP stdio
+  (steps 2-3).
+- Container image builds, contains git, becomes healthy, serves the API (step 4).
 - Deploy script request shapes and failure modes (step 5).

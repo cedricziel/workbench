@@ -1,0 +1,127 @@
+# Spec Delta
+
+## Purpose
+
+Defines attempts: build runs started on an existing project, their pipeline
+stages, logs, retrieval, isolation, and failure behavior.
+
+## ADDED Requirements
+
+### Requirement: Starting an attempt
+
+The system SHALL expose `POST /api/projects/:id/attempts` accepting a JSON
+object with a required non-empty `prompt`. A successful request SHALL return
+`201` with a new attempt whose `project_id` is the target project and whose
+stage is `queued`. The attempt SHALL run asynchronously and the response SHALL
+return before generation completes.
+
+#### Scenario: Start an attempt on an existing project
+
+- **WHEN** a client posts `{"prompt":"add a contact page"}` to
+  `/api/projects/:id/attempts` for an existing project
+- **THEN** the response is `201` with an attempt containing a UUID `id`, the
+  project's `project_id`, the prompt, stage `queued`, and an initial log entry
+
+#### Scenario: Reject an empty prompt
+
+- **WHEN** a client posts a prompt that is empty or only whitespace
+- **THEN** the response is `400` with a JSON `error` field
+- **AND** no attempt is created
+
+#### Scenario: Reject an unknown project
+
+- **WHEN** a client posts to `/api/projects/:id/attempts` with an id that is not
+  a known project
+- **THEN** the response is `404` with a JSON `error` field
+- **AND** no attempt is created
+
+### Requirement: Attempt pipeline stages
+
+An attempt SHALL move through `queued`, `generating`, `building`, `deploying`,
+and `deployed`, or terminate in `failed`. Each transition SHALL append a log
+line with a timestamp and update the attempt's `updated_at`. `deployed` and
+`failed` SHALL be terminal and SHALL NOT be followed by another stage.
+
+#### Scenario: Successful attempt reaches deployed
+
+- **WHEN** an attempt is started with a valid prompt and all adapters succeed
+- **THEN** the attempt's stage becomes `deployed`
+- **AND** its logs contain an entry for each stage transition
+- **AND** its `deployment` reports the adapter name, target, and the project's
+  stable deployment URL
+
+#### Scenario: Failed attempt records the error
+
+- **WHEN** an adapter fails during an attempt
+- **THEN** the attempt's stage becomes `failed`
+- **AND** its `error` field contains the failure message
+- **AND** its `deployment` is absent
+- **AND** no later stage is recorded after `failed`
+
+### Requirement: Attempt retrieval and listing
+
+The system SHALL expose `GET /api/projects/:id/attempts`, returning that
+project's attempts newest first, and `GET /api/attempts/:id`, returning one
+attempt by UUID. Listing SHALL NOT include attempts from other projects.
+
+#### Scenario: Attempts are isolated per project
+
+- **WHEN** an attempt is started on project A and another on project B
+- **THEN** `GET /api/projects/:id/attempts` for A returns only A's attempt
+- **AND** the same call for B returns only B's attempt
+
+#### Scenario: Poll one attempt by id
+
+- **WHEN** a client calls `GET /api/attempts/:id` with an attempt id
+- **THEN** the response is `200` with that attempt, including its current stage,
+  logs, error, and deployment
+- **WHEN** the id is unknown
+- **THEN** the response is `404` with a JSON `error` field
+- **WHEN** the id is not a UUID
+- **THEN** the response is `400` with a JSON `error` field
+
+### Requirement: Attempts belong to exactly one project
+
+Every attempt SHALL have a `project_id` that refers to an existing project.
+Attempts SHALL NOT be creatable without a project, and an attempt's
+`project_id` SHALL NOT change after creation.
+
+#### Scenario: No projectless request path
+
+- **WHEN** a client posts a prompt to any endpoint other than
+  `/api/projects/:id/attempts`
+- **THEN** no attempt is created
+
+#### Scenario: Attempt keeps its project
+
+- **WHEN** an attempt is read after later attempts have been started on other
+  projects
+- **THEN** its `project_id` still refers to the project it was started on
+
+### Requirement: Same-project attempts are serialized
+
+Attempts on the same project SHALL execute one at a time in submission order.
+An attempt SHALL NOT write to the project's repository, publish a deployment, or
+observe a partially generated tree while another attempt on the same project is
+running. Attempts on different projects MAY run concurrently.
+
+#### Scenario: Concurrent submissions on one project
+
+- **WHEN** two attempts are submitted to the same project before the first
+  completes
+- **THEN** the second attempt performs no repository or deployment work until
+  the first attempt has finished
+- **AND** the second attempt deploys after the first, so the published app
+  reflects the newer prompt
+
+### Requirement: Attempts do not disturb other attempts
+
+Starting a new attempt SHALL NOT alter the stored record of a previous attempt.
+Previous attempts retain their own stage, logs, error, deployment, and prompt.
+
+#### Scenario: History is append-only
+
+- **WHEN** a first attempt on a project has reached `deployed` and a second
+  attempt is started
+- **THEN** the first attempt's stage, logs, and deployment are unchanged
+- **AND** the project's attempt list contains both attempts newest first

@@ -1,11 +1,13 @@
 # workbench
 
-A software factory. You describe what you want; workbench generates it, builds
-it, and deploys it through one standard pipeline. Clients talk to it through a
-web UI or an MCP server.
+A software factory. You describe a project; workbench generates it, builds it,
+and deploys it through one standard pipeline. Every project owns a git
+repository and a stable URL, and every request is an **attempt** recorded as a
+commit in that project's history.
 
-This is a walking skeleton: it runs end to end today with local adapters, and
-the adapter traits are where real infrastructure plugs in. See
+Clients talk to it through a web UI, an HTTP API, or an MCP server. This is a
+walking skeleton: it runs end to end with local adapters, and the adapter
+traits are where real infrastructure plugs in. See
 [docs/architecture.md](docs/architecture.md).
 
 ## Quick start
@@ -22,15 +24,34 @@ docker build -t workbench .
 docker run --rm -p 8787:8787 -v workbench-data:/data workbench
 ```
 
-Submit a build from the UI, or over HTTP:
+Create a project, then submit an attempt to it:
 
 ```sh
-curl -sS -X POST http://127.0.0.1:8787/api/requests \
+PROJECT=$(curl -sS -X POST http://127.0.0.1:8787/api/projects \
   -H 'content-type: application/json' \
-  -d '{"prompt":"a landing page for a coffee shop","name":"coffee-shop"}'
+  -d '{"name":"Coffee Shop"}')
+echo "$PROJECT"
+
+PROJECT_ID=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+ATTEMPT=$(curl -sS -X POST "http://127.0.0.1:8787/api/projects/$PROJECT_ID/attempts" \
+  -H 'content-type: application/json' \
+  -d '{"prompt":"a landing page for a coffee shop"}')
+ATTEMPT_ID=$(printf '%s' "$ATTEMPT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 ```
 
-Poll the returned id; once `deployment` is set, open `/apps/<job-id>/`.
+Poll the attempt until its `stage` is `deployed`, then open
+`/apps/projects/coffee-shop/`:
+
+```sh
+curl -sS "http://127.0.0.1:8787/api/attempts/$ATTEMPT_ID"
+```
+
+A project's slug is derived from its name and stays fixed. Two projects named
+`Coffee Shop` get `coffee-shop` and `coffee-shop-2`, with separate repositories
+and URLs.
+
+Without `WORKBENCH_FORGEJO_HOST`, repositories are bare git repositories under
+`$WORKBENCH_DATA_DIR/repos/`, so development and tests need no credentials.
 
 ### MCP
 
@@ -48,34 +69,47 @@ Run `workbench mcp` as an MCP stdio server. Example client entry:
 }
 ```
 
-Tools: `submit_request`, `get_request`, `list_requests`.
+Tools: `create_project`, `list_projects`, `get_project`, `submit_attempt`,
+`list_attempts`, `get_attempt`. `submit_attempt` requires a `project_id` and a
+non-empty `prompt`.
 
 ## Configuration
 
-| Variable             | Default          | Purpose                         |
-| -------------------- | ---------------- | ------------------------------- |
-| `WORKBENCH_ADDR`     | `127.0.0.1:8787` | HTTP bind address (`serve`).    |
-| `WORKBENCH_DATA_DIR` | `.workbench`     | Jobs, artifacts, deployed apps. |
-| `RUST_LOG`           | `info`           | Log filter (logs go to stderr). |
+| Variable                        | Default          | Purpose                                                                                   |
+| ------------------------------- | ---------------- | ----------------------------------------------------------------------------------------- |
+| `WORKBENCH_ADDR`                | `127.0.0.1:8787` | HTTP bind address (`serve`).                                                              |
+| `WORKBENCH_DATA_DIR`            | `.workbench`     | SQLite database, repositories, worktrees, builds, deployments.                            |
+| `WORKBENCH_FORGEJO_HOST`        | unset            | Forgejo base URL reachable for API and git; unset selects local bare repositories.        |
+| `WORKBENCH_FORGEJO_OWNER`       | —                | Organization that owns generated repositories; it must already exist. Required with host. |
+| `WORKBENCH_FORGEJO_REPO_PREFIX` | `workbench-`     | Repository name prefix; the final name is `<prefix><slug>`.                               |
+| `WORKBENCH_FORGEJO_TOKEN`       | —                | Forgejo API and push token. Required with host; never logged.                             |
+| `RUST_LOG`                      | `info`           | Log filter (logs go to stderr).                                                           |
+
+Setting `WORKBENCH_FORGEJO_HOST` without an organization or token fails startup
+rather than silently falling back to local repositories. Repositories are
+created as `https://<host>/<organization>/<prefix><slug>`, so generated projects
+are segregated from personal namespaces and the organization must exist before
+the first project is created.
 
 ## Deployment
 
 Every push to `main` runs tests, builds an image, pushes it to the Forgejo
-registry, and redeploys the `workbench` custom app on hive (TrueNAS SCALE).
-See [docs/deployment.md](docs/deployment.md) for the setup, secrets, and manual
-deploy command.
+registry, and deploys the `workbench` custom app on hive (TrueNAS SCALE) over
+the hive MCP server. See [docs/deployment.md](docs/deployment.md) for the
+setup, secrets, and manual deploy command.
 
 ## Layout
 
 ```
 crates/
-  workbench-core/      domain, ports, pipeline, in-memory store
-  workbench-adapters/  template agent, static builder, local deployer
+  workbench-core/      domain, ports, pipeline, SQLite store
+  workbench-adapters/  template agent, static builder, repository + deploy adapters
   workbench-server/    HTTP API + UI, MCP stdio server, binary
 deploy/truenas/        TrueNAS SCALE compose template
-scripts/               TrueNAS deploy script + mock-API test
+scripts/               hive MCP deploy script + mock-server test
 docs/architecture.md   design, contracts, roadmap
 docs/deployment.md     CI/CD to hive
+openspec/              specs and planned changes
 ```
 
 ## Development
@@ -89,3 +123,6 @@ python3 scripts/test_deploy_truenas.py
 
 Behavioral smoke test (server, HTTP pipeline, deployed page, MCP handshake) is
 described in `.opencode/skills/verify/SKILL.md`.
+
+Workbench has no database migration path: point `WORKBENCH_DATA_DIR` at a fresh
+directory after upgrading from the earlier job-based layout.

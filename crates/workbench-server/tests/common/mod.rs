@@ -1,0 +1,208 @@
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Method, Request, StatusCode};
+use axum::response::Response;
+use axum::Router;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use uuid::Uuid;
+use workbench_core::{Attempt, Config, Factory, Stage};
+use workbench_server::Server;
+
+const DEFAULT_TEST_TIMEOUT_SECS: u64 = 60;
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+pub async fn test_server() -> (Server, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let server = Server::build_with_config(Config::local(dir.path()))
+        .await
+        .expect("server should build on a local data dir");
+    (server, dir)
+}
+
+pub async fn call_raw(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    content_type: Option<&str>,
+    body: Body,
+) -> Response {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(content_type) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, content_type);
+    }
+    router
+        .clone()
+        .oneshot(builder.body(body).expect("request"))
+        .await
+        .expect("router should answer")
+}
+
+pub async fn call(router: &Router, method: Method, uri: &str, body: Option<Value>) -> Response {
+    match body {
+        Some(value) => {
+            call_raw(
+                router,
+                method,
+                uri,
+                Some("application/json"),
+                Body::from(value.to_string()),
+            )
+            .await
+        }
+        None => call_raw(router, method, uri, None, Body::empty()).await,
+    }
+}
+
+pub async fn json(response: Response) -> Value {
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+        panic!(
+            "expected JSON body from {status}, got {:?}: {err}",
+            String::from_utf8_lossy(&bytes)
+        )
+    })
+}
+
+pub async fn text(response: Response) -> String {
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    String::from_utf8(bytes.to_vec()).expect("utf-8 body")
+}
+
+pub async fn create_project(router: &Router, name: Option<&str>) -> Value {
+    let body = match name {
+        Some(name) => json!({ "name": name }),
+        None => json!({}),
+    };
+    let response = call(router, Method::POST, "/api/projects", Some(body)).await;
+    assert_eq!(response.status(), StatusCode::CREATED, "create project");
+    json(response).await
+}
+
+pub async fn submit_attempt(router: &Router, project_id: &str, prompt: &str) -> Value {
+    let response = call(
+        router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/attempts"),
+        Some(json!({ "prompt": prompt })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED, "submit attempt");
+    json(response).await
+}
+
+pub fn uuid(value: &Value) -> Uuid {
+    Uuid::parse_str(value.as_str().expect("uuid string")).expect("uuid")
+}
+
+pub fn test_timeout() -> Duration {
+    let secs = std::env::var("WORKBENCH_TEST_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_TEST_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Polls until the attempt reaches a terminal stage, failing the test on
+/// timeout. Returns the terminal attempt.
+pub async fn wait_for_terminal(factory: &Factory, id: Uuid) -> Attempt {
+    let timeout = test_timeout();
+    let started = Instant::now();
+    loop {
+        let attempt = factory
+            .get_attempt(id)
+            .await
+            .expect("attempt should stay readable");
+        if attempt.stage.is_terminal() {
+            return attempt;
+        }
+        if started.elapsed() >= timeout {
+            panic!(
+                "attempt {id} did not finish within {timeout:?} \
+                 (elapsed {:?}, stage {})",
+                started.elapsed(),
+                attempt.stage.as_str()
+            );
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+pub async fn wait_for_deployed(factory: &Factory, id: Uuid) -> Attempt {
+    let attempt = wait_for_terminal(factory, id).await;
+    assert_eq!(
+        attempt.stage,
+        Stage::Deployed,
+        "attempt {id} failed: {}",
+        attempt.error.unwrap_or_default()
+    );
+    attempt
+}
+
+pub async fn wait_for_failed(factory: &Factory, id: Uuid) -> Attempt {
+    let attempt = wait_for_terminal(factory, id).await;
+    assert_eq!(attempt.stage, Stage::Failed, "attempt {id} should fail");
+    attempt
+}
+
+pub fn repo_path(data_dir: &Path, slug: &str) -> PathBuf {
+    data_dir.join("repos").join(format!("{slug}.git"))
+}
+
+/// Reads the project's `current` pointer and returns the served version dir.
+pub async fn current_version_dir(deployments: &Path, project_id: &str) -> PathBuf {
+    let project_dir = deployments.join(project_id);
+    let current = tokio::fs::read_to_string(project_dir.join("current"))
+        .await
+        .expect("current pointer");
+    project_dir.join(current.trim())
+}
+
+pub async fn git_rev_list_count(repo: &Path) -> usize {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-list", "--count", "main"])
+        .output()
+        .await
+        .expect("git should run");
+    assert!(
+        output.status.success(),
+        "git rev-list failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .trim()
+        .parse()
+        .expect("commit count")
+}
+
+pub async fn git_log_subjects(repo: &Path) -> Vec<String> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["log", "--format=%s", "main"])
+        .output()
+        .await
+        .expect("git should run");
+    assert!(
+        output.status.success(),
+        "git log failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}

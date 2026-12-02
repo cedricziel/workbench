@@ -1,34 +1,40 @@
 use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
-use workbench_core::{BuildRequest, Error, Factory, Job};
+use workbench_core::{Error, Factory, Manifest};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 
 #[derive(Clone)]
 pub struct AppState {
     pub factory: Arc<Factory>,
-    pub apps_dir: PathBuf,
+    /// Root of `deployments/<project-id>/<attempt-id>/...` version trees.
+    pub deployments_dir: PathBuf,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/api/health", get(health))
-        .route("/api/requests", post(create_request).get(list_requests))
-        .route("/api/requests/{id}", get(get_request))
-        .route("/apps/{id}", get(redirect_app))
-        .route("/apps/{id}/", get(serve_app_index))
-        .route("/apps/{id}/{*path}", get(serve_app_file))
+        .route("/api/projects", post(create_project).get(list_projects))
+        .route("/api/projects/{id}", get(get_project))
+        .route(
+            "/api/projects/{id}/attempts",
+            post(submit_attempt).get(list_attempts),
+        )
+        .route("/api/attempts/{id}", get(get_attempt))
+        .route("/apps/projects/{slug}", get(redirect_app))
+        .route("/apps/projects/{slug}/", get(serve_app_index))
+        .route("/apps/projects/{slug}/{*path}", get(serve_app_file))
         .with_state(state)
 }
 
@@ -43,107 +49,205 @@ async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
-async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(
-        json!({ "status": "ok", "jobs": state.factory.store().list().await.map(|j| j.len()).unwrap_or_default() }),
-    )
+async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let counts = state.factory.counts().await?;
+    Ok(Json(json!({
+        "status": "ok",
+        "projects": counts.projects,
+        "attempts": counts.attempts,
+    })))
 }
 
-#[derive(Debug, Deserialize)]
-struct CreateRequest {
-    prompt: String,
-    #[serde(default)]
-    name: Option<String>,
-}
-
-async fn create_request(
+async fn create_project(
     State(state): State<AppState>,
-    Json(body): Json<CreateRequest>,
-) -> Result<(StatusCode, Json<Job>), ApiError> {
-    let job = state
-        .factory
-        .submit(BuildRequest {
-            prompt: body.prompt,
-            name: body.name,
-        })
-        .await?;
-    Ok((StatusCode::CREATED, Json(job)))
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<workbench_core::Project>), ApiError> {
+    let name = parse_project_body(extract_body(body)?)?;
+    let project = state.factory.create_project(name.as_deref()).await?;
+    Ok((StatusCode::CREATED, Json(project)))
 }
 
-async fn list_requests(State(state): State<AppState>) -> Result<Json<Vec<Job>>, ApiError> {
-    Ok(Json(state.factory.store().list().await?))
+async fn list_projects(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<workbench_core::Project>>, ApiError> {
+    Ok(Json(state.factory.list_projects().await?))
 }
 
-async fn get_request(
+async fn get_project(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<Job>, ApiError> {
-    let id = parse_id(&id)?;
-    let job = state
-        .factory
-        .store()
-        .get(id)
-        .await?
-        .ok_or(ApiError::NotFound(id))?;
-    Ok(Json(job))
+) -> Result<Json<workbench_core::Project>, ApiError> {
+    let id = parse_uuid(&id, "project")?;
+    Ok(Json(state.factory.get_project(id).await?))
 }
 
-async fn redirect_app(AxumPath(id): AxumPath<String>) -> Redirect {
-    Redirect::temporary(&format!("/apps/{id}/"))
+async fn submit_attempt(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<workbench_core::Attempt>), ApiError> {
+    let project_id = parse_uuid(&id, "project")?;
+    let prompt = parse_attempt_body(extract_body(body)?)?;
+    let attempt = state.factory.submit_attempt(project_id, &prompt).await?;
+    Ok((StatusCode::CREATED, Json(attempt)))
+}
+
+async fn list_attempts(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<workbench_core::Attempt>>, ApiError> {
+    let project_id = parse_uuid(&id, "project")?;
+    Ok(Json(state.factory.list_attempts(project_id).await?))
+}
+
+async fn get_attempt(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<workbench_core::Attempt>, ApiError> {
+    let id = parse_uuid(&id, "attempt")?;
+    Ok(Json(state.factory.get_attempt(id).await?))
+}
+
+async fn redirect_app(AxumPath(slug): AxumPath<String>) -> Redirect {
+    Redirect::permanent(&format!("/apps/projects/{slug}/"))
 }
 
 async fn serve_app_index(
     State(state): State<AppState>,
-    AxumPath(id): AxumPath<String>,
+    AxumPath(slug): AxumPath<String>,
 ) -> Response {
-    serve_file(&state, &id, "index.html").await
+    serve_app(&state, &slug, "").await
 }
 
 async fn serve_app_file(
     State(state): State<AppState>,
-    AxumPath((id, path)): AxumPath<(String, String)>,
+    AxumPath((slug, path)): AxumPath<(String, String)>,
 ) -> Response {
-    serve_file(&state, &id, &path).await
+    serve_app(&state, &slug, &path).await
 }
 
-async fn serve_file(state: &AppState, id: &str, path: &str) -> Response {
-    let id = match Uuid::parse_str(id) {
-        Ok(id) => id,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+/// Resolves `slug` through the store, then the project's `current` pointer, and
+/// serves the requested file from that immutable version tree.
+async fn serve_app(state: &AppState, slug: &str, path: &str) -> Response {
+    let Some(version) = current_version(state, slug).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    let rel = match safe_relative(path) {
-        Some(rel) if !rel.as_os_str().is_empty() => rel,
-        _ => return StatusCode::NOT_FOUND.into_response(),
+    let Ok(base) = tokio::fs::canonicalize(&version).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
 
-    let base = state.apps_dir.join(id.to_string());
-    let mut file = base.join(&rel);
+    let relative = if path.trim().is_empty() {
+        index_entry(&base).await
+    } else {
+        path.to_string()
+    };
+    let Some(relative) = safe_relative(&relative) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mut file = base.join(relative);
     if file.is_dir() {
         file = file.join("index.html");
     }
 
     // Canonicalize so a symlink inside the deployed tree cannot escape it.
-    let base = match tokio::fs::canonicalize(&base).await {
-        Ok(base) => base,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let file = match tokio::fs::canonicalize(&file).await {
-        Ok(file) => file,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    let Ok(file) = tokio::fs::canonicalize(&file).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
     if !file.starts_with(&base) {
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    let bytes = match tokio::fs::read(&file).await {
-        Ok(bytes) => bytes,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    let Ok(bytes) = tokio::fs::read(&file).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    let content_type = content_type(&file);
     Response::builder()
-        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_TYPE, content_type(&file))
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// The version directory the project currently serves, if it has one.
+async fn current_version(state: &AppState, slug: &str) -> Option<PathBuf> {
+    let project = state
+        .factory
+        .store()
+        .get_project_by_slug(slug)
+        .await
+        .ok()??;
+    let project_dir = state.deployments_dir.join(project.id.to_string());
+    let pointer = tokio::fs::read_to_string(project_dir.join("current"))
+        .await
+        .ok()?;
+    // The pointer is written by `LocalDeployer`; parsing it as a UUID keeps a
+    // corrupt or tampered pointer from becoming a path segment.
+    let attempt = Uuid::parse_str(pointer.trim()).ok()?;
+    Some(project_dir.join(attempt.to_string()))
+}
+
+/// The manifest entry file is the document root; fall back to `index.html`.
+async fn index_entry(base: &Path) -> String {
+    let entry = tokio::fs::read(base.join("app.json"))
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok())
+        .map(|manifest| manifest.entry);
+    entry
+        .filter(|entry| safe_relative(entry).is_some())
+        .unwrap_or_else(|| "index.html".to_string())
+}
+
+fn extract_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, ApiError> {
+    body.map(|Json(value)| value)
+        .map_err(|rejection| ApiError::BadRequest(format!("invalid JSON body: {rejection}")))
+}
+
+/// Parses `{"name": "..."}`; the name must be a string when present and no
+/// other fields are accepted.
+fn parse_project_body(value: Value) -> Result<Option<String>, ApiError> {
+    let Value::Object(object) = value else {
+        return Err(ApiError::BadRequest(
+            "request body must be a JSON object".into(),
+        ));
+    };
+    let mut name = None;
+    for (key, value) in object {
+        match key.as_str() {
+            "name" => match value {
+                Value::String(text) => name = Some(text),
+                _ => return Err(ApiError::BadRequest("`name` must be a string".into())),
+            },
+            other => {
+                return Err(ApiError::BadRequest(format!("unknown field `{other}`")));
+            }
+        }
+    }
+    Ok(name)
+}
+
+/// Parses `{"prompt": "..."}`; a missing or whitespace-only prompt is invalid.
+fn parse_attempt_body(value: Value) -> Result<String, ApiError> {
+    let Value::Object(object) = value else {
+        return Err(ApiError::BadRequest(
+            "request body must be a JSON object".into(),
+        ));
+    };
+    let mut prompt = None;
+    for (key, value) in object {
+        match key.as_str() {
+            "prompt" => match value {
+                Value::String(text) if !text.trim().is_empty() => prompt = Some(text),
+                Value::String(_) => {
+                    return Err(ApiError::BadRequest("`prompt` must not be empty".into()));
+                }
+                _ => return Err(ApiError::BadRequest("`prompt` must be a string".into())),
+            },
+            other => {
+                return Err(ApiError::BadRequest(format!("unknown field `{other}`")));
+            }
+        }
+    }
+    prompt.ok_or_else(|| ApiError::BadRequest("`prompt` is required".into()))
 }
 
 fn safe_relative(path: &str) -> Option<PathBuf> {
@@ -175,20 +279,21 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-fn parse_id(id: &str) -> Result<Uuid, ApiError> {
-    Uuid::parse_str(id).map_err(|_| ApiError::BadRequest(format!("invalid job id: {id}")))
+fn parse_uuid(id: &str, kind: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(id).map_err(|_| ApiError::BadRequest(format!("invalid {kind} id: {id}")))
 }
 
 pub enum ApiError {
     BadRequest(String),
-    NotFound(Uuid),
+    NotFound(String),
     Internal(String),
 }
 
 impl From<Error> for ApiError {
     fn from(err: Error) -> Self {
         match err {
-            Error::NotFound(id) => ApiError::NotFound(id),
+            Error::ProjectNotFound(id) => ApiError::NotFound(format!("project not found: {id}")),
+            Error::AttemptNotFound(id) => ApiError::NotFound(format!("attempt not found: {id}")),
             Error::InvalidRequest(message) => ApiError::BadRequest(message),
             other => ApiError::Internal(other.to_string()),
         }
@@ -199,7 +304,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
-            ApiError::NotFound(id) => (StatusCode::NOT_FOUND, format!("job not found: {id}")),
+            ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             ApiError::Internal(message) => {
                 tracing::error!(error = %message, "request failed");
                 (
