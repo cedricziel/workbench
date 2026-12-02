@@ -5,15 +5,40 @@
 # equivalent structured compose object from the same values, so keep the two in
 # sync. For the optional Forgejo variables use a quoted value or "" to leave them
 # unset; workbench treats an empty value as unset.
+#
+# Postgres holds projects, attempts, threads, and work items. The data volume
+# still holds repositories, worktrees, builds, and deployments. Use a password
+# without characters that need URL encoding, or percent-encode it inside
+# __DATABASE_URL__ yourself.
 services:
+  postgres:
+    image: __POSTGRES_IMAGE__
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: workbench
+      POSTGRES_PASSWORD: "__DATABASE_PASSWORD__"
+      POSTGRES_DB: workbench
+    volumes:
+      - workbench-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "workbench", "-d", "workbench"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   workbench:
     image: __IMAGE__
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "__PORT__:8787"
     environment:
       WORKBENCH_ADDR: 0.0.0.0:8787
       WORKBENCH_DATA_DIR: /data
+      WORKBENCH_DATABASE_URL: "__DATABASE_URL__"
       RUST_LOG: info
       # The owner is the organization that owns generated repositories; it must
       # already exist on the configured host.
@@ -51,3 +76,4 @@ services:
 
 volumes:
   workbench-data:
+  workbench-db:

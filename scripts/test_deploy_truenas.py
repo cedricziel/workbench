@@ -287,6 +287,20 @@ class DeployScriptTest(unittest.TestCase):
         self.assertEqual(service["environment"]["WORKBENCH_MODEL_TIMEOUT"], "45")
         self.assertIn("/api/health", " ".join(service["healthcheck"]["test"]))
         self.assertIn("workbench-data", config["volumes"])
+        self.assertIn("workbench-db", config["volumes"])
+
+        database = config["services"]["postgres"]
+        self.assertEqual(database["image"], "postgres:17-alpine")
+        self.assertEqual(database["environment"]["POSTGRES_DB"], "workbench")
+        self.assertEqual(
+            service["environment"]["WORKBENCH_DATABASE_URL"],
+            "postgres://workbench:workbench@postgres:5432/workbench",
+        )
+        self.assertEqual(
+            service["depends_on"]["postgres"]["condition"], "service_healthy"
+        )
+        self.assertNotIn("postgres://workbench:workbench@postgres", result.stdout)
+        self.assertNotIn("postgres://workbench:workbench@postgres", result.stderr)
 
         self.assertTrue(tool_calls(state, "jobs"))
         self.assertNotIn(API_KEY, result.stdout + result.stderr)
