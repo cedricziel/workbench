@@ -256,6 +256,37 @@ def compose_config():
     }
 
 
+def desired_environment():
+    return compose_config()["services"]["workbench"]["environment"]
+
+
+def apply_config(client):
+    """Merge the current environment into an existing app's stored config.
+
+    `app_pull_images` keeps the installed config, so without this step a model
+    or Forgejo value changed in CI never reaches an existing deployment.
+    """
+    config = client.call("apps", {"op": "config", "name": APP})
+    if not isinstance(config, dict):
+        fail("apps(config) returned no configuration")
+    revision = config.get("revision")
+    if not revision:
+        fail("apps(config) returned no revision")
+    log("applying environment configuration")
+    result = client.call(
+        "app_update_config",
+        {
+            "target": APP,
+            "changes": {"services": {"workbench": {"environment": desired_environment()}}},
+            "expected_revision": revision,
+        },
+    )
+    job_id = job_id_of(result)
+    if job_id is None:
+        fail("app_update_config did not return a job id")
+    wait_for_job(client, job_id)
+
+
 def job_id_of(result):
     if isinstance(result, dict):
         value = result.get("job_id")
@@ -350,6 +381,7 @@ def health_check():
 def main():
     client = McpClient(URL, API_KEY)
     if app_exists(client):
+        apply_config(client)
         log(f"app '{APP}' exists; pulling {IMAGE} and redeploying")
         result = client.call("app_pull_images", {"target": APP, "redeploy": True})
         job_id = job_id_of(result)

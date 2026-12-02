@@ -127,6 +127,18 @@ class Handler(BaseHTTPRequestHandler):
                         is_error=True,
                     )
                 )
+            if arguments.get("op") == "config":
+                return self._send_sse(
+                    self._text_result(
+                        request_id,
+                        {
+                            "revision": "rev-1",
+                            "result": {
+                                "services": {"workbench": {"environment": {}}}
+                            },
+                        },
+                    )
+                )
             return self._send_sse(
                 self._text_result(
                     request_id,
@@ -134,6 +146,14 @@ class Handler(BaseHTTPRequestHandler):
                         "op": "show",
                         "result": {"name": "workbench", "state": "RUNNING"},
                     },
+                )
+            )
+
+        if name == "app_update_config":
+            return self._send_sse(
+                self._text_result(
+                    request_id,
+                    {"job_id": 300, "method": "app.update_config", "target": "workbench"},
                 )
             )
 
@@ -230,6 +250,7 @@ class DeployScriptTest(unittest.TestCase):
             self.assertEqual(request["session"], "mock-session")
 
         self.assertFalse(tool_calls(state, "app_pull_images"))
+        self.assertFalse(tool_calls(state, "app_update_config"))
         calls = tool_calls(state, "call_method")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["method"], "app.create")
@@ -278,6 +299,12 @@ class DeployScriptTest(unittest.TestCase):
 
         calls = tool_calls(state, "app_pull_images")
         self.assertEqual(calls, [{"target": "workbench", "redeploy": True}])
+        updates = tool_calls(state, "app_update_config")
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["expected_revision"], "rev-1")
+        environment = updates[0]["changes"]["services"]["workbench"]["environment"]
+        self.assertEqual(environment["WORKBENCH_MODEL"], "test-model")
+        self.assertEqual(environment["WORKBENCH_MODEL_API_KEY"], MODEL_API_KEY)
         self.assertFalse(tool_calls(state, "call_method"))
         self.assertTrue(tool_calls(state, "jobs"))
 
