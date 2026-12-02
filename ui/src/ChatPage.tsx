@@ -1,6 +1,7 @@
 import {
   Component,
   useEffect,
+  useState,
   type ComponentProps,
   type ReactElement,
   type ReactNode,
@@ -24,6 +25,12 @@ import { useLiveAttempt, useLiveProject, useProjectDeleted } from "./live";
 import { isProject, type Project } from "./projects";
 import { useFactoryRuntime } from "./runtime";
 import { useShell } from "./shell";
+import {
+  createThread,
+  getThread,
+  listThreads,
+  type ThreadDetail,
+} from "./threads";
 
 type ToolProps = {
   toolName: string;
@@ -584,9 +591,74 @@ function ThreadViewport() {
 }
 
 
+function storedThread(projectId: string): string {
+  try {
+    return localStorage.getItem(`workbench.thread.${projectId || "none"}`) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function rememberThread(projectId: string, threadId: string): void {
+  try {
+    localStorage.setItem(`workbench.thread.${projectId || "none"}`, threadId);
+  } catch {
+    // Storage can be unavailable; the selected thread still works for the session.
+  }
+}
+
 export function ChatPage() {
   const { projectId } = useShell();
-  const runtime = useFactoryRuntime(projectId || null);
+  const [thread, setThread] = useState<ThreadDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setThread(null);
+    setError(null);
+    (async () => {
+      const threads = await listThreads(projectId || undefined);
+      const scoped = projectId
+        ? threads
+        : threads.filter((item) => item.project_id === null);
+      const stored = storedThread(projectId);
+      const selected =
+        scoped.find((item) => item.id === stored) ??
+        scoped[0] ??
+        (await createThread(projectId ? { project_id: projectId } : {}));
+      const detail = await getThread(selected.id);
+      if (cancelled) return;
+      rememberThread(projectId, detail.id);
+      setThread(detail);
+    })().catch((cause: unknown) => {
+      if (!cancelled) {
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : "failed to open a conversation",
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectId]);
+
+  if (error) {
+    return (
+      <p className="muted" role="alert">
+        {error}
+      </p>
+    );
+  }
+  if (!thread) {
+    return <p className="muted">Opening the conversation…</p>;
+  }
+  return <Conversation key={thread.id} thread={thread} />;
+}
+
+function Conversation({ thread }: { thread: ThreadDetail }) {
+  const runtime = useFactoryRuntime(thread.id, thread.messages);
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <ThreadPrimitive.Root className="thread">

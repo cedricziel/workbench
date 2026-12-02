@@ -5,7 +5,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use workbench_core::{
     ChatDelta, ChatMessage, ChatModel, ChatPart, ChatRole, ChatStatus, ChatToolCall,
-    ChatToolResult, ChatTranscript, ChatTurn, Error, Factory, Project, ProjectId, Result,
+    ChatToolResult, ChatTranscript, ChatTurn, ConversationStore, Error, Factory, MessageStatus,
+    NewThreadMessage, Project, Result, ThreadId,
 };
 
 /// Eight model turns per request: enough for project lookup, creation,
@@ -14,9 +15,8 @@ const MAX_TURNS: usize = 8;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatRequest {
+    pub thread_id: ThreadId,
     pub messages: Vec<ChatRequestMessage>,
-    #[serde(default)]
-    pub project_id: Option<ProjectId>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,14 +39,20 @@ pub struct ChatService {
     model: Arc<dyn ChatModel>,
     toolset: Toolset,
     factory: Arc<Factory>,
+    conversations: Arc<dyn ConversationStore>,
 }
 
 impl ChatService {
-    pub fn new(model: Arc<dyn ChatModel>, factory: Arc<Factory>) -> Self {
+    pub fn new(
+        model: Arc<dyn ChatModel>,
+        factory: Arc<Factory>,
+        conversations: Arc<dyn ConversationStore>,
+    ) -> Self {
         Self {
             model,
             toolset: Toolset::new(Arc::clone(&factory)),
             factory,
+            conversations,
         }
     }
 
@@ -68,11 +74,18 @@ impl ChatService {
         request: ChatRequest,
         frames: &mpsc::Sender<ChatFrame>,
     ) -> Result<()> {
-        let project = match request.project_id {
+        let thread = self
+            .conversations
+            .get_thread(request.thread_id)
+            .await?
+            .ok_or(Error::ThreadNotFound(request.thread_id))?;
+        let project = match thread.project_id {
             Some(id) => Some(self.factory.get_project(id).await?),
             None => None,
         };
+        self.maybe_title(&thread, &request.messages).await?;
 
+        let user_messages = user_messages(&request.messages);
         let tools = self.toolset.definitions();
         let mut history = vec![ChatMessage::system(system_prompt(project.as_ref()))];
         history.extend(convert_history(request.messages)?);
@@ -81,6 +94,21 @@ impl ChatService {
             content: Vec::new(),
             status: ChatStatus::Running,
         };
+
+        // Every exit persists the turn: a disconnect keeps the partial reply
+        // as `incomplete` instead of dropping the conversation.
+        macro_rules! stop {
+            ($status:expr) => {{
+                self.persist_turn(
+                    request.thread_id,
+                    &user_messages,
+                    Some(&transcript),
+                    $status,
+                )
+                .await?;
+                return Ok(());
+            }};
+        }
 
         for _ in 0..MAX_TURNS {
             let (delta_tx, mut delta_rx) = mpsc::channel(64);
@@ -102,7 +130,7 @@ impl ChatService {
                 tokio::select! {
                     _ = frames.closed() => {
                         turn_future.abort();
-                        return Ok(());
+                        stop!(MessageStatus::Incomplete);
                     }
                     delta = delta_rx.recv(), if !deltas_closed => {
                         match delta {
@@ -134,8 +162,20 @@ impl ChatService {
                                 turn = completed;
                                 break;
                             }
-                            Ok(Err(err)) => return Err(err),
-                            Err(join) if join.is_cancelled() => return Ok(()),
+                            Ok(Err(err)) => {
+                                let _ = self
+                                    .persist_turn(
+                                        request.thread_id,
+                                        &user_messages,
+                                        Some(&transcript),
+                                        MessageStatus::Incomplete,
+                                    )
+                                    .await;
+                                return Err(err);
+                            }
+                            Err(join) if join.is_cancelled() => {
+                                stop!(MessageStatus::Incomplete);
+                            }
                             Err(join) => {
                                 return Err(Error::Chat(format!("model task failed: {join}")));
                             }
@@ -151,7 +191,7 @@ impl ChatService {
                     .await
                     .is_err()
                 {
-                    return Ok(());
+                    stop!(MessageStatus::Incomplete);
                 }
             } else if let Some(index) = text_index {
                 if turn_text != turn.text {
@@ -172,7 +212,7 @@ impl ChatService {
                     .await
                     .is_err()
                 {
-                    return Ok(());
+                    stop!(MessageStatus::Incomplete);
                 }
             } else if let Some(index) = reasoning_index {
                 if turn_reasoning != turn.reasoning {
@@ -188,9 +228,9 @@ impl ChatService {
 
             if turn.tool_calls.is_empty() {
                 transcript.status = ChatStatus::Complete;
-                let _ = frames.send(ChatFrame::Content(transcript)).await;
+                let _ = frames.send(ChatFrame::Content(transcript.clone())).await;
                 let _ = frames.send(ChatFrame::Done).await;
-                return Ok(());
+                stop!(MessageStatus::Complete);
             }
 
             for call in &turn.tool_calls {
@@ -208,13 +248,13 @@ impl ChatService {
                 .await
                 .is_err()
             {
-                return Ok(());
+                stop!(MessageStatus::Incomplete);
             }
 
             let mut results = Vec::new();
             for call in &turn.tool_calls {
                 if frames.is_closed() {
-                    return Ok(());
+                    stop!(MessageStatus::Incomplete);
                 }
                 let (payload, is_error) = self.execute(&call.name, &call.arguments).await;
                 if let Some(ChatPart::ToolCall {
@@ -240,7 +280,7 @@ impl ChatService {
                     .await
                     .is_err()
                 {
-                    return Ok(());
+                    stop!(MessageStatus::Incomplete);
                 }
             }
 
@@ -256,9 +296,68 @@ impl ChatService {
             "\n\nStopped after eight model turns. The build may still be running; ask me to check the attempt.",
         );
         transcript.status = ChatStatus::Complete;
-        let _ = frames.send(ChatFrame::Content(transcript)).await;
+        let _ = frames.send(ChatFrame::Content(transcript.clone())).await;
         let _ = frames.send(ChatFrame::Done).await;
+        self.persist_turn(
+            request.thread_id,
+            &user_messages,
+            Some(&transcript),
+            MessageStatus::Complete,
+        )
+        .await?;
         Ok(())
+    }
+
+    /// Titles a default-titled thread from its first user message.
+    async fn maybe_title(
+        &self,
+        thread: &workbench_core::Thread,
+        messages: &[ChatRequestMessage],
+    ) -> Result<()> {
+        if thread.title != "New conversation" {
+            return Ok(());
+        }
+        let Some(first) = messages
+            .iter()
+            .find(|message| message.role == ChatRole::User)
+        else {
+            return Ok(());
+        };
+        let text = text_of(&first.content);
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        self.conversations
+            .update_thread(thread.id, Some(&derive_title(&text)), None)
+            .await?;
+        Ok(())
+    }
+
+    /// Writes the active path: the user messages of this run plus the assistant
+    /// transcript. A partial transcript is stored as `incomplete`.
+    async fn persist_turn(
+        &self,
+        thread_id: ThreadId,
+        user_messages: &[NewThreadMessage],
+        transcript: Option<&ChatTranscript>,
+        status: MessageStatus,
+    ) -> Result<()> {
+        let mut messages = user_messages.to_vec();
+        if let Some(transcript) = transcript {
+            if !transcript.content.is_empty() {
+                messages.push(NewThreadMessage {
+                    role: ChatRole::Assistant,
+                    content: transcript.content.clone(),
+                    status,
+                });
+            }
+        }
+        if messages.is_empty() {
+            return Ok(());
+        }
+        self.conversations
+            .replace_messages(thread_id, messages)
+            .await
     }
 
     /// Runs one tool through the shared MCP dispatch and returns the payload
@@ -358,6 +457,25 @@ fn text_of(content: &[ChatPart]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn user_messages(messages: &[ChatRequestMessage]) -> Vec<NewThreadMessage> {
+    messages
+        .iter()
+        .filter(|message| message.role == ChatRole::User)
+        .map(|message| NewThreadMessage {
+            role: ChatRole::User,
+            content: message.content.clone(),
+            status: MessageStatus::Complete,
+        })
+        .collect()
+}
+
+/// The first user message names a default-titled thread, collapsed to one line
+/// and capped at 60 characters.
+fn derive_title(text: &str) -> String {
+    let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    title.chars().take(60).collect()
 }
 
 fn push_text(transcript: &mut ChatTranscript, delta: &str) -> usize {

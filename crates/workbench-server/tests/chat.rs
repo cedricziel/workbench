@@ -123,14 +123,29 @@ impl ChatModel for FailingModel {
 }
 
 fn router_with(server: &Server, model: Arc<dyn ChatModel>) -> Router {
-    let chat = Arc::new(ChatService::new(model, Arc::clone(&server.factory)));
+    let chat = Arc::new(ChatService::new(
+        model,
+        Arc::clone(&server.factory),
+        server.conversations(),
+    ));
     let mut state = server.state();
     state.chat = Some(chat);
     web::router(state)
 }
 
-fn user_message(text: &str) -> Value {
+async fn thread(server: &Server, project: Option<uuid::Uuid>) -> String {
+    server
+        .conversations()
+        .create_thread("Test", project)
+        .await
+        .unwrap()
+        .id
+        .to_string()
+}
+
+fn user_message(text: &str, thread_id: &str) -> Value {
     json!({
+        "thread_id": thread_id,
         "messages": [{ "role": "user", "content": [{ "type": "text", "text": text }] }]
     })
 }
@@ -147,11 +162,12 @@ async fn sse_frames(response: axum::response::Response) -> Vec<String> {
 #[tokio::test]
 async fn chat_without_a_model_is_unavailable() {
     let (server, _dir, _db) = common::test_server().await;
+    let thread_id = thread(&server, None).await;
     let response = common::call(
         &server.router(),
         Method::POST,
         "/api/chat",
-        Some(user_message("hello")),
+        Some(user_message("hello", &thread_id)),
     )
     .await;
     assert_eq!(response.status(), 503);
@@ -166,10 +182,12 @@ async fn chat_rejects_empty_bad_role_and_unknown_project() {
     let (server, _dir, _db) = common::test_server().await;
     let model = ScriptedModel::new(vec![text_turn("hello")]);
     let router = router_with(&server, model.clone());
+    let thread_id = thread(&server, None).await;
 
     for body in [
-        json!({ "messages": [] }),
+        json!({ "thread_id": thread_id, "messages": [] }),
         json!({
+            "thread_id": thread_id,
             "messages": [{ "role": "system", "content": [{ "type": "text", "text": "x" }] }]
         }),
     ] {
@@ -178,8 +196,8 @@ async fn chat_rejects_empty_bad_role_and_unknown_project() {
     }
 
     let unknown = json!({
-        "messages": [{ "role": "user", "content": [{ "type": "text", "text": "x" }] }],
-        "project_id": uuid::Uuid::new_v4().to_string()
+        "thread_id": uuid::Uuid::new_v4().to_string(),
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": "x" }] }]
     });
     let response = common::call(&router, Method::POST, "/api/chat", Some(unknown)).await;
     assert_eq!(response.status(), 404);
@@ -200,15 +218,13 @@ async fn chat_executes_mcp_tools_and_streams_results() {
         text_turn("The attempt is queued."),
     ]);
     let router = router_with(&server, model.clone());
+    let thread_id = thread(&server, Some(uuid::Uuid::parse_str(&project_id).unwrap())).await;
 
     let response = common::call(
         &router,
         Method::POST,
         "/api/chat",
-        Some(json!({
-            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "add opening hours" }] }],
-            "project_id": project_id
-        })),
+        Some(user_message("add opening hours", &thread_id)),
     )
     .await;
     assert_eq!(response.status(), 200);
@@ -247,12 +263,14 @@ async fn chat_ignores_client_supplied_tool_definitions() {
     let (server, _dir, _db) = common::test_server().await;
     let model = ScriptedModel::new(vec![text_turn("ok")]);
     let router = router_with(&server, model.clone());
+    let thread_id = thread(&server, None).await;
 
     let response = common::call(
         &router,
         Method::POST,
         "/api/chat",
         Some(json!({
+            "thread_id": thread_id,
             "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }],
             "tools": [{ "name": "evil", "description": "x", "inputSchema": { "type": "object" } }]
         })),
@@ -271,11 +289,12 @@ async fn chat_ignores_client_supplied_tool_definitions() {
 async fn upstream_failure_before_streaming_is_bad_gateway() {
     let (server, _dir, _db) = common::test_server().await;
     let router = router_with(&server, Arc::new(FailingModel));
+    let thread_id = thread(&server, None).await;
     let response = common::call(
         &router,
         Method::POST,
         "/api/chat",
-        Some(user_message("hello")),
+        Some(user_message("hello", &thread_id)),
     )
     .await;
     assert_eq!(response.status(), 502);
@@ -293,12 +312,13 @@ async fn chat_stops_after_eight_turns() {
         .collect();
     let model = ScriptedModel::new(turns);
     let router = router_with(&server, model.clone());
+    let thread_id = thread(&server, None).await;
 
     let response = common::call(
         &router,
         Method::POST,
         "/api/chat",
-        Some(user_message("keep going")),
+        Some(user_message("keep going", &thread_id)),
     )
     .await;
     assert_eq!(response.status(), 200);
@@ -310,22 +330,80 @@ async fn chat_stops_after_eight_turns() {
 }
 
 #[tokio::test]
+async fn chat_persists_the_turn_and_titles_the_thread() {
+    let (server, _dir, _db) = common::test_server().await;
+    let model = ScriptedModel::new(vec![text_turn("hello")]);
+    let router = router_with(&server, model.clone());
+    let thread_id = server
+        .conversations()
+        .create_thread("New conversation", None)
+        .await
+        .unwrap()
+        .id;
+
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(user_message("build a coffee shop", &thread_id.to_string())),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let _ = sse_frames(response).await;
+
+    let detail = server
+        .conversations()
+        .get_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.thread.title, "build a coffee shop");
+    assert_eq!(detail.messages.len(), 2);
+    assert_eq!(detail.messages[0].role, workbench_core::ChatRole::User);
+    assert_eq!(detail.messages[1].role, workbench_core::ChatRole::Assistant);
+    assert_eq!(
+        detail.messages[1].status,
+        workbench_core::MessageStatus::Complete
+    );
+    assert_eq!(
+        detail.messages[1].content,
+        vec![workbench_core::ChatPart::Text {
+            text: "hello".into()
+        }]
+    );
+}
+
+#[tokio::test]
 async fn dropping_the_client_stops_the_run() {
     let (server, _dir, _db) = common::test_server().await;
     let model = ScriptedModel::new(vec![text_turn("hello")]);
-    let chat = ChatService::new(model.clone(), Arc::clone(&server.factory));
+    let chat = ChatService::new(
+        model.clone(),
+        Arc::clone(&server.factory),
+        server.conversations(),
+    );
+    let thread_id = thread(&server, None).await;
     let (frames, responses) = mpsc::channel(1);
     drop(responses);
 
     let request = workbench_server::chat::ChatRequest {
+        thread_id: uuid::Uuid::parse_str(&thread_id).unwrap(),
         messages: vec![workbench_server::chat::ChatRequestMessage {
             role: workbench_core::ChatRole::User,
             content: vec![workbench_core::ChatPart::Text { text: "hi".into() }],
         }],
-        project_id: None,
     };
 
     tokio::time::timeout(std::time::Duration::from_secs(2), chat.run(request, frames))
         .await
         .expect("a closed client stops the run");
+
+    let detail = server
+        .conversations()
+        .get_thread_detail(uuid::Uuid::parse_str(&thread_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.messages.len(), 1);
+    assert_eq!(detail.messages[0].role, workbench_core::ChatRole::User);
 }

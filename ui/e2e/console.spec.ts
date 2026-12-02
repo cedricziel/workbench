@@ -45,6 +45,23 @@ test("renders the console, a tool card, and an error card", async ({
   await page.route("**/api/projects", (route) =>
     route.fulfill({ json: [project] }),
   );
+  const thread = {
+    id: "thread-1",
+    title: "Coffee Shop",
+    project_id: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+  await page.route(/\/api\/threads/, (route) => {
+    const url = new URL(route.request().url());
+    const body =
+      route.request().method() === "POST"
+        ? thread
+        : url.pathname.endsWith("/threads")
+          ? [thread]
+          : { ...thread, messages: [] };
+    return route.fulfill({ json: body });
+  });
   await page.route("**/api/events", (route) =>
     route.fulfill({
       status: 200,
@@ -61,6 +78,7 @@ test("renders the console, a tool card, and an error card", async ({
   );
 
   await page.goto("/");
+  await page.getByRole("button", { name: "Chat" }).click();
 
   await expect(page.getByRole("heading", { name: "workbench" })).toBeVisible();
   await expect(

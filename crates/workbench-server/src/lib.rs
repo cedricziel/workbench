@@ -94,6 +94,7 @@ impl Server {
                 Some(Arc::new(chat::ChatService::new(
                     model,
                     Arc::clone(&factory),
+                    Arc::clone(&conversations),
                 )))
             }
             None => None,
@@ -112,6 +113,10 @@ impl Server {
             conversations,
             auth,
         })
+    }
+
+    pub fn conversations(&self) -> Arc<dyn ConversationStore> {
+        Arc::clone(&self.conversations)
     }
 
     pub fn state(&self) -> web::AppState {

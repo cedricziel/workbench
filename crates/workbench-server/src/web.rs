@@ -203,10 +203,13 @@ async fn chat_turn(
         return ApiError::BadRequest("messages may only use the user or assistant role".into())
             .into_response();
     }
-    if let Some(project_id) = request.project_id {
-        if let Err(err) = state.factory.get_project(project_id).await {
-            return ApiError::from(err).into_response();
+    match state.conversations.get_thread(request.thread_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return ApiError::NotFound(format!("thread not found: {}", request.thread_id))
+                .into_response()
         }
+        Err(err) => return ApiError::from(err).into_response(),
     }
     let Some(service) = state.chat.clone() else {
         return (
