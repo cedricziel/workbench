@@ -10,7 +10,7 @@ use axum::http::Method;
 use axum::Router;
 use serde_json::{json, Value};
 use workbench_core::{
-    ChatMessage, ChatModel, ChatToolCall, ChatTurn, Error, Result, ToolDefinition,
+    ChatDelta, ChatMessage, ChatModel, ChatToolCall, ChatTurn, Error, Result, ToolDefinition,
 };
 use workbench_server::chat::ChatService;
 use workbench_server::web::{self, AppState};
@@ -77,7 +77,7 @@ impl ChatModel for ScriptedModel {
         &self,
         _messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
-        deltas: mpsc::Sender<String>,
+        deltas: mpsc::Sender<ChatDelta>,
     ) -> Result<ChatTurn> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.tools.lock().unwrap().push(tools);
@@ -88,12 +88,17 @@ impl ChatModel for ScriptedModel {
             .pop_front()
             .unwrap_or_else(|| text_turn(""));
         for character in turn.text.chars() {
-            if deltas.send(character.to_string()).await.is_err() {
+            if deltas
+                .send(ChatDelta::Text(character.to_string()))
+                .await
+                .is_err()
+            {
                 break;
             }
         }
         Ok(ChatTurn {
             text: turn.text,
+            reasoning: String::new(),
             tool_calls: turn.tool_calls,
         })
     }
@@ -111,7 +116,7 @@ impl ChatModel for FailingModel {
         &self,
         _messages: Vec<ChatMessage>,
         _tools: Vec<ToolDefinition>,
-        _deltas: mpsc::Sender<String>,
+        _deltas: mpsc::Sender<ChatDelta>,
     ) -> Result<ChatTurn> {
         Err(Error::Chat("upstream down".into()))
     }

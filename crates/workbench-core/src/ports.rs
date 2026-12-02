@@ -1,6 +1,6 @@
 use crate::domain::{
-    Artifact, Attempt, AttemptId, ChatMessage, ChatTurn, Counts, Deployment, GeneratedProject,
-    GenerationRequest, Project, ProjectId, ToolDefinition,
+    Artifact, Attempt, AttemptId, ChatDelta, ChatMessage, ChatTurn, Counts, Deployment,
+    GeneratedProject, GenerationRequest, Project, ProjectId, ToolDefinition,
 };
 use crate::Result;
 use async_trait::async_trait;
@@ -24,7 +24,7 @@ pub trait ChatModel: Send + Sync {
         &self,
         messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
-        deltas: mpsc::Sender<String>,
+        deltas: mpsc::Sender<ChatDelta>,
     ) -> Result<ChatTurn>;
 }
 

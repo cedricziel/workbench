@@ -1,5 +1,6 @@
 export type ServerPart =
   | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
   | {
       type: "tool-call";
       toolCallId: string;
@@ -7,6 +8,7 @@ export type ServerPart =
       args?: unknown;
       result?: unknown;
       isError?: boolean;
+      approval?: { id: string; approved?: boolean };
     };
 
 export type ServerFrame = {

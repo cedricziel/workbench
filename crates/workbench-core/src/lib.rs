@@ -16,10 +16,10 @@ pub use config::{
     MODEL_BASE_URL_ENV, MODEL_NAME_ENV, MODEL_TIMEOUT_ENV,
 };
 pub use domain::{
-    allocate_slug, app_url, slugify, AppKind, Artifact, Attempt, AttemptId, ChatMessage, ChatPart,
-    ChatRole, ChatStatus, ChatToolCall, ChatToolResult, ChatTranscript, ChatTurn, Counts,
-    Deployment, GeneratedProject, GenerationRequest, LogLine, Manifest, Project, ProjectId, Stage,
-    ToolDefinition, MAX_SLUG_LEN,
+    allocate_slug, app_url, slugify, AppKind, Artifact, Attempt, AttemptId, ChatApproval,
+    ChatDelta, ChatMessage, ChatPart, ChatRole, ChatStatus, ChatToolCall, ChatToolResult,
+    ChatTranscript, ChatTurn, Counts, Deployment, GeneratedProject, GenerationRequest, LogLine,
+    Manifest, Project, ProjectId, Stage, ToolDefinition, MAX_SLUG_LEN,
 };
 pub use error::{Error, Result};
 pub use factory::Factory;

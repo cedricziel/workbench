@@ -4,8 +4,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use workbench_core::{
-    ChatMessage, ChatModel, ChatPart, ChatRole, ChatStatus, ChatToolCall, ChatToolResult,
-    ChatTranscript, ChatTurn, Error, Factory, Project, ProjectId, Result,
+    ChatDelta, ChatMessage, ChatModel, ChatPart, ChatRole, ChatStatus, ChatToolCall,
+    ChatToolResult, ChatTranscript, ChatTurn, Error, Factory, Project, ProjectId, Result,
 };
 
 /// Eight model turns per request: enough for project lookup, creation,
@@ -93,7 +93,9 @@ impl ChatService {
             let mut streamed = false;
             let mut deltas_closed = false;
             let mut turn_text = String::new();
+            let mut turn_reasoning = String::new();
             let mut text_index: Option<usize> = None;
+            let mut reasoning_index: Option<usize> = None;
             let turn: ChatTurn;
 
             loop {
@@ -106,9 +108,18 @@ impl ChatService {
                         match delta {
                             Some(delta) => {
                                 streamed = true;
-                                turn_text.push_str(&delta);
-                                let index = push_text(&mut transcript, &delta);
-                                text_index.get_or_insert(index);
+                                match delta {
+                                    ChatDelta::Text(delta) => {
+                                        turn_text.push_str(&delta);
+                                        let index = push_text(&mut transcript, &delta);
+                                        text_index.get_or_insert(index);
+                                    }
+                                    ChatDelta::Reasoning(delta) => {
+                                        turn_reasoning.push_str(&delta);
+                                        let index = push_reasoning(&mut transcript, &delta);
+                                        reasoning_index.get_or_insert(index);
+                                    }
+                                }
                                 if frames.send(ChatFrame::Content(transcript.clone())).await.is_err() {
                                     turn_future.abort();
                                     return Ok(());
@@ -154,6 +165,27 @@ impl ChatService {
                 }
             }
 
+            if reasoning_index.is_none() && !turn.reasoning.is_empty() {
+                push_reasoning(&mut transcript, &turn.reasoning);
+                if frames
+                    .send(ChatFrame::Content(transcript.clone()))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            } else if let Some(index) = reasoning_index {
+                if turn_reasoning != turn.reasoning {
+                    if let Some(ChatPart::Reasoning { text }) = transcript.content.get_mut(index) {
+                        if turn.reasoning.starts_with(&turn_reasoning) {
+                            text.push_str(&turn.reasoning[turn_reasoning.len()..]);
+                        } else {
+                            *text = turn.reasoning.clone();
+                        }
+                    }
+                }
+            }
+
             if turn.tool_calls.is_empty() {
                 transcript.status = ChatStatus::Complete;
                 let _ = frames.send(ChatFrame::Content(transcript)).await;
@@ -168,6 +200,7 @@ impl ChatService {
                     args: call.arguments.clone(),
                     result: None,
                     is_error: false,
+                    approval: None,
                 });
             }
             if frames
@@ -284,6 +317,7 @@ fn convert_history(messages: Vec<ChatRequestMessage>) -> Result<Vec<ChatMessage>
                         args,
                         result,
                         is_error,
+                        ..
                     } = part
                     {
                         calls.push(ChatToolCall {
@@ -320,7 +354,7 @@ fn text_of(content: &[ChatPart]) -> String {
         .iter()
         .filter_map(|part| match part {
             ChatPart::Text { text } => Some(text.as_str()),
-            ChatPart::ToolCall { .. } => None,
+            ChatPart::Reasoning { .. } | ChatPart::ToolCall { .. } => None,
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -331,6 +365,17 @@ fn push_text(transcript: &mut ChatTranscript, delta: &str) -> usize {
         text.push_str(delta);
     } else {
         transcript.content.push(ChatPart::Text {
+            text: delta.to_string(),
+        });
+    }
+    transcript.content.len() - 1
+}
+
+fn push_reasoning(transcript: &mut ChatTranscript, delta: &str) -> usize {
+    if let Some(ChatPart::Reasoning { text }) = transcript.content.last_mut() {
+        text.push_str(delta);
+    } else {
+        transcript.content.push(ChatPart::Reasoning {
             text: delta.to_string(),
         });
     }
