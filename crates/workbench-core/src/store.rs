@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS work_items (
   title          text NOT NULL,
   description    text NOT NULL DEFAULT '',
   priority       text NOT NULL DEFAULT 'normal'
-                 CHECK (priority IN ('low', 'normal', 'high')),
+                 CHECK (priority IN ('low', 'normal', 'high', 'urgent')),
   labels         text[] NOT NULL DEFAULT '{}',
   assignee       text,
   position       integer NOT NULL,
@@ -1102,6 +1102,27 @@ mod tests {
             .execute(&store.pool)
             .await;
         assert!(negative.is_err(), "a negative retry count was accepted");
+    }
+
+    #[tokio::test]
+    async fn priority_accepts_urgent_and_rejects_unknown_values() {
+        let (_db, store) = store().await;
+        let project = new_project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let stage = board_stage(&store, &project, "Backlog").await;
+        let item = work_item(&store, &project, stage, "Ship it").await;
+
+        sqlx::query("UPDATE work_items SET priority = 'urgent' WHERE id = $1")
+            .bind(item)
+            .execute(&store.pool)
+            .await
+            .expect("urgent is a valid priority");
+
+        let rejected = sqlx::query("UPDATE work_items SET priority = 'critical' WHERE id = $1")
+            .bind(item)
+            .execute(&store.pool)
+            .await;
+        assert!(rejected.is_err(), "an unknown priority was accepted");
     }
 
     #[tokio::test]

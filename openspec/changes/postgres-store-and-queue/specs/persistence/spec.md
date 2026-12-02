@@ -20,6 +20,13 @@ only repositories, worktrees, builds, and deployments.
 - **AND** `GET /api/attempts/:id` returns the attempt with stage `deployed`, its
   logs, and its deployment
 
+#### Scenario: Deleted projects survive a restart
+
+- **WHEN** a project is soft-deleted and the server restarts against the same
+  database
+- **THEN** the project remains absent from `GET /api/projects`
+- **AND** its stored row, attempts, repository, and deployment files still exist
+
 #### Scenario: A surviving project accepts new attempts
 
 - **WHEN** the server restarts against an existing database

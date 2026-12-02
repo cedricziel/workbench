@@ -273,7 +273,7 @@ CREATE TABLE work_items (
   title          text NOT NULL,
   description    text NOT NULL DEFAULT '',
   priority       text NOT NULL DEFAULT 'normal'
-                 CHECK (priority IN ('low', 'normal', 'high')),
+                 CHECK (priority IN ('low', 'normal', 'high', 'urgent')),
   labels         text[] NOT NULL DEFAULT '{}',
   assignee       text,
   position       integer NOT NULL,
