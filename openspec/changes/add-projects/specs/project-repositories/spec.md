@@ -78,17 +78,26 @@ attempt.
 ### Requirement: Forgejo configuration
 
 The repository backend SHALL be configurable through environment variables for
-the Forgejo host, owner, repository name prefix, and access token:
+the Forgejo host, organization, repository name prefix, and access token:
 `WORKBENCH_FORGEJO_HOST`, `WORKBENCH_FORGEJO_OWNER`,
 `WORKBENCH_FORGEJO_REPO_PREFIX`, and `WORKBENCH_FORGEJO_TOKEN`.
 
-#### Scenario: Repositories are created on the configured host
+#### Scenario: Repositories are created in the configured organization
 
 - **WHEN** `WORKBENCH_FORGEJO_HOST` and `WORKBENCH_FORGEJO_OWNER` are set and a
   project is created
 - **THEN** the project's `repository_url` points at the configured host and
-  owner
+  organization
 - **AND** the repository name starts with `WORKBENCH_FORGEJO_REPO_PREFIX`
+- **AND** no repository is created in a personal namespace
+
+#### Scenario: Organization provisioning failure is explicit
+
+- **WHEN** the configured organization does not exist or the token lacks
+  `write:organization`
+- **THEN** project creation fails with an error naming the organization and the
+  required scope
+- **AND** no project is recorded
 
 #### Scenario: Token is never exposed
 

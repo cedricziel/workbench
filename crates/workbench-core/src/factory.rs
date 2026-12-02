@@ -654,6 +654,9 @@ mod tests {
                 "missing or duplicated {expected:?} in {messages:?}"
             );
         }
+        // The store reports `deployed` before activation completes, so let the
+        // worker finish before asserting on the deployer's side effects.
+        wait_workers_idle(&h.factory).await;
         assert_eq!(h.repository.commits(), 1);
         assert_eq!(h.deployer.activated(), vec![attempt.id]);
     }

@@ -387,7 +387,7 @@ Health counts come from `Store::counts()` and reflect the recovered state.
 | `WORKBENCH_ADDR`                | `127.0.0.1:8787` | HTTP bind address (`serve`).                                               |
 | `WORKBENCH_DATA_DIR`            | `.workbench`     | Database, repositories, worktrees, builds, deployments.                    |
 | `WORKBENCH_FORGEJO_HOST`        | unset            | Base URL, e.g. `https://code.58lab.org`. Unset selects the local adapter.  |
-| `WORKBENCH_FORGEJO_OWNER`       | —                | User or organization that owns generated repositories. Required with host. |
+| `WORKBENCH_FORGEJO_OWNER`       | —                | Organization that owns generated repositories. Required with host; the org must already exist. |
 | `WORKBENCH_FORGEJO_REPO_PREFIX` | `workbench-`     | Repository name prefix; final name is `<prefix><slug>`.                    |
 | `WORKBENCH_FORGEJO_TOKEN`       | —                | API and push token. Required with host; never serialized or logged.        |
 | `RUST_LOG`                      | `info`           | Log filter; logs stay on stderr.                                           |
@@ -400,12 +400,15 @@ paths, needs no network or credentials, and reports
 default. If host is set but owner or token is missing, startup fails rather than
 silently falling back to local.
 
-Forgejo provisioning calls `POST {host}/api/v1/orgs/{owner}/repos`; on `404`
-(owner is a user, not an organization) it falls back to
-`POST {host}/api/v1/user/repos`, then verifies the response `full_name` equals
-`{owner}/{repo}` and deletes the repository if it does not. `auto_init=false`,
-`private=true`. Rollback uses `DELETE {host}/api/v1/repos/{owner}/{repo}`. HTTP
-uses `reqwest` with `rustls-tls` and `json` (no OpenSSL in the runtime image).
+Forgejo provisioning always calls `POST {host}/api/v1/orgs/{owner}/repos`
+where `owner` is the configured organization; there is no user-namespace
+fallback. It verifies the response `full_name` equals `{owner}/{repo}` and
+deletes the repository if it does not. `auto_init=false`, `private=true`.
+Rollback uses `DELETE {host}/api/v1/repos/{owner}/{repo}`. A missing org or a
+token without `write:organization` fails project creation with `Error::Repository`
+naming the org and the required scope. Generated repositories are therefore
+segregated from personal repositories. HTTP uses `reqwest` with `rustls-tls`
+and `json` (no OpenSSL in the runtime image).
 
 ### 11. Domain and API JSON
 
@@ -514,6 +517,7 @@ build step, no framework.
 
 ## Risks / Trade-offs
 
+- **Organization must exist and the token needs `write:organization`** → startup validates the configuration shape only; the first project creation surfaces a clear `Repository` error naming the org and scope. The `workbench` org is provisioned during rollout. Accepted because org membership is an operator decision.
 - **Orphan repository after a failed project insert** → compensating delete on
   every failure path, logged when the delete fails; document that a retry may
   report the backend conflict. Accepted because the alternative (a `pending`

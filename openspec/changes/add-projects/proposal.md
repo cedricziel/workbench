@@ -31,8 +31,9 @@ history.
   implicitly, and no compatibility alias.
 - Back every project with a git repository. Project creation provisions the
   repository; every attempt writes generated files into that project's working
-  tree, commits them, and pushes. Repository host, owner, name prefix, and token
-  come from the environment. A local bare-repository adapter backs development
+  tree, commits them, and pushes. Repository host, organization, name prefix, and token
+  come from the environment. Generated repositories live in that organization,
+  never in a user namespace. A local bare-repository adapter backs development
   and tests when Forgejo is not configured, so tests need no credentials.
 - Serve each project at `/apps/projects/<slug>/`. **BREAKING**: remove the
   `/apps/<job-uuid>/` routes and per-job deployment URLs. Existing deployed apps
@@ -80,7 +81,7 @@ the new capabilities.
   (new repository adapter, `LocalDeployer`, `TemplateAgent`), and
   `workbench-server` (HTTP routes, MCP tools, wiring in `build_factory`).
 - **APIs**: HTTP and MCP surfaces break as described; no compatibility layer.
-- **Configuration**: new environment variables for Forgejo host/owner/repo
+- **Configuration**: new environment variables for Forgejo host/organization/repo
   prefix/token and the local repository root, plus the SQLite database location
   under `WORKBENCH_DATA_DIR`.
 - **Dependencies**: a SQLite driver and git support (library or `git` binary)
