@@ -32,7 +32,9 @@ const project = {
   repository_url: "file:///data/repos/coffee-shop.git",
 };
 
-function liveValue(overrides: Partial<LiveContextValue> = {}): LiveContextValue {
+function liveValue(
+  overrides: Partial<LiveContextValue> = {},
+): LiveContextValue {
   return {
     projects: [],
     attempts: {},
@@ -43,6 +45,7 @@ function liveValue(overrides: Partial<LiveContextValue> = {}): LiveContextValue 
     refreshProjects: async () => {},
     rememberProject: () => {},
     clearError: () => {},
+    subscribe: () => () => {},
     ...overrides,
   };
 }
@@ -144,7 +147,9 @@ describe("tool cards", () => {
 
   it("shows a deleted project instead of stale links", () => {
     render(
-      <LiveStateContext.Provider value={liveValue({ deleted: new Set(["project-1"]) })}>
+      <LiveStateContext.Provider
+        value={liveValue({ deleted: new Set(["project-1"]) })}
+      >
         <ProjectTool toolName="get_project" result={project} />
       </LiveStateContext.Provider>,
     );

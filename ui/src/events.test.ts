@@ -61,6 +61,14 @@ describe("live event reducer", () => {
     expect(state.deleted.has("p1")).toBe(true);
   });
 
+  it("parses a board update", () => {
+    expect(parseLiveEvent("board.updated", JSON.stringify({ project_id: "p1" }))).toEqual({
+      type: "board.updated",
+      project_id: "p1",
+    });
+    expect(parseLiveEvent("board.updated", "{}")).toBeNull();
+  });
+
   it("applies attempt updates and deployment activation", () => {
     let state: LiveState = initialLiveState;
     state = applyLiveEvent(state, {
