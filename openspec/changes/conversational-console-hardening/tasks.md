@@ -2,30 +2,30 @@
 
 ## 4. Tool safety, Markdown, and test harness
 
-- [ ] 4.1 Add `isError`, `approval`, and `respondToApproval` to the UI tool props and replace every `result as SuccessShape` cast with a validated narrowing; verify a failed `submit_attempt` renders an error card and never dereferences `logs`.
-- [ ] 4.2 Add a per-part React error boundary with a fallback card; verify a deliberately throwing tool renderer leaves later messages and the composer usable.
-- [ ] 4.3 Add `@assistant-ui/react-markdown` and render assistant text with `MarkdownTextPrimitive`, fenced code blocks, and links that open top-level; verify emphasis, lists, code, and a `<script>` payload render inert.
-- [ ] 4.4 Replace the `as never` casts in `App.tsx` and `runtime.tsx` with `ChatModelRunResult`/tool-component types and add a runtime guard for `ChatPart`; verify `pnpm build` type-checks without casts.
-- [ ] 4.5 Add Vitest + jsdom + Testing Library and a mocked-runtime harness; verify component tests cover a successful tool card, a failed tool card, a result arriving for an existing tool call in place, and Markdown.
+- [x] 4.1 Add `isError`, `approval`, and `respondToApproval` to the UI tool props and replace every `result as SuccessShape` cast with a validated narrowing; verify a failed `submit_attempt` renders an error card and never dereferences `logs`.
+- [x] 4.2 Add a per-part React error boundary with a fallback card; verify a deliberately throwing tool renderer leaves later messages and the composer usable.
+- [x] 4.3 Add `@assistant-ui/react-markdown` and render assistant text with `MarkdownTextPrimitive`, fenced code blocks, and links that open top-level; verify emphasis, lists, code, and a `<script>` payload render inert.
+- [x] 4.4 Replace the `as never` casts in `App.tsx` and `runtime.tsx` with `ChatModelRunResult`/tool-component types and add a runtime guard for `ChatPart`; verify `pnpm build` type-checks without casts.
+- [x] 4.5 Add Vitest + jsdom + Testing Library and a mocked-runtime harness; verify component tests cover a successful tool card, a failed tool card, a result arriving for an existing tool call in place, and Markdown.
 - [ ] 4.6 Set `maxSteps` and add a guard/test proving a completed run invokes the adapter once and a partial tool call cannot duplicate a write; verify a scripted run calls the adapter once.
 
 ## 5. Conversation controls and accessibility
 
-- [ ] 5.1 Add `ActionBarPrimitive.Copy`, `Reload`, and `Edit` with `EditComposer`; verify copy writes the message and edit resends from the edited message.
-- [ ] 5.2 Add `BranchPickerPrimitive`; verify regenerating a reply creates a second branch and both are navigable in-session.
-- [ ] 5.3 Enable `unstable_enableMessageQueue` on `useLocalRuntime` and render `ComposerPrimitive.Queue`/`QueueItemPrimitive`; verify a second send while streaming is queued and sent on settle.
-- [ ] 5.4 Group consecutive tool calls with `MessagePrimitive.GroupedParts` and render a run wrapper; verify a multi-tool turn shows one grouped card with the individual calls.
-- [ ] 5.5 Add `ThreadPrimitive.ScrollToBottom`, `AuiIf` running/disabled states, and a busy indicator; verify a long stream can be followed and the busy state clears.
-- [ ] 5.6 Add live-region and label semantics (`role="log"`, `aria-live`, `aria-busy`, labeled controls); verify a snapshot exposes the log and labels.
-- [ ] 5.7 Set `unstable_insertNewlineOnTouchEnter` and an explicit Send button on touch; verify Enter inserts a newline on a coarse pointer.
-- [ ] 5.8 Move the CSS to light/dark palettes and ensure status is not color-only; verify both schemes render readable cards and badges.
+- [x] 5.1 Add `ActionBarPrimitive.Copy`, `Reload`, and `Edit` with `EditComposer`; verify copy writes the message and edit resends from the edited message.
+- [x] 5.2 Add `BranchPickerPrimitive`; verify regenerating a reply creates a second branch and both are navigable in-session.
+- [x] 5.3 Enable `unstable_enableMessageQueue` on `useLocalRuntime` and render `ComposerPrimitive.Queue`/`QueueItemPrimitive`; verify a second send while streaming is queued and sent on settle.
+- [x] 5.4 Group consecutive tool calls with `MessagePrimitive.GroupedParts` and render a run wrapper; verify a multi-tool turn shows one grouped card with the individual calls.
+- [x] 5.5 Add `ThreadPrimitive.ScrollToBottom`, `AuiIf` running/disabled states, and a busy indicator; verify a long stream can be followed and the busy state clears.
+- [x] 5.6 Add live-region and label semantics (`role="log"`, `aria-live`, `aria-busy`, labeled controls); verify a snapshot exposes the log and labels.
+- [x] 5.7 Set `unstable_insertNewlineOnTouchEnter` and an explicit Send button on touch; verify Enter inserts a newline on a coarse pointer.
+- [x] 5.8 Move the CSS to light/dark palettes and ensure status is not color-only; verify both schemes render readable cards and badges.
 - [ ] 5.9 Add a project-scope context with `refreshProjects`/`selectProject`/`selectThread`; verify a project created in an unscoped thread is selected, and switching projects reloads the per-project thread list without reassigning the active thread.
 - [ ] 5.10 Split the Markdown and tool renderers with lazy imports or Vite manual chunks; verify the initial chunk warning is gone and the console still renders.
 
 ## 6. Reasoning
 
-- [ ] 6.1 Parse `delta.reasoning_content` and `delta.reasoning` in the OpenAI adapter and emit a cumulative `reasoning` part; verify an adapter test with reasoning chunks.
-- [ ] 6.2 Persist and stream reasoning parts through `/api/chat` and render a collapsed `Reasoning` disclosure; verify reasoning is separate from the answer text.
+- [x] 6.1 Parse `delta.reasoning_content` and `delta.reasoning` in the OpenAI adapter and emit a cumulative `reasoning` part; verify an adapter test with reasoning chunks.
+- [x] 6.2 Persist and stream reasoning parts through `/api/chat` and render a collapsed `Reasoning` disclosure; verify reasoning is separate from the answer text.
 
 ## 7. Durable conversation history
 
@@ -41,7 +41,7 @@
 
 ## 8. Write-tool approvals
 
-- [ ] 8.1 Add `requires_action` to the chat status and an `approval` field to tool-call parts; verify serialization and the streaming contract tests.
+- [x] 8.1 Add `requires_action` to the chat status and an `approval` field to tool-call parts; verify serialization and the streaming contract tests.
 - [ ] 8.2 Pause before any tool with `readOnlyHint:false`, persist the pending approval, and stream the approval part without executing; verify no project or attempt is created before a decision.
 - [ ] 8.3 Resume on allow by verifying the approval id against the thread, executing the tool, and continuing the model loop; verify the result and final reply.
 - [ ] 8.4 Resume on deny with a declined tool result and let the model respond; verify no write and a readable error card.

@@ -23,16 +23,20 @@ async function collect(response: Response): Promise<ServerFrame[]> {
 describe("readChatStream", () => {
   it("reads text, tool calls, completion, and DONE", async () => {
     const response = responseFrom([
-      'data: {"content":[{"type":"text","text":"Hel"}],"status":"running"}\n\n',
-      'data: {"content":[{"type":"text","text":"Hello"},{"type":"tool-call","toolCallId":"c1","toolName":"list_projects","args":{}}],"status":"running"}\n\n',
-      'data: {"content":[{"type":"text","text":"Hello"},{"type":"tool-call","toolCallId":"c1","toolName":"list_projects","args":{},"result":{"items":[]}}],"status":"complete"}\n\n',
+      'data: {"content":[{"type":"reasoning","text":"Think"},{"type":"text","text":"Hel"}],"status":"running"}\n\n',
+      'data: {"content":[{"type":"reasoning","text":"Think"},{"type":"text","text":"Hello"},{"type":"tool-call","toolCallId":"c1","toolName":"list_projects","args":{}}],"status":"running"}\n\n',
+      'data: {"content":[{"type":"reasoning","text":"Think"},{"type":"text","text":"Hello"},{"type":"tool-call","toolCallId":"c1","toolName":"list_projects","args":{},"result":{"items":[]}}],"status":"complete"}\n\n',
       "data: [DONE]\n\n",
     ]);
 
     const frames = await collect(response);
     expect(frames).toHaveLength(3);
-    expect(frames[0].content[0]).toEqual({ type: "text", text: "Hel" });
-    expect(frames[1].content[1]).toMatchObject({
+    expect(frames[0].content[0]).toEqual({
+      type: "reasoning",
+      text: "Think",
+    });
+    expect(frames[0].content[1]).toEqual({ type: "text", text: "Hel" });
+    expect(frames[1].content[2]).toMatchObject({
       type: "tool-call",
       toolCallId: "c1",
       toolName: "list_projects",

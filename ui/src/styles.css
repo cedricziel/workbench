@@ -1,5 +1,5 @@
 :root {
-  color-scheme: dark;
+  color-scheme: light dark;
   --bg: #0d1117;
   --panel: #161b22;
   --panel-2: #1c2128;
@@ -16,6 +16,21 @@
     -apple-system,
     "Segoe UI",
     sans-serif;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f6f8fa;
+    --panel: #ffffff;
+    --panel-2: #f0f3f6;
+    --line: #d0d7de;
+    --fg: #1f2328;
+    --muted: #656d76;
+    --accent: #1a7f37;
+    --accent-soft: rgba(26, 127, 55, 0.08);
+    --danger: #cf222e;
+    --warning: #9a6700;
+  }
 }
 
 * {
@@ -731,4 +746,183 @@ pre {
   .cursor {
     animation: none;
   }
+}
+
+.message.user {
+  flex-wrap: wrap;
+}
+
+.message-actions {
+  display: flex;
+  gap: 0.25rem;
+  align-items: center;
+  opacity: 0.65;
+}
+
+.message-actions button,
+.branch-picker button,
+.queue-item button {
+  font: inherit;
+  font-size: 0.7rem;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 0.35rem;
+  padding: 0.15rem 0.35rem;
+  cursor: pointer;
+}
+
+.message-actions button:hover,
+.branch-picker button:hover,
+.queue-item button:hover {
+  color: var(--fg);
+  border-color: var(--line);
+}
+
+.assistant-footer {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.15rem;
+}
+
+.branch-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.tool-group {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.tool-error {
+  border-color: rgba(248, 81, 73, 0.45);
+}
+
+.tool-error .tool-head {
+  margin-bottom: 0.35rem;
+}
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.3rem 0.4rem;
+  border: 1px dashed var(--line);
+  border-radius: 0.4rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.queue-item > span:first-child {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-status {
+  margin: 0 0 0.4rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.scroll-bottom {
+  align-self: center;
+  margin: 0.4rem 0;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.7rem;
+  cursor: pointer;
+}
+
+.edit-composer {
+  width: 100%;
+  margin-left: auto;
+  max-width: 80%;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  padding: 0.5rem;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.reasoning {
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.reasoning summary {
+  font-size: 0.72rem;
+}
+
+.reasoning-body {
+  margin-top: 0.4rem;
+  white-space: pre-wrap;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown p {
+  margin: 0 0 0.55rem;
+}
+
+.markdown ul,
+.markdown ol {
+  margin: 0 0 0.55rem;
+  padding-left: 1.3rem;
+}
+
+.markdown li + li {
+  margin-top: 0.2rem;
+}
+
+.markdown code {
+  font-size: 0.82em;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 0.3rem;
+  padding: 0.05rem 0.25rem;
+}
+
+.markdown pre {
+  margin: 0 0 0.6rem;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+
+.markdown pre code {
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.markdown a {
+  color: var(--accent);
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3 {
+  margin: 0.5rem 0 0.35rem;
+  font-size: 1rem;
 }

@@ -1,13 +1,28 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
+  Component,
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useState,
+  type ComponentProps,
+  type ReactElement,
+  type ReactNode,
+} from "react";
+import {
+  ActionBarPrimitive,
   AuiIf,
   AssistantRuntimeProvider,
+  BranchPickerPrimitive,
   ComposerPrimitive,
   ErrorPrimitive,
   MessagePartPrimitive,
   MessagePrimitive,
+  QueueItemPrimitive,
   ThreadPrimitive,
+  useAuiState,
 } from "@assistant-ui/react";
+import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { useFactoryRuntime } from "./runtime";
 import { ProjectSidebar } from "./ProjectSidebar";
 import {
@@ -30,7 +45,7 @@ function storedProjectId(): string {
 
 type LogLine = { at: string; message: string };
 
-type Attempt = {
+export type Attempt = {
   id: string;
   project_id: string;
   prompt: string;
@@ -45,7 +60,57 @@ type ToolProps = {
   args?: unknown;
   result?: unknown;
   status?: { type: string };
+  isError?: boolean;
+  approval?: { id: string; approved?: boolean };
+  respondToApproval?: (decision: {
+    approved: boolean;
+    reason?: string;
+  }) => void;
 };
+
+const ScopeContext = createContext<{
+  selectProject: (project: Project) => void;
+}>({ selectProject: () => {} });
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isProject(value: unknown): value is Project {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.slug === "string" &&
+    typeof value.name === "string" &&
+    typeof value.url === "string" &&
+    typeof value.repository_url === "string"
+  );
+}
+
+function isAttempt(value: unknown): value is Attempt {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.project_id === "string" &&
+    typeof value.prompt === "string" &&
+    typeof value.stage === "string" &&
+    Array.isArray(value.logs)
+  );
+}
+
+function itemsOf<T>(
+  value: unknown,
+  guard: (item: unknown) => item is T,
+): T[] | null {
+  if (!isRecord(value) || !Array.isArray(value.items)) return null;
+  return value.items.every(guard) ? value.items : null;
+}
+
+function errorMessage(result: unknown): string | null {
+  return isRecord(result) && typeof result.error === "string"
+    ? result.error
+    : null;
+}
 
 function TextPart() {
   return (
@@ -55,15 +120,48 @@ function TextPart() {
   );
 }
 
-function AssistantTextPart() {
+export function MarkdownText() {
+  return <MarkdownTextPrimitive className="text-part markdown" />;
+}
+
+function ReasoningPart() {
   return (
-    <p className="text-part">
-      <MessagePartPrimitive.Text />
-      <MessagePartPrimitive.InProgress>
-        <span className="cursor" aria-hidden="true" />
-      </MessagePartPrimitive.InProgress>
-    </p>
+    <details className="reasoning">
+      <summary>Reasoning</summary>
+      <div className="reasoning-body">
+        <MessagePartPrimitive.Text />
+      </div>
+    </details>
   );
+}
+
+export class ToolBoundary extends Component<
+  { toolName: string; children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="tool-card tool-error" role="alert">
+          <div className="tool-head">
+            <span className="tool-title">{this.props.toolName}</span>
+            <span className="stage failed">render error</span>
+          </div>
+          <p className="failure">
+            This tool card failed to render. The rest of the thread is still
+            usable.
+          </p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 function Card({
@@ -151,14 +249,76 @@ function RunningCard({ toolName, args }: { toolName: string; args: unknown }) {
   );
 }
 
-function ProjectTool({ toolName, args, result, status }: ToolProps) {
-  if (!result) return <RunningCard toolName={toolName} args={args} />;
-  return <ProjectCard project={result as Project} />;
+export function ToolErrorCard({
+  toolName,
+  args,
+  message,
+}: {
+  toolName: string;
+  args?: unknown;
+  message: string;
+}) {
+  return (
+    <div className="tool-card tool-error" role="alert">
+      <div className="tool-head">
+        <span className="tool-title">{toolName}</span>
+        <span className="stage failed">failed</span>
+      </div>
+      <p className="failure">{message}</p>
+      <details>
+        <summary>Arguments</summary>
+        <pre className="args">{JSON.stringify(args ?? {}, null, 2)}</pre>
+      </details>
+    </div>
+  );
 }
 
-function ProjectsTool({ toolName, args, result }: ToolProps) {
-  if (!result) return <RunningCard toolName={toolName} args={args} />;
-  const projects = (result as { items?: Project[] }).items ?? [];
+export function ProjectTool({ toolName, args, result, isError }: ToolProps) {
+  if (isError) {
+    return (
+      <ToolErrorCard
+        toolName={toolName}
+        args={args}
+        message={errorMessage(result) ?? "The project tool failed."}
+      />
+    );
+  }
+  if (result === undefined) {
+    return <RunningCard toolName={toolName} args={args} />;
+  }
+  if (isProject(result)) return <ProjectCard project={result} />;
+  return <ToolFallback toolName={toolName} args={args} result={result} />;
+}
+
+export function CreateProjectTool(props: ToolProps) {
+  const { selectProject } = useContext(ScopeContext);
+  const project =
+    !props.isError && isProject(props.result) ? props.result : null;
+
+  useEffect(() => {
+    if (project) selectProject(project);
+  }, [project, selectProject]);
+
+  return <ProjectTool {...props} />;
+}
+
+export function ProjectsTool({ toolName, args, result, isError }: ToolProps) {
+  if (isError) {
+    return (
+      <ToolErrorCard
+        toolName={toolName}
+        args={args}
+        message={errorMessage(result) ?? "The project list failed."}
+      />
+    );
+  }
+  if (result === undefined) {
+    return <RunningCard toolName={toolName} args={args} />;
+  }
+  const projects = itemsOf(result, isProject);
+  if (!projects) {
+    return <ToolFallback toolName={toolName} args={args} result={result} />;
+  }
   return (
     <Card
       title={`${projects.length} project${projects.length === 1 ? "" : "s"}`}
@@ -179,14 +339,40 @@ function ProjectsTool({ toolName, args, result }: ToolProps) {
   );
 }
 
-function AttemptTool({ toolName, args, result }: ToolProps) {
-  if (!result) return <RunningCard toolName={toolName} args={args} />;
-  return <AttemptCard attempt={result as Attempt} />;
+export function AttemptTool({ toolName, args, result, isError }: ToolProps) {
+  if (isError) {
+    return (
+      <ToolErrorCard
+        toolName={toolName}
+        args={args}
+        message={errorMessage(result) ?? "The attempt tool failed."}
+      />
+    );
+  }
+  if (result === undefined) {
+    return <RunningCard toolName={toolName} args={args} />;
+  }
+  if (isAttempt(result)) return <AttemptCard attempt={result} />;
+  return <ToolFallback toolName={toolName} args={args} result={result} />;
 }
 
-function AttemptsTool({ toolName, args, result }: ToolProps) {
-  if (!result) return <RunningCard toolName={toolName} args={args} />;
-  const attempts = (result as { items?: Attempt[] }).items ?? [];
+export function AttemptsTool({ toolName, args, result, isError }: ToolProps) {
+  if (isError) {
+    return (
+      <ToolErrorCard
+        toolName={toolName}
+        args={args}
+        message={errorMessage(result) ?? "The attempt list failed."}
+      />
+    );
+  }
+  if (result === undefined) {
+    return <RunningCard toolName={toolName} args={args} />;
+  }
+  const attempts = itemsOf(result, isAttempt);
+  if (!attempts) {
+    return <ToolFallback toolName={toolName} args={args} result={result} />;
+  }
   return (
     <Card
       title={`${attempts.length} attempt${attempts.length === 1 ? "" : "s"}`}
@@ -207,8 +393,19 @@ function AttemptsTool({ toolName, args, result }: ToolProps) {
   );
 }
 
-function ToolFallback({ toolName, args, result }: ToolProps) {
-  if (!result) return <RunningCard toolName={toolName} args={args} />;
+export function ToolFallback({ toolName, args, result, isError }: ToolProps) {
+  if (isError) {
+    return (
+      <ToolErrorCard
+        toolName={toolName}
+        args={args}
+        message={errorMessage(result) ?? "The tool failed."}
+      />
+    );
+  }
+  if (result === undefined) {
+    return <RunningCard toolName={toolName} args={args} />;
+  }
   return (
     <Card title={toolName}>
       <pre className="args">{JSON.stringify(result, null, 2)}</pre>
@@ -216,18 +413,46 @@ function ToolFallback({ toolName, args, result }: ToolProps) {
   );
 }
 
+function safeTool(
+  name: string,
+  Tool: (props: ToolProps) => ReactElement,
+): (props: ToolProps) => ReactElement {
+  return function SafeTool(props: ToolProps) {
+    return (
+      <ToolBoundary toolName={name}>
+        <Tool {...props} />
+      </ToolBoundary>
+    );
+  };
+}
+
 const toolComponents = {
   by_name: {
-    create_project: ProjectTool,
-    get_project: ProjectTool,
-    list_projects: ProjectsTool,
-    submit_attempt: AttemptTool,
-    get_attempt: AttemptTool,
-    wait_for_attempt: AttemptTool,
-    list_attempts: AttemptsTool,
+    create_project: safeTool("create_project", CreateProjectTool),
+    get_project: safeTool("get_project", ProjectTool),
+    list_projects: safeTool("list_projects", ProjectsTool),
+    submit_attempt: safeTool("submit_attempt", AttemptTool),
+    get_attempt: safeTool("get_attempt", AttemptTool),
+    wait_for_attempt: safeTool("wait_for_attempt", AttemptTool),
+    list_attempts: safeTool("list_attempts", AttemptsTool),
   },
-  Fallback: ToolFallback,
+  Fallback: safeTool("tool", ToolFallback),
 };
+
+function ToolGroup({ children }: { children: ReactNode }) {
+  return <div className="tool-group">{children}</div>;
+}
+
+type PartsComponents = NonNullable<
+  ComponentProps<typeof MessagePrimitive.Parts>["components"]
+>;
+
+const assistantComponents = {
+  Text: MarkdownText,
+  Reasoning: ReasoningPart,
+  tools: toolComponents,
+  ToolGroup,
+} as PartsComponents;
 
 function UserMessage() {
   return (
@@ -235,6 +460,30 @@ function UserMessage() {
       <div className="bubble">
         <MessagePrimitive.Parts components={{ Text: TextPart }} />
       </div>
+      <ActionBarPrimitive.Root className="message-actions">
+        <ActionBarPrimitive.Copy>Copy</ActionBarPrimitive.Copy>
+        <ActionBarPrimitive.Edit>Edit</ActionBarPrimitive.Edit>
+      </ActionBarPrimitive.Root>
+    </MessagePrimitive.Root>
+  );
+}
+
+function EditMessage() {
+  return (
+    <MessagePrimitive.Root className="message user">
+      <ComposerPrimitive.Root className="edit-composer">
+        <ComposerPrimitive.Input
+          className="composer-input"
+          placeholder="Edit your message…"
+          rows={2}
+        />
+        <div className="composer-actions">
+          <ComposerPrimitive.Cancel className="stop">
+            Cancel
+          </ComposerPrimitive.Cancel>
+          <ComposerPrimitive.Send className="send">Save</ComposerPrimitive.Send>
+        </div>
+      </ComposerPrimitive.Root>
     </MessagePrimitive.Root>
   );
 }
@@ -244,19 +493,25 @@ function AssistantMessage() {
     <MessagePrimitive.Root className="message assistant">
       <div className="avatar">WB</div>
       <div className="assistant-body">
-        <MessagePrimitive.Parts
-          components={
-            {
-              Text: AssistantTextPart,
-              tools: toolComponents,
-            } as never
-          }
-        />
+        <MessagePrimitive.Parts components={assistantComponents} />
         <MessagePrimitive.Error>
           <ErrorPrimitive.Root className="error">
             <ErrorPrimitive.Message />
           </ErrorPrimitive.Root>
         </MessagePrimitive.Error>
+        <div className="assistant-footer">
+          <ActionBarPrimitive.Root className="message-actions">
+            <ActionBarPrimitive.Copy>Copy</ActionBarPrimitive.Copy>
+            <ActionBarPrimitive.Reload>Regenerate</ActionBarPrimitive.Reload>
+          </ActionBarPrimitive.Root>
+          <BranchPickerPrimitive.Root className="branch-picker">
+            <BranchPickerPrimitive.Previous>‹</BranchPickerPrimitive.Previous>
+            <BranchPickerPrimitive.Number />
+            <span>/</span>
+            <BranchPickerPrimitive.Count />
+            <BranchPickerPrimitive.Next>›</BranchPickerPrimitive.Next>
+          </BranchPickerPrimitive.Root>
+        </div>
       </div>
     </MessagePrimitive.Root>
   );
@@ -285,6 +540,68 @@ function Welcome() {
         </ThreadPrimitive.Suggestion>
       </div>
     </div>
+  );
+}
+
+function ThreadViewport() {
+  const running = useAuiState((state) => state.thread.isRunning);
+  return (
+    <ThreadPrimitive.Viewport
+      className="viewport"
+      turnAnchor="top"
+      role="log"
+      aria-live="polite"
+      aria-busy={running}
+    >
+      <AuiIf condition={(state) => state.thread.isEmpty}>
+        <Welcome />
+      </AuiIf>
+      <ThreadPrimitive.Messages>
+        {({ message }) => {
+          if (message.composer.isEditing) return <EditMessage />;
+          return message.role === "user" ? (
+            <UserMessage />
+          ) : (
+            <AssistantMessage />
+          );
+        }}
+      </ThreadPrimitive.Messages>
+      <ThreadPrimitive.ScrollToBottom className="scroll-bottom">
+        Jump to latest
+      </ThreadPrimitive.ScrollToBottom>
+      <ThreadPrimitive.ViewportFooter className="footer">
+        <AuiIf condition={(state) => state.thread.isRunning}>
+          <p className="run-status" role="status">
+            Working…
+          </p>
+        </AuiIf>
+        <ComposerPrimitive.Root className="composer">
+          <ComposerPrimitive.Queue>
+            {() => (
+              <div className="queue-item">
+                <QueueItemPrimitive.Text />
+                <QueueItemPrimitive.Steer>Run now</QueueItemPrimitive.Steer>
+                <QueueItemPrimitive.Remove>Remove</QueueItemPrimitive.Remove>
+              </div>
+            )}
+          </ComposerPrimitive.Queue>
+          <ComposerPrimitive.Input
+            className="composer-input"
+            placeholder="Describe the app or the change…"
+            rows={2}
+            unstable_insertNewlineOnTouchEnter
+          />
+          <div className="composer-actions">
+            <ComposerPrimitive.Cancel className="stop">
+              Stop
+            </ComposerPrimitive.Cancel>
+            <ComposerPrimitive.Send className="send">
+              Send
+            </ComposerPrimitive.Send>
+          </div>
+        </ComposerPrimitive.Root>
+      </ThreadPrimitive.ViewportFooter>
+    </ThreadPrimitive.Viewport>
   );
 }
 
@@ -366,69 +683,57 @@ export default function App() {
       setProjectId((current) => (current === id ? "" : current));
     });
 
+  const selectProject = useCallback((project: Project) => {
+    setProjects((current) =>
+      current.some((item) => item.id === project.id)
+        ? current
+        : [project, ...current],
+    );
+    setProjectId(project.id);
+  }, []);
+
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <div className="app">
-        <header>
-          <div className="brand">
-            <h1>workbench</h1>
-            <p>Software factory. One conversation, one repository, one URL.</p>
+      <ScopeContext.Provider value={{ selectProject }}>
+        <div className="app">
+          <header>
+            <div className="brand">
+              <h1>workbench</h1>
+              <p>
+                Software factory. One conversation, one repository, one URL.
+              </p>
+            </div>
+            <a
+              className="api-hint"
+              href="/openapi.json"
+              target="_blank"
+              rel="noreferrer"
+            >
+              OpenAPI
+            </a>
+          </header>
+
+          <div className="layout">
+            <ProjectSidebar
+              projects={projects}
+              activeId={projectId}
+              busy={busy}
+              error={projectsError}
+              onSelect={setProjectId}
+              onCreate={handleCreate}
+              onRename={handleRename}
+              onDelete={handleDelete}
+              onDismissError={() => setProjectsError(null)}
+            />
+
+            <main>
+              <ThreadPrimitive.Root className="thread">
+                <ThreadViewport />
+              </ThreadPrimitive.Root>
+            </main>
           </div>
-          <a className="api-hint" href="/openapi.json" target="_blank" rel="noreferrer">
-            OpenAPI
-          </a>
-        </header>
-
-        <div className="layout">
-          <ProjectSidebar
-            projects={projects}
-            activeId={projectId}
-            busy={busy}
-            error={projectsError}
-            onSelect={setProjectId}
-            onCreate={handleCreate}
-            onRename={handleRename}
-            onDelete={handleDelete}
-            onDismissError={() => setProjectsError(null)}
-          />
-
-          <main>
-            <ThreadPrimitive.Root className="thread">
-              <ThreadPrimitive.Viewport className="viewport" turnAnchor="top">
-                <AuiIf condition={(state) => state.thread.isEmpty}>
-                  <Welcome />
-                </AuiIf>
-                <ThreadPrimitive.Messages>
-                  {({ message }) =>
-                    message.role === "user" ? (
-                      <UserMessage />
-                    ) : (
-                      <AssistantMessage />
-                    )
-                  }
-                </ThreadPrimitive.Messages>
-                <ThreadPrimitive.ViewportFooter className="footer">
-                  <ComposerPrimitive.Root className="composer">
-                    <ComposerPrimitive.Input
-                      className="composer-input"
-                      placeholder="Describe the app or the change…"
-                      rows={2}
-                    />
-                    <div className="composer-actions">
-                      <ComposerPrimitive.Cancel className="stop">
-                        Stop
-                      </ComposerPrimitive.Cancel>
-                      <ComposerPrimitive.Send className="send">
-                        Send
-                      </ComposerPrimitive.Send>
-                    </div>
-                  </ComposerPrimitive.Root>
-                </ThreadPrimitive.ViewportFooter>
-              </ThreadPrimitive.Viewport>
-            </ThreadPrimitive.Root>
-          </main>
         </div>
-      </div>
+      </ScopeContext.Provider>
     </AssistantRuntimeProvider>
   );
 }

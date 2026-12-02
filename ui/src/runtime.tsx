@@ -2,30 +2,20 @@ import { useMemo } from "react";
 import {
   useLocalRuntime,
   type ChatModelAdapter,
+  type ChatModelRunResult,
   type ThreadMessage,
 } from "@assistant-ui/react";
-import { readChatStream } from "./sse";
+import { readChatStream, type ServerPart } from "./sse";
 
 type ServerMessage = {
   role: "user" | "assistant";
-  content: unknown[];
+  content: ServerPart[] | unknown[];
 };
-
-type ServerPart =
-  | { type: "text"; text: string }
-  | {
-      type: "tool-call";
-      toolCallId: string;
-      toolName: string;
-      args: unknown;
-      result: unknown;
-      isError: boolean | undefined;
-    };
 
 function toServerMessages(messages: readonly ThreadMessage[]): ServerMessage[] {
   return messages.flatMap((message) => {
     if (message.role !== "user" && message.role !== "assistant") return [];
-    const content: ServerPart[] = [];
+    const content: unknown[] = [];
     for (const part of message.content) {
       if (part.type === "text") {
         content.push({ type: "text", text: part.text });
@@ -37,12 +27,17 @@ function toServerMessages(messages: readonly ThreadMessage[]): ServerMessage[] {
           args: part.args,
           result: part.result,
           isError: part.isError,
+          approval: part.approval,
         });
+      } else if (part.type === "reasoning") {
+        content.push({ type: "reasoning", text: part.text });
       }
     }
     return content.length > 0 ? [{ role: message.role, content }] : [];
   });
 }
+
+type UiContent = NonNullable<ChatModelRunResult["content"]>;
 
 export function useFactoryRuntime(projectId: string | null) {
   const adapter = useMemo<ChatModelAdapter>(
@@ -68,21 +63,23 @@ export function useFactoryRuntime(projectId: string | null) {
         }
 
         for await (const frame of readChatStream(response)) {
-          yield {
-            content: frame.content.map((part) =>
-              part.type === "tool-call"
-                ? {
-                    ...part,
-                    argsText: JSON.stringify(part.args ?? {}),
-                  }
-                : part,
-            ) as never,
-          };
+          const content: UiContent = frame.content.map((part) =>
+            part.type === "tool-call"
+              ? {
+                  ...part,
+                  argsText: JSON.stringify(part.args ?? {}),
+                }
+              : part,
+          ) as UiContent;
+          yield { content };
         }
       },
     }),
     [projectId],
   );
 
-  return useLocalRuntime(adapter);
+  return useLocalRuntime(adapter, {
+    maxSteps: 1,
+    unstable_enableMessageQueue: true,
+  });
 }
