@@ -1,7 +1,8 @@
 use crate::domain::{
     Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId, ChatDelta, ChatMessage,
-    ChatTurn, Counts, Deployment, GeneratedProject, GenerationRequest, Overview, Project,
-    ProjectId, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId,
+    ChatTurn, Counts, Deployment, GeneratedProject, GenerationRequest, NewThreadMessage, Overview,
+    Project, ProjectId, Thread, ThreadDetail, ThreadId, ToolDefinition, WorkItem, WorkItemDetail,
+    WorkItemId,
 };
 use crate::Result;
 use async_trait::async_trait;
@@ -145,4 +146,28 @@ pub trait BoardStore: Send + Sync {
         -> Result<()>;
     async fn active_attempt(&self, item: WorkItemId) -> Result<Option<Attempt>>;
     async fn overview(&self) -> Result<Overview>;
+}
+
+/// Durable conversation history. Threads can be scoped to one project; a scoped
+/// thread never moves to another project.
+#[async_trait]
+pub trait ConversationStore: Send + Sync {
+    async fn create_thread(&self, title: &str, project_id: Option<ProjectId>) -> Result<Thread>;
+    /// Lists threads newest first. `None` returns every thread; callers that
+    /// want the unscoped view filter by `project_id` themselves.
+    async fn list_threads(&self, project_id: Option<ProjectId>) -> Result<Vec<Thread>>;
+    async fn get_thread(&self, id: ThreadId) -> Result<Option<Thread>>;
+    async fn get_thread_detail(&self, id: ThreadId) -> Result<Option<ThreadDetail>>;
+    /// Renames a thread and optionally adopts a project for an unscoped thread.
+    /// Returns `Error::Conflict` when the thread already belongs to a different
+    /// project, and `Error::ThreadNotFound` when it does not exist.
+    async fn update_thread(
+        &self,
+        id: ThreadId,
+        title: Option<&str>,
+        project_id: Option<ProjectId>,
+    ) -> Result<Thread>;
+    async fn delete_thread(&self, id: ThreadId) -> Result<bool>;
+    /// Replaces the thread's active message path. Used after each chat turn.
+    async fn replace_messages(&self, id: ThreadId, messages: Vec<NewThreadMessage>) -> Result<()>;
 }

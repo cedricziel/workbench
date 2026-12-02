@@ -11,8 +11,8 @@ use workbench_adapters::{
     OpenAiChatModel, StaticBuilder, TemplateAgent,
 };
 use workbench_core::{
-    AuthService, BearerAuthenticator, BoardStore, Config, Factory, PostgresStore, Repository,
-    SessionAuthenticator, SessionStore, Store,
+    AuthService, BearerAuthenticator, BoardStore, Config, ConversationStore, Factory,
+    PostgresStore, Repository, SessionAuthenticator, SessionStore, Store,
 };
 
 /// Composition root: everything the surfaces need, built once at startup.
@@ -23,6 +23,7 @@ pub struct Server {
     pub factory: Arc<Factory>,
     pub deployments_dir: PathBuf,
     chat: Option<Arc<chat::ChatService>>,
+    conversations: Arc<dyn ConversationStore>,
     auth: Option<Arc<AuthService>>,
 }
 
@@ -48,6 +49,7 @@ impl Server {
         );
         let sessions: Arc<dyn SessionStore> = store.clone();
         let board: Arc<dyn BoardStore> = store.clone();
+        let conversations: Arc<dyn ConversationStore> = store.clone();
         let store: Arc<dyn Store> = store;
         write_askpass_script(&paths.askpass_path())?;
 
@@ -107,6 +109,7 @@ impl Server {
             factory,
             deployments_dir,
             chat,
+            conversations,
             auth,
         })
     }
@@ -116,6 +119,7 @@ impl Server {
             factory: Arc::clone(&self.factory),
             deployments_dir: self.deployments_dir.clone(),
             chat: self.chat.clone(),
+            conversations: Arc::clone(&self.conversations),
             auth: self.auth.clone(),
         }
     }

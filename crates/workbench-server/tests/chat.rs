@@ -13,7 +13,7 @@ use workbench_core::{
     ChatDelta, ChatMessage, ChatModel, ChatToolCall, ChatTurn, Error, Result, ToolDefinition,
 };
 use workbench_server::chat::ChatService;
-use workbench_server::web::{self, AppState};
+use workbench_server::web;
 use workbench_server::Server;
 
 struct Turn {
@@ -124,12 +124,9 @@ impl ChatModel for FailingModel {
 
 fn router_with(server: &Server, model: Arc<dyn ChatModel>) -> Router {
     let chat = Arc::new(ChatService::new(model, Arc::clone(&server.factory)));
-    web::router(AppState {
-        factory: Arc::clone(&server.factory),
-        deployments_dir: server.deployments_dir.clone(),
-        chat: Some(chat),
-        auth: None,
-    })
+    let mut state = server.state();
+    state.chat = Some(chat);
+    web::router(state)
 }
 
 fn user_message(text: &str) -> Value {

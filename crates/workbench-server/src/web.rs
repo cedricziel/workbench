@@ -8,6 +8,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use include_dir::{include_dir, Dir};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -20,8 +21,8 @@ use tokio_stream::wrappers::{BroadcastStream, IntervalStream, ReceiverStream};
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 use workbench_core::{
-    AuthService, ChatRole, Error, Factory, Manifest, Priority, PublishedEvent, StagePatch,
-    WorkItemInput, WorkItemPatch,
+    AuthService, ChatRole, ConversationStore, Error, Factory, Manifest, Priority, PublishedEvent,
+    StagePatch, Thread, ThreadDetail, ThreadId, WorkItemInput, WorkItemPatch,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -33,6 +34,7 @@ pub struct AppState {
     /// Root of `deployments/<project-id>/<attempt-id>/...` version trees.
     pub deployments_dir: PathBuf,
     pub chat: Option<Arc<ChatService>>,
+    pub conversations: Arc<dyn ConversationStore>,
     pub auth: Option<Arc<AuthService>>,
 }
 
@@ -87,6 +89,11 @@ pub fn router(state: AppState) -> Router {
             post(submit_attempt).get(list_attempts),
         )
         .route("/api/attempts/{id}", get(get_attempt))
+        .route("/api/threads", get(list_threads).post(create_thread))
+        .route(
+            "/api/threads/{id}",
+            get(get_thread).patch(update_thread).delete(delete_thread),
+        )
         .route("/apps/projects/{slug}", get(redirect_app))
         .route("/apps/projects/{slug}/", get(serve_app_index))
         .route("/apps/projects/{slug}/{*path}", get(serve_app_file))
@@ -510,6 +517,118 @@ async fn start_work_item(
     let item = parse_uuid(&item_id, "work item")?;
     let attempt = state.factory.start_work_item(project, item).await?;
     Ok((StatusCode::CREATED, Json(attempt)))
+}
+
+#[derive(Debug, Deserialize)]
+struct ThreadQuery {
+    project_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateThread {
+    title: Option<String>,
+    project_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateThread {
+    title: Option<String>,
+    project_id: Option<Uuid>,
+}
+
+async fn list_threads(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<ThreadQuery>,
+) -> Result<Json<Vec<Thread>>, ApiError> {
+    Ok(Json(
+        state.conversations.list_threads(query.project_id).await?,
+    ))
+}
+
+async fn create_thread(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<Thread>), ApiError> {
+    let body = extract_body(body)?;
+    let request: CreateThread = serde_json::from_value(body)
+        .map_err(|err| ApiError::BadRequest(format!("invalid JSON body: {err}")))?;
+    if let Some(project_id) = request.project_id {
+        state.factory.get_project(project_id).await?;
+    }
+    let title = thread_title(request.title.as_deref())?;
+    let thread = state
+        .conversations
+        .create_thread(&title, request.project_id)
+        .await?;
+    Ok((StatusCode::CREATED, Json(thread)))
+}
+
+async fn get_thread(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ThreadDetail>, ApiError> {
+    let id = parse_thread_id(&id)?;
+    state
+        .conversations
+        .get_thread_detail(id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound(format!("thread not found: {id}")))
+}
+
+async fn update_thread(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Thread>, ApiError> {
+    let id = parse_thread_id(&id)?;
+    let body = extract_body(body)?;
+    let request: UpdateThread = serde_json::from_value(body)
+        .map_err(|err| ApiError::BadRequest(format!("invalid JSON body: {err}")))?;
+    if let Some(project_id) = request.project_id {
+        state.factory.get_project(project_id).await?;
+    }
+    let title = request
+        .title
+        .as_deref()
+        .map(|title| thread_title(Some(title)))
+        .transpose()?;
+    let thread = state
+        .conversations
+        .update_thread(id, title.as_deref(), request.project_id)
+        .await?;
+    Ok(Json(thread))
+}
+
+async fn delete_thread(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<StatusCode, ApiError> {
+    let id = parse_thread_id(&id)?;
+    if state.conversations.delete_thread(id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound(format!("thread not found: {id}")))
+    }
+}
+
+/// Titles are trimmed and capped so a pasted message cannot bloat the list.
+fn thread_title(title: Option<&str>) -> Result<String, ApiError> {
+    const MAX_TITLE_LEN: usize = 60;
+    let title = title.map(str::trim).unwrap_or_default();
+    if title.is_empty() {
+        return Ok("New conversation".into());
+    }
+    if title.chars().count() > MAX_TITLE_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "a thread title may be at most {MAX_TITLE_LEN} characters"
+        )));
+    }
+    Ok(title.to_owned())
+}
+
+fn parse_thread_id(value: &str) -> Result<ThreadId, ApiError> {
+    Uuid::parse_str(value).map_err(|_| ApiError::BadRequest(format!("invalid thread id: {value}")))
 }
 
 async fn redirect_app(AxumPath(slug): AxumPath<String>) -> Redirect {
@@ -991,8 +1110,9 @@ impl From<Error> for ApiError {
                 ApiError::NotFound(format!("board stage not found: {id}"))
             }
             Error::WorkItemNotFound(id) => ApiError::NotFound(format!("work item not found: {id}")),
-            Error::InvalidRequest(message) => ApiError::BadRequest(message),
+            Error::ThreadNotFound(id) => ApiError::NotFound(format!("thread not found: {id}")),
             Error::Conflict(message) => ApiError::Conflict(message),
+            Error::InvalidRequest(message) => ApiError::BadRequest(message),
             other => ApiError::Internal(other.to_string()),
         }
     }

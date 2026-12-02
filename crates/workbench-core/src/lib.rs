@@ -34,13 +34,16 @@ pub use domain::{
     Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId, ChatApproval,
     ChatDelta, ChatMessage, ChatPart, ChatRole, ChatStatus, ChatToolCall, ChatToolResult,
     ChatTranscript, ChatTurn, Counts, Deployment, GeneratedProject, GenerationRequest, LogLine,
-    Manifest, Overview, Priority, Project, ProjectId, ProjectOverview, Stage, StageCount,
-    StagePatch, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
+    Manifest, MessageStatus, NewThreadMessage, Overview, Priority, Project, ProjectId,
+    ProjectOverview, Stage, StageCount, StagePatch, Thread, ThreadDetail, ThreadId, ThreadMessage,
+    ToolDefinition, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
     MAX_SLUG_LEN,
 };
 pub use error::{Error, Result};
 pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
-pub use ports::{Agent, BoardStore, Builder, ChatModel, Deployer, Repository, Store};
+pub use ports::{
+    Agent, BoardStore, Builder, ChatModel, ConversationStore, Deployer, Repository, Store,
+};
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
 pub use store::PostgresStore;
