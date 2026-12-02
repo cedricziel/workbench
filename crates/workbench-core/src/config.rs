@@ -1,4 +1,6 @@
+use crate::auth::ApiToken;
 use crate::{Error, Result};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,18 @@ pub const MODEL_NAME_ENV: &str = "WORKBENCH_MODEL";
 pub const MODEL_API_KEY_ENV: &str = "WORKBENCH_MODEL_API_KEY";
 pub const MODEL_TIMEOUT_ENV: &str = "WORKBENCH_MODEL_TIMEOUT";
 pub const DEFAULT_MODEL_TIMEOUT_SECS: u64 = 60;
+pub const AUTH_MODE_ENV: &str = "WORKBENCH_AUTH";
+pub const AUTH_ISSUER_ENV: &str = "WORKBENCH_AUTH_ISSUER";
+pub const AUTH_CLIENT_ID_ENV: &str = "WORKBENCH_AUTH_CLIENT_ID";
+pub const AUTH_CLIENT_SECRET_ENV: &str = "WORKBENCH_AUTH_CLIENT_SECRET";
+pub const AUTH_REDIRECT_URL_ENV: &str = "WORKBENCH_AUTH_REDIRECT_URL";
+pub const AUTH_POST_LOGOUT_REDIRECT_URL_ENV: &str = "WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL";
+pub const AUTH_SCOPES_ENV: &str = "WORKBENCH_AUTH_SCOPES";
+pub const AUTH_SESSION_TTL_ENV: &str = "WORKBENCH_AUTH_SESSION_TTL";
+pub const AUTH_COOKIE_SECURE_ENV: &str = "WORKBENCH_AUTH_COOKIE_SECURE";
+pub const AUTH_API_TOKENS_ENV: &str = "WORKBENCH_AUTH_API_TOKENS";
+pub const DEFAULT_AUTH_SCOPES: &str = "openid profile email groups";
+pub const DEFAULT_AUTH_SESSION_TTL_SECS: u64 = 8 * 60 * 60;
 
 /// Forgejo settings. `owner` is the organization that owns generated
 /// repositories; the token is deliberately unreadable through `Debug` so a
@@ -124,12 +138,124 @@ impl fmt::Debug for ModelConfig {
     }
 }
 
+/// One OIDC client registration. `issuer` is the per-client issuer URL, not
+/// the discovery document; the adapter appends the well-known path.
+#[derive(Clone)]
+pub struct OidcConfig {
+    issuer: String,
+    client_id: String,
+    client_secret: String,
+    redirect_url: String,
+    post_logout_redirect_url: Option<String>,
+    scopes: Vec<String>,
+}
+
+impl OidcConfig {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        issuer: impl Into<String>,
+        client_id: impl Into<String>,
+        client_secret: impl Into<String>,
+        redirect_url: impl Into<String>,
+        post_logout_redirect_url: Option<String>,
+        scopes: Vec<String>,
+    ) -> Self {
+        Self {
+            issuer: issuer.into().trim_end_matches('/').to_string(),
+            client_id: client_id.into(),
+            client_secret: client_secret.into(),
+            redirect_url: redirect_url.into(),
+            post_logout_redirect_url,
+            scopes,
+        }
+    }
+
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub fn client_secret(&self) -> &str {
+        &self.client_secret
+    }
+
+    pub fn redirect_url(&self) -> &str {
+        &self.redirect_url
+    }
+
+    pub fn post_logout_redirect_url(&self) -> Option<&str> {
+        self.post_logout_redirect_url.as_deref()
+    }
+
+    pub fn scopes(&self) -> &[String] {
+        &self.scopes
+    }
+}
+
+impl fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcConfig")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("redirect_url", &self.redirect_url)
+            .field("post_logout_redirect_url", &self.post_logout_redirect_url)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
+/// Authentication settings. Present only when auth is enabled.
+#[derive(Clone, Debug)]
+pub struct AuthConfig {
+    oidc: OidcConfig,
+    api_tokens: Vec<ApiToken>,
+    session_ttl: Duration,
+    cookie_secure: bool,
+}
+
+impl AuthConfig {
+    pub fn new(
+        oidc: OidcConfig,
+        api_tokens: Vec<ApiToken>,
+        session_ttl: Duration,
+        cookie_secure: bool,
+    ) -> Self {
+        Self {
+            oidc,
+            api_tokens,
+            session_ttl,
+            cookie_secure,
+        }
+    }
+
+    pub fn oidc(&self) -> &OidcConfig {
+        &self.oidc
+    }
+
+    pub fn api_tokens(&self) -> &[ApiToken] {
+        &self.api_tokens
+    }
+
+    pub fn session_ttl(&self) -> Duration {
+        self.session_ttl
+    }
+
+    pub fn cookie_secure(&self) -> bool {
+        self.cookie_secure
+    }
+}
+
 /// Runtime configuration read once at startup.
 #[derive(Clone, Debug)]
 pub struct Config {
     data_dir: PathBuf,
     forgejo: Option<ForgejoConfig>,
     model: Option<ModelConfig>,
+    auth: Option<AuthConfig>,
 }
 
 /// Reads the model settings. All three required variables must be present or
@@ -167,6 +293,138 @@ fn model_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<Model
     }
 }
 
+const OIDC_REQUIRED: [&str; 4] = [
+    AUTH_ISSUER_ENV,
+    AUTH_CLIENT_ID_ENV,
+    AUTH_CLIENT_SECRET_ENV,
+    AUTH_REDIRECT_URL_ENV,
+];
+
+/// Reads the auth settings. Disabled mode rejects stray auth variables so a
+/// half-configured deployment cannot silently stay open.
+fn auth_config(non_empty: &impl Fn(&str) -> Option<String>) -> Result<Option<AuthConfig>> {
+    let mode = non_empty(AUTH_MODE_ENV).unwrap_or_else(|| "disabled".to_string());
+    let stray = OIDC_REQUIRED
+        .iter()
+        .chain([
+            &AUTH_POST_LOGOUT_REDIRECT_URL_ENV,
+            &AUTH_SCOPES_ENV,
+            &AUTH_SESSION_TTL_ENV,
+            &AUTH_COOKIE_SECURE_ENV,
+            &AUTH_API_TOKENS_ENV,
+        ])
+        .any(|key| non_empty(key).is_some());
+
+    match mode.as_str() {
+        "disabled" => {
+            if stray {
+                return Err(Error::Config(format!(
+                    "{AUTH_MODE_ENV}=oidc must be set when any other auth variable is configured"
+                )));
+            }
+            Ok(None)
+        }
+        "oidc" => {
+            let issuer = required(non_empty, AUTH_ISSUER_ENV)?;
+            let client_id = required(non_empty, AUTH_CLIENT_ID_ENV)?;
+            let client_secret = required(non_empty, AUTH_CLIENT_SECRET_ENV)?;
+            let redirect_url = required(non_empty, AUTH_REDIRECT_URL_ENV)?;
+            let post_logout_redirect_url = non_empty(AUTH_POST_LOGOUT_REDIRECT_URL_ENV);
+            let scopes = non_empty(AUTH_SCOPES_ENV)
+                .unwrap_or_else(|| DEFAULT_AUTH_SCOPES.to_string())
+                .split(|ch: char| ch.is_whitespace() || ch == ',')
+                .filter(|scope| !scope.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            if scopes.is_empty() {
+                return Err(Error::Config(format!(
+                    "{AUTH_SCOPES_ENV} must list at least one scope"
+                )));
+            }
+            let session_ttl = match non_empty(AUTH_SESSION_TTL_ENV) {
+                None => Duration::from_secs(DEFAULT_AUTH_SESSION_TTL_SECS),
+                Some(value) => {
+                    let secs = value.parse::<u64>().map_err(|_| {
+                        Error::Config(format!(
+                            "{AUTH_SESSION_TTL_ENV} must be a whole number of seconds"
+                        ))
+                    })?;
+                    if secs == 0 {
+                        return Err(Error::Config(format!(
+                            "{AUTH_SESSION_TTL_ENV} must be greater than zero"
+                        )));
+                    }
+                    Duration::from_secs(secs)
+                }
+            };
+            let cookie_secure = match non_empty(AUTH_COOKIE_SECURE_ENV).as_deref() {
+                None | Some("true") => true,
+                Some("false") => false,
+                Some(_) => {
+                    return Err(Error::Config(format!(
+                        "{AUTH_COOKIE_SECURE_ENV} must be `true` or `false`"
+                    )))
+                }
+            };
+            let api_tokens = parse_api_tokens(non_empty(AUTH_API_TOKENS_ENV))?;
+            Ok(Some(AuthConfig::new(
+                OidcConfig::new(
+                    issuer,
+                    client_id,
+                    client_secret,
+                    redirect_url,
+                    post_logout_redirect_url,
+                    scopes,
+                ),
+                api_tokens,
+                session_ttl,
+                cookie_secure,
+            )))
+        }
+        other => Err(Error::Config(format!(
+            "{AUTH_MODE_ENV} must be `disabled` or `oidc`, got `{other}`"
+        ))),
+    }
+}
+
+fn required(non_empty: &impl Fn(&str) -> Option<String>, key: &str) -> Result<String> {
+    non_empty(key)
+        .ok_or_else(|| Error::Config(format!("{key} must be set when {AUTH_MODE_ENV}=oidc")))
+}
+
+fn parse_api_tokens(value: Option<String>) -> Result<Vec<ApiToken>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let mut names = HashSet::new();
+    let mut tokens = Vec::new();
+    for entry in value.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((name, token)) = entry.split_once('=') else {
+            return Err(Error::Config(format!(
+                "{AUTH_API_TOKENS_ENV} entries must be `name=token`"
+            )));
+        };
+        let name = name.trim();
+        let token = token.trim();
+        if name.is_empty() || token.is_empty() {
+            return Err(Error::Config(format!(
+                "{AUTH_API_TOKENS_ENV} entries must be `name=token`"
+            )));
+        }
+        if !names.insert(name.to_string()) {
+            return Err(Error::Config(format!(
+                "{AUTH_API_TOKENS_ENV} contains duplicate name `{name}`"
+            )));
+        }
+        tokens.push(ApiToken::new(name, token));
+    }
+    Ok(tokens)
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         Self::from_lookup(|key| std::env::var(key).ok())
@@ -185,12 +443,14 @@ impl Config {
         let repo_prefix =
             non_empty(FORGEJO_PREFIX_ENV).unwrap_or_else(|| DEFAULT_REPO_PREFIX.to_string());
         let model = model_config(&non_empty)?;
+        let auth = auth_config(&non_empty)?;
 
         let Some(host) = non_empty(FORGEJO_HOST_ENV) else {
             return Ok(Self {
                 data_dir: PathBuf::from(data_dir),
                 forgejo: None,
                 model,
+                auth,
             });
         };
         let owner = non_empty(FORGEJO_OWNER_ENV).ok_or_else(|| {
@@ -208,6 +468,7 @@ impl Config {
             data_dir: PathBuf::from(data_dir),
             forgejo: Some(ForgejoConfig::new(host, owner, repo_prefix, token)),
             model,
+            auth,
         })
     }
 
@@ -217,6 +478,7 @@ impl Config {
             data_dir: data_dir.into(),
             forgejo: None,
             model: None,
+            auth: None,
         }
     }
 
@@ -230,6 +492,10 @@ impl Config {
 
     pub fn model(&self) -> Option<&ModelConfig> {
         self.model.as_ref()
+    }
+
+    pub fn auth(&self) -> Option<&AuthConfig> {
+        self.auth.as_ref()
     }
 
     pub fn paths(&self) -> Paths {
@@ -472,6 +738,192 @@ mod tests {
             ])
             .unwrap_err();
             assert!(matches!(err, Error::Config(_)), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn auth_is_disabled_by_default() {
+        let config = config_with(&[]).unwrap();
+        assert!(config.auth().is_none());
+        assert!(Config::local("/tmp/workbench").auth().is_none());
+    }
+
+    #[test]
+    fn complete_oidc_config_applies_defaults() {
+        let config = config_with(&[
+            (AUTH_MODE_ENV, "oidc"),
+            (
+                AUTH_ISSUER_ENV,
+                "https://idm.example.test/oauth2/openid/workbench/",
+            ),
+            (AUTH_CLIENT_ID_ENV, "workbench"),
+            (AUTH_CLIENT_SECRET_ENV, "super-secret"),
+            (
+                AUTH_REDIRECT_URL_ENV,
+                "https://workbench.example.test/auth/callback",
+            ),
+        ])
+        .unwrap();
+        let auth = config.auth().unwrap();
+        assert_eq!(
+            auth.oidc().issuer(),
+            "https://idm.example.test/oauth2/openid/workbench"
+        );
+        assert_eq!(auth.oidc().client_id(), "workbench");
+        assert_eq!(
+            auth.oidc().scopes(),
+            ["openid", "profile", "email", "groups"]
+        );
+        assert_eq!(
+            auth.session_ttl(),
+            Duration::from_secs(DEFAULT_AUTH_SESSION_TTL_SECS)
+        );
+        assert!(auth.cookie_secure());
+        assert!(auth.api_tokens().is_empty());
+    }
+
+    #[test]
+    fn oidc_config_reads_optional_settings_and_tokens() {
+        let config = config_with(&[
+            (AUTH_MODE_ENV, "oidc"),
+            (
+                AUTH_ISSUER_ENV,
+                "https://idm.example.test/oauth2/openid/workbench",
+            ),
+            (AUTH_CLIENT_ID_ENV, "workbench"),
+            (AUTH_CLIENT_SECRET_ENV, "super-secret"),
+            (AUTH_REDIRECT_URL_ENV, "http://localhost:8787/auth/callback"),
+            (AUTH_POST_LOGOUT_REDIRECT_URL_ENV, "http://localhost:8787/"),
+            (AUTH_SCOPES_ENV, "openid, profile  groups"),
+            (AUTH_SESSION_TTL_ENV, "120"),
+            (AUTH_COOKIE_SECURE_ENV, "false"),
+            (AUTH_API_TOKENS_ENV, "ci=token-one, agent=token-two"),
+        ])
+        .unwrap();
+        let auth = config.auth().unwrap();
+        assert_eq!(auth.oidc().scopes(), ["openid", "profile", "groups"]);
+        assert_eq!(
+            auth.oidc().post_logout_redirect_url(),
+            Some("http://localhost:8787/")
+        );
+        assert_eq!(auth.session_ttl(), Duration::from_secs(120));
+        assert!(!auth.cookie_secure());
+        assert_eq!(auth.api_tokens().len(), 2);
+        assert_eq!(auth.api_tokens()[0].name(), "ci");
+        assert_eq!(auth.api_tokens()[1].name(), "agent");
+    }
+
+    #[test]
+    fn every_required_oidc_variable_is_enforced() {
+        let base = [
+            (AUTH_MODE_ENV, "oidc"),
+            (
+                AUTH_ISSUER_ENV,
+                "https://idm.example.test/oauth2/openid/workbench",
+            ),
+            (AUTH_CLIENT_ID_ENV, "workbench"),
+            (AUTH_CLIENT_SECRET_ENV, "super-secret"),
+            (
+                AUTH_REDIRECT_URL_ENV,
+                "https://workbench.example.test/auth/callback",
+            ),
+        ];
+        for required in OIDC_REQUIRED {
+            let pairs = base
+                .iter()
+                .copied()
+                .filter(|(key, _)| *key != required)
+                .collect::<Vec<_>>();
+            let err = config_with(&pairs).unwrap_err();
+            assert!(err.to_string().contains(required), "{required}: {err}");
+        }
+    }
+
+    #[test]
+    fn unknown_auth_mode_is_rejected() {
+        let err = config_with(&[(AUTH_MODE_ENV, "saml")]).unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert!(err.to_string().contains("disabled` or `oidc"));
+    }
+
+    #[test]
+    fn auth_variables_without_the_mode_are_rejected() {
+        let err = config_with(&[(
+            AUTH_ISSUER_ENV,
+            "https://idm.example.test/oauth2/openid/workbench",
+        )])
+        .unwrap_err();
+        assert!(err.to_string().contains(AUTH_MODE_ENV));
+    }
+
+    #[test]
+    fn malformed_api_tokens_are_rejected() {
+        for value in ["ci", "ci=", "=token", "ci=one,ci=two"] {
+            let err = config_with(&[
+                (AUTH_MODE_ENV, "oidc"),
+                (
+                    AUTH_ISSUER_ENV,
+                    "https://idm.example.test/oauth2/openid/workbench",
+                ),
+                (AUTH_CLIENT_ID_ENV, "workbench"),
+                (AUTH_CLIENT_SECRET_ENV, "super-secret"),
+                (
+                    AUTH_REDIRECT_URL_ENV,
+                    "https://workbench.example.test/auth/callback",
+                ),
+                (AUTH_API_TOKENS_ENV, value),
+            ])
+            .unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn oidc_secret_and_api_tokens_are_redacted() {
+        let config = config_with(&[
+            (AUTH_MODE_ENV, "oidc"),
+            (
+                AUTH_ISSUER_ENV,
+                "https://idm.example.test/oauth2/openid/workbench",
+            ),
+            (AUTH_CLIENT_ID_ENV, "workbench"),
+            (AUTH_CLIENT_SECRET_ENV, "super-secret"),
+            (
+                AUTH_REDIRECT_URL_ENV,
+                "https://workbench.example.test/auth/callback",
+            ),
+            (AUTH_API_TOKENS_ENV, "ci=token-secret"),
+        ])
+        .unwrap();
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("super-secret"), "{rendered}");
+        assert!(!rendered.contains("token-secret"), "{rendered}");
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn invalid_session_ttl_and_cookie_secure_are_rejected() {
+        for (key, value) in [
+            (AUTH_SESSION_TTL_ENV, "0"),
+            (AUTH_SESSION_TTL_ENV, "soon"),
+            (AUTH_COOKIE_SECURE_ENV, "yes"),
+        ] {
+            let err = config_with(&[
+                (AUTH_MODE_ENV, "oidc"),
+                (
+                    AUTH_ISSUER_ENV,
+                    "https://idm.example.test/oauth2/openid/workbench",
+                ),
+                (AUTH_CLIENT_ID_ENV, "workbench"),
+                (AUTH_CLIENT_SECRET_ENV, "super-secret"),
+                (
+                    AUTH_REDIRECT_URL_ENV,
+                    "https://workbench.example.test/auth/callback",
+                ),
+                (key, value),
+            ])
+            .unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{key}={value}: {err}");
         }
     }
 

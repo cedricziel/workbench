@@ -1,3 +1,4 @@
+use crate::auth::{Session, SessionStore};
 use crate::domain::{Attempt, AttemptId, Counts, LogLine, Project, ProjectId, Stage};
 use crate::ports::Store;
 use crate::{Error, Result};
@@ -39,6 +40,20 @@ CREATE TABLE IF NOT EXISTS attempts (
 );
 
 CREATE INDEX IF NOT EXISTS attempts_by_project ON attempts(project_id, seq DESC);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash   TEXT PRIMARY KEY,
+  subject      TEXT NOT NULL,
+  username     TEXT NOT NULL,
+  email        TEXT,
+  display_name TEXT,
+  groups       TEXT NOT NULL,
+  id_token     TEXT,
+  created_at   TEXT NOT NULL,
+  expires_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions(expires_at);
 "#;
 
 /// SQLite-backed store. One mutexed connection is enough for a handful of
@@ -373,6 +388,89 @@ impl Store for SqliteStore {
         })
         .await
     }
+}
+
+#[async_trait]
+impl SessionStore for SqliteStore {
+    async fn insert_session(&self, session: Session) -> Result<()> {
+        self.with_conn(move |conn| {
+            let groups = encode_json(&session.identity.groups)?;
+            conn.execute(
+                "INSERT INTO sessions
+                 (token_hash, subject, username, email, display_name, groups, id_token,
+                  created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    session.token_hash,
+                    session.identity.subject,
+                    session.identity.username,
+                    session.identity.email,
+                    session.identity.display_name,
+                    groups,
+                    session.id_token,
+                    session.created_at,
+                    session.expires_at,
+                ],
+            )
+            .map_err(constraint_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_session(&self, token_hash: &str) -> Result<Option<Session>> {
+        let token_hash = token_hash.to_string();
+        self.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT token_hash, subject, username, email, display_name, groups, id_token,
+                        created_at, expires_at
+                 FROM sessions WHERE token_hash = ?1",
+                params![token_hash],
+                session_from_row,
+            )
+            .optional()
+            .map_err(db_err)
+        })
+        .await
+    }
+
+    async fn delete_session(&self, token_hash: &str) -> Result<()> {
+        let token_hash = token_hash.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM sessions WHERE token_hash = ?1",
+                params![token_hash],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn prune_expired_sessions(&self, now: DateTime<Utc>) -> Result<usize> {
+        self.with_conn(move |conn| {
+            conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
+                .map_err(db_err)
+        })
+        .await
+    }
+}
+
+fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
+    let groups: String = row.get(5)?;
+    Ok(Session {
+        token_hash: row.get(0)?,
+        identity: crate::auth::Identity {
+            subject: row.get(1)?,
+            username: row.get(2)?,
+            email: row.get(3)?,
+            display_name: row.get(4)?,
+            groups: decode_json(&groups)?,
+        },
+        id_token: row.get(6)?,
+        created_at: row.get(7)?,
+        expires_at: row.get(8)?,
+    })
 }
 
 fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
@@ -839,5 +937,64 @@ mod tests {
             description: None,
         };
         assert!(serde_json::to_string(&manifest).unwrap().contains("static"));
+    }
+
+    fn session(token_hash: &str, expires_at: DateTime<Utc>) -> Session {
+        Session {
+            token_hash: token_hash.to_string(),
+            identity: crate::auth::Identity {
+                subject: "sub-1".into(),
+                username: "alice".into(),
+                email: Some("alice@example.test".into()),
+                display_name: Some("Alice".into()),
+                groups: vec!["admins".into()],
+            },
+            id_token: Some("id-token".into()),
+            created_at: Utc::now(),
+            expires_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_round_trip_and_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.db");
+        let store = SqliteStore::open(&path).unwrap();
+        store
+            .insert_session(session("hash-1", Utc::now() + chrono::Duration::hours(1)))
+            .await
+            .unwrap();
+        drop(store);
+
+        let reopened = SqliteStore::open(&path).unwrap();
+        let stored = reopened
+            .get_session("hash-1")
+            .await
+            .unwrap()
+            .expect("session survives reopen");
+        assert_eq!(stored.identity.username, "alice");
+        assert_eq!(stored.identity.groups, ["admins"]);
+        assert_eq!(stored.id_token.as_deref(), Some("id-token"));
+
+        reopened.delete_session("hash-1").await.unwrap();
+        assert!(reopened.get_session("hash-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_sessions_are_pruned() {
+        let (_dir, store) = store().await;
+        let now = Utc::now();
+        store
+            .insert_session(session("expired", now - chrono::Duration::minutes(1)))
+            .await
+            .unwrap();
+        store
+            .insert_session(session("live", now + chrono::Duration::minutes(1)))
+            .await
+            .unwrap();
+
+        assert_eq!(store.prune_expired_sessions(now).await.unwrap(), 1);
+        assert!(store.get_session("expired").await.unwrap().is_none());
+        assert!(store.get_session("live").await.unwrap().is_some());
     }
 }
