@@ -26,14 +26,14 @@
 
 ## 3. assistant-ui frontend (PR 3)
 
-- [ ] 3.1 Scaffold `ui/` as a Vite + React + TypeScript workspace with assistant-ui packages and a pnpm lockfile, configured to build into `crates/workbench-server/static/`; verify `pnpm install --frozen-lockfile` and `pnpm --filter ui build` succeed.
-- [ ] 3.2 Keep a committed placeholder `index.html` in `static/` so Rust builds and tests do not require Node; verify `cargo test --workspace` passes with `ui/node_modules` removed.
-- [ ] 3.3 Implement the runtime provider with a `ChatModelAdapter` that posts `messages` and `project_id` to `/api/chat`, parses SSE cumulative events, and surfaces errors and cancellation; verify a Vitest test covers text, tool-call, error, and `[DONE]` frames.
-- [ ] 3.4 Build the thread, composer, cancel control, and project scope selector (reading `/api/projects`), with empty prompts disabled; verify the app renders a streamed reply and sends the selected project id.
-- [ ] 3.5 Add tool renderers for `create_project`, `list_projects`, `get_project`, `submit_attempt`, `list_attempts`, `get_attempt`, and `wait_for_attempt`, including stage, logs, error, and a deployment link that opens top-level; verify a mocked tool-call thread renders every card without an iframe.
-- [ ] 3.6 Add error and empty states for model-unavailable, stream failure, and no projects; verify each state is reachable in the app and shows a readable message.
-- [ ] 3.7 Replace the static index with an SPA fallback in `web.rs` that serves embedded assets and still routes `/apps/projects/*` to deployments; verify tests assert `/` returns the app shell and a deployed file is still served.
-- [ ] 3.8 Add a Node 22/pnpm `ui` job to CI that runs install, typecheck, tests, and build; verify the workflow runs the job on a pull request.
-- [ ] 3.9 Add a Node builder stage to the `Dockerfile` that builds `ui/` before the Rust stage, and remove the old static page; verify `docker build` succeeds and the runtime image contains no Node.
-- [ ] 3.10 Update `.opencode/skills/verify/SKILL.md` with the UI build, chat smoke test, and MCP HTTP checks; verify the skill runs end to end against a local instance.
-- [ ] 3.11 Document the new console and the trusted-local exposure warning in `README.md` and `docs/architecture.md`; verify the docs name the required model variables and the auth prerequisite for public exposure.
+- [x] 3.1 Scaffold `ui/` as a Vite + React + TypeScript workspace with assistant-ui packages and a pnpm lockfile, configured to build into `crates/workbench-server/static/`; verify `pnpm install --frozen-lockfile` and `pnpm --filter ui build` succeed.
+- [x] 3.2 Keep a committed placeholder `index.html` in `static/` so Rust builds and tests do not require Node; verify `cargo test --workspace` passes with `ui/node_modules` removed.
+- [x] 3.3 Implement the runtime provider with a `ChatModelAdapter` that posts `messages` and `project_id` to `/api/chat`, parses SSE cumulative events, and surfaces errors and cancellation; verify a Vitest test covers text, tool-call, error, and `[DONE]` frames.
+- [x] 3.4 Build the thread, composer, cancel control, and project scope selector (reading `/api/projects`), with empty prompts disabled; verify the app renders a streamed reply and sends the selected project id.
+- [x] 3.5 Add tool renderers for `create_project`, `list_projects`, `get_project`, `submit_attempt`, `list_attempts`, `get_attempt`, and `wait_for_attempt`, including stage, logs, error, and a deployment link that opens top-level; verify a mocked tool-call thread renders every card without an iframe.
+- [x] 3.6 Add error and empty states for model-unavailable, stream failure, and no projects; verify each state is reachable in the app and shows a readable message.
+- [x] 3.7 Replace the static index with an SPA fallback in `web.rs` that serves embedded assets and still routes `/apps/projects/*` to deployments; verify tests assert `/` returns the app shell and a deployed file is still served.
+- [x] 3.8 Add a Node 22/pnpm `ui` job to CI that runs install, typecheck, tests, and build; verify the workflow runs the job on a pull request.
+- [x] 3.9 Add a Node builder stage to the `Dockerfile` that builds `ui/` before the Rust stage, and remove the old static page; verify `docker build` succeeds and the runtime image contains no Node.
+- [x] 3.10 Update `.opencode/skills/verify/SKILL.md` with the UI build, chat smoke test, and MCP HTTP checks; verify the skill runs end to end against a local instance.
+- [x] 3.11 Document the new console and the trusted-local exposure warning in `README.md` and `docs/architecture.md`; verify the docs name the required model variables and the auth prerequisite for public exposure.

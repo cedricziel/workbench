@@ -232,6 +232,12 @@ pointer, and only then serves files from that version directory. Absolute
 paths, `..`, and symlinks that canonicalize outside the version directory are
 rejected.
 
+The console lives in `ui/` (Vite + React + assistant-ui). `pnpm build` writes
+hashed assets into `crates/workbench-server/static/`, which `include_dir!`
+embeds into the binary. A fresh checkout without a UI build serves a placeholder
+shell; CI and the Docker image build it before Rust. Deployment links open
+top-level rather than in a same-origin iframe.
+
 ### Conversation
 
 `POST /api/chat` runs a model tool loop against the same MCP toolset. The

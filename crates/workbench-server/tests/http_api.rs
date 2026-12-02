@@ -1,9 +1,30 @@
 mod common;
 
-use axum::http::{Method, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use common::*;
 use serde_json::json;
 use uuid::Uuid;
+
+#[tokio::test]
+async fn ui_serves_the_shell_and_rejects_unknown_assets() {
+    let (server, _dir) = test_server().await;
+    let router = server.router();
+
+    let index = call(&router, Method::GET, "/", None).await;
+    assert_eq!(index.status(), StatusCode::OK);
+    assert_eq!(
+        index
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    let body = text(index).await;
+    assert!(body.contains("workbench"), "{body}");
+
+    let missing = call(&router, Method::GET, "/assets/missing.js", None).await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
 
 #[tokio::test]
 async fn route_status_matrix() {

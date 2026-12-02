@@ -31,11 +31,34 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  ui:
+    runs-on: ubuntu-latest
+    container:
+      image: node:22-bookworm
+    steps:
+      # Same SSO workaround as the Rust job.
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          git init -q .
+          git remote add origin \
+            "http://x-access-token:${TOKEN}@192.168.178.6:30142/${{ github.repository }}.git"
+          git fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@12.15.0 --activate
+      - name: Install UI dependencies
+        run: cd ui && pnpm install --frozen-lockfile
+      - name: Test and build UI
+        run: cd ui && pnpm test && pnpm build
+
   deploy:
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch'
-    needs: test
+    needs: [test, ui]
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/catthehacker/ubuntu:act-latest

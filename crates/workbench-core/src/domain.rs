@@ -296,7 +296,7 @@ pub struct ChatTurn {
 /// A part of the assistant message streamed to the browser. Field names match
 /// assistant-ui's message parts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ChatPart {
     Text {
         text: String,

@@ -6,6 +6,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use include_dir::{include_dir, Dir};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -18,6 +19,7 @@ use uuid::Uuid;
 use workbench_core::{ChatRole, Error, Factory, Manifest};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
+static UI_ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -30,6 +32,7 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/assets/{*path}", get(ui_asset))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
         .route("/api/health", get(health))
         .route("/api/chat", post(chat_turn))
@@ -55,6 +58,18 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
 
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
+}
+
+/// Vite emits hashed files under `assets/`; they are embedded at compile time.
+async fn ui_asset(AxumPath(path): AxumPath<String>) -> Response {
+    let path = format!("assets/{}", path.trim_start_matches('/'));
+    let Some(file) = UI_ASSETS.get_file(&path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, content_type(Path::new(&path)))
+        .body(Body::from(file.contents()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// Stateless Streamable HTTP: one JSON-RPC message per request. No session is
