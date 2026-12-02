@@ -63,9 +63,12 @@ async fn tool_inventory_is_project_first() {
     assert_eq!(
         names,
         [
+            "get_health",
             "create_project",
             "list_projects",
             "get_project",
+            "update_project",
+            "delete_project",
             "submit_attempt",
             "list_attempts",
             "get_attempt",
@@ -94,9 +97,12 @@ async fn tool_inventory_is_project_first() {
     assert_eq!(required("list_attempts"), json!(["id"]));
     assert_eq!(required("get_attempt"), json!(["id"]));
     assert_eq!(required("wait_for_attempt"), json!(["id"]));
+    assert_eq!(required("update_project"), json!(["id", "name"]));
+    assert_eq!(required("delete_project"), json!(["id"]));
     assert!(required("create_project").is_null());
     assert!(required("list_projects").is_null());
     assert!(required("get_project").is_null());
+    assert!(required("get_health").is_null());
 }
 
 #[tokio::test]
@@ -363,10 +369,79 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
     assert_eq!(messages[0]["id"], 1);
     assert_eq!(messages[0]["result"]["serverInfo"]["name"], "workbench");
     assert_eq!(messages[1]["id"], 2);
-    assert_eq!(tools_of(&messages[1]).len(), 7);
+    assert_eq!(tools_of(&messages[1]).len(), 10);
     assert!(
         !output.stderr.is_empty(),
         "logs belong on stderr, not stdout"
+    );
+}
+
+#[tokio::test]
+async fn project_management_tools_rename_and_soft_delete() {
+    let (server, _dir) = test_server().await;
+    let project =
+        payload(&tool_call(&server, "create_project", json!({ "name": "Coffee Shop" })).await);
+    let project_id = project["id"].as_str().unwrap().to_string();
+    assert!(project["deleted_at"].is_null());
+
+    let renamed = tool_call(
+        &server,
+        "update_project",
+        json!({ "id": project_id.clone(), "name": "  Roastery  " }),
+    )
+    .await;
+    assert_eq!(renamed["isError"], false);
+    let renamed = payload(&renamed);
+    assert_eq!(renamed["name"], "Roastery");
+    assert_eq!(renamed["slug"], "coffee-shop");
+
+    for arguments in [
+        json!({ "id": project_id.clone(), "name": "   " }),
+        json!({ "id": project_id.clone() }),
+        json!({ "name": "No id" }),
+        json!({ "id": Uuid::new_v4().to_string(), "name": "Missing" }),
+    ] {
+        let result = tool_call(&server, "update_project", arguments).await;
+        assert_eq!(result["isError"], true);
+    }
+
+    let extra = tool_call(
+        &server,
+        "update_project",
+        json!({ "id": project_id.clone(), "name": "X", "slug": "x" }),
+    )
+    .await;
+    assert_eq!(extra["isError"], true);
+
+    let health = payload(&tool_call(&server, "get_health", json!({})).await);
+    assert_eq!(
+        health,
+        json!({ "status": "ok", "projects": 1, "attempts": 0 })
+    );
+
+    let deleted = tool_call(
+        &server,
+        "delete_project",
+        json!({ "id": project_id.clone() }),
+    )
+    .await;
+    assert_eq!(deleted["isError"], false);
+    let deleted = payload(&deleted);
+    assert!(!deleted["deleted_at"].is_null());
+
+    let listed = payload(&tool_call(&server, "list_projects", json!({})).await);
+    assert!(listed.as_array().unwrap().is_empty());
+
+    let unknown = tool_call(&server, "get_project", json!({ "id": project_id.clone() })).await;
+    assert_eq!(unknown["isError"], true);
+
+    let repeat = tool_call(&server, "delete_project", json!({ "id": project_id })).await;
+    assert_eq!(repeat["isError"], true);
+
+    let health = payload(&tool_call(&server, "get_health", json!({})).await);
+    assert_eq!(
+        health,
+        json!({ "status": "ok", "projects": 0, "attempts": 0 })
     );
 }
 
@@ -463,7 +538,13 @@ async fn initialize_instructions_name_the_workflow() {
     )
     .await;
     let instructions = response["result"]["instructions"].as_str().unwrap();
-    for tool in ["create_project", "submit_attempt", "wait_for_attempt"] {
+    for tool in [
+        "create_project",
+        "update_project",
+        "delete_project",
+        "submit_attempt",
+        "wait_for_attempt",
+    ] {
         assert!(instructions.contains(tool), "instructions mention {tool}");
     }
 }

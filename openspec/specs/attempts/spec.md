@@ -59,9 +59,10 @@ line with a timestamp and update the attempt's `updated_at`. `deployed` and
 
 ### Requirement: Attempt retrieval and listing
 
-The system SHALL expose `GET /api/projects/:id/attempts`, returning that
+The system SHALL expose `GET /api/projects/:id/attempts`, returning that live
 project's attempts newest first, and `GET /api/attempts/:id`, returning one
-attempt by UUID. Listing SHALL NOT include attempts from other projects.
+attempt by UUID when its project is live. Listing SHALL NOT include attempts
+from other projects or from soft-deleted projects.
 
 #### Scenario: Attempts are isolated per project
 
@@ -78,6 +79,13 @@ attempt by UUID. Listing SHALL NOT include attempts from other projects.
 - **THEN** the response is `404` with a JSON `error` field
 - **WHEN** the id is not a UUID
 - **THEN** the response is `400` with a JSON `error` field
+
+#### Scenario: Attempts of a deleted project are hidden
+
+- **WHEN** a project with attempts is soft-deleted
+- **THEN** `GET /api/projects/:id/attempts` returns `404`
+- **AND** `GET /api/attempts/:id` for one of its attempts returns `404`
+- **AND** the attempt rows remain stored for a future restore
 
 ### Requirement: Attempts belong to exactly one project
 

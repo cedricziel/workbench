@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use uuid::Uuid;
-use workbench_core::{Attempt, Factory, ToolDefinition};
+use workbench_core::{api, Attempt, Factory, ToolDefinition};
 
 /// One tool surface shared by the stdio transport, the HTTP transport, and the
 /// conversational orchestrator. Framing lives in the transport, never here.
@@ -68,6 +68,22 @@ impl Toolset {
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
+            "get_health" => {
+                if let Err(err) = only_keys(object, &[]) {
+                    return Ok(err);
+                }
+                match self.factory.counts().await {
+                    Ok(counts) => Ok(tool_result(
+                        json!({
+                            "status": "ok",
+                            "projects": counts.projects,
+                            "attempts": counts.attempts,
+                        }),
+                        false,
+                    )),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
             "get_project" => {
                 if let Err(err) = only_keys(object, &["id", "slug"]) {
                     return Ok(err);
@@ -93,6 +109,40 @@ impl Toolset {
                         }
                     }
                     (None, Some(_)) => Ok(tool_error("`slug` must be a string")),
+                }
+            }
+            "update_project" => {
+                if let Err(err) = only_keys(object, &["id", "name"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let Some(name) = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                else {
+                    return Ok(tool_error("`name` must be a non-empty string"));
+                };
+                match self.factory.rename_project(id, name).await {
+                    Ok(project) => Ok(tool_result(json!(project), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "delete_project" => {
+                if let Err(err) = only_keys(object, &["id"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.delete_project(id).await {
+                    Ok(project) => Ok(tool_result(json!(project), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
             "submit_attempt" => {
@@ -202,7 +252,7 @@ impl Toolset {
                     "name": "workbench",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Call create_project (or find an existing project with list_projects or get_project by id or slug), then submit_attempt, then wait_for_attempt until the attempt is terminal, and report the deployment URL."
+                "instructions": "Call create_project (or find an existing project with list_projects or get_project by id or slug), then submit_attempt, then wait_for_attempt until the attempt is terminal, and report the deployment URL. Rename with update_project and retire a project with delete_project."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(self.tools()),
@@ -337,93 +387,23 @@ fn annotations(read_only: bool) -> Value {
 }
 
 fn tools() -> Value {
-    json!({
-        "tools": [
-            {
-                "name": "create_project",
-                "description": "Create a project with a git repository and a stable app URL. Returns the project JSON.",
-                "annotations": annotations(false),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string", "description": "Optional display name; the slug is derived from it." }
-                    },
-                    "additionalProperties": false
-                }
+    let mut inventory = api::mcp_tools();
+    let wait = json!({
+        "name": "wait_for_attempt",
+        "description": "Wait for an attempt to finish. Returns its latest state when it reaches a terminal stage or the timeout elapses; a timeout is not an error.",
+        "annotations": annotations(true),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "Attempt UUID returned by submit_attempt." },
+                "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Maximum wait in milliseconds; defaults to 60000." }
             },
-            {
-                "name": "list_projects",
-                "description": "List all projects, newest first.",
-                "annotations": annotations(true),
-                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-            },
-            {
-                "name": "get_project",
-                "description": "Fetch one project by UUID or slug.",
-                "annotations": annotations(true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "id": { "type": "string", "description": "Project UUID." },
-                        "slug": { "type": "string", "description": "Project slug, e.g. coffee-shop." }
-                    },
-                    "additionalProperties": false
-                }
-            },
-            {
-                "name": "submit_attempt",
-                "description": "Start a build attempt on a project. Returns the queued attempt; wait for it with wait_for_attempt.",
-                "annotations": annotations(false),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project UUID to build." },
-                        "prompt": { "type": "string", "description": "What to build." }
-                    },
-                    "required": ["project_id", "prompt"],
-                    "additionalProperties": false
-                }
-            },
-            {
-                "name": "list_attempts",
-                "description": "List a project's attempts, newest first.",
-                "annotations": annotations(true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "id": { "type": "string", "description": "Project UUID." }
-                    },
-                    "required": ["id"],
-                    "additionalProperties": false
-                }
-            },
-            {
-                "name": "get_attempt",
-                "description": "Fetch one attempt, including stage, logs, error, and deployment.",
-                "annotations": annotations(true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "id": { "type": "string", "description": "Attempt UUID returned by submit_attempt." }
-                    },
-                    "required": ["id"],
-                    "additionalProperties": false
-                }
-            },
-            {
-                "name": "wait_for_attempt",
-                "description": "Wait for an attempt to finish. Returns its latest state when it reaches a terminal stage or the timeout elapses; a timeout is not an error.",
-                "annotations": annotations(true),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "id": { "type": "string", "description": "Attempt UUID returned by submit_attempt." },
-                        "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Maximum wait in milliseconds; defaults to 60000." }
-                    },
-                    "required": ["id"],
-                    "additionalProperties": false
-                }
-            }
-        ]
-    })
+            "required": ["id"],
+            "additionalProperties": false
+        }
+    });
+    if let Some(list) = inventory.get_mut("tools").and_then(Value::as_array_mut) {
+        list.push(wait);
+    }
+    inventory
 }

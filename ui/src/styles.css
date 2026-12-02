@@ -63,6 +63,214 @@ header {
   font-size: 0.78rem;
 }
 
+.api-hint {
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  padding: 0.3rem 0.55rem;
+}
+
+.api-hint:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  width: 100%;
+}
+
+.projects {
+  flex: 0 0 18rem;
+  width: 18rem;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.8rem;
+  border-right: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.projects-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.projects-head h2 {
+  margin: 0;
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.projects-count {
+  font-size: 0.68rem;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0.05rem 0.4rem;
+}
+
+.project-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.project-row {
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+}
+
+.project-row.active {
+  background: var(--accent-soft);
+  border-color: rgba(63, 185, 80, 0.35);
+}
+
+.project-row.auto {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.1rem;
+  width: 100%;
+  padding: 0.5rem 0.55rem;
+  border: 1px solid var(--line);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.project-select {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.1rem;
+  width: 100%;
+  padding: 0.5rem 0.55rem;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.project-name {
+  font-size: 0.84rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.project-slug {
+  font-size: 0.7rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.project-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0 0.5rem 0.45rem;
+}
+
+.project-actions .ghost,
+.project-actions .danger {
+  font-size: 0.68rem;
+  padding: 0.15rem 0.4rem;
+}
+
+.project-edit {
+  display: flex;
+  gap: 0.3rem;
+  padding: 0.4rem;
+}
+
+.project-edit input,
+.create-project input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-size: 0.8rem;
+  color: var(--fg);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  padding: 0.3rem 0.4rem;
+}
+
+.project-edit input:focus,
+.create-project input:focus {
+  outline: 1px solid var(--accent);
+}
+
+.create-project {
+  display: flex;
+  gap: 0.3rem;
+}
+
+.create-project .ghost {
+  white-space: nowrap;
+}
+
+.projects-empty {
+  margin: 0.2rem 0;
+  color: var(--muted);
+  font-size: 0.76rem;
+  line-height: 1.45;
+}
+
+.projects-error {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  align-items: flex-start;
+  padding: 0.45rem;
+  border: 1px solid rgba(248, 81, 73, 0.4);
+  border-radius: 0.45rem;
+  background: rgba(248, 81, 73, 0.08);
+  color: var(--danger);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+.projects-links {
+  margin-top: auto;
+  display: flex;
+  gap: 0.8rem;
+  padding-top: 0.4rem;
+  border-top: 1px solid var(--line);
+}
+
+.projects-links a {
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 0.75rem;
+}
+
+.danger {
+  font: inherit;
+  color: var(--danger);
+  background: transparent;
+  border: 1px solid rgba(248, 81, 73, 0.5);
+  border-radius: 0.4rem;
+  cursor: pointer;
+}
+
 .scope {
   display: flex;
   align-items: center;
@@ -490,23 +698,37 @@ pre {
   visibility: hidden;
 }
 
+@media (max-width: 900px) {
+  .layout {
+    flex-direction: column;
+  }
+
+  .projects {
+    flex: 0 0 auto;
+    width: 100%;
+    max-height: 42vh;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .projects-links {
+    margin-top: 0;
+  }
+}
+
 @media (max-width: 720px) {
   header {
     flex-direction: column;
     align-items: flex-start;
   }
 
-  .scope {
-    width: 100%;
-    flex-wrap: wrap;
-  }
-
-  select {
-    flex: 1;
-    max-width: none;
-  }
-
   .bubble {
     max-width: 92%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cursor {
+    animation: none;
   }
 }

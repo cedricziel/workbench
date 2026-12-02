@@ -388,6 +388,18 @@ impl Store for InsertFailingStore {
         self.inner.list_projects().await
     }
 
+    async fn update_project(&self, project: Project) -> Result<bool> {
+        self.inner.update_project(project).await
+    }
+
+    async fn soft_delete_project(
+        &self,
+        id: ProjectId,
+        deleted_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        self.inner.soft_delete_project(id, deleted_at).await
+    }
+
     async fn touch_project(&self, id: ProjectId) -> Result<()> {
         self.inner.touch_project(id).await
     }

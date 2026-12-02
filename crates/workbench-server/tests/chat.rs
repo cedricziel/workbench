@@ -232,8 +232,10 @@ async fn chat_executes_mcp_tools_and_streams_results() {
     assert_eq!(seen.len(), 2);
     let names: Vec<&str> = seen[0].iter().map(|tool| tool.name.as_str()).collect();
     assert!(names.contains(&"create_project"));
+    assert!(names.contains(&"update_project"));
+    assert!(names.contains(&"delete_project"));
     assert!(names.contains(&"wait_for_attempt"));
-    assert_eq!(names.len(), 7);
+    assert_eq!(names.len(), 10);
 }
 
 #[tokio::test]
@@ -258,7 +260,7 @@ async fn chat_ignores_client_supplied_tool_definitions() {
     let seen = model.seen_tools();
     let names: Vec<&str> = seen[0].iter().map(|tool| tool.name.as_str()).collect();
     assert!(!names.contains(&"evil"));
-    assert_eq!(names.len(), 7);
+    assert_eq!(names.len(), 10);
 }
 
 #[tokio::test]

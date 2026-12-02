@@ -11,7 +11,8 @@ attempt state survive process restarts on the workbench data volume.
 Projects and attempts SHALL be persisted in a SQLite database under
 `WORKBENCH_DATA_DIR`. A stored attempt SHALL retain its id, project id, prompt,
 name, stage, logs, error, deployment, and timestamps. Stored projects SHALL
-retain their id, slug, repository URL, deployment URL, and timestamps.
+retain their id, slug, name, repository URL, deployment URL, timestamps, and
+deletion marker.
 
 #### Scenario: Records survive a restart
 
@@ -27,6 +28,13 @@ retain their id, slug, repository URL, deployment URL, and timestamps.
 - **THEN** `POST /api/projects/:id/attempts` on a previously created project
   returns `201`
 - **AND** the new attempt is recorded alongside the older attempts
+
+#### Scenario: Deleted projects survive a restart
+
+- **WHEN** a project is soft-deleted and the server restarts on the same data
+  directory
+- **THEN** the project remains absent from `GET /api/projects`
+- **AND** its stored row, attempts, repository, and deployment files still exist
 
 ### Requirement: Fresh database without migration
 
@@ -67,8 +75,9 @@ interruption. Attempts already in `deployed` or `failed` SHALL be unchanged.
 
 ### Requirement: Health reports durable counts
 
-`GET /api/health` SHALL report `status` as `ok` together with the number of
-stored projects and stored attempts.
+`GET /api/health` SHALL report `status` as `ok` together with the number of live
+projects and the number of attempts belonging to live projects. Soft-deleted
+projects and their attempts SHALL NOT be counted.
 
 #### Scenario: Health reflects stored records
 
@@ -77,3 +86,9 @@ stored projects and stored attempts.
 - **THEN** the response is `200` with `status` equal to `ok`
 - **AND** it reports one project and one attempt
 - **AND** the counts still match after a restart
+
+#### Scenario: Health ignores deleted projects
+
+- **WHEN** a project with attempts is soft-deleted and a client calls
+  `GET /api/health`
+- **THEN** the project and its attempts are excluded from the counts
