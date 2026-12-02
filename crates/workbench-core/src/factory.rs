@@ -7,10 +7,11 @@ use crate::domain::{
 use crate::event::{Event, PublishedEvent};
 use crate::ports::{Agent, BoardStore, Builder, Deployer, Repository, Store};
 use crate::{Error, Result};
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::{broadcast, mpsc};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{broadcast, Notify};
 
 /// Orchestrates the standard pipeline: checkout + generate -> commit -> build
 /// -> stage deploy -> persist `deployed` -> activate.
@@ -26,10 +27,18 @@ pub struct Factory {
     deployer: Arc<dyn Deployer>,
     paths: Paths,
     creation: tokio::sync::Mutex<()>,
-    queue: TaskQueue,
+    /// Wakes idle workers after an in-process enqueue.
+    notify: Arc<Notify>,
+    in_flight: AtomicUsize,
+    concurrency: usize,
+    dispatch_started: AtomicBool,
     events: broadcast::Sender<PublishedEvent>,
     sequence: AtomicU64,
 }
+
+/// How long a worker sleeps when nothing woke it. A missed notification costs
+/// at most this much latency; correctness never depends on the notification.
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 impl Factory {
     pub fn new(
@@ -50,7 +59,10 @@ impl Factory {
             deployer,
             paths,
             creation: tokio::sync::Mutex::new(()),
-            queue: TaskQueue::new(),
+            notify: Arc::new(Notify::new()),
+            in_flight: AtomicUsize::new(0),
+            concurrency: DEFAULT_CONCURRENCY,
+            dispatch_started: AtomicBool::new(false),
             events: broadcast::channel(EVENT_BUFFER).0,
             sequence: AtomicU64::new(0),
         }
@@ -59,6 +71,9 @@ impl Factory {
 
 /// Slow subscribers are told to resync rather than growing an unbounded queue.
 const EVENT_BUFFER: usize = 256;
+
+/// Attempts that may run at once before the store is asked for more.
+pub const DEFAULT_CONCURRENCY: usize = 4;
 
 impl Factory {
     /// Receives every change published after this call. The channel is
@@ -157,7 +172,10 @@ impl Factory {
         self.store.insert_attempt(attempt.clone()).await?;
         self.publish(Event::AttemptQueued(attempt.clone()));
         tracing::info!(attempt = %attempt.id, project = %project_id, "attempt queued");
-        self.queue.enqueue(Arc::clone(self), project_id, attempt.id);
+        // Idempotent: a surface that submits before the server starts dispatch
+        // still gets its work picked up.
+        self.start_dispatch();
+        self.notify.notify_waiters();
         Ok(attempt)
     }
 
@@ -491,7 +509,8 @@ impl Factory {
             };
         }
         self.publish(Event::AttemptQueued(attempt.clone()));
-        self.queue.enqueue(Arc::clone(self), project.id, attempt.id);
+        self.start_dispatch();
+        self.notify.notify_waiters();
         Ok(Some(attempt))
     }
 
@@ -715,125 +734,70 @@ impl Factory {
         Ok(())
     }
 
+    /// Attempts currently executing. The workers are long-lived, so tests wait
+    /// on this instead of on worker retirement.
     #[cfg(test)]
-    pub(crate) fn active_worker_count(&self) -> usize {
-        self.queue.active_workers()
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
     }
 }
 
-/// One unbounded channel per project. Channels are FIFO, so attempts execute in
-/// submission order; different projects have different workers and run in
-/// parallel.
-struct TaskQueue {
-    workers: Mutex<HashMap<ProjectId, Worker>>,
-    generations: AtomicU64,
-}
-
-struct Worker {
-    sender: mpsc::UnboundedSender<AttemptId>,
-    generation: u64,
-}
-
-impl TaskQueue {
-    fn new() -> Self {
-        Self {
-            workers: Mutex::new(HashMap::new()),
-            generations: AtomicU64::new(0),
+impl Factory {
+    /// Starts the worker pool. Idempotent, and safe to call after recovery so a
+    /// queued attempt left by a restart runs without a new submission.
+    pub fn start_dispatch(self: &Arc<Self>) {
+        if self.dispatch_started.swap(true, Ordering::SeqCst) {
+            return;
         }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<ProjectId, Worker>> {
-        self.workers
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    fn next_generation(&self) -> u64 {
-        self.generations.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    fn enqueue(&self, factory: Arc<Factory>, project: ProjectId, attempt: AttemptId) {
-        let mut workers = self.lock();
-        if let Some(worker) = workers.get(&project) {
-            if worker.sender.send(attempt).is_ok() {
-                return;
-            }
+        for _ in 0..self.concurrency {
+            tokio::spawn(run_worker(Arc::clone(self)));
         }
-
-        let generation = self.next_generation();
-        let (sender, receiver) = mpsc::unbounded_channel();
-        workers.insert(
-            project,
-            Worker {
-                sender: sender.clone(),
-                generation,
-            },
-        );
-        let _ = sender.send(attempt);
-        drop(workers);
-
-        tokio::spawn(work(factory, project, generation, sender, receiver));
+        tracing::info!(workers = self.concurrency, "attempt dispatch started");
     }
 
-    #[cfg(test)]
-    fn active_workers(&self) -> usize {
-        self.lock().len()
+    /// Sets how many attempts may run at once. Only meaningful before dispatch
+    /// starts; the composition root sets it from configuration.
+    pub fn set_concurrency(&mut self, concurrency: usize) {
+        self.concurrency = concurrency.max(1);
     }
 }
 
-/// Drains a project's queue, then retires its worker. Retirement happens under
-/// the queue mutex, so an enqueue either lands in this channel before the
-/// worker retires or spawns a fresh worker afterwards; the generation check
-/// keeps a stale worker from removing a replacement.
-async fn work(
-    factory: Arc<Factory>,
-    project: ProjectId,
-    mut generation: u64,
-    sender: mpsc::UnboundedSender<AttemptId>,
-    mut receiver: mpsc::UnboundedReceiver<AttemptId>,
-) {
+/// Claims one attempt at a time and runs it. The pool size is the concurrency
+/// bound, so no semaphore is needed and backpressure is inherent: work that
+/// cannot be claimed stays queued in the database.
+async fn run_worker(factory: Arc<Factory>) {
     loop {
-        while let Ok(attempt) = receiver.try_recv() {
-            if let Err(err) = factory.run_attempt(attempt).await {
-                tracing::error!(attempt = %attempt, error = %err, "attempt failed");
+        match factory.store.claim_next_attempt().await {
+            Ok(Some(claimed)) => {
+                factory.in_flight.fetch_add(1, Ordering::SeqCst);
+                if let Err(err) = factory.run_attempt(claimed.id).await {
+                    tracing::error!(attempt = %claimed.id, error = %err, "attempt failed");
+                }
+                factory.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(None) => wait_for_work(&factory).await,
+            Err(err) => {
+                tracing::error!(error = %err, "claim failed");
+                tokio::time::sleep(POLL_INTERVAL).await;
             }
         }
+    }
+}
 
-        let next = {
-            let queue = &factory.queue;
-            let mut workers = queue.lock();
-            let current = workers
-                .get(&project)
-                .is_some_and(|worker| worker.generation == generation);
-            if !current {
-                None
-            } else {
-                workers.remove(&project);
-                match receiver.try_recv() {
-                    Ok(attempt) => {
-                        generation = queue.next_generation();
-                        workers.insert(
-                            project,
-                            Worker {
-                                sender: sender.clone(),
-                                generation,
-                            },
-                        );
-                        Some(attempt)
-                    }
-                    Err(_) => None,
-                }
-            }
-        };
-
-        match next {
-            Some(attempt) => {
-                if let Err(err) = factory.run_attempt(attempt).await {
-                    tracing::error!(attempt = %attempt, error = %err, "attempt failed");
-                }
-            }
-            None => break,
-        }
+/// Waits for an enqueue, a store notification, or the poll interval. All three
+/// are wakeups, never guarantees.
+async fn wait_for_work(factory: &Factory) {
+    let poll = tokio::time::sleep(POLL_INTERVAL);
+    match factory.store.wakeup() {
+        Some(store) => tokio::select! {
+            _ = factory.notify.notified() => {}
+            _ = store.notified() => {}
+            _ = poll => {}
+        },
+        None => tokio::select! {
+            _ = factory.notify.notified() => {}
+            _ = poll => {}
+        },
     }
 }
 
@@ -842,7 +806,7 @@ mod tests {
     use super::*;
     use crate::test_support::TestDatabase;
     use crate::testing::{
-        FakeAgent, FakeBuilder, FakeDeployer, FakeRepository, InsertFailingStore,
+        FakeAgent, FakeBuilder, FakeDeployer, FakeRepository, InsertFailingStore, NoWakeupStore,
     };
     use crate::PostgresStore;
     use std::time::Duration;
@@ -866,6 +830,17 @@ mod tests {
     where
         F: FnOnce(Arc<PostgresStore>) -> Arc<dyn Store>,
     {
+        harness_with(crate::factory::DEFAULT_CONCURRENCY, wrap).await
+    }
+
+    async fn harness_concurrent(concurrency: usize) -> Harness {
+        harness_with(concurrency, |store| store).await
+    }
+
+    async fn harness_with<F>(concurrency: usize, wrap: F) -> Harness
+    where
+        F: FnOnce(Arc<PostgresStore>) -> Arc<dyn Store>,
+    {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("data"));
         paths.create_all().unwrap();
@@ -876,7 +851,7 @@ mod tests {
         let builder = FakeBuilder::new();
         let deployer = FakeDeployer::new();
         let board: Arc<dyn BoardStore> = store.clone();
-        let factory = Arc::new(Factory::new(
+        let mut factory = Factory::new(
             wrap(Arc::clone(&store)),
             board,
             repository.clone(),
@@ -884,7 +859,9 @@ mod tests {
             builder.clone(),
             deployer.clone(),
             paths,
-        ));
+        );
+        factory.set_concurrency(concurrency);
+        let factory = Arc::new(factory);
         Harness {
             _dir: dir,
             _db: db,
@@ -913,7 +890,7 @@ mod tests {
 
     async fn wait_workers_idle(factory: &Factory) {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while factory.active_worker_count() > 0 {
+            while factory.in_flight() > 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -1614,6 +1591,85 @@ mod tests {
         let detail = h.factory.work_item(project.id, item.id).await.unwrap();
         assert_eq!(detail.item.board_stage_id, backlog);
         assert_eq!(detail.attempts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_never_exceeds_the_concurrency_bound() {
+        let h = harness_concurrent(2).await;
+        h.agent.hold_for(Duration::from_millis(60));
+
+        let mut submitted = Vec::new();
+        for index in 0..5 {
+            let project = h
+                .factory
+                .create_project(Some(&format!("p{index}")))
+                .await
+                .unwrap();
+            submitted.push(h.factory.submit_attempt(project.id, "work").await.unwrap());
+        }
+        for attempt in &submitted {
+            wait_terminal(h.store.as_ref(), attempt.id).await;
+        }
+        assert!(
+            h.agent.max_concurrent() <= 2,
+            "{} attempts ran at once with a bound of 2",
+            h.agent.max_concurrent()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_attempt_left_by_a_previous_process_runs() {
+        let h = harness().await;
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        // A queued attempt from before the restart: written directly, so no
+        // submission wakes dispatch and the store signal is the only cue.
+        let attempt = Attempt::new(&project, "survived the restart");
+        h.store.insert_attempt(attempt.clone()).await.unwrap();
+
+        h.factory.start_dispatch();
+        let done = wait_terminal(h.store.as_ref(), attempt.id).await;
+        assert_eq!(done.stage, Stage::Deployed);
+    }
+
+    #[tokio::test]
+    async fn a_missed_wakeup_is_recovered_by_the_poll() {
+        let h = harness_with_store(|store| Arc::new(NoWakeupStore { inner: store })).await;
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let attempt = Attempt::new(&project, "polled");
+        h.store.insert_attempt(attempt.clone()).await.unwrap();
+
+        // No store wakeup and no submit: only the poll can start this attempt.
+        h.factory.start_dispatch();
+        let done = wait_terminal(h.store.as_ref(), attempt.id).await;
+        assert_eq!(done.stage, Stage::Deployed);
+    }
+
+    #[tokio::test]
+    async fn a_failed_attempt_is_never_claimed_again() {
+        let h = harness().await;
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let mut attempt = Attempt::new(&project, "interrupted");
+        attempt.stage = Stage::Generating;
+        h.store.insert_attempt(attempt.clone()).await.unwrap();
+
+        assert_eq!(
+            h.store
+                .fail_running_attempts(crate::recovery::RESTART_REASON)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            h.store
+                .get_attempt(attempt.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .stage,
+            Stage::Failed
+        );
+        assert!(h.store.claim_next_attempt().await.unwrap().is_none());
     }
 
     #[tokio::test]

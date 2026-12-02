@@ -44,6 +44,13 @@ jobs:
       # The job log has no API and the UI is behind SSO, so a failure is
       # invisible to anything except a browser. Post the tail where tooling can
       # read it: a comment on the pull request.
+      # A cancelled job cannot drop its containers, and they are not children of
+      # this one, so they would stay on the runner.
+      - name: Clean up leftover test containers
+        if: always()
+        run: |
+          podman ps -q --filter label=org.testcontainers.managed-by=testcontainers \
+            | xargs -r podman rm -f
       - name: Report failing tests on the pull request
         if: failure() && github.event_name == 'pull_request'
         env:

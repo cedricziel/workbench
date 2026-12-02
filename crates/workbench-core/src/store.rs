@@ -8,11 +8,15 @@ use crate::ports::{BoardStore, Store};
 use crate::{Error, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
+use sqlx::postgres::{PgListener, PgPool, PgPoolOptions, PgRow};
 use sqlx::types::Json;
 use sqlx::{Postgres, Row, Transaction};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 /// Serializes schema creation across processes starting at the same time.
@@ -158,7 +162,39 @@ CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions(expires_at);
 /// this one.
 pub struct PostgresStore {
     pool: PgPool,
+    wakeup: Option<Arc<Notify>>,
+    listener: Mutex<Option<JoinHandle<()>>>,
 }
+
+/// Channel the enqueue path notifies. Payload-less on purpose: it only says
+/// "the queue may have grown", and a missed message is recovered by the poll.
+const NOTIFY_CHANNEL: &str = "workbench_attempts";
+
+/// Claims the oldest queued attempt whose project has nothing running. Skips
+/// locked rows so concurrent workers take different attempts. The partial
+/// unique index on running attempts is the real guard: two workers can both
+/// pass the `NOT EXISTS` check, and the loser's update fails instead of
+/// starting a second attempt on one project.
+const CLAIM_NEXT: &str = r#"
+WITH next AS (
+  SELECT a.id
+  FROM attempts a
+  JOIN projects p ON p.id = a.project_id
+  WHERE a.stage = 'queued'
+    AND p.deleted_at IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM attempts running
+      WHERE running.project_id = a.project_id
+        AND running.stage IN ('generating', 'building', 'deploying'))
+  ORDER BY a.seq
+  FOR UPDATE OF a SKIP LOCKED
+  LIMIT 1
+)
+UPDATE attempts SET stage = 'generating', updated_at = now()
+WHERE id = (SELECT id FROM next)
+RETURNING id, project_id, name, prompt, stage, logs, error, deployment,
+          work_item_id, origin_stage_id, created_at, updated_at
+"#;
 
 impl fmt::Debug for PostgresStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -175,10 +211,10 @@ impl PostgresStore {
             .connect(database_url)
             .await
             .map_err(db_err)?;
-        Self::from_pool(pool).await
+        Self::from_pool(pool, database_url).await
     }
 
-    async fn from_pool(pool: PgPool) -> Result<Self> {
+    async fn from_pool(pool: PgPool, database_url: &str) -> Result<Self> {
         let mut tx = pool.begin().await.map_err(db_err)?;
         lock_schema(&mut tx).await?;
         sqlx::raw_sql(SCHEMA)
@@ -186,7 +222,20 @@ impl PostgresStore {
             .await
             .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
-        Ok(Self { pool })
+
+        // Without a listener the store still works; dispatch just polls.
+        let (wakeup, listener) = match listen_for_queued_attempts(database_url).await {
+            Ok((notify, handle)) => (Some(notify), Some(handle)),
+            Err(err) => {
+                tracing::warn!(error = %err, "queue listener unavailable; dispatch will poll");
+                (None, None)
+            }
+        };
+        Ok(Self {
+            pool,
+            wakeup,
+            listener: Mutex::new(listener),
+        })
     }
 
     /// The pool, for store implementations that share this schema.
@@ -337,6 +386,7 @@ impl Store for PostgresStore {
     }
 
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             "INSERT INTO attempts
              (id, project_id, name, prompt, stage, logs, error, deployment,
@@ -355,9 +405,16 @@ impl Store for PostgresStore {
         .bind(attempt.origin_stage_id)
         .bind(attempt.created_at)
         .bind(attempt.updated_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(constraint_err)?;
+        // Same transaction as the insert, so a commit implies the notification.
+        sqlx::query("SELECT pg_notify($1, '')")
+            .bind(NOTIFY_CHANNEL)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -411,6 +468,21 @@ impl Store for PostgresStore {
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn claim_next_attempt(&self) -> Result<Option<Attempt>> {
+        match sqlx::query(CLAIM_NEXT).fetch_optional(&self.pool).await {
+            Ok(Some(row)) => Ok(Some(attempt_from_row(&row)?)),
+            Ok(None) => Ok(None),
+            // Another worker claimed a queued attempt of the same project first,
+            // so this project already has a running attempt. Not an error.
+            Err(err) if is_unique_violation(&err) => Ok(None),
+            Err(err) => Err(db_err(err)),
+        }
+    }
+
+    fn wakeup(&self) -> Option<Arc<Notify>> {
+        self.wakeup.clone()
     }
 
     async fn fail_running_attempts(&self, reason: &str) -> Result<Vec<Attempt>> {
@@ -1185,6 +1257,51 @@ fn session_from_row(row: &PgRow) -> Result<Session> {
     })
 }
 
+impl Drop for PostgresStore {
+    fn drop(&mut self) {
+        if let Ok(mut listener) = self.listener.lock() {
+            if let Some(handle) = listener.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+/// Listens for enqueues on a dedicated connection, outside the pool, so a
+/// long-lived subscriber cannot starve queries.
+async fn listen_for_queued_attempts(database_url: &str) -> Result<(Arc<Notify>, JoinHandle<()>)> {
+    let listener = open_listener(database_url).await?;
+    let notify = Arc::new(Notify::new());
+    let signal = Arc::clone(&notify);
+    let url = database_url.to_string();
+    let handle = tokio::spawn(async move {
+        let mut listener = listener;
+        loop {
+            match listener.recv().await {
+                Ok(_) => signal.notify_waiters(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "queue listener disconnected; reconnecting");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if let Ok(fresh) = open_listener(&url).await {
+                        listener = fresh;
+                    }
+                }
+            }
+        }
+    });
+    Ok((notify, handle))
+}
+
+async fn open_listener(database_url: &str) -> Result<PgListener> {
+    let mut listener = PgListener::connect(database_url).await.map_err(db_err)?;
+    listener.listen(NOTIFY_CHANNEL).await.map_err(db_err)?;
+    Ok(listener)
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
 fn project_from_row(row: &PgRow) -> Result<Project> {
     Ok(Project {
         id: row.try_get("id").map_err(db_err)?,
@@ -1592,6 +1709,122 @@ mod tests {
         // The first attempt still occupies the running slot.
         store.insert_attempt(queued_one).await.unwrap();
         store.insert_attempt(queued_two).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inserting_a_queued_attempt_wakes_a_listener() {
+        let (_db, store) = store().await;
+        let notify = store.wakeup().expect("the postgres store notifies");
+        let project = new_project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+
+        let waiter = {
+            let notify = std::sync::Arc::clone(&notify);
+            tokio::spawn(async move { notify.notified().await })
+        };
+        // `notify_waiters` only reaches waiters already registered.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        store
+            .insert_attempt(Attempt::new(&project, "one"))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("no wakeup after an insert")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn claim_takes_the_oldest_queued_attempt() {
+        let (_db, store) = store().await;
+        let project = new_project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let first = Attempt::new(&project, "one");
+        let second = Attempt::new(&project, "two");
+        store.insert_attempt(first.clone()).await.unwrap();
+        store.insert_attempt(second.clone()).await.unwrap();
+
+        let claimed = store.claim_next_attempt().await.unwrap().unwrap();
+        assert_eq!(claimed.id, first.id);
+        assert_eq!(claimed.stage, Stage::Generating);
+
+        // The project is busy now, so the second stays queued.
+        assert!(store.claim_next_attempt().await.unwrap().is_none());
+        assert_eq!(
+            store.get_attempt(second.id).await.unwrap().unwrap().stage,
+            Stage::Queued
+        );
+
+        let mut done = claimed;
+        done.stage = Stage::Deployed;
+        done.deployment = Some(deployment());
+        store.update_attempt(done).await.unwrap();
+        let next = store.claim_next_attempt().await.unwrap().unwrap();
+        assert_eq!(next.id, second.id);
+    }
+
+    #[tokio::test]
+    async fn claim_skips_projects_that_are_already_running() {
+        let (_db, store) = store().await;
+        let busy = new_project("busy");
+        let idle = new_project("idle");
+        store.insert_project(busy.clone()).await.unwrap();
+        store.insert_project(idle.clone()).await.unwrap();
+
+        let mut running = Attempt::new(&busy, "running");
+        running.stage = Stage::Building;
+        store.insert_attempt(running).await.unwrap();
+        let waiting = Attempt::new(&busy, "waiting");
+        store.insert_attempt(waiting.clone()).await.unwrap();
+        let other = Attempt::new(&idle, "other");
+        store.insert_attempt(other.clone()).await.unwrap();
+
+        let claimed = store.claim_next_attempt().await.unwrap().unwrap();
+        assert_eq!(claimed.id, other.id, "the busy project must be skipped");
+        assert_eq!(
+            store.get_attempt(waiting.id).await.unwrap().unwrap().stage,
+            Stage::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_claims_on_one_project_yield_one_winner() {
+        let (db, store) = store().await;
+        let other = PostgresStore::connect(db.url()).await.unwrap();
+        let project = new_project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let first = Attempt::new(&project, "one");
+        let second = Attempt::new(&project, "two");
+        store.insert_attempt(first).await.unwrap();
+        store.insert_attempt(second).await.unwrap();
+
+        let (a, b) = tokio::join!(store.claim_next_attempt(), other.claim_next_attempt());
+        let claimed = [a.unwrap(), b.unwrap()];
+        assert_eq!(
+            claimed.iter().filter(|c| c.is_some()).count(),
+            1,
+            "two workers claimed the same project"
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_ignores_attempts_of_a_deleted_project() {
+        let (_db, store) = store().await;
+        let project = new_project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "one");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        store
+            .soft_delete_project(project.id, crate::domain::now())
+            .await
+            .unwrap();
+
+        assert!(store.claim_next_attempt().await.unwrap().is_none());
+        assert!(
+            store.get_attempt(attempt.id).await.unwrap().is_none(),
+            "a deleted project's attempts are not readable either"
+        );
     }
 
     #[tokio::test]

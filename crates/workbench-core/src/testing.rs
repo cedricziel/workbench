@@ -367,6 +367,69 @@ impl Deployer for FakeDeployer {
     }
 }
 
+/// Wraps a real store and suppresses the queue wakeup, so dispatch must fall
+/// back to polling. A store that cannot notify is still correct by contract.
+pub struct NoWakeupStore {
+    pub inner: Arc<dyn Store>,
+}
+
+#[async_trait]
+impl Store for NoWakeupStore {
+    async fn insert_project(
+        &self,
+        project: Project,
+        stages: Vec<crate::domain::BoardStage>,
+    ) -> Result<()> {
+        self.inner.insert_project(project, stages).await
+    }
+    async fn get_project(&self, id: ProjectId) -> Result<Option<Project>> {
+        self.inner.get_project(id).await
+    }
+    async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
+        self.inner.get_project_by_slug(slug).await
+    }
+    async fn list_projects(&self) -> Result<Vec<Project>> {
+        self.inner.list_projects().await
+    }
+    async fn update_project(&self, project: Project) -> Result<bool> {
+        self.inner.update_project(project).await
+    }
+    async fn soft_delete_project(
+        &self,
+        id: ProjectId,
+        deleted_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        self.inner.soft_delete_project(id, deleted_at).await
+    }
+    async fn touch_project(&self, id: ProjectId) -> Result<()> {
+        self.inner.touch_project(id).await
+    }
+    async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
+        self.inner.insert_attempt(attempt).await
+    }
+    async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
+        self.inner.get_attempt(id).await
+    }
+    async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>> {
+        self.inner.list_attempts(project).await
+    }
+    async fn update_attempt(&self, attempt: Attempt) -> Result<()> {
+        self.inner.update_attempt(attempt).await
+    }
+    async fn claim_next_attempt(&self) -> Result<Option<Attempt>> {
+        self.inner.claim_next_attempt().await
+    }
+    fn wakeup(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        None
+    }
+    async fn fail_running_attempts(&self, reason: &str) -> Result<Vec<Attempt>> {
+        self.inner.fail_running_attempts(reason).await
+    }
+    async fn counts(&self) -> Result<Counts> {
+        self.inner.counts().await
+    }
+}
+
 /// Wraps a real store and forces project inserts to fail, for rollback tests.
 pub struct InsertFailingStore {
     pub inner: Arc<dyn Store>,
@@ -425,6 +488,16 @@ impl Store for InsertFailingStore {
 
     async fn update_attempt(&self, attempt: Attempt) -> Result<()> {
         self.inner.update_attempt(attempt).await
+    }
+
+    async fn claim_next_attempt(&self) -> Result<Option<Attempt>> {
+        self.inner.claim_next_attempt().await
+    }
+
+    fn wakeup(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+        // No wakeup: dispatch falls back to polling, which is what the queue
+        // spec requires to be sufficient on its own.
+        None
     }
 
     async fn fail_running_attempts(&self, reason: &str) -> Result<Vec<Attempt>> {

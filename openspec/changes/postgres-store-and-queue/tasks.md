@@ -22,14 +22,14 @@
 
 ## 2. PR 2 — Durable queue
 
-- [ ] 2.1 Add `Store::claim_next_attempt` implementing the single-statement claim from design.md; verify a store test claims the oldest attempt, skips a project with a running attempt, and never returns a terminal or running attempt
-- [ ] 2.2 Add a store test with two concurrent claims on one project and verify exactly one succeeds while the other observes no work and leaves its attempt `queued`
-- [ ] 2.3 Add `Store::wakeup` returning an optional `Notify`, wire `PgListener` on a dedicated connection in `PostgresStore`, and emit `pg_notify` inside `insert_attempt`'s transaction; verify a store test observes a wakeup after an insert
-- [ ] 2.4 Replace `TaskQueue` in `Factory` with the worker pool from design.md, expose `start_dispatch`, and verify submission wakes a worker without waiting for the poll interval
-- [ ] 2.5 Add the configurable concurrency limit and verify an attempt-queue test asserts at most N attempts are in running stages while the rest stay `queued`
-- [ ] 2.6 Update recovery to leave `queued` attempts alone and verify a restart test shows a queued attempt running after startup with no new submission
-- [ ] 2.7 Verify a stopped worker mid-claim leaves the attempt `failed` after restart and never re-runs it
-- [ ] 2.8 Verify a missed wakeup is recovered by the poll cycle, using a store whose wakeup returns `None`
-- [ ] 2.9 Keep the existing ordering and concurrency guarantees green: verify `same_project_attempts_run_in_submission_order`, `same_project_attempts_never_overlap_and_newer_wins`, and `different_projects_run_concurrently` pass against Postgres
-- [ ] 2.10 Update the attempts and architecture documentation to describe the database-backed queue, and verify no doc still describes an in-memory per-project channel
-- [ ] 2.11 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and the verify skill; verify all pass before opening PR 2
+- [x] 2.1 Add `Store::claim_next_attempt` implementing the single-statement claim from design.md; verify a store test claims the oldest attempt, skips a project with a running attempt, and never returns a terminal or running attempt
+- [x] 2.2 Add a store test with two concurrent claims on one project and verify exactly one succeeds while the other observes no work and leaves its attempt `queued`
+- [x] 2.3 Add `Store::wakeup` returning an optional `Notify`, wire `PgListener` on a dedicated connection in `PostgresStore`, and emit `pg_notify` inside `insert_attempt`'s transaction; verify a store test observes a wakeup after an insert
+- [x] 2.4 Replace `TaskQueue` in `Factory` with the worker pool from design.md, expose `start_dispatch`, and verify submission wakes a worker without waiting for the poll interval
+- [x] 2.5 Add the configurable concurrency limit and verify an attempt-queue test asserts at most N attempts are in running stages while the rest stay `queued`
+- [x] 2.6 Update recovery to leave `queued` attempts alone and verify a restart test shows a queued attempt running after startup with no new submission
+- [x] 2.7 Verify a stopped worker mid-claim leaves the attempt `failed` after restart and never re-runs it
+- [x] 2.8 Verify a missed wakeup is recovered by the poll cycle, using a store whose wakeup returns `None`
+- [x] 2.9 Keep the existing ordering and concurrency guarantees green: verify `same_project_attempts_run_in_submission_order`, `same_project_attempts_never_overlap_and_newer_wins`, and `different_projects_run_concurrently` pass against Postgres
+- [x] 2.10 Update the attempts and architecture documentation to describe the database-backed queue, and verify no doc still describes an in-memory per-project channel
+- [x] 2.11 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and the verify skill; verify all pass before opening PR 2

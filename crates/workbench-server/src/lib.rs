@@ -81,10 +81,13 @@ impl Server {
         let deployments_dir = paths.deployments_dir();
         let deployer = Arc::new(LocalDeployer::new(deployments_dir.clone()));
 
-        let factory = Arc::new(Factory::new(
-            store, board, repository, agent, builder, deployer, paths,
-        ));
+        let mut factory = Factory::new(store, board, repository, agent, builder, deployer, paths);
+        factory.set_concurrency(config.concurrency());
+        let factory = Arc::new(factory);
         factory.recover().await?;
+        // Queued attempts survive a restart, so dispatch has to start even when
+        // nothing new is submitted.
+        factory.start_dispatch();
 
         let chat = match config.model() {
             Some(model) => {

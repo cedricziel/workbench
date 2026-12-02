@@ -10,6 +10,8 @@ pub const DEFAULT_DATA_DIR: &str = ".workbench";
 pub const DEFAULT_REPO_PREFIX: &str = "workbench-";
 pub const DATA_DIR_ENV: &str = "WORKBENCH_DATA_DIR";
 pub const DATABASE_URL_ENV: &str = "WORKBENCH_DATABASE_URL";
+pub const CONCURRENCY_ENV: &str = "WORKBENCH_CONCURRENCY";
+pub const DEFAULT_CONCURRENCY: usize = 4;
 pub const FORGEJO_HOST_ENV: &str = "WORKBENCH_FORGEJO_HOST";
 pub const FORGEJO_OWNER_ENV: &str = "WORKBENCH_FORGEJO_OWNER";
 pub const FORGEJO_PREFIX_ENV: &str = "WORKBENCH_FORGEJO_REPO_PREFIX";
@@ -255,6 +257,7 @@ impl AuthConfig {
 pub struct Config {
     data_dir: PathBuf,
     database_url: String,
+    concurrency: usize,
     forgejo: Option<ForgejoConfig>,
     model: Option<ModelConfig>,
     auth: Option<AuthConfig>,
@@ -446,6 +449,20 @@ impl Config {
             non_empty(FORGEJO_PREFIX_ENV).unwrap_or_else(|| DEFAULT_REPO_PREFIX.to_string());
         let model = model_config(&non_empty)?;
         let auth = auth_config(&non_empty)?;
+        let concurrency = match non_empty(CONCURRENCY_ENV) {
+            None => DEFAULT_CONCURRENCY,
+            Some(value) => {
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    Error::Config(format!("{CONCURRENCY_ENV} must be a whole number"))
+                })?;
+                if parsed == 0 {
+                    return Err(Error::Config(format!(
+                        "{CONCURRENCY_ENV} must be greater than zero"
+                    )));
+                }
+                parsed
+            }
+        };
         let database_url = non_empty(DATABASE_URL_ENV).ok_or_else(|| {
             Error::Config(format!(
                 "{DATABASE_URL_ENV} must be set, for example \
@@ -457,6 +474,7 @@ impl Config {
             return Ok(Self {
                 data_dir: PathBuf::from(data_dir),
                 database_url,
+                concurrency,
                 forgejo: None,
                 model,
                 auth,
@@ -476,6 +494,7 @@ impl Config {
         Ok(Self {
             data_dir: PathBuf::from(data_dir),
             database_url,
+            concurrency,
             forgejo: Some(ForgejoConfig::new(host, owner, repo_prefix, token)),
             model,
             auth,
@@ -488,6 +507,7 @@ impl Config {
         Self {
             data_dir: data_dir.into(),
             database_url: database_url.into(),
+            concurrency: DEFAULT_CONCURRENCY,
             forgejo: None,
             model: None,
             auth: None,
@@ -500,6 +520,11 @@ impl Config {
 
     pub fn database_url(&self) -> &str {
         &self.database_url
+    }
+
+    /// How many attempts may run at once.
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
     }
 
     pub fn forgejo(&self) -> Option<&ForgejoConfig> {
@@ -623,6 +648,21 @@ mod tests {
         let err = Config::from_lookup(|_| None).unwrap_err();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
         assert!(err.to_string().contains(DATABASE_URL_ENV), "{err}");
+    }
+
+    #[test]
+    fn concurrency_defaults_and_rejects_bad_values() {
+        assert_eq!(config_with(&[]).unwrap().concurrency(), DEFAULT_CONCURRENCY);
+        assert_eq!(
+            config_with(&[(CONCURRENCY_ENV, "2")])
+                .unwrap()
+                .concurrency(),
+            2
+        );
+        for bad in ["0", "many"] {
+            let err = config_with(&[(CONCURRENCY_ENV, bad)]).unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{bad}: {err:?}");
+        }
     }
 
     #[test]
