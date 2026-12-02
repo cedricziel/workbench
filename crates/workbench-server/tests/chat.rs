@@ -128,6 +128,7 @@ fn router_with(server: &Server, model: Arc<dyn ChatModel>) -> Router {
         factory: Arc::clone(&server.factory),
         deployments_dir: server.deployments_dir.clone(),
         chat: Some(chat),
+        auth: None,
     })
 }
 

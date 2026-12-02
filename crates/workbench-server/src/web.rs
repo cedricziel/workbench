@@ -1,3 +1,4 @@
+use crate::auth;
 use crate::chat::{ChatFrame, ChatRequest, ChatService};
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
@@ -16,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
-use workbench_core::{ChatRole, Error, Factory, Manifest};
+use workbench_core::{AuthService, ChatRole, Error, Factory, Manifest};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 static UI_ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
@@ -27,14 +28,20 @@ pub struct AppState {
     /// Root of `deployments/<project-id>/<attempt-id>/...` version trees.
     pub deployments_dir: PathBuf,
     pub chat: Option<Arc<ChatService>>,
+    pub auth: Option<Arc<AuthService>>,
 }
 
 pub fn router(state: AppState) -> Router {
+    let middleware_state = state.clone();
     Router::new()
         .route("/", get(index))
         .route("/assets/{*path}", get(ui_asset))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
         .route("/openapi.json", get(openapi))
+        .route("/auth/login", get(auth::login))
+        .route("/auth/callback", get(auth::callback))
+        .route("/auth/logout", get(auth::logout))
+        .route("/auth/me", get(auth::me))
         .route("/api/health", get(health))
         .route("/api/chat", post(chat_turn))
         .route("/api/projects", post(create_project).get(list_projects))
@@ -53,6 +60,10 @@ pub fn router(state: AppState) -> Router {
         .route("/apps/projects/{slug}/", get(serve_app_index))
         .route("/apps/projects/{slug}/{*path}", get(serve_app_file))
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            middleware_state,
+            auth::require_auth,
+        ))
 }
 
 pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
