@@ -15,6 +15,12 @@ jobs:
       credentials:
         username: ${{ secrets.REGISTRY_USER }}
         password: ${{ secrets.REGISTRY_TOKEN }}
+      # Storage tests start a Postgres per test, so the job needs the runner's
+      # Docker-compatible API. The runner exposes Podman; host networking lets
+      # the published port be reached as 127.0.0.1 from inside this container.
+      options: >-
+        --network host
+        --volume /run/podman/podman.sock:/var/run/docker.sock
     steps:
       # The public Forgejo URL redirects git through SSO, so clone from the
       # runner's internal address. The Rust image ships rustfmt and clippy.
@@ -68,6 +74,10 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/catthehacker/ubuntu:act-latest
+      # `docker build` and `docker push` talk to the same Podman API.
+      options: >-
+        --network host
+        --volume /run/podman/podman.sock:/var/run/docker.sock
     env:
       REGISTRY: code.58lab.org
     steps:
