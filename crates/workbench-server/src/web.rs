@@ -1,7 +1,7 @@
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -24,6 +24,7 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
         .route("/api/health", get(health))
         .route("/api/projects", post(create_project).get(list_projects))
         .route("/api/projects/{id}", get(get_project))
@@ -47,6 +48,61 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
 
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
+}
+
+/// Stateless Streamable HTTP: one JSON-RPC message per request. No session is
+/// issued, so GET (server-initiated stream) and DELETE (session teardown) are
+/// not supported.
+async fn mcp_post(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if !origin_allowed(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "cross-origin request rejected" })),
+        )
+            .into_response();
+    }
+    let Ok(line) = std::str::from_utf8(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "request body must be UTF-8" })),
+        )
+            .into_response();
+    };
+    match crate::mcp::handle_line(&state.factory, line).await {
+        Some(response) => {
+            ([(header::CONTENT_TYPE, "application/json")], Json(response)).into_response()
+        }
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn mcp_get() -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
+}
+
+async fn mcp_delete() -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
+}
+
+/// Browser requests carry `Origin`; require it to match the host that served
+/// them. Non-browser MCP clients omit the header and are unaffected.
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return true;
+    };
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    origin
+        .split_once("://")
+        .map(|(_, authority)| authority.eq_ignore_ascii_case(host))
+        .unwrap_or(false)
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -169,12 +225,7 @@ async fn serve_app(state: &AppState, slug: &str, path: &str) -> Response {
 
 /// The version directory the project currently serves, if it has one.
 async fn current_version(state: &AppState, slug: &str) -> Option<PathBuf> {
-    let project = state
-        .factory
-        .store()
-        .get_project_by_slug(slug)
-        .await
-        .ok()??;
+    let project = state.factory.get_project_by_slug(slug).await.ok()??;
     let project_dir = state.deployments_dir.join(project.id.to_string());
     let pointer = tokio::fs::read_to_string(project_dir.join("current"))
         .await

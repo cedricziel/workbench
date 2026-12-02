@@ -218,26 +218,40 @@ pointer, and only then serves files from that version directory. Absolute
 paths, `..`, and symlinks that canonicalize outside the version directory are
 rejected.
 
-### MCP (stdio)
+### MCP (stdio and HTTP)
 
 Tools:
 
-| Tool             | Arguments              | Result                        |
-| ---------------- | ---------------------- | ----------------------------- |
-| `create_project` | `name?`                | Project JSON.                 |
-| `list_projects`  | —                      | Project array, newest first.  |
-| `get_project`    | `id`                   | Project JSON.                 |
-| `submit_attempt` | `project_id`, `prompt` | Queued attempt JSON.          |
-| `list_attempts`  | `id` (project)         | Attempt array, newest first.  |
-| `get_attempt`    | `id` (attempt)         | Attempt JSON with stage/logs. |
+| Tool               | Arguments              | Result                                                                |
+| ------------------ | ---------------------- | --------------------------------------------------------------------- |
+| `create_project`   | `name?`                | Project JSON.                                                         |
+| `list_projects`    | —                      | Project array, newest first.                                          |
+| `get_project`      | `id` or `slug`         | Project JSON.                                                         |
+| `submit_attempt`   | `project_id`, `prompt` | Queued attempt JSON.                                                  |
+| `list_attempts`    | `id` (project)         | Attempt array, newest first.                                          |
+| `get_attempt`      | `id` (attempt)         | Attempt JSON with stage/logs.                                         |
+| `wait_for_attempt` | `id`, `timeout_ms?`    | Attempt when terminal or the timeout elapses (default 60s, max 300s). |
 
-Argument problems return a tool result with `isError: true`; an unknown tool
-name is a JSON-RPC error `-32602`. Transport is line-delimited JSON-RPC 2.0
-(`initialize`, `ping`, `tools/list`, `tools/call`; notifications are not
-answered). Logs go to stderr so stdout stays protocol-clean. The server reports
-protocol version `2024-11-05`.
+Successful results carry the JSON as text content and as `structuredContent`
+(objects as-is, arrays wrapped as `{"items": [...]}`). Each tool advertises
+`readOnlyHint` and no destructive or open-world behavior. Argument problems
+return a tool result with `isError: true`; an unknown tool name is a JSON-RPC
+error `-32602`.
 
-Example MCP client config:
+The same toolset is served over two transports:
+
+- **stdio**, line-delimited JSON-RPC 2.0, for local MCP clients. Logs go to
+  stderr so stdout stays protocol-clean.
+- **Streamable HTTP** at `POST /mcp`, stateless: no `Mcp-Session-Id`, no
+  server-initiated stream. Requests return `application/json`; notifications
+  return `202`; `GET`/`DELETE` return `405`. A present `Origin` must match the
+  request host or the server returns `403`.
+
+The chat orchestrator calls this same toolset, so a capability added for
+external agents is immediately available in the console. The server reports
+protocol version `2024-11-05`; notifications are not answered.
+
+Example MCP client config (stdio):
 
 ```json
 {
@@ -250,6 +264,10 @@ Example MCP client config:
   }
 }
 ```
+
+Remote clients can use `http://<host>:8787/mcp` with any Streamable HTTP MCP
+client. The endpoint has no authentication; keep it on a trusted network until
+auth lands.
 
 ## On-disk layout
 
