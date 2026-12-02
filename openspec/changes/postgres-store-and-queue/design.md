@@ -250,14 +250,12 @@ CREATE TABLE board_stages (
   position            integer NOT NULL,
   auto_start          boolean NOT NULL DEFAULT false,
   on_success_stage_id uuid,
-  on_failure_stage_id uuid,
+  max_retries         integer NOT NULL DEFAULT 3 CHECK (max_retries >= 0),
   created_at          timestamptz NOT NULL,
   updated_at          timestamptz NOT NULL,
   UNIQUE (project_id, id),
   FOREIGN KEY (project_id, on_success_stage_id)
-    REFERENCES board_stages(project_id, id) ON DELETE SET NULL (on_success_stage_id),
-  FOREIGN KEY (project_id, on_failure_stage_id)
-    REFERENCES board_stages(project_id, id) ON DELETE SET NULL (on_failure_stage_id)
+    REFERENCES board_stages(project_id, id) ON DELETE SET NULL (on_success_stage_id)
 );
 
 CREATE TABLE work_items (
@@ -272,6 +270,7 @@ CREATE TABLE work_items (
   labels         text[] NOT NULL DEFAULT '{}',
   assignee       text,
   position       integer NOT NULL,
+  retry_count    integer NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
   created_at     timestamptz NOT NULL,
   updated_at     timestamptz NOT NULL,
   UNIQUE (project_id, id),
@@ -332,10 +331,19 @@ update, and a unique `(project_id, position)` would need deferred constraints an
 still break mid-transaction. Duplicate positions are tolerated and ties break by
 `seq`, which is why both indexes carry `seq`.
 
+**No failure route.** Failure is handled in place, not by moving the card: an
+origin stage with `auto_start` re-submits while `retry_count` is under
+`max_retries`, and otherwise the card stays put with a failed badge. That keeps
+the routing graph to success edges, and `retry_count` lives on the work item
+rather than the stage so two cards in one stage do not share a budget. Resetting
+it on manual move, manual start, and success is board logic, not schema; the
+column only guarantees it never goes negative.
+
 Two things this schema cannot solve, for the kanban change to decide:
-auto-start routing is a graph (`on_success_stage_id`), so `A → B → A` is
+auto-start routing is still a graph (`on_success_stage_id`), so `A → B → A` is
 expressible and would auto-start forever; and stage entry must be idempotent, or
-a retry will submit a second attempt that the unique index rejects.
+a retry will submit a second attempt that `attempts_one_active_per_work_item`
+rejects. A failed attempt frees that slot, so a retry can be inserted.
 
 ### Tests use testcontainers per test
 
@@ -354,10 +362,10 @@ database is abandoned.
 
 ## Risks / Trade-offs
 
-- **Per-test containers slow the suite.** Roughly 2–5s each with a warm image,
-  which multiplies across the suite. Mitigation: pin the image and prewarm it in
-  CI. If it becomes painful, the escape hatch is one container per test binary
-  with a fresh database per test — same isolation, less startup.
+- **Per-test containers slow the suite and can exhaust Docker.** Roughly 2–5s
+  each, and a full suite keeps dozens alive at once. Mitigation: pin the image,
+  prewarm it in CI, and cap concurrent containers at four — measured stable over
+  repeated runs, where unthrottled startup occasionally failed to boot one.
 - **The project loses its zero-dependency path.** `cargo test` and `cargo run`
   now need Docker or a reachable database. Mitigation: compose file carries the
   service; CI uses a service container; this is accepted in the proposal.

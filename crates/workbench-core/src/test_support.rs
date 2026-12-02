@@ -13,8 +13,15 @@ use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 const IMAGE: &str = "postgres";
 const TAG: &str = "17-alpine";
 
+/// Caps how many containers run at once. Tests still get their own database, but
+/// a full suite would otherwise keep dozens of Postgres instances alive and
+/// eventually fail to start one or kill a connection mid-handshake.
+static RUNNING: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+
 /// A running Postgres container. Dropping it removes the container.
 pub struct TestDatabase {
+    _permit: tokio::sync::OwnedSemaphorePermit,
     _container: ContainerAsync<GenericImage>,
     url: String,
 }
@@ -28,6 +35,10 @@ impl TestDatabase {
     /// healthy. A missing Docker is a broken test environment, not a test
     /// failure to swallow.
     pub async fn start() -> Self {
+        let permit = std::sync::Arc::clone(&RUNNING)
+            .acquire_owned()
+            .await
+            .expect("the container semaphore is never closed");
         let container = GenericImage::new(IMAGE, TAG)
             .with_wait_for(WaitFor::message_on_stderr(
                 "database system is ready to accept connections",
@@ -44,6 +55,7 @@ impl TestDatabase {
             .await
             .expect("the container should publish its port");
         Self {
+            _permit: permit,
             _container: container,
             url: format!("postgres://workbench:workbench@127.0.0.1:{port}/workbench"),
         }
