@@ -17,6 +17,7 @@ SCRIPT = os.path.join(ROOT, "scripts", "deploy-truenas.sh")
 IMAGE = "registry.example/cedricziel/workbench:latest"
 API_KEY = "test-key"
 FORGEJO_TOKEN = "secret-token"
+MODEL_API_KEY = "model-secret"
 
 
 class MockState:
@@ -186,6 +187,10 @@ def run_script(mode):
                 "WORKBENCH_FORGEJO_OWNER": "cedric",
                 "WORKBENCH_FORGEJO_REPO_PREFIX": "workbench-",
                 "WORKBENCH_FORGEJO_TOKEN": FORGEJO_TOKEN,
+                "WORKBENCH_MODEL_BASE_URL": "https://ai.example/v1",
+                "WORKBENCH_MODEL": "test-model",
+                "WORKBENCH_MODEL_API_KEY": MODEL_API_KEY,
+                "WORKBENCH_MODEL_TIMEOUT": "45",
             }
         )
         env.pop("WORKBENCH_PUBLIC_URL", None)
@@ -250,12 +255,22 @@ class DeployScriptTest(unittest.TestCase):
         self.assertEqual(
             service["environment"]["WORKBENCH_FORGEJO_TOKEN"], FORGEJO_TOKEN
         )
+        self.assertEqual(
+            service["environment"]["WORKBENCH_MODEL_BASE_URL"],
+            "https://ai.example/v1",
+        )
+        self.assertEqual(service["environment"]["WORKBENCH_MODEL"], "test-model")
+        self.assertEqual(
+            service["environment"]["WORKBENCH_MODEL_API_KEY"], MODEL_API_KEY
+        )
+        self.assertEqual(service["environment"]["WORKBENCH_MODEL_TIMEOUT"], "45")
         self.assertIn("/api/health", " ".join(service["healthcheck"]["test"]))
         self.assertIn("workbench-data", config["volumes"])
 
         self.assertTrue(tool_calls(state, "jobs"))
         self.assertNotIn(API_KEY, result.stdout + result.stderr)
         self.assertNotIn(FORGEJO_TOKEN, result.stdout + result.stderr)
+        self.assertNotIn(MODEL_API_KEY, result.stdout + result.stderr)
 
     def test_redeploys_existing_app(self):
         result, state = run_script("existing")

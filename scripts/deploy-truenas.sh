@@ -17,6 +17,10 @@
 #   WORKBENCH_FORGEJO_OWNER       organization that owns generated repositories
 #   WORKBENCH_FORGEJO_REPO_PREFIX repository name prefix, default: workbench-
 #   WORKBENCH_FORGEJO_TOKEN       Forgejo API/push token, never printed
+#   WORKBENCH_MODEL_BASE_URL      OpenAI-compatible base URL, e.g. https://host/v1
+#   WORKBENCH_MODEL               model id with tool calling
+#   WORKBENCH_MODEL_API_KEY       model API key, never printed
+#   WORKBENCH_MODEL_TIMEOUT       model timeout seconds, default: 60
 set -euo pipefail
 
 die() {
@@ -60,6 +64,10 @@ export WORKBENCH_FORGEJO_HOST="${WORKBENCH_FORGEJO_HOST:-}"
 export WORKBENCH_FORGEJO_OWNER="${WORKBENCH_FORGEJO_OWNER:-}"
 export WORKBENCH_FORGEJO_REPO_PREFIX="${WORKBENCH_FORGEJO_REPO_PREFIX:-}"
 export WORKBENCH_FORGEJO_TOKEN="${WORKBENCH_FORGEJO_TOKEN:-}"
+export WORKBENCH_MODEL_BASE_URL="${WORKBENCH_MODEL_BASE_URL:-}"
+export WORKBENCH_MODEL="${WORKBENCH_MODEL:-}"
+export WORKBENCH_MODEL_API_KEY="${WORKBENCH_MODEL_API_KEY:-}"
+export WORKBENCH_MODEL_TIMEOUT="${WORKBENCH_MODEL_TIMEOUT:-}"
 
 python3 - <<'PY'
 import json
@@ -80,6 +88,10 @@ FORGEJO_HOST = os.environ.get("WORKBENCH_FORGEJO_HOST", "")
 FORGEJO_OWNER = os.environ.get("WORKBENCH_FORGEJO_OWNER", "")
 FORGEJO_PREFIX = os.environ.get("WORKBENCH_FORGEJO_REPO_PREFIX", "")
 FORGEJO_TOKEN = os.environ.get("WORKBENCH_FORGEJO_TOKEN", "")
+MODEL_BASE_URL = os.environ.get("WORKBENCH_MODEL_BASE_URL", "")
+MODEL = os.environ.get("WORKBENCH_MODEL", "")
+MODEL_API_KEY = os.environ.get("WORKBENCH_MODEL_API_KEY", "")
+MODEL_TIMEOUT = os.environ.get("WORKBENCH_MODEL_TIMEOUT", "")
 
 
 def fail(message):
@@ -225,6 +237,10 @@ def compose_config():
                     "WORKBENCH_FORGEJO_OWNER": FORGEJO_OWNER,
                     "WORKBENCH_FORGEJO_REPO_PREFIX": FORGEJO_PREFIX,
                     "WORKBENCH_FORGEJO_TOKEN": FORGEJO_TOKEN,
+                    "WORKBENCH_MODEL_BASE_URL": MODEL_BASE_URL,
+                    "WORKBENCH_MODEL": MODEL,
+                    "WORKBENCH_MODEL_API_KEY": MODEL_API_KEY,
+                    "WORKBENCH_MODEL_TIMEOUT": MODEL_TIMEOUT,
                 },
                 "volumes": ["workbench-data:/data"],
                 "healthcheck": {

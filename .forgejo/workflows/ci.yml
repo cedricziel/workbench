@@ -112,6 +112,9 @@ jobs:
           WORKBENCH_FORGEJO_HOST: ${{ secrets.WORKBENCH_FORGEJO_HOST }}
           WORKBENCH_FORGEJO_OWNER: ${{ secrets.WORKBENCH_FORGEJO_OWNER }}
           WORKBENCH_FORGEJO_TOKEN: ${{ secrets.WORKBENCH_FORGEJO_TOKEN }}
+          WORKBENCH_MODEL_BASE_URL: ${{ secrets.WORKBENCH_MODEL_BASE_URL }}
+          WORKBENCH_MODEL: ${{ secrets.WORKBENCH_MODEL }}
+          WORKBENCH_MODEL_API_KEY: ${{ secrets.WORKBENCH_MODEL_API_KEY }}
           WORKBENCH_PUBLIC_URL: ${{ secrets.WORKBENCH_PUBLIC_URL }}
         run: |
           IMAGE="$REGISTRY/${{ github.repository }}:latest" scripts/deploy-truenas.sh
