@@ -37,46 +37,7 @@ jobs:
           git checkout -q FETCH_HEAD
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test
-        run: |
-          set -o pipefail
-          cargo test --workspace 2>&1 | tee /tmp/test.log
-      # The job log has no API and the UI is behind SSO, so a failure is
-      # invisible to anything except a browser. Post the tail where tooling can
-      # read it: a comment on the pull request.
-      # A cancelled job cannot drop its containers, and they are not children of
-      # this one, so they would stay on the runner.
-      - name: Clean up leftover test containers
-        if: always()
-        run: |
-          podman ps -q --filter label=org.testcontainers.managed-by=testcontainers \
-            | xargs -r podman rm -f
-      - name: Report failing tests on the pull request
-        if: failure() && github.event_name == 'pull_request'
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -eu
-          command -v python3 >/dev/null 2>&1 || { echo "python3 unavailable"; exit 0; }
-          python3 - <<'PY'
-          import json, os, pathlib, urllib.request
-          log = pathlib.Path("/tmp/test.log")
-          tail = log.read_text(errors="replace")[-6000:] if log.exists() else "no log"
-          payload = json.dumps({"body": "failure: cargo test --workspace\n\n```\n" + tail + "\n```"}).encode()
-          url = ("http://192.168.178.6:30142/api/v1/repos/" + os.environ["REPO"]
-                 + "/issues/" + os.environ["PR"] + "/comments")
-          req = urllib.request.Request(
-              url, data=payload, method="POST",
-              headers={"Authorization": "token " + os.environ["TOKEN"],
-                       "Content-Type": "application/json"})
-          try:
-              with urllib.request.urlopen(req, timeout=20) as response:
-                  print("comment posted", response.status)
-          except Exception as exc:
-              print("comment failed:", exc)
-          PY
+      - run: cargo test --workspace
 
   ui:
     runs-on: ubuntu-latest
