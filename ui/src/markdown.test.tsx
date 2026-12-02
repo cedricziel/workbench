@@ -6,7 +6,7 @@ import {
   type ChatModelAdapter,
 } from "@assistant-ui/react";
 import { describe, expect, it } from "vitest";
-import { MarkdownText } from "./App";
+import { MarkdownText } from "./ChatPage";
 
 const adapter: ChatModelAdapter = {
   async run() {

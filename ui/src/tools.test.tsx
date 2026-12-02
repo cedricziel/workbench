@@ -7,7 +7,7 @@ import {
   ProjectsTool,
   ToolBoundary,
   ToolFallback,
-} from "./App";
+} from "./ChatPage";
 
 const attempt = {
   id: "attempt-1",
