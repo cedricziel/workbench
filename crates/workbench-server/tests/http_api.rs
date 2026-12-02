@@ -4,6 +4,7 @@ use axum::http::{header, Method, StatusCode};
 use common::*;
 use serde_json::json;
 use uuid::Uuid;
+use workbench_core::api;
 
 #[tokio::test]
 async fn ui_serves_the_shell_and_rejects_unknown_assets() {
@@ -367,6 +368,191 @@ async fn attempts_are_scoped_and_listed_newest_first() {
     .await;
     assert_eq!(read["project_id"], beta_id);
     assert!(read["logs"].is_array());
+}
+
+#[tokio::test]
+async fn openapi_describes_every_registered_operation() {
+    let (server, _dir) = test_server().await;
+    let router = server.router();
+
+    let response = call(&router, Method::GET, "/openapi.json", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+
+    let document = json(response).await;
+    assert!(document["openapi"].as_str().unwrap().starts_with("3.1"));
+    assert_eq!(document["info"]["title"], "Workbench API");
+
+    for operation in api::OPERATIONS {
+        let method = operation.method.to_ascii_lowercase();
+        assert!(
+            document["paths"][operation.path].get(&method).is_some(),
+            "missing {} {} in openapi",
+            operation.method,
+            operation.path
+        );
+        assert_eq!(
+            document["paths"][operation.path][&method]["operationId"],
+            operation.id
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_management_renames_and_soft_deletes() {
+    let (server, _dir) = test_server().await;
+    let router = server.router();
+    let project = create_project(&router, Some("Coffee Shop")).await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+    assert!(project["deleted_at"].is_null());
+
+    let renamed = call(
+        &router,
+        Method::PATCH,
+        &format!("/api/projects/{project_id}"),
+        Some(json!({ "name": "  Roastery  " })),
+    )
+    .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+    let renamed = json(renamed).await;
+    assert_eq!(renamed["name"], "Roastery");
+    assert_eq!(renamed["slug"], "coffee-shop");
+    assert_eq!(renamed["url"], "/apps/projects/coffee-shop/");
+    assert!(renamed["deleted_at"].is_null());
+
+    for body in [
+        json!({}),
+        json!({ "name": "" }),
+        json!({ "name": "   " }),
+        json!({ "name": 42 }),
+        json!({ "name": "x", "unknown": true }),
+        json!([{ "name": "x" }]),
+    ] {
+        let response = call(
+            &router,
+            Method::PATCH,
+            &format!("/api/projects/{project_id}"),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "body {body} should be rejected"
+        );
+    }
+
+    let malformed = call_raw(
+        &router,
+        Method::PATCH,
+        &format!("/api/projects/{project_id}"),
+        Some("application/json"),
+        axum::body::Body::from("{\"name\":"),
+    )
+    .await;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+
+    let invalid = call(
+        &router,
+        Method::PATCH,
+        "/api/projects/not-a-uuid",
+        Some(json!({ "name": "x" })),
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let missing = call(
+        &router,
+        Method::PATCH,
+        &format!("/api/projects/{}", Uuid::new_v4()),
+        Some(json!({ "name": "x" })),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let attempt = submit_attempt(&router, &project_id, "add opening hours").await;
+    let attempt_id = attempt["id"].as_str().unwrap().to_string();
+
+    let deleted = call(
+        &router,
+        Method::DELETE,
+        &format!("/api/projects/{project_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let deleted = json(deleted).await;
+    assert!(!deleted["deleted_at"].is_null());
+    assert_eq!(deleted["slug"], "coffee-shop");
+
+    let list = json(call(&router, Method::GET, "/api/projects", None).await).await;
+    assert!(list.as_array().unwrap().is_empty());
+
+    let read = call(
+        &router,
+        Method::GET,
+        &format!("/api/projects/{project_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(read.status(), StatusCode::NOT_FOUND);
+
+    let rename_deleted = call(
+        &router,
+        Method::PATCH,
+        &format!("/api/projects/{project_id}"),
+        Some(json!({ "name": "Again" })),
+    )
+    .await;
+    assert_eq!(rename_deleted.status(), StatusCode::NOT_FOUND);
+
+    let repeat = call(
+        &router,
+        Method::DELETE,
+        &format!("/api/projects/{project_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(repeat.status(), StatusCode::NOT_FOUND);
+
+    let attempts = call(
+        &router,
+        Method::GET,
+        &format!("/api/projects/{project_id}/attempts"),
+        None,
+    )
+    .await;
+    assert_eq!(attempts.status(), StatusCode::NOT_FOUND);
+
+    let attempt_read = call(
+        &router,
+        Method::GET,
+        &format!("/api/attempts/{attempt_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(attempt_read.status(), StatusCode::NOT_FOUND);
+
+    let submit = call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/attempts"),
+        Some(json!({ "prompt": "later" })),
+    )
+    .await;
+    assert_eq!(submit.status(), StatusCode::NOT_FOUND);
+
+    let health = json(call(&router, Method::GET, "/api/health", None).await).await;
+    assert_eq!(
+        health,
+        json!({ "status": "ok", "projects": 0, "attempts": 0 })
+    );
 }
 
 #[tokio::test]

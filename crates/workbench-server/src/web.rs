@@ -34,10 +34,16 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/assets/{*path}", get(ui_asset))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
+        .route("/openapi.json", get(openapi))
         .route("/api/health", get(health))
         .route("/api/chat", post(chat_turn))
         .route("/api/projects", post(create_project).get(list_projects))
-        .route("/api/projects/{id}", get(get_project))
+        .route(
+            "/api/projects/{id}",
+            get(get_project)
+                .patch(rename_project)
+                .delete(delete_project),
+        )
         .route(
             "/api/projects/{id}/attempts",
             post(submit_attempt).get(list_attempts),
@@ -203,6 +209,10 @@ fn sse_frame(frame: ChatFrame) -> Result<Bytes, Infallible> {
     Ok(Bytes::from(body))
 }
 
+async fn openapi() -> Json<Value> {
+    Json(workbench_core::api::openapi())
+}
+
 async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let counts = state.factory.counts().await?;
     Ok(Json(json!({
@@ -244,6 +254,24 @@ async fn submit_attempt(
     let prompt = parse_attempt_body(extract_body(body)?)?;
     let attempt = state.factory.submit_attempt(project_id, &prompt).await?;
     Ok((StatusCode::CREATED, Json(attempt)))
+}
+
+async fn rename_project(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<workbench_core::Project>, ApiError> {
+    let project_id = parse_uuid(&id, "project")?;
+    let name = parse_rename_body(extract_body(body)?)?;
+    Ok(Json(state.factory.rename_project(project_id, &name).await?))
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<workbench_core::Project>, ApiError> {
+    let project_id = parse_uuid(&id, "project")?;
+    Ok(Json(state.factory.delete_project(project_id).await?))
 }
 
 async fn list_attempts(
@@ -372,6 +400,32 @@ fn parse_project_body(value: Value) -> Result<Option<String>, ApiError> {
         }
     }
     Ok(name)
+}
+
+/// Parses `{"name": "..."}` for a rename; the name must be a non-empty string
+/// and no other fields are accepted.
+fn parse_rename_body(value: Value) -> Result<String, ApiError> {
+    let Value::Object(object) = value else {
+        return Err(ApiError::BadRequest(
+            "request body must be a JSON object".into(),
+        ));
+    };
+    let mut name = None;
+    for (key, value) in object {
+        match key.as_str() {
+            "name" => match value {
+                Value::String(text) if !text.trim().is_empty() => name = Some(text),
+                Value::String(_) => {
+                    return Err(ApiError::BadRequest("`name` must not be empty".into()));
+                }
+                _ => return Err(ApiError::BadRequest("`name` must be a string".into())),
+            },
+            other => {
+                return Err(ApiError::BadRequest(format!("unknown field `{other}`")));
+            }
+        }
+    }
+    name.ok_or_else(|| ApiError::BadRequest("`name` is required".into()))
 }
 
 /// Parses `{"prompt": "..."}`; a missing or whitespace-only prompt is invalid.
