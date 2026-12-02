@@ -2,12 +2,13 @@ use crate::config::Paths;
 use crate::domain::{
     allocate_slug, Attempt, AttemptId, Counts, GenerationRequest, Project, ProjectId, Stage,
 };
+use crate::event::{Event, PublishedEvent};
 use crate::ports::{Agent, Builder, Deployer, Repository, Store};
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 /// Orchestrates the standard pipeline: checkout + generate -> commit -> build
 /// -> stage deploy -> persist `deployed` -> activate.
@@ -23,6 +24,8 @@ pub struct Factory {
     paths: Paths,
     creation: tokio::sync::Mutex<()>,
     queue: TaskQueue,
+    events: broadcast::Sender<PublishedEvent>,
+    sequence: AtomicU64,
 }
 
 impl Factory {
@@ -43,7 +46,31 @@ impl Factory {
             paths,
             creation: tokio::sync::Mutex::new(()),
             queue: TaskQueue::new(),
+            events: broadcast::channel(EVENT_BUFFER).0,
+            sequence: AtomicU64::new(0),
         }
+    }
+}
+
+/// Slow subscribers are told to resync rather than growing an unbounded queue.
+const EVENT_BUFFER: usize = 256;
+
+impl Factory {
+    /// Receives every change published after this call. The channel is
+    /// process-local; a future out-of-process publisher can feed it.
+    pub fn subscribe(&self) -> broadcast::Receiver<PublishedEvent> {
+        self.events.subscribe()
+    }
+
+    /// Sequence of the most recently published event, or 0 before the first.
+    pub fn current_sequence(&self) -> u64 {
+        self.sequence.load(Ordering::Relaxed)
+    }
+
+    fn publish(&self, event: Event) {
+        let seq = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        // No subscriber is a normal state, not a failure.
+        let _ = self.events.send(PublishedEvent { seq, event });
     }
 
     pub fn store(&self) -> Arc<dyn Store> {
@@ -94,6 +121,7 @@ impl Factory {
         }
 
         tracing::info!(project = %project.id, slug = %project.slug, "project created");
+        self.publish(Event::ProjectCreated(project.clone()));
         Ok(project)
     }
 
@@ -111,6 +139,7 @@ impl Factory {
         let project = self.get_project(project_id).await?;
         let attempt = Attempt::new(&project, prompt);
         self.store.insert_attempt(attempt.clone()).await?;
+        self.publish(Event::AttemptQueued(attempt.clone()));
         tracing::info!(attempt = %attempt.id, project = %project_id, "attempt queued");
         self.queue
             .enqueue(Arc::clone(self), project_id, attempt.id)
@@ -148,6 +177,7 @@ impl Factory {
         if !self.store.update_project(project.clone()).await? {
             return Err(Error::ProjectNotFound(id));
         }
+        self.publish(Event::ProjectUpdated(project.clone()));
         Ok(project)
     }
 
@@ -161,6 +191,7 @@ impl Factory {
         }
         project.deleted_at = Some(deleted_at);
         project.updated_at = deleted_at;
+        self.publish(Event::ProjectDeleted(project.clone()));
         Ok(project)
     }
 
@@ -199,7 +230,7 @@ impl Factory {
                 attempt.error = Some(err.to_string());
                 attempt.deployment = None;
                 attempt.log(format!("failed: {err}"));
-                if let Err(store_err) = self.store.update_attempt(attempt.clone()).await {
+                if let Err(store_err) = self.persist_attempt(&attempt).await {
                     tracing::error!(
                         attempt = %attempt.id,
                         error = %store_err,
@@ -248,7 +279,7 @@ impl Factory {
             "committed and pushed to {}",
             project.repository_url
         ));
-        self.store.update_attempt(attempt.clone()).await?;
+        self.persist_attempt(attempt).await?;
 
         self.transition(
             attempt,
@@ -283,6 +314,12 @@ impl Factory {
                 error = %err,
                 "deployment pointer update failed; startup reconciliation will repair it"
             );
+        } else {
+            self.publish(Event::DeploymentActivated {
+                project_id: project.id,
+                attempt_id: attempt.id,
+                url: deployment.url.clone(),
+            });
         }
         Ok(())
     }
@@ -302,7 +339,15 @@ impl Factory {
         }
         attempt.stage = stage;
         attempt.log(message);
-        self.store.update_attempt(attempt.clone()).await
+        self.persist_attempt(attempt).await
+    }
+
+    /// Writes the attempt, then publishes it. Every attempt write goes through
+    /// here so a new stage cannot silently skip the event.
+    async fn persist_attempt(&self, attempt: &Attempt) -> Result<()> {
+        self.store.update_attempt(attempt.clone()).await?;
+        self.publish(Event::AttemptUpdated(attempt.clone()));
+        Ok(())
     }
 
     #[cfg(test)]
@@ -938,6 +983,151 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(counts, 1);
+    }
+
+    async fn next_event(receiver: &mut broadcast::Receiver<PublishedEvent>) -> PublishedEvent {
+        tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("an event should be published")
+            .expect("the event channel should stay open")
+    }
+
+    #[tokio::test]
+    async fn project_lifecycle_publishes_events_in_order() {
+        let h = harness();
+        let mut receiver = h.factory.subscribe();
+
+        let project = h.factory.create_project(Some("Coffee Shop")).await.unwrap();
+        let created = next_event(&mut receiver).await;
+        assert_eq!(created.name(), "project.created");
+        assert_eq!(created.seq, 1);
+        assert_eq!(created.payload()["id"], project.id.to_string());
+
+        let renamed = h
+            .factory
+            .rename_project(project.id, "Roastery")
+            .await
+            .unwrap();
+        let updated = next_event(&mut receiver).await;
+        assert_eq!(updated.name(), "project.updated");
+        assert_eq!(updated.seq, 2);
+        assert_eq!(updated.payload()["name"], "Roastery");
+        assert_eq!(renamed.name, "Roastery");
+
+        h.factory.delete_project(project.id).await.unwrap();
+        let deleted = next_event(&mut receiver).await;
+        assert_eq!(deleted.name(), "project.deleted");
+        assert_eq!(deleted.seq, 3);
+        assert!(deleted.payload()["deleted_at"].is_string());
+    }
+
+    #[tokio::test]
+    async fn failed_mutations_publish_no_event() {
+        let h = harness();
+        let mut receiver = h.factory.subscribe();
+
+        h.repository.fail_provision();
+        assert!(h.factory.create_project(Some("Broken")).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), receiver.recv())
+                .await
+                .is_err(),
+            "a failed create must not publish"
+        );
+
+        assert!(h
+            .factory
+            .rename_project(uuid::Uuid::new_v4(), "Missing")
+            .await
+            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), receiver.recv())
+                .await
+                .is_err(),
+            "a failed rename must not publish"
+        );
+    }
+
+    #[tokio::test]
+    async fn attempt_pipeline_publishes_queued_then_each_stage() {
+        let h = harness();
+        let mut receiver = h.factory.subscribe();
+        let project = h.factory.create_project(Some("Pipeline")).await.unwrap();
+        assert_eq!(next_event(&mut receiver).await.name(), "project.created");
+
+        let attempt = h
+            .factory
+            .submit_attempt(project.id, "build it")
+            .await
+            .unwrap();
+        let queued = next_event(&mut receiver).await;
+        assert_eq!(queued.name(), "attempt.queued");
+        assert_eq!(queued.payload()["stage"], "queued");
+        assert_eq!(queued.payload()["project_id"], project.id.to_string());
+
+        let attempt_id = attempt.id;
+        let mut deployed_url = None;
+        let mut stages = Vec::new();
+        loop {
+            let event = next_event(&mut receiver).await;
+            match event.event {
+                Event::AttemptUpdated(attempt) => {
+                    assert_eq!(attempt.project_id, project.id);
+                    if let Some(deployment) = &attempt.deployment {
+                        deployed_url = Some(deployment.url.clone());
+                    }
+                    stages.push(attempt.stage);
+                }
+                Event::DeploymentActivated {
+                    project_id,
+                    attempt_id: activated,
+                    url,
+                } => {
+                    assert_eq!(project_id, project.id);
+                    assert_eq!(activated, attempt_id);
+                    assert_eq!(url, deployed_url.expect("deployed attempt has a URL"));
+                    break;
+                }
+                other => panic!("unexpected event {}", other.name()),
+            }
+        }
+
+        stages.dedup();
+        assert_eq!(
+            stages,
+            vec![
+                Stage::Generating,
+                Stage::Building,
+                Stage::Deploying,
+                Stage::Deployed
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_attempt_publishes_a_failed_update() {
+        let h = harness();
+        h.builder.fail();
+        let mut receiver = h.factory.subscribe();
+        let project = h.factory.create_project(Some("Failing")).await.unwrap();
+        assert_eq!(next_event(&mut receiver).await.name(), "project.created");
+
+        h.factory
+            .submit_attempt(project.id, "break it")
+            .await
+            .unwrap();
+        assert_eq!(next_event(&mut receiver).await.name(), "attempt.queued");
+
+        loop {
+            let event = next_event(&mut receiver).await;
+            if let Event::AttemptUpdated(attempt) = event.event {
+                if attempt.stage == Stage::Failed {
+                    assert!(attempt.error.is_some());
+                    assert!(attempt.deployment.is_none());
+                    break;
+                }
+            }
+        }
     }
 
     #[tokio::test]

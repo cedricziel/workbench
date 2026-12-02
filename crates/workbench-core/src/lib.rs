@@ -3,6 +3,7 @@ pub mod auth;
 pub mod config;
 pub mod domain;
 pub mod error;
+pub mod event;
 mod factory;
 pub mod ports;
 pub mod recovery;
@@ -33,6 +34,7 @@ pub use domain::{
     Manifest, Project, ProjectId, Stage, ToolDefinition, MAX_SLUG_LEN,
 };
 pub use error::{Error, Result};
+pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
 pub use ports::{Agent, Builder, ChatModel, Deployer, Repository, Store};
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};

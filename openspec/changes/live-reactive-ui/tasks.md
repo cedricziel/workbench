@@ -2,24 +2,25 @@
 
 ## 1. Factory events
 
-- [ ] 1.1 Add a `workbench_core::Event` enum with `name()`/`payload()` for
+- [x] 1.1 Add a `workbench_core::Event` enum with `name()`/`payload()` for
       `project.created`, `project.updated`, `project.deleted`,
-      `attempt.queued`, `attempt.updated`, `deployment.activated`, and
-      `resync`; verify unit tests cover each name and payload shape.
-- [ ] 1.2 Add a `broadcast::Sender<Event>` created inside `Factory::new`, a
+      `attempt.queued`, `attempt.updated`, and `deployment.activated`
+      (`resync` stays transport-level); verify unit tests cover each name and
+      payload shape.
+- [x] 1.2 Add a `broadcast::Sender<Event>` created inside `Factory::new`, a
       process-local `AtomicU64` sequence attached to every event, and a
       `Factory::subscribe()` receiver; verify a subscriber receives an event
       with an increasing `id` and constructor call sites are unchanged.
-- [ ] 1.3 Publish project events after `create_project`, `rename_project`, and
+- [x] 1.3 Publish project events after `create_project`, `rename_project`, and
       `delete_project` persist; verify a factory test receives the created,
       renamed, and deleted project and a failed mutation publishes nothing.
-- [ ] 1.4 Add a private `persist_attempt` helper that writes the attempt and
+- [x] 1.4 Add a private `persist_attempt` helper that writes the attempt and
       publishes `attempt.updated`; route `transition`, the post-commit log
       write, and the failure path through it, and publish `attempt.queued` from
       `submit_attempt`; verify a test observes queued → generating → building →
       deploying → deployed in order and every attempt payload includes
       `project_id`.
-- [ ] 1.5 Publish `deployment.activated` after `Deployer::activate` succeeds;
+- [x] 1.5 Publish `deployment.activated` after `Deployer::activate` succeeds;
       verify the event follows the `deployed` attempt event and carries the
       deployment URL.
 
