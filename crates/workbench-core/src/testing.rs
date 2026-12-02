@@ -2,17 +2,18 @@
 //! sees this module.
 
 use crate::domain::{
-    AppKind, Artifact, Attempt, AttemptId, Counts, Deployment, GeneratedProject, GenerationRequest,
-    Manifest, Project, ProjectId,
+    AppKind, Artifact, Attempt, AttemptId, ChatMessage, ChatToolCall, ChatTurn, Counts, Deployment,
+    GeneratedProject, GenerationRequest, Manifest, Project, ProjectId, ToolDefinition,
 };
-use crate::ports::{Agent, Builder, Deployer, Repository, Store};
+use crate::ports::{Agent, Builder, ChatModel, Deployer, Repository, Store};
 use crate::{Error, Result};
 use async_trait::async_trait;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Barrier, Notify};
+use tokio::sync::{mpsc, Barrier, Notify};
 
 #[derive(Default)]
 struct RepositoryState {
@@ -413,5 +414,108 @@ impl Store for InsertFailingStore {
 
     async fn counts(&self) -> Result<Counts> {
         self.inner.counts().await
+    }
+}
+
+/// One pre-recorded assistant turn for [`ScriptedChatModel`].
+pub struct ScriptedTurn {
+    pub text: String,
+    pub tool_calls: Vec<ChatToolCall>,
+}
+
+impl ScriptedTurn {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    pub fn with_tools(text: impl Into<String>, tool_calls: Vec<ChatToolCall>) -> Self {
+        Self {
+            text: text.into(),
+            tool_calls,
+        }
+    }
+}
+
+/// Replays turns in order and streams text one character at a time, so tests
+/// exercise the same delta path as a real provider.
+pub struct ScriptedChatModel {
+    turns: Mutex<VecDeque<ScriptedTurn>>,
+    calls: AtomicUsize,
+}
+
+impl ScriptedChatModel {
+    pub fn new(turns: Vec<ScriptedTurn>) -> Arc<Self> {
+        Arc::new(Self {
+            turns: Mutex::new(turns.into()),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn next_turn(&self) -> ScriptedTurn {
+        self.turns
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .pop_front()
+            .unwrap_or_else(|| ScriptedTurn::text(""))
+    }
+}
+
+#[async_trait]
+impl ChatModel for ScriptedChatModel {
+    fn name(&self) -> &'static str {
+        "scripted"
+    }
+
+    async fn chat(
+        &self,
+        _messages: Vec<ChatMessage>,
+        _tools: Vec<ToolDefinition>,
+        deltas: mpsc::Sender<String>,
+    ) -> Result<ChatTurn> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let turn = self.next_turn();
+        for character in turn.text.chars() {
+            if deltas.send(character.to_string()).await.is_err() {
+                break;
+            }
+        }
+        Ok(ChatTurn {
+            text: turn.text,
+            tool_calls: turn.tool_calls,
+        })
+    }
+}
+
+#[cfg(test)]
+mod chat_model_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scripted_model_streams_text_and_returns_tool_calls() {
+        let call = ChatToolCall {
+            id: "call-1".into(),
+            name: "list_projects".into(),
+            arguments: serde_json::json!({}),
+        };
+        let model =
+            ScriptedChatModel::new(vec![ScriptedTurn::with_tools("done", vec![call.clone()])]);
+        let (tx, mut rx) = mpsc::channel(32);
+        let turn = model.chat(Vec::new(), Vec::new(), tx).await.unwrap();
+
+        let mut streamed = String::new();
+        while let Some(delta) = rx.recv().await {
+            streamed.push_str(&delta);
+        }
+        assert_eq!(streamed, "done");
+        assert_eq!(turn.text, "done");
+        assert_eq!(turn.tool_calls, vec![call]);
+        assert_eq!(model.calls(), 1);
     }
 }

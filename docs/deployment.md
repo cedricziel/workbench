@@ -116,7 +116,23 @@ The token is passed to the container through the generated app configuration
 and used by workbench's repository adapter for the Forgejo API and git push. It
 is never serialized into project or attempt responses.
 
-### 4. Port and public URL
+### 4. Model access
+
+The console's conversation needs an OpenAI-compatible endpoint that supports
+tool calling. Add:
+
+| Secret                     | Value                                                               |
+| -------------------------- | ------------------------------------------------------------------- |
+| `WORKBENCH_MODEL_BASE_URL` | Base URL including the API version, e.g. `https://ai.58lab.org/v1`. |
+| `WORKBENCH_MODEL`          | Model id, e.g. `deepseek-v4.1-flash`.                               |
+| `WORKBENCH_MODEL_API_KEY`  | API key. Sent only to the model endpoint.                           |
+
+`WORKBENCH_MODEL_TIMEOUT` is optional (seconds, default `60`). These secrets are
+optional: without them the deploy still runs, but `/api/chat` returns `503` and
+the console shows the error. The key is passed through the app configuration
+and never printed by the deploy script.
+
+### 5. Port and public URL
 
 The app binds host port `30087` by default (`WORKBENCH_PORT` overrides it when
 running the script manually). Change the workflow env or the variable if that

@@ -21,6 +21,12 @@ services:
       WORKBENCH_FORGEJO_OWNER: "__FORGEJO_OWNER__"
       WORKBENCH_FORGEJO_REPO_PREFIX: "__FORGEJO_REPO_PREFIX__"
       WORKBENCH_FORGEJO_TOKEN: "__FORGEJO_TOKEN__"
+      # Optional conversation model. Leave blank to run without a console model;
+      # /api/chat reports 503 and the HTTP/MCP surfaces keep working.
+      WORKBENCH_MODEL_BASE_URL: "__MODEL_BASE_URL__"
+      WORKBENCH_MODEL: "__MODEL__"
+      WORKBENCH_MODEL_API_KEY: "__MODEL_API_KEY__"
+      WORKBENCH_MODEL_TIMEOUT: "__MODEL_TIMEOUT__"
     volumes:
       - workbench-data:/data
     healthcheck:

@@ -6,3 +6,6 @@ docs
 deploy
 scripts
 README.md
+ui/node_modules
+ui/dist
+crates/workbench-server/static/assets

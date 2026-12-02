@@ -5,19 +5,26 @@ and deploys it through one standard pipeline. Every project owns a git
 repository and a stable URL, and every request is an **attempt** recorded as a
 commit in that project's history.
 
-Clients talk to it through a web UI, an HTTP API, or an MCP server. This is a
-walking skeleton: it runs end to end with local adapters, and the adapter
-traits are where real infrastructure plugs in. See
+Clients talk to it through a conversational console, an HTTP API, or an MCP
+server. This is a walking skeleton: it runs end to end with local adapters, and
+the adapter traits are where real infrastructure plugs in. See
 [docs/architecture.md](docs/architecture.md).
 
 ## Quick start
 
 ```sh
+cd ui && pnpm install && pnpm build && cd ..
 cargo run -p workbench-server -- serve
 # -> http://127.0.0.1:8787
 ```
 
-Or run the container:
+The console needs a model to hold a conversation; set
+`WORKBENCH_MODEL_BASE_URL`, `WORKBENCH_MODEL`, and `WORKBENCH_MODEL_API_KEY`
+(see [Configuration](#configuration)). Without them the console still loads,
+but `/api/chat` returns `503` and the HTTP/MCP surfaces keep working. Without a
+built UI, `/` serves a placeholder with the build command above.
+
+Or run the container, which builds the UI during the image build:
 
 ```sh
 docker build -t workbench .
@@ -70,8 +77,23 @@ Run `workbench mcp` as an MCP stdio server. Example client entry:
 ```
 
 Tools: `create_project`, `list_projects`, `get_project`, `submit_attempt`,
-`list_attempts`, `get_attempt`. `submit_attempt` requires a `project_id` and a
-non-empty `prompt`.
+`list_attempts`, `get_attempt`, `wait_for_attempt`. `submit_attempt` requires a
+`project_id` and a non-empty `prompt`. `get_project` accepts a UUID or a slug.
+
+The same toolset is served over Streamable HTTP at `POST /mcp`, so remote agents
+can use `http://<host>:8787/mcp` instead of spawning the binary. The endpoint is
+stateless and unauthenticated: keep it on a trusted network.
+
+## Console
+
+`/` is an assistant-ui thread. The browser sends messages to `POST /api/chat`;
+a server-side model tool loop calls the MCP tools and streams text, tool calls,
+and build progress back. The same project scope selector drives a conversation
+about one app, or lets the assistant create one. Conversations are in memory
+only; projects and attempts are durable.
+
+Do not expose the console publicly without auth: it spends model tokens and can
+start builds.
 
 ## Configuration
 
@@ -83,7 +105,15 @@ non-empty `prompt`.
 | `WORKBENCH_FORGEJO_OWNER`       | —                | Organization that owns generated repositories; it must already exist. Required with host. |
 | `WORKBENCH_FORGEJO_REPO_PREFIX` | `workbench-`     | Repository name prefix; the final name is `<prefix><slug>`.                               |
 | `WORKBENCH_FORGEJO_TOKEN`       | —                | Forgejo API and push token. Required with host; never logged.                             |
+| `WORKBENCH_MODEL_BASE_URL`      | unset            | OpenAI-compatible base URL, e.g. `https://ai.example.com/v1`.                             |
+| `WORKBENCH_MODEL`               | —                | Model ID that supports tool calling.                                                      |
+| `WORKBENCH_MODEL_API_KEY`       | —                | Model API key; kept server-side and never logged.                                         |
+| `WORKBENCH_MODEL_TIMEOUT`       | `60`             | Model request timeout in seconds.                                                         |
 | `RUST_LOG`                      | `info`           | Log filter (logs go to stderr).                                                           |
+
+The three `WORKBENCH_MODEL_*` credentials must be set together or not at all. With
+no model configured, the console still loads but `POST /api/chat` returns `503`.
+The model must implement OpenAI-compatible chat completions with tool calls.
 
 Setting `WORKBENCH_FORGEJO_HOST` without an organization or token fails startup
 rather than silently falling back to local repositories. Repositories are
@@ -104,7 +134,8 @@ setup, secrets, and manual deploy command.
 crates/
   workbench-core/      domain, ports, pipeline, SQLite store
   workbench-adapters/  template agent, static builder, repository + deploy adapters
-  workbench-server/    HTTP API + UI, MCP stdio server, binary
+  workbench-server/    HTTP API + chat, MCP stdio/HTTP, binary, embedded UI assets
+ui/                    Vite + React + assistant-ui console
 deploy/truenas/        TrueNAS SCALE compose template
 scripts/               hive MCP deploy script + mock-server test
 docs/architecture.md   design, contracts, roadmap

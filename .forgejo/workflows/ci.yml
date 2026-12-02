@@ -9,6 +9,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     container:
       image: code.58lab.org/workbench/rust-ci:stable
       credentials:
@@ -31,11 +32,35 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: node:22-bookworm
+    steps:
+      # Same SSO workaround as the Rust job.
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          git init -q .
+          git remote add origin \
+            "http://x-access-token:${TOKEN}@192.168.178.6:30142/${{ github.repository }}.git"
+          git fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
+      - name: Enable pnpm
+        run: corepack enable && corepack prepare pnpm@12.15.0 --activate
+      - name: Install UI dependencies
+        run: cd ui && pnpm install --frozen-lockfile
+      - name: Test and build UI
+        run: cd ui && pnpm test && pnpm build
+
   deploy:
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch'
-    needs: test
+    needs: [test, ui]
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/catthehacker/ubuntu:act-latest
@@ -89,6 +114,9 @@ jobs:
           WORKBENCH_FORGEJO_HOST: ${{ secrets.WORKBENCH_FORGEJO_HOST }}
           WORKBENCH_FORGEJO_OWNER: ${{ secrets.WORKBENCH_FORGEJO_OWNER }}
           WORKBENCH_FORGEJO_TOKEN: ${{ secrets.WORKBENCH_FORGEJO_TOKEN }}
+          WORKBENCH_MODEL_BASE_URL: ${{ secrets.WORKBENCH_MODEL_BASE_URL }}
+          WORKBENCH_MODEL: ${{ secrets.WORKBENCH_MODEL }}
+          WORKBENCH_MODEL_API_KEY: ${{ secrets.WORKBENCH_MODEL_API_KEY }}
           WORKBENCH_PUBLIC_URL: ${{ secrets.WORKBENCH_PUBLIC_URL }}
         run: |
           IMAGE="$REGISTRY/${{ github.repository }}:latest" scripts/deploy-truenas.sh

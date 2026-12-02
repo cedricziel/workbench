@@ -129,6 +129,12 @@ impl Factory {
             .ok_or(Error::ProjectNotFound(id))
     }
 
+    /// Resolves a project by its stable slug. Slugs are unique, so this is the
+    /// natural lookup for callers that know the app URL but not the UUID.
+    pub async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
+        self.store.get_project_by_slug(slug).await
+    }
+
     pub async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>> {
         self.get_project(project).await?;
         self.store.list_attempts(project).await

@@ -1,30 +1,41 @@
-use axum::body::Body;
+use crate::chat::{ChatFrame, ChatRequest, ChatService};
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use include_dir::{include_dir, Dir};
 use serde_json::{json, Value};
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
 use uuid::Uuid;
-use workbench_core::{Error, Factory, Manifest};
+use workbench_core::{ChatRole, Error, Factory, Manifest};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
+static UI_ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
 
 #[derive(Clone)]
 pub struct AppState {
     pub factory: Arc<Factory>,
     /// Root of `deployments/<project-id>/<attempt-id>/...` version trees.
     pub deployments_dir: PathBuf,
+    pub chat: Option<Arc<ChatService>>,
 }
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/assets/{*path}", get(ui_asset))
+        .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
         .route("/api/health", get(health))
+        .route("/api/chat", post(chat_turn))
         .route("/api/projects", post(create_project).get(list_projects))
         .route("/api/projects/{id}", get(get_project))
         .route(
@@ -47,6 +58,149 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
 
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
+}
+
+/// Vite emits hashed files under `assets/`; they are embedded at compile time.
+async fn ui_asset(AxumPath(path): AxumPath<String>) -> Response {
+    let path = format!("assets/{}", path.trim_start_matches('/'));
+    let Some(file) = UI_ASSETS.get_file(&path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, content_type(Path::new(&path)))
+        .body(Body::from(file.contents()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Stateless Streamable HTTP: one JSON-RPC message per request. No session is
+/// issued, so GET (server-initiated stream) and DELETE (session teardown) are
+/// not supported.
+async fn mcp_post(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if !origin_allowed(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "cross-origin request rejected" })),
+        )
+            .into_response();
+    }
+    let Ok(line) = std::str::from_utf8(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "request body must be UTF-8" })),
+        )
+            .into_response();
+    };
+    match crate::mcp::handle_line(&state.factory, line).await {
+        Some(response) => {
+            ([(header::CONTENT_TYPE, "application/json")], Json(response)).into_response()
+        }
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn mcp_get() -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
+}
+
+async fn mcp_delete() -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
+}
+
+/// Browser requests carry `Origin`; require it to match the host that served
+/// them. Non-browser MCP clients omit the header and are unaffected.
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return true;
+    };
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    origin
+        .split_once("://")
+        .map(|(_, authority)| authority.eq_ignore_ascii_case(host))
+        .unwrap_or(false)
+}
+
+async fn chat_turn(
+    State(state): State<AppState>,
+    body: Result<Json<ChatRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            return ApiError::BadRequest(format!("invalid JSON body: {rejection}")).into_response()
+        }
+    };
+    if request.messages.is_empty() {
+        return ApiError::BadRequest("`messages` must not be empty".into()).into_response();
+    }
+    if request
+        .messages
+        .iter()
+        .any(|message| !matches!(message.role, ChatRole::User | ChatRole::Assistant))
+    {
+        return ApiError::BadRequest("messages may only use the user or assistant role".into())
+            .into_response();
+    }
+    if let Some(project_id) = request.project_id {
+        if let Err(err) = state.factory.get_project(project_id).await {
+            return ApiError::from(err).into_response();
+        }
+    }
+    let Some(service) = state.chat.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "no model is configured" })),
+        )
+            .into_response();
+    };
+
+    let (frames, mut responses) = mpsc::channel(32);
+    tokio::spawn(async move {
+        service.run(request, frames).await;
+    });
+
+    match responses.recv().await {
+        Some(ChatFrame::Content(first)) => {
+            let stream = tokio_stream::once(ChatFrame::Content(first))
+                .chain(ReceiverStream::new(responses))
+                .map(sse_frame);
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header("x-accel-buffering", "no")
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Some(ChatFrame::Error(error)) => {
+            (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response()
+        }
+        _ => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "model produced no response" })),
+        )
+            .into_response(),
+    }
+}
+
+fn sse_frame(frame: ChatFrame) -> Result<Bytes, Infallible> {
+    let body = match frame {
+        ChatFrame::Content(transcript) => {
+            let json = serde_json::to_string(&transcript).unwrap_or_else(|_| "{}".to_string());
+            format!("data: {json}\n\n")
+        }
+        ChatFrame::Error(error) => {
+            format!("data: {}\n\n", json!({ "error": error }))
+        }
+        ChatFrame::Done => "data: [DONE]\n\n".to_string(),
+    };
+    Ok(Bytes::from(body))
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -169,12 +323,7 @@ async fn serve_app(state: &AppState, slug: &str, path: &str) -> Response {
 
 /// The version directory the project currently serves, if it has one.
 async fn current_version(state: &AppState, slug: &str) -> Option<PathBuf> {
-    let project = state
-        .factory
-        .store()
-        .get_project_by_slug(slug)
-        .await
-        .ok()??;
+    let project = state.factory.get_project_by_slug(slug).await.ok()??;
     let project_dir = state.deployments_dir.join(project.id.to_string());
     let pointer = tokio::fs::read_to_string(project_dir.join("current"))
         .await

@@ -17,11 +17,14 @@ anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+include_dir = "0.7"
 reqwest = { version = "0.13", default-features = false, features = [
     "charset",
     "http2",
     "json",
     "rustls",
+    "stream",
 ] }
 rusqlite = { version = "0.43", default-features = false, features = [
     "bundled",
@@ -43,6 +46,7 @@ tokio = { version = "1", features = [
     "sync",
     "time",
 ] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["serde", "v4"] }

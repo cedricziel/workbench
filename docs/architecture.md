@@ -10,8 +10,8 @@ pipeline.
 ## Goals
 
 - One standard path for every build: **generate → build → deploy**.
-- Two equivalent entry points: a web UI/HTTP API and an MCP server, sharing
-  the project/attempt JSON contract and the same pipeline.
+- One conversational console, an HTTP API, and an MCP server, sharing the
+  project/attempt JSON contract and the same pipeline.
 - Durable projects and attempts that survive restarts, with history kept as
   repository commits.
 - Deployment behind adapters, so Docker, Kubernetes, or a PaaS can be added
@@ -31,7 +31,7 @@ pipeline.
 ## Pipeline
 
 ```
-client (web / HTTP / MCP)
+client (web / HTTP / MCP / chat)
       │  create project (once)               │ submit attempt (prompt)
       ▼                                      ▼
   Factory ──► Store (SQLite: projects, attempts, logs, deployments)
@@ -131,6 +131,17 @@ pub trait Deployer: Send + Sync {
     async fn stage(&self, artifact: &Artifact, project: &Project, attempt: AttemptId) -> Result<Deployment>;
     async fn activate(&self, project: &Project, attempt: AttemptId, deployment: &Deployment) -> Result<()>;
 }
+
+#[async_trait]
+pub trait ChatModel: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn chat(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDefinition>,
+        deltas: mpsc::Sender<String>,
+    ) -> Result<ChatTurn>;
+}
 ```
 
 `Deployer` is two-phase: `stage` writes an immutable version tree and `activate`
@@ -147,6 +158,7 @@ Current adapters:
 | `Agent`      | `TemplateAgent`     | Writes a static page from the prompt. Deterministic, no API key.           |
 | `Builder`    | `StaticBuilder`     | Copies to a clean artifact tree, validates `app.json` + entry.             |
 | `Deployer`   | `LocalDeployer`     | Stages `$DATA/deployments/<project-id>/<attempt-id>/`, switches `current`. |
+| `ChatModel`  | `OpenAiChatModel`   | OpenAI-compatible streaming chat completions with tool calls.              |
 
 Repository operations shell out to the `git` CLI. A shared `GitRunner` sets
 `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`, strips `GIT_TRACE*`, and uses
@@ -183,7 +195,8 @@ one.
 ### Planned adapters
 
 - **Agent:** model-backed generation, emitting projects that satisfy the same
-  contract.
+  contract. (The console's `ChatModel` orchestrates the factory; it does not
+  generate app code.)
 - **Builder:** container image builds; per-kind buildpacks.
 - **Repository:** other forges behind the same trait.
 - **Deployer:** Docker/Podman local runtime, Kubernetes, Fly/Render-style PaaS.
@@ -193,14 +206,15 @@ absolute; the local adapter returns a path served by the factory itself.
 
 ## Surfaces
 
-Both surfaces share one `Factory` instance and the same adapters.
+All surfaces share one `Factory` instance and the same adapters.
 
 ### HTTP API + UI
 
 | Method | Path                                                    | Purpose                                   |
 | ------ | ------------------------------------------------------- | ----------------------------------------- |
-| GET    | `/`                                                     | Project-first console (polling UI).       |
+| GET    | `/`                                                     | Conversational console (assistant-ui).    |
 | GET    | `/api/health`                                           | Liveness plus project and attempt counts. |
+| POST   | `/api/chat`                                             | `{ messages, project_id? }` → SSE stream. |
 | POST   | `/api/projects`                                         | `{ "name"? }` → `201` project.            |
 | GET    | `/api/projects`                                         | All projects, newest first.               |
 | GET    | `/api/projects/:id`                                     | One project.                              |
@@ -218,26 +232,60 @@ pointer, and only then serves files from that version directory. Absolute
 paths, `..`, and symlinks that canonicalize outside the version directory are
 rejected.
 
-### MCP (stdio)
+The console lives in `ui/` (Vite + React + assistant-ui). `pnpm build` writes
+hashed assets into `crates/workbench-server/static/`, which `include_dir!`
+embeds into the binary. A fresh checkout without a UI build serves a placeholder
+shell; CI and the Docker image build it before Rust. Deployment links open
+top-level rather than in a same-origin iframe.
+
+### Conversation
+
+`POST /api/chat` runs a model tool loop against the same MCP toolset. The
+browser posts the message history and an optional `project_id`; the server
+streams cumulative assistant content as server-sent events and ends with
+`data: [DONE]`. Tool calls and results appear as message parts, so the UI
+renders them without executing anything.
+
+The loop is capped at eight model turns. A missing model configuration returns
+`503`; an upstream failure before the first frame returns `502`; later failures
+arrive as an `error` event. The model key stays server-side. Conversations are
+not persisted: the browser owns the thread, while projects and attempts remain
+durable in the store.
+
+### MCP (stdio and HTTP)
 
 Tools:
 
-| Tool             | Arguments              | Result                        |
-| ---------------- | ---------------------- | ----------------------------- |
-| `create_project` | `name?`                | Project JSON.                 |
-| `list_projects`  | —                      | Project array, newest first.  |
-| `get_project`    | `id`                   | Project JSON.                 |
-| `submit_attempt` | `project_id`, `prompt` | Queued attempt JSON.          |
-| `list_attempts`  | `id` (project)         | Attempt array, newest first.  |
-| `get_attempt`    | `id` (attempt)         | Attempt JSON with stage/logs. |
+| Tool               | Arguments              | Result                                                                |
+| ------------------ | ---------------------- | --------------------------------------------------------------------- |
+| `create_project`   | `name?`                | Project JSON.                                                         |
+| `list_projects`    | —                      | Project array, newest first.                                          |
+| `get_project`      | `id` or `slug`         | Project JSON.                                                         |
+| `submit_attempt`   | `project_id`, `prompt` | Queued attempt JSON.                                                  |
+| `list_attempts`    | `id` (project)         | Attempt array, newest first.                                          |
+| `get_attempt`      | `id` (attempt)         | Attempt JSON with stage/logs.                                         |
+| `wait_for_attempt` | `id`, `timeout_ms?`    | Attempt when terminal or the timeout elapses (default 60s, max 300s). |
 
-Argument problems return a tool result with `isError: true`; an unknown tool
-name is a JSON-RPC error `-32602`. Transport is line-delimited JSON-RPC 2.0
-(`initialize`, `ping`, `tools/list`, `tools/call`; notifications are not
-answered). Logs go to stderr so stdout stays protocol-clean. The server reports
-protocol version `2024-11-05`.
+Successful results carry the JSON as text content and as `structuredContent`
+(objects as-is, arrays wrapped as `{"items": [...]}`). Each tool advertises
+`readOnlyHint` and no destructive or open-world behavior. Argument problems
+return a tool result with `isError: true`; an unknown tool name is a JSON-RPC
+error `-32602`.
 
-Example MCP client config:
+The same toolset is served over two transports:
+
+- **stdio**, line-delimited JSON-RPC 2.0, for local MCP clients. Logs go to
+  stderr so stdout stays protocol-clean.
+- **Streamable HTTP** at `POST /mcp`, stateless: no `Mcp-Session-Id`, no
+  server-initiated stream. Requests return `application/json`; notifications
+  return `202`; `GET`/`DELETE` return `405`. A present `Origin` must match the
+  request host or the server returns `403`.
+
+The chat orchestrator calls this same toolset, so a capability added for
+external agents is immediately available in the console. The server reports
+protocol version `2024-11-05`; notifications are not answered.
+
+Example MCP client config (stdio):
 
 ```json
 {
@@ -250,6 +298,10 @@ Example MCP client config:
   }
 }
 ```
+
+Remote clients can use `http://<host>:8787/mcp` with any Streamable HTTP MCP
+client. The endpoint has no authentication; keep it on a trusted network until
+auth lands.
 
 ## On-disk layout
 
@@ -309,6 +361,9 @@ The skeleton assumes trusted local use. Before exposing it:
 - Put deploys behind the same auth and review generated content.
 - Protect the Forgejo token; it grants repository write access and is kept out
   of logs, URLs, and argv.
+- Protect the model API key; it is read from the environment, redacted from
+  `Debug`, and never sent to the browser. `/api/chat` spends money and triggers
+  builds, so add auth before exposing the console.
 
 ## Roadmap
 

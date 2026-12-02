@@ -1,3 +1,4 @@
+pub mod chat;
 pub mod mcp;
 pub mod web;
 
@@ -5,17 +6,19 @@ use anyhow::Context;
 use std::path::PathBuf;
 use std::sync::Arc;
 use workbench_adapters::{
-    write_askpass_script, ForgejoRepository, LocalDeployer, LocalRepository, StaticBuilder,
-    TemplateAgent,
+    write_askpass_script, ForgejoRepository, LocalDeployer, LocalRepository, OpenAiChatModel,
+    StaticBuilder, TemplateAgent,
 };
 use workbench_core::{Config, Factory, Repository, SqliteStore};
 
 /// Composition root: everything the surfaces need, built once at startup.
 ///
-/// HTTP and MCP share the same [`Factory`]; only this module chooses adapters.
+/// HTTP, MCP, and the conversation share the same [`Factory`]; only this module
+/// chooses adapters.
 pub struct Server {
     pub factory: Arc<Factory>,
     pub deployments_dir: PathBuf,
+    chat: Option<Arc<chat::ChatService>>,
 }
 
 impl Server {
@@ -54,13 +57,26 @@ impl Server {
         ));
         factory.recover().await?;
 
+        let chat = match config.model() {
+            Some(model) => {
+                let model = Arc::new(OpenAiChatModel::new(model)?);
+                Some(Arc::new(chat::ChatService::new(
+                    model,
+                    Arc::clone(&factory),
+                )))
+            }
+            None => None,
+        };
+
         tracing::info!(
             deployments = %deployments_dir.display(),
+            conversation = chat.is_some(),
             "workbench server initialized"
         );
         Ok(Self {
             factory,
             deployments_dir,
+            chat,
         })
     }
 
@@ -68,6 +84,7 @@ impl Server {
         web::AppState {
             factory: Arc::clone(&self.factory),
             deployments_dir: self.deployments_dir.clone(),
+            chat: self.chat.clone(),
         }
     }
 

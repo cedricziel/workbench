@@ -10,11 +10,16 @@ Run from the repository root. Stop on the first failure.
 ## 1. Static checks and tests
 
 ```sh
+cd ui && pnpm install --frozen-lockfile && pnpm test && pnpm build && cd ..
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python3 scripts/test_deploy_truenas.py
 ```
+
+The UI build writes into `crates/workbench-server/static/` and is embedded by
+`include_dir!`, so build it before the Rust binary. A fresh checkout without
+`pnpm build` still compiles and serves the placeholder shell.
 
 ## 2. HTTP pipeline smoke test
 
@@ -27,6 +32,9 @@ PORT=18787
 DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-verify.XXXXXX")
 cargo build -p workbench-server
 WORKBENCH_ADDR=127.0.0.1:$PORT WORKBENCH_DATA_DIR="$DATA" \
+WORKBENCH_MODEL_BASE_URL="${WORKBENCH_MODEL_BASE_URL:-}" \
+WORKBENCH_MODEL="${WORKBENCH_MODEL:-}" \
+WORKBENCH_MODEL_API_KEY="${WORKBENCH_MODEL_API_KEY:-}" \
   ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null || true; rm -rf "$DATA"' EXIT
@@ -55,10 +63,32 @@ done
 
 curl -fsS "http://127.0.0.1:$PORT/apps/projects/$SLUG/" | grep -q "smoke test page"
 curl -fsS "http://127.0.0.1:$PORT/api/health"
+curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'id="root"'
+
+curl -sS -X POST "http://127.0.0.1:$PORT/mcp" -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 7, names; print(names)'
+
+if [ -n "${WORKBENCH_MODEL_API_KEY:-}" ]; then
+  curl -sS -N --max-time 120 "http://127.0.0.1:$PORT/api/chat" \
+    -H 'content-type: application/json' \
+    -d '{"messages":[{"role":"user","content":[{"type":"text","text":"Say hello in one short sentence."}]}]}' \
+    >"$DATA/chat.sse"
+  grep -q 'data: \[DONE\]' "$DATA/chat.sse"
+  grep -q '"content"' "$DATA/chat.sse"
+else
+  STATUS=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/api/chat" \
+    -H 'content-type: application/json' \
+    -d '{"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}')
+  [ "$STATUS" = "503" ]
+fi
 ```
 
 `/api/health` must report `status: ok` with one project and one attempt.
-`GET /apps/projects/<slug>/` must serve the generated page.
+`GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
+built console shell. `POST /mcp` must expose the same seven tools, and
+`/api/chat` must stream `[DONE]` with a model configured or return `503`
+without one.
 
 ## 3. MCP smoke test
 
@@ -100,16 +130,19 @@ def tool(name, arguments):
 
 assert call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "verify"}})["result"]["serverInfo"]["name"] == "workbench"
 names = sorted(item["name"] for item in call("tools/list")["result"]["tools"])
-assert names == sorted(["create_project", "list_projects", "get_project", "submit_attempt", "list_attempts", "get_attempt"]), names
+assert names == sorted(["create_project", "list_projects", "get_project", "submit_attempt", "list_attempts", "get_attempt", "wait_for_attempt"]), names
 
 project = tool("create_project", {"name": "MCP Smoke"})
 assert project["url"] == "/apps/projects/mcp-smoke/", project
 attempt = tool("submit_attempt", {"project_id": project["id"], "prompt": "mcp smoke"})
 assert attempt["stage"] == "queued", attempt
 assert tool("get_project", {"id": project["id"]})["slug"] == "mcp-smoke"
+assert tool("get_project", {"slug": "mcp-smoke"})["id"] == project["id"]
 assert [a["id"] for a in tool("list_attempts", {"id": project["id"]})] == [attempt["id"]]
 assert tool("get_attempt", {"id": attempt["id"]})["project_id"] == project["id"]
 assert tool("list_projects", {})[0]["id"] == project["id"]
+waited = tool("wait_for_attempt", {"id": attempt["id"], "timeout_ms": 5000})
+assert waited["id"] == attempt["id"], waited
 
 process.stdin.close()
 process.wait(timeout=10)
@@ -118,9 +151,9 @@ PY
 rm -rf "$MCP_DATA"
 ```
 
-Expect all six tools, a project with a repository URL and slug URL, and a
-queued attempt. MCP stdout must contain only JSON-RPC lines; the driver reads
-one line per request.
+Expect all seven tools, a project with a repository URL and slug URL, and a
+queued attempt that `wait_for_attempt` can settle. MCP stdout must contain only
+JSON-RPC lines; the driver reads one line per request.
 
 ## 4. Container smoke test (requires Docker)
 
@@ -136,11 +169,13 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 curl -fsS http://127.0.0.1:18789/api/health
+curl -fsS http://127.0.0.1:18789/ | grep -q 'id="root"'
 ```
 
 The image must include `git` (the repository adapter shells out to it), report
-healthy, and serve `/api/health`. Create a project and submit an attempt as in
-step 2; the local bare-repository adapter needs no Forgejo variables.
+healthy, serve `/api/health`, and serve the built console shell. Create a
+project and submit an attempt as in step 2; the local bare-repository adapter
+needs no Forgejo variables.
 
 ## 5. Deployment script
 
@@ -158,8 +193,12 @@ deploy as part of routine checks.
 - SQLite persistence and restart recovery (unit tests).
 - Repository commit/push and deployment pointer behavior (unit tests).
 - Artifact validation and HTML escaping (unit tests).
-- MCP handshake, six-tool inventory, submission, invalid input (unit tests).
-- Real binary: create project, submit attempt, deploy, served page, MCP stdio
-  (steps 2-3).
+- MCP handshake, seven-tool inventory, HTTP transport, submission, waiting,
+  invalid input (unit tests).
+- Chat endpoint validation, SSE frames, tool execution, turn bound, and
+  cancellation (unit tests).
+- UI SSE parser and build (`pnpm test`, `pnpm build`).
+- Real binary: create project, submit attempt, deploy, served page, console
+  shell, HTTP MCP, chat stream or `503` (steps 2-3).
 - Container image builds, contains git, becomes healthy, serves the API (step 4).
 - Deploy script request shapes and failure modes (step 5).

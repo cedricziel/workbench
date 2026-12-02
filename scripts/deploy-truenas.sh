@@ -17,6 +17,10 @@
 #   WORKBENCH_FORGEJO_OWNER       organization that owns generated repositories
 #   WORKBENCH_FORGEJO_REPO_PREFIX repository name prefix, default: workbench-
 #   WORKBENCH_FORGEJO_TOKEN       Forgejo API/push token, never printed
+#   WORKBENCH_MODEL_BASE_URL      OpenAI-compatible base URL, e.g. https://host/v1
+#   WORKBENCH_MODEL               model id with tool calling
+#   WORKBENCH_MODEL_API_KEY       model API key, never printed
+#   WORKBENCH_MODEL_TIMEOUT       model timeout seconds, default: 60
 set -euo pipefail
 
 die() {
@@ -60,6 +64,10 @@ export WORKBENCH_FORGEJO_HOST="${WORKBENCH_FORGEJO_HOST:-}"
 export WORKBENCH_FORGEJO_OWNER="${WORKBENCH_FORGEJO_OWNER:-}"
 export WORKBENCH_FORGEJO_REPO_PREFIX="${WORKBENCH_FORGEJO_REPO_PREFIX:-}"
 export WORKBENCH_FORGEJO_TOKEN="${WORKBENCH_FORGEJO_TOKEN:-}"
+export WORKBENCH_MODEL_BASE_URL="${WORKBENCH_MODEL_BASE_URL:-}"
+export WORKBENCH_MODEL="${WORKBENCH_MODEL:-}"
+export WORKBENCH_MODEL_API_KEY="${WORKBENCH_MODEL_API_KEY:-}"
+export WORKBENCH_MODEL_TIMEOUT="${WORKBENCH_MODEL_TIMEOUT:-}"
 
 python3 - <<'PY'
 import json
@@ -80,6 +88,10 @@ FORGEJO_HOST = os.environ.get("WORKBENCH_FORGEJO_HOST", "")
 FORGEJO_OWNER = os.environ.get("WORKBENCH_FORGEJO_OWNER", "")
 FORGEJO_PREFIX = os.environ.get("WORKBENCH_FORGEJO_REPO_PREFIX", "")
 FORGEJO_TOKEN = os.environ.get("WORKBENCH_FORGEJO_TOKEN", "")
+MODEL_BASE_URL = os.environ.get("WORKBENCH_MODEL_BASE_URL", "")
+MODEL = os.environ.get("WORKBENCH_MODEL", "")
+MODEL_API_KEY = os.environ.get("WORKBENCH_MODEL_API_KEY", "")
+MODEL_TIMEOUT = os.environ.get("WORKBENCH_MODEL_TIMEOUT", "")
 
 
 def fail(message):
@@ -225,6 +237,10 @@ def compose_config():
                     "WORKBENCH_FORGEJO_OWNER": FORGEJO_OWNER,
                     "WORKBENCH_FORGEJO_REPO_PREFIX": FORGEJO_PREFIX,
                     "WORKBENCH_FORGEJO_TOKEN": FORGEJO_TOKEN,
+                    "WORKBENCH_MODEL_BASE_URL": MODEL_BASE_URL,
+                    "WORKBENCH_MODEL": MODEL,
+                    "WORKBENCH_MODEL_API_KEY": MODEL_API_KEY,
+                    "WORKBENCH_MODEL_TIMEOUT": MODEL_TIMEOUT,
                 },
                 "volumes": ["workbench-data:/data"],
                 "healthcheck": {
@@ -238,6 +254,37 @@ def compose_config():
         },
         "volumes": {"workbench-data": {}},
     }
+
+
+def desired_environment():
+    return compose_config()["services"]["workbench"]["environment"]
+
+
+def apply_config(client):
+    """Merge the current environment into an existing app's stored config.
+
+    `app_pull_images` keeps the installed config, so without this step a model
+    or Forgejo value changed in CI never reaches an existing deployment.
+    """
+    config = client.call("apps", {"op": "config", "name": APP})
+    if not isinstance(config, dict):
+        fail("apps(config) returned no configuration")
+    revision = config.get("revision")
+    if not revision:
+        fail("apps(config) returned no revision")
+    log("applying environment configuration")
+    result = client.call(
+        "app_update_config",
+        {
+            "target": APP,
+            "changes": {"services": {"workbench": {"environment": desired_environment()}}},
+            "expected_revision": revision,
+        },
+    )
+    job_id = job_id_of(result)
+    if job_id is None:
+        fail("app_update_config did not return a job id")
+    wait_for_job(client, job_id)
 
 
 def job_id_of(result):
@@ -334,6 +381,7 @@ def health_check():
 def main():
     client = McpClient(URL, API_KEY)
     if app_exists(client):
+        apply_config(client)
         log(f"app '{APP}' exists; pulling {IMAGE} and redeploying")
         result = client.call("app_pull_images", {"target": APP, "redeploy": True})
         job_id = job_id_of(result)

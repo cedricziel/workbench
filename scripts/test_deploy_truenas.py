@@ -17,6 +17,7 @@ SCRIPT = os.path.join(ROOT, "scripts", "deploy-truenas.sh")
 IMAGE = "registry.example/cedricziel/workbench:latest"
 API_KEY = "test-key"
 FORGEJO_TOKEN = "secret-token"
+MODEL_API_KEY = "model-secret"
 
 
 class MockState:
@@ -126,6 +127,18 @@ class Handler(BaseHTTPRequestHandler):
                         is_error=True,
                     )
                 )
+            if arguments.get("op") == "config":
+                return self._send_sse(
+                    self._text_result(
+                        request_id,
+                        {
+                            "revision": "rev-1",
+                            "result": {
+                                "services": {"workbench": {"environment": {}}}
+                            },
+                        },
+                    )
+                )
             return self._send_sse(
                 self._text_result(
                     request_id,
@@ -133,6 +146,14 @@ class Handler(BaseHTTPRequestHandler):
                         "op": "show",
                         "result": {"name": "workbench", "state": "RUNNING"},
                     },
+                )
+            )
+
+        if name == "app_update_config":
+            return self._send_sse(
+                self._text_result(
+                    request_id,
+                    {"job_id": 300, "method": "app.update_config", "target": "workbench"},
                 )
             )
 
@@ -186,6 +207,10 @@ def run_script(mode):
                 "WORKBENCH_FORGEJO_OWNER": "cedric",
                 "WORKBENCH_FORGEJO_REPO_PREFIX": "workbench-",
                 "WORKBENCH_FORGEJO_TOKEN": FORGEJO_TOKEN,
+                "WORKBENCH_MODEL_BASE_URL": "https://ai.example/v1",
+                "WORKBENCH_MODEL": "test-model",
+                "WORKBENCH_MODEL_API_KEY": MODEL_API_KEY,
+                "WORKBENCH_MODEL_TIMEOUT": "45",
             }
         )
         env.pop("WORKBENCH_PUBLIC_URL", None)
@@ -225,6 +250,7 @@ class DeployScriptTest(unittest.TestCase):
             self.assertEqual(request["session"], "mock-session")
 
         self.assertFalse(tool_calls(state, "app_pull_images"))
+        self.assertFalse(tool_calls(state, "app_update_config"))
         calls = tool_calls(state, "call_method")
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["method"], "app.create")
@@ -250,12 +276,22 @@ class DeployScriptTest(unittest.TestCase):
         self.assertEqual(
             service["environment"]["WORKBENCH_FORGEJO_TOKEN"], FORGEJO_TOKEN
         )
+        self.assertEqual(
+            service["environment"]["WORKBENCH_MODEL_BASE_URL"],
+            "https://ai.example/v1",
+        )
+        self.assertEqual(service["environment"]["WORKBENCH_MODEL"], "test-model")
+        self.assertEqual(
+            service["environment"]["WORKBENCH_MODEL_API_KEY"], MODEL_API_KEY
+        )
+        self.assertEqual(service["environment"]["WORKBENCH_MODEL_TIMEOUT"], "45")
         self.assertIn("/api/health", " ".join(service["healthcheck"]["test"]))
         self.assertIn("workbench-data", config["volumes"])
 
         self.assertTrue(tool_calls(state, "jobs"))
         self.assertNotIn(API_KEY, result.stdout + result.stderr)
         self.assertNotIn(FORGEJO_TOKEN, result.stdout + result.stderr)
+        self.assertNotIn(MODEL_API_KEY, result.stdout + result.stderr)
 
     def test_redeploys_existing_app(self):
         result, state = run_script("existing")
@@ -263,6 +299,12 @@ class DeployScriptTest(unittest.TestCase):
 
         calls = tool_calls(state, "app_pull_images")
         self.assertEqual(calls, [{"target": "workbench", "redeploy": True}])
+        updates = tool_calls(state, "app_update_config")
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["expected_revision"], "rev-1")
+        environment = updates[0]["changes"]["services"]["workbench"]["environment"]
+        self.assertEqual(environment["WORKBENCH_MODEL"], "test-model")
+        self.assertEqual(environment["WORKBENCH_MODEL_API_KEY"], MODEL_API_KEY)
         self.assertFalse(tool_calls(state, "call_method"))
         self.assertTrue(tool_calls(state, "jobs"))
 

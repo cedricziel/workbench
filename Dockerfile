@@ -1,6 +1,17 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:slim-bookworm AS build
+FROM --platform=$BUILDPLATFORM node:22-bookworm AS ui
+WORKDIR /src
+
+RUN corepack enable && corepack prepare pnpm@12.15.0 --activate
+
+COPY ui/package.json ui/pnpm-lock.yaml ui/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+
+COPY ui ./
+RUN mkdir -p /crates/workbench-server/static && pnpm build
+
+FROM --platform=$TARGETPLATFORM rust:slim-bookworm AS build
 WORKDIR /src
 
 RUN apt-get update \
@@ -9,6 +20,7 @@ RUN apt-get update \
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY --from=ui /crates/workbench-server/static ./crates/workbench-server/static
 RUN cargo build --release -p workbench-server --bin workbench
 
 FROM debian:bookworm-slim AS runtime

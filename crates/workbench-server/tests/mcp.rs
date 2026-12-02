@@ -1,12 +1,16 @@
 mod common;
 
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
 use std::process::Stdio;
 use std::time::Duration;
+use tower::ServiceExt;
 
 use common::test_server;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
+use workbench_core::{Attempt, Stage};
 use workbench_server::mcp::{handle_line, handle_message};
 use workbench_server::Server;
 
@@ -65,6 +69,7 @@ async fn tool_inventory_is_project_first() {
             "submit_attempt",
             "list_attempts",
             "get_attempt",
+            "wait_for_attempt",
         ]
     );
 
@@ -85,12 +90,13 @@ async fn tool_inventory_is_project_first() {
             .map(|tool| tool["inputSchema"]["required"].clone())
             .unwrap_or(Value::Null)
     };
-    assert_eq!(required("get_project"), json!(["id"]));
     assert_eq!(required("submit_attempt"), json!(["project_id", "prompt"]));
     assert_eq!(required("list_attempts"), json!(["id"]));
     assert_eq!(required("get_attempt"), json!(["id"]));
+    assert_eq!(required("wait_for_attempt"), json!(["id"]));
     assert!(required("create_project").is_null());
     assert!(required("list_projects").is_null());
+    assert!(required("get_project").is_null());
 }
 
 #[tokio::test]
@@ -357,9 +363,269 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
     assert_eq!(messages[0]["id"], 1);
     assert_eq!(messages[0]["result"]["serverInfo"]["name"], "workbench");
     assert_eq!(messages[1]["id"], 2);
-    assert_eq!(tools_of(&messages[1]).len(), 6);
+    assert_eq!(tools_of(&messages[1]).len(), 7);
     assert!(
         !output.stderr.is_empty(),
         "logs belong on stderr, not stdout"
     );
+}
+
+#[tokio::test]
+async fn get_project_resolves_by_slug_and_rejects_ambiguity() {
+    let (server, _dir) = test_server().await;
+    let project =
+        payload(&tool_call(&server, "create_project", json!({ "name": "Coffee Shop" })).await);
+
+    let by_slug = tool_call(&server, "get_project", json!({ "slug": "coffee-shop" })).await;
+    assert_eq!(by_slug["isError"], false);
+    assert_eq!(payload(&by_slug)["id"], project["id"]);
+
+    let both = tool_call(
+        &server,
+        "get_project",
+        json!({ "id": project["id"].clone(), "slug": "coffee-shop" }),
+    )
+    .await;
+    assert_eq!(both["isError"], true);
+
+    let neither = tool_call(&server, "get_project", json!({})).await;
+    assert_eq!(neither["isError"], true);
+
+    let unknown = tool_call(&server, "get_project", json!({ "slug": "missing" })).await;
+    assert_eq!(unknown["isError"], true);
+    assert!(payload(&unknown)["error"]
+        .as_str()
+        .unwrap()
+        .contains("project not found"));
+}
+
+#[tokio::test]
+async fn tool_results_are_structured_and_annotated() {
+    let (server, _dir) = test_server().await;
+
+    let created = tool_call(&server, "create_project", json!({ "name": "Coffee Shop" })).await;
+    assert_eq!(created["isError"], false);
+    assert_eq!(created["structuredContent"]["slug"], "coffee-shop");
+    assert_eq!(
+        created["content"][0]["text"].as_str().unwrap(),
+        serde_json::to_string_pretty(&payload(&created)).unwrap()
+    );
+
+    let listed = tool_call(&server, "list_projects", json!({})).await;
+    assert!(listed["structuredContent"]["items"].is_array());
+    assert_eq!(
+        listed["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let invalid = tool_call(&server, "get_project", json!({ "slug": "missing" })).await;
+    assert_eq!(invalid["isError"], true);
+    assert!(invalid.get("structuredContent").is_none());
+
+    let response = rpc(
+        &server,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    let tools = tools_of(&response);
+    let annotation = |name: &str| -> Value {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .map(|tool| tool["annotations"].clone())
+            .unwrap_or(Value::Null)
+    };
+    for read in [
+        "list_projects",
+        "get_project",
+        "list_attempts",
+        "get_attempt",
+        "wait_for_attempt",
+    ] {
+        assert_eq!(annotation(read)["readOnlyHint"], true, "{read}");
+        assert_eq!(annotation(read)["destructiveHint"], false, "{read}");
+        assert_eq!(annotation(read)["openWorldHint"], false, "{read}");
+    }
+    for write in ["create_project", "submit_attempt"] {
+        assert_eq!(annotation(write)["readOnlyHint"], false, "{write}");
+    }
+}
+
+#[tokio::test]
+async fn initialize_instructions_name_the_workflow() {
+    let (server, _dir) = test_server().await;
+    let response = rpc(
+        &server,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+    )
+    .await;
+    let instructions = response["result"]["instructions"].as_str().unwrap();
+    for tool in ["create_project", "submit_attempt", "wait_for_attempt"] {
+        assert!(instructions.contains(tool), "instructions mention {tool}");
+    }
+}
+
+#[tokio::test]
+async fn wait_for_attempt_returns_terminal_timeout_and_errors() {
+    let (server, _dir) = test_server().await;
+    let project = payload(&tool_call(&server, "create_project", json!({ "name": "notes" })).await);
+    let project_id = Uuid::parse_str(project["id"].as_str().unwrap()).unwrap();
+    let project = server.factory.get_project(project_id).await.unwrap();
+
+    let queued = Attempt::new(&project, "wait test");
+    server
+        .factory
+        .store()
+        .insert_attempt(queued.clone())
+        .await
+        .unwrap();
+
+    let timed_out = tool_call(
+        &server,
+        "wait_for_attempt",
+        json!({ "id": queued.id, "timeout_ms": 50 }),
+    )
+    .await;
+    assert_eq!(timed_out["isError"], false);
+    assert_eq!(payload(&timed_out)["stage"], "queued");
+
+    let mut failed = queued.clone();
+    failed.stage = Stage::Failed;
+    failed.error = Some("boom".into());
+    server
+        .factory
+        .store()
+        .update_attempt(failed.clone())
+        .await
+        .unwrap();
+
+    let terminal = tool_call(
+        &server,
+        "wait_for_attempt",
+        json!({ "id": failed.id, "timeout_ms": 0 }),
+    )
+    .await;
+    assert_eq!(terminal["isError"], false);
+    assert_eq!(payload(&terminal)["stage"], "failed");
+
+    let clamped = tool_call(
+        &server,
+        "wait_for_attempt",
+        json!({ "id": failed.id, "timeout_ms": -100 }),
+    )
+    .await;
+    assert_eq!(clamped["isError"], false);
+
+    let unknown = tool_call(
+        &server,
+        "wait_for_attempt",
+        json!({ "id": Uuid::new_v4(), "timeout_ms": 0 }),
+    )
+    .await;
+    assert_eq!(unknown["isError"], true);
+
+    let invalid = tool_call(
+        &server,
+        "wait_for_attempt",
+        json!({ "id": failed.id, "timeout_ms": "soon" }),
+    )
+    .await;
+    assert_eq!(invalid["isError"], true);
+}
+
+async fn http_post(server: &Server, message: Value) -> (StatusCode, Value) {
+    let response = common::call_raw(
+        &server.router(),
+        Method::POST,
+        "/mcp",
+        Some("application/json"),
+        Body::from(message.to_string()),
+    )
+    .await;
+    let status = response.status();
+    (status, common::json(response).await)
+}
+
+#[tokio::test]
+async fn http_transport_is_stateless_and_matches_stdio() {
+    let (server, _dir) = test_server().await;
+
+    let (status, initialized) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test" } }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "workbench");
+
+    let (status, listed) = http_post(
+        &server,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let stdio = rpc(
+        &server,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+    )
+    .await;
+    assert_eq!(listed["result"], stdio["result"]);
+
+    let (status, created) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "create_project", "arguments": { "name": "HTTP Shop" } }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(created["result"]["isError"], false);
+    assert_eq!(created["result"]["structuredContent"]["slug"], "http-shop");
+
+    let notification = common::call_raw(
+        &server.router(),
+        Method::POST,
+        "/mcp",
+        Some("application/json"),
+        Body::from(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string()),
+    )
+    .await;
+    assert_eq!(notification.status(), StatusCode::ACCEPTED);
+    assert!(common::text(notification).await.is_empty());
+}
+
+#[tokio::test]
+async fn http_transport_rejects_cross_origin_and_unsupported_methods() {
+    let (server, _dir) = test_server().await;
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::HOST, "workbench.local")
+        .header(header::ORIGIN, "http://evil.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string(),
+        ))
+        .unwrap();
+    let response = server.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let get = common::call(&server.router(), Method::GET, "/mcp", None).await;
+    assert_eq!(get.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let delete = common::call(&server.router(), Method::DELETE, "/mcp", None).await;
+    assert_eq!(delete.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
