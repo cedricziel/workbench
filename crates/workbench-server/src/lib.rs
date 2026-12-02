@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod chat;
 pub mod mcp;
 pub mod web;
@@ -6,10 +7,13 @@ use anyhow::Context;
 use std::path::PathBuf;
 use std::sync::Arc;
 use workbench_adapters::{
-    write_askpass_script, ForgejoRepository, LocalDeployer, LocalRepository, OpenAiChatModel,
-    StaticBuilder, TemplateAgent,
+    write_askpass_script, ForgejoRepository, LocalDeployer, LocalRepository, OidcProvider,
+    OpenAiChatModel, StaticBuilder, TemplateAgent,
 };
-use workbench_core::{Config, Factory, Repository, SqliteStore};
+use workbench_core::{
+    AuthService, BearerAuthenticator, Config, Factory, Repository, SessionAuthenticator,
+    SessionStore, SqliteStore, Store,
+};
 
 /// Composition root: everything the surfaces need, built once at startup.
 ///
@@ -19,6 +23,7 @@ pub struct Server {
     pub factory: Arc<Factory>,
     pub deployments_dir: PathBuf,
     chat: Option<Arc<chat::ChatService>>,
+    auth: Option<Arc<AuthService>>,
 }
 
 impl Server {
@@ -41,7 +46,30 @@ impl Server {
             SqliteStore::open(&db_path)
                 .with_context(|| format!("failed to open {}", db_path.display()))?,
         );
+        let sessions: Arc<dyn SessionStore> = store.clone();
+        let store: Arc<dyn Store> = store;
         write_askpass_script(&paths.askpass_path())?;
+
+        let auth = match config.auth() {
+            Some(auth_config) => {
+                let provider = Arc::new(OidcProvider::new(auth_config.oidc())?);
+                let bearer = Arc::new(BearerAuthenticator::new(auth_config.api_tokens().to_vec()));
+                let session = Arc::new(SessionAuthenticator::new(Arc::clone(&sessions)));
+                let service = Arc::new(AuthService::new(
+                    provider,
+                    sessions,
+                    vec![bearer, session],
+                    auth_config.session_ttl(),
+                    auth_config.cookie_secure(),
+                ));
+                service
+                    .prune_sessions()
+                    .await
+                    .context("failed to prune expired sessions")?;
+                Some(service)
+            }
+            None => None,
+        };
 
         let repository: Arc<dyn Repository> = match config.forgejo() {
             Some(forgejo) => Arc::new(ForgejoRepository::new(forgejo, paths.askpass_path())?),
@@ -71,12 +99,14 @@ impl Server {
         tracing::info!(
             deployments = %deployments_dir.display(),
             conversation = chat.is_some(),
+            authentication = auth.as_ref().map(|auth| auth.provider_name()),
             "workbench server initialized"
         );
         Ok(Self {
             factory,
             deployments_dir,
             chat,
+            auth,
         })
     }
 
@@ -85,6 +115,7 @@ impl Server {
             factory: Arc::clone(&self.factory),
             deployments_dir: self.deployments_dir.clone(),
             chat: self.chat.clone(),
+            auth: self.auth.clone(),
         }
     }
 

@@ -19,11 +19,14 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 uuid.workspace = true
 workbench-adapters = { path = "../workbench-adapters" }
 workbench-core = { path = "../workbench-core" }
 
 [dev-dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
+workbench-core = { path = "../workbench-core", features = ["testing"] }
