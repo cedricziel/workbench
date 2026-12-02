@@ -40,6 +40,11 @@ PID=$!
 trap 'kill $PID 2>/dev/null || true; rm -rf "$DATA"' EXIT
 sleep 0.7
 
+# Subscribe before mutating so project.created and project.updated are captured.
+curl -sS -N --max-time 4 "http://127.0.0.1:$PORT/api/events" >"$DATA/events.sse" 2>/dev/null &
+EVENTS_PID=$!
+sleep 0.3
+
 PROJECT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects" \
   -H 'content-type: application/json' \
   -d '{"name":"Smoke Test"}')
@@ -52,6 +57,14 @@ curl -fsS "http://127.0.0.1:$PORT/openapi.json" \
 RENAMED=$(curl -sS -X PATCH "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID" \
   -H 'content-type: application/json' -d '{"name":"Smoke Renamed"}')
 printf '%s' "$RENAMED" | python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["name"] == "Smoke Renamed" and p["slug"] == sys.argv[1]' "$SLUG"
+
+sleep 0.3
+kill "$EVENTS_PID" 2>/dev/null || true
+wait "$EVENTS_PID" 2>/dev/null || true
+grep -q '^event: resync' "$DATA/events.sse"
+grep -q '^event: project.created' "$DATA/events.sse"
+grep -q '^event: project.updated' "$DATA/events.sse"
+grep -q '^id: ' "$DATA/events.sse"
 
 ATTEMPT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/attempts" \
   -H 'content-type: application/json' \
@@ -261,6 +274,11 @@ deploy as part of routine checks.
 - UI sidebar: create, select, rename, and delete projects. Open `/` against the
   smoke-test server and confirm the sidebar updates without a reload. When a
   browser is unavailable, the project API calls above cover the same paths.
+- Live updates: `GET /api/events` starts with `resync`, carries `event:` and
+  `id:` frames, and forwards `project.created`/`project.updated`. In a browser,
+  open two tabs, mutate a project in one, and confirm the other updates; start
+  an attempt and confirm its card advances stage and exposes the deployment
+  link without a reload.
 - Real binary: create project, submit attempt, deploy, served page, console
   shell, HTTP MCP, chat stream or `503` (steps 2-3).
 - Container image builds, contains git, becomes healthy, serves the API (step 4).
