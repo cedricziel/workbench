@@ -2,14 +2,14 @@ use crate::domain::{Attempt, AttemptId, Counts, LogLine, Project, ProjectId, Sta
 use crate::ports::Store;
 use crate::{Error, Result};
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::types::Type;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-const USER_VERSION: i64 = 1;
+const USER_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS projects (
   repository_url TEXT NOT NULL,
   url            TEXT NOT NULL,
   created_at     TEXT NOT NULL,
-  updated_at     TEXT NOT NULL
+  updated_at     TEXT NOT NULL,
+  deleted_at     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -114,8 +115,9 @@ impl Store for SqliteStore {
     async fn insert_project(&self, project: Project) -> Result<()> {
         self.with_conn(move |conn| {
             conn.execute(
-                "INSERT INTO projects (id, slug, name, repository_url, url, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO projects
+                 (id, slug, name, repository_url, url, created_at, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     project.id.to_string(),
                     project.slug,
@@ -124,6 +126,7 @@ impl Store for SqliteStore {
                     project.url,
                     project.created_at,
                     project.updated_at,
+                    project.deleted_at,
                 ],
             )
             .map_err(constraint_err)?;
@@ -135,8 +138,8 @@ impl Store for SqliteStore {
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>> {
         self.with_conn(move |conn| {
             conn.query_row(
-                "SELECT id, slug, name, repository_url, url, created_at, updated_at
-                 FROM projects WHERE id = ?1",
+                "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
+                 FROM projects WHERE id = ?1 AND deleted_at IS NULL",
                 params![id.to_string()],
                 project_from_row,
             )
@@ -150,8 +153,8 @@ impl Store for SqliteStore {
         let slug = slug.to_string();
         self.with_conn(move |conn| {
             conn.query_row(
-                "SELECT id, slug, name, repository_url, url, created_at, updated_at
-                 FROM projects WHERE slug = ?1",
+                "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
+                 FROM projects WHERE slug = ?1 AND deleted_at IS NULL",
                 params![slug],
                 project_from_row,
             )
@@ -165,8 +168,8 @@ impl Store for SqliteStore {
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, slug, name, repository_url, url, created_at, updated_at
-                     FROM projects ORDER BY seq DESC",
+                    "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
+                     FROM projects WHERE deleted_at IS NULL ORDER BY seq DESC",
                 )
                 .map_err(db_err)?;
             let rows = stmt
@@ -175,6 +178,34 @@ impl Store for SqliteStore {
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(db_err)?;
             Ok(rows)
+        })
+        .await
+    }
+
+    async fn update_project(&self, project: Project) -> Result<bool> {
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE projects SET name = ?1, updated_at = ?2
+                     WHERE id = ?3 AND deleted_at IS NULL",
+                    params![project.name, project.updated_at, project.id.to_string(),],
+                )
+                .map_err(db_err)?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    async fn soft_delete_project(&self, id: ProjectId, deleted_at: DateTime<Utc>) -> Result<bool> {
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE projects SET deleted_at = ?1, updated_at = ?1
+                     WHERE id = ?2 AND deleted_at IS NULL",
+                    params![deleted_at, id.to_string()],
+                )
+                .map_err(db_err)?;
+            Ok(changed == 1)
         })
         .await
     }
@@ -221,9 +252,11 @@ impl Store for SqliteStore {
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
         self.with_conn(move |conn| {
             conn.query_row(
-                "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
-                        created_at, updated_at
-                 FROM attempts WHERE id = ?1",
+                "SELECT a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
+                        a.deployment, a.created_at, a.updated_at
+                 FROM attempts a
+                 JOIN projects p ON p.id = a.project_id
+                 WHERE a.id = ?1 AND p.deleted_at IS NULL",
                 params![id.to_string()],
                 attempt_from_row,
             )
@@ -323,7 +356,11 @@ impl Store for SqliteStore {
     async fn counts(&self) -> Result<Counts> {
         self.with_conn(|conn| {
             conn.query_row(
-                "SELECT (SELECT COUNT(*) FROM projects), (SELECT COUNT(*) FROM attempts)",
+                "SELECT
+                   (SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL),
+                   (SELECT COUNT(*) FROM attempts a
+                    JOIN projects p ON p.id = a.project_id
+                    WHERE p.deleted_at IS NULL)",
                 [],
                 |row| {
                     Ok(Counts {
@@ -347,6 +384,7 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         url: row.get(4)?,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
+        deleted_at: row.get(7)?,
     })
 }
 
@@ -683,6 +721,79 @@ mod tests {
                 .await
                 .unwrap(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_project_updates_name_and_timestamp_only() {
+        let (_dir, store) = store().await;
+        let mut project = project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+
+        project.name = "Notes Pro".into();
+        project.updated_at = Utc::now();
+        assert!(store.update_project(project.clone()).await.unwrap());
+
+        let loaded = store.get_project(project.id).await.unwrap().unwrap();
+        assert_eq!(loaded.name, "Notes Pro");
+        assert_eq!(loaded.slug, "notes");
+        assert_eq!(loaded.url, project.url);
+        assert_eq!(loaded.repository_url, project.repository_url);
+        assert_eq!(loaded.updated_at, project.updated_at);
+    }
+
+    #[tokio::test]
+    async fn soft_delete_hides_projects_and_their_attempts() {
+        let (_dir, store) = store().await;
+        let live = project("live");
+        let deleted = project("deleted");
+        store.insert_project(live.clone()).await.unwrap();
+        store.insert_project(deleted.clone()).await.unwrap();
+
+        let live_attempt = Attempt::new(&live, "live");
+        let deleted_attempt = Attempt::new(&deleted, "deleted");
+        store.insert_attempt(live_attempt.clone()).await.unwrap();
+        store.insert_attempt(deleted_attempt.clone()).await.unwrap();
+
+        let deleted_at = Utc::now();
+        assert!(store
+            .soft_delete_project(deleted.id, deleted_at)
+            .await
+            .unwrap());
+        assert!(!store
+            .soft_delete_project(deleted.id, Utc::now())
+            .await
+            .unwrap());
+
+        assert!(store.get_project(deleted.id).await.unwrap().is_none());
+        assert!(store
+            .get_project_by_slug("deleted")
+            .await
+            .unwrap()
+            .is_none());
+        let listed = store.list_projects().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, live.id);
+
+        assert!(store
+            .get_attempt(deleted_attempt.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.list_attempts(deleted.id).await.unwrap().len(),
+            1,
+            "attempt listing itself is not filtered; callers resolve the project first"
+        );
+        assert!(store.get_attempt(live_attempt.id).await.unwrap().is_some());
+
+        let counts = store.counts().await.unwrap();
+        assert_eq!(
+            counts,
+            Counts {
+                projects: 1,
+                attempts: 1
+            }
         );
     }
 

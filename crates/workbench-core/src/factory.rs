@@ -135,6 +135,35 @@ impl Factory {
         self.store.get_project_by_slug(slug).await
     }
 
+    /// Changes a live project's display name. The slug and deployment URL are
+    /// derived at creation and never move.
+    pub async fn rename_project(&self, id: ProjectId, name: &str) -> Result<Project> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::InvalidRequest("name must not be empty".into()));
+        }
+        let mut project = self.get_project(id).await?;
+        project.name = name.to_string();
+        project.updated_at = chrono::Utc::now();
+        if !self.store.update_project(project.clone()).await? {
+            return Err(Error::ProjectNotFound(id));
+        }
+        Ok(project)
+    }
+
+    /// Soft-deletes a live project. Records, repositories, and deployments stay
+    /// on disk; every read path hides the project and its attempts.
+    pub async fn delete_project(&self, id: ProjectId) -> Result<Project> {
+        let mut project = self.get_project(id).await?;
+        let deleted_at = chrono::Utc::now();
+        if !self.store.soft_delete_project(id, deleted_at).await? {
+            return Err(Error::ProjectNotFound(id));
+        }
+        project.deleted_at = Some(deleted_at);
+        project.updated_at = deleted_at;
+        Ok(project)
+    }
+
     pub async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>> {
         self.get_project(project).await?;
         self.store.list_attempts(project).await
@@ -827,6 +856,88 @@ mod tests {
         assert_eq!(listed[0].id, a.id);
         assert_eq!(h.factory.get_attempt(b.id).await.unwrap().id, b.id);
         assert_eq!(h.factory.get_project(second.id).await.unwrap().slug, "two");
+    }
+
+    #[tokio::test]
+    async fn rename_changes_only_the_display_name() {
+        let h = harness();
+        let project = h.factory.create_project(Some("Coffee Shop")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+
+        let renamed = h
+            .factory
+            .rename_project(project.id, "  Roastery  ")
+            .await
+            .unwrap();
+        assert_eq!(renamed.name, "Roastery");
+        assert_eq!(renamed.slug, "coffee-shop");
+        assert_eq!(renamed.url, project.url);
+        assert!(renamed.updated_at > project.updated_at);
+        assert!(renamed.deleted_at.is_none());
+
+        let blank = h
+            .factory
+            .rename_project(project.id, "   ")
+            .await
+            .unwrap_err();
+        assert!(matches!(blank, Error::InvalidRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn delete_hides_the_project_and_its_attempts() {
+        let h = harness();
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let attempt = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        wait_terminal(h.store.as_ref(), attempt.id).await;
+
+        let deleted = h.factory.delete_project(project.id).await.unwrap();
+        assert!(deleted.deleted_at.is_some());
+
+        assert!(matches!(
+            h.factory.get_project(project.id).await.unwrap_err(),
+            Error::ProjectNotFound(_)
+        ));
+        assert!(h.factory.list_projects().await.unwrap().is_empty());
+        assert!(h
+            .factory
+            .get_project_by_slug("notes")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            h.factory.get_attempt(attempt.id).await.unwrap_err(),
+            Error::AttemptNotFound(_)
+        ));
+        assert!(matches!(
+            h.factory.list_attempts(project.id).await.unwrap_err(),
+            Error::ProjectNotFound(_)
+        ));
+        assert!(matches!(
+            h.factory
+                .submit_attempt(project.id, "later")
+                .await
+                .unwrap_err(),
+            Error::ProjectNotFound(_)
+        ));
+        assert!(matches!(
+            h.factory.delete_project(project.id).await.unwrap_err(),
+            Error::ProjectNotFound(_)
+        ));
+        assert_eq!(h.store.counts().await.unwrap().projects, 0);
+        assert_eq!(h.store.counts().await.unwrap().attempts, 0);
+
+        // The rows are still stored for a future restore.
+        assert!(h.store.get_project(project.id).await.unwrap().is_none());
+        let counts: i64 = {
+            let conn = rusqlite::Connection::open(h.store.path()).unwrap();
+            conn.query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(counts, 1);
     }
 
     #[tokio::test]

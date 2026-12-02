@@ -21,6 +21,9 @@ pub struct Project {
     pub url: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Set when the project is soft-deleted. Deleted projects are hidden from
+    /// every read while their rows, repository, and deployments stay on disk.
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 impl Project {
@@ -39,6 +42,7 @@ impl Project {
             repository_url: repository_url.into(),
             created_at: now,
             updated_at: now,
+            deleted_at: None,
         }
     }
 }
@@ -412,6 +416,15 @@ mod tests {
         assert_eq!(project.slug, "coffee-shop");
         assert_eq!(project.url, "/apps/projects/coffee-shop/");
         assert_eq!(project.created_at, project.updated_at);
+        assert!(project.deleted_at.is_none());
+    }
+
+    #[test]
+    fn project_serializes_a_null_deletion_marker() {
+        let project = Project::new("notes", "Notes", "file:///repos/notes.git");
+        let value = serde_json::to_value(&project).unwrap();
+        assert!(value.get("deleted_at").is_some());
+        assert!(value["deleted_at"].is_null());
     }
 
     #[test]

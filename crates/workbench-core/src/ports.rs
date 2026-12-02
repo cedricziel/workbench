@@ -85,6 +85,17 @@ pub trait Store: Send + Sync {
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>>;
     async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>>;
     async fn list_projects(&self) -> Result<Vec<Project>>;
+    /// Updates a live project's name and `updated_at`. Slug, repository URL,
+    /// deployment URL, and the deletion marker are immutable here. Returns
+    /// whether a live row changed.
+    async fn update_project(&self, project: Project) -> Result<bool>;
+    /// Sets `deleted_at` when the project is still live. Returns whether a row
+    /// changed.
+    async fn soft_delete_project(
+        &self,
+        id: ProjectId,
+        deleted_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool>;
     async fn touch_project(&self, id: ProjectId) -> Result<()>;
 
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()>;
