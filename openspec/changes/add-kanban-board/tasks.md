@@ -47,4 +47,4 @@
 
 - [x] 5.1 Document the board model, stage policy, default stages, routes, tools, and live behavior in `docs/architecture.md` and `README.md`; verify every documented route, tool, and field matches the registry
 - [x] 5.2 Update `.opencode/skills/verify/SKILL.md` with board smoke checks: create a project, create and move a card, auto-start, success routing, retry exhaustion, cycle refusal, overview, and live refresh; verify the skill runs end to end
-- [ ] 5.3 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cd ui && pnpm test && pnpm build`, and `python3 scripts/test_deploy_truenas.py`; verify all pass
+- [x] 5.3 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cd ui && pnpm test && pnpm build`, and `python3 scripts/test_deploy_truenas.py`; verify all pass
