@@ -8,7 +8,7 @@ pub const RESTART_REASON: &str = "attempt interrupted by restart";
 /// Startup recovery: fail interrupted attempts, then point every project at its
 /// newest deployed attempt.
 pub async fn recover(store: &dyn Store, deployer: &dyn Deployer) -> Result<usize> {
-    let failed = store.fail_non_terminal_attempts(RESTART_REASON).await?;
+    let failed = store.fail_running_attempts(RESTART_REASON).await?;
     if failed > 0 {
         tracing::warn!(attempts = failed, "marked interrupted attempts as failed");
     }
@@ -40,8 +40,9 @@ pub async fn reconcile_deployments(store: &dyn Store, deployer: &dyn Deployer) -
 mod tests {
     use super::*;
     use crate::domain::{Attempt, Deployment, Project};
+    use crate::test_support::TestDatabase;
     use crate::testing::FakeDeployer;
-    use crate::{Error, SqliteStore};
+    use crate::{Error, PostgresStore};
     use std::sync::Arc;
 
     fn project(slug: &str) -> Project {
@@ -56,13 +57,13 @@ mod tests {
         }
     }
 
-    async fn setup() -> (tempfile::TempDir, Arc<SqliteStore>) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(dir.path().join("workbench.db")).unwrap();
-        (dir, Arc::new(store))
+    async fn setup() -> (TestDatabase, Arc<PostgresStore>) {
+        let db = TestDatabase::start().await;
+        let store = PostgresStore::connect(db.url()).await.unwrap();
+        (db, Arc::new(store))
     }
 
-    async fn deployed(store: &SqliteStore, project: &Project, prompt: &str) -> Attempt {
+    async fn deployed(store: &PostgresStore, project: &Project, prompt: &str) -> Attempt {
         let mut attempt = Attempt::new(project, prompt);
         attempt.stage = Stage::Deployed;
         attempt.deployment = Some(deployment());
@@ -72,7 +73,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_pointer_is_created_for_the_newest_deployed_attempt() {
-        let (_dir, store) = setup().await;
+        let (_db, store) = setup().await;
         let project = project("notes");
         store.insert_project(project.clone()).await.unwrap();
         let older = deployed(store.as_ref(), &project, "older").await;
@@ -89,7 +90,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_pointer_is_replaced_by_the_newest_deployed_attempt() {
-        let (_dir, store) = setup().await;
+        let (_db, store) = setup().await;
         let project = project("notes");
         store.insert_project(project.clone()).await.unwrap();
         let deployed_attempt = deployed(store.as_ref(), &project, "deployed").await;
@@ -109,7 +110,7 @@ mod tests {
 
     #[tokio::test]
     async fn projects_without_a_deployed_attempt_lose_their_pointer() {
-        let (_dir, store) = setup().await;
+        let (_db, store) = setup().await;
         let project = project("notes");
         store.insert_project(project.clone()).await.unwrap();
         let mut queued = Attempt::new(&project, "queued");
@@ -126,7 +127,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_fails_interrupted_attempts_before_reconciling() {
-        let (_dir, store) = setup().await;
+        let (_db, store) = setup().await;
         let project = project("notes");
         store.insert_project(project.clone()).await.unwrap();
         let deployed_attempt = deployed(store.as_ref(), &project, "deployed").await;
@@ -171,7 +172,7 @@ mod tests {
             }
         }
 
-        let (_dir, store) = setup().await;
+        let (_db, store) = setup().await;
         let project = project("notes");
         store.insert_project(project.clone()).await.unwrap();
         deployed(store.as_ref(), &project, "deployed").await;

@@ -29,4 +29,4 @@ async-trait.workspace = true
 chrono.workspace = true
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
-workbench-core = { path = "../workbench-core", features = ["testing"] }
+workbench-core = { path = "../workbench-core", features = ["testing", "test-support"] }

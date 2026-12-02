@@ -231,14 +231,19 @@ wait phase).
 
 ## Behavior and limits
 
-- **Persistence:** the compose file uses the named volume `workbench-data`
-  mounted at `/data`. Projects, attempts, logs, and deployment pointers live in
-  SQLite at `/data/workbench.db` plus git repositories and deployment trees
-  under the same volume. They survive image pulls and redeploys.
+- **Persistence:** the compose file runs a `postgres` service with the named
+  volume `workbench-db` at `/var/lib/postgresql/data`, and points workbench at
+  it with `WORKBENCH_DATABASE_URL`. Projects, attempts, logs, threads, and work
+  items live there. Git repositories and deployment trees stay in the
+  `workbench-data` volume at `/data`. Both survive image pulls and redeploys.
+- **Database password:** `WORKBENCH_DATABASE_PASSWORD` sets the Postgres
+  password (default `workbench`) and is interpolated into the URL. Avoid
+  characters that need percent-encoding; the URL is passed as an environment
+  value, never on a command line.
 - **Fresh data, no migration:** workbench never imports the earlier job-based
-  layout (`jobs/`, `apps/<uuid>/`, in-memory history). Point it at a fresh
-  `WORKBENCH_DATA_DIR` — or remove the volume — when upgrading from that
-  layout, and keep it fresh on rollback too.
+  layout (`jobs/`, `apps/<uuid>/`, in-memory history) or a SQLite database.
+  Point it at a fresh database — or remove the `workbench-db` volume — when
+  upgrading from a layout that had one, and keep it fresh on rollback too.
 - **Image updates:** an existing app is updated with `app_pull_images` and
   `redeploy: true`, so `:latest` is actually pulled. The script polls the
   returned job and fails if it ends `FAILED` or `ABORTED`.

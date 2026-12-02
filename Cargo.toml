@@ -32,15 +32,18 @@ reqwest = { version = "0.13", default-features = false, features = [
     "rustls",
     "stream",
 ] }
-rusqlite = { version = "0.43", default-features = false, features = [
-    "bundled",
-    "chrono",
-    "uuid",
-] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "postgres",
+    "chrono",
+    "json",
+    "uuid",
+] }
 tempfile = "3"
+testcontainers = "0.24"
 thiserror = "2"
 tokio = { version = "1", features = [
     "fs",

@@ -11,8 +11,8 @@ use workbench_adapters::{
     OpenAiChatModel, StaticBuilder, TemplateAgent,
 };
 use workbench_core::{
-    AuthService, BearerAuthenticator, Config, Factory, Repository, SessionAuthenticator,
-    SessionStore, SqliteStore, Store,
+    AuthService, BearerAuthenticator, Config, Factory, PostgresStore, Repository,
+    SessionAuthenticator, SessionStore, Store,
 };
 
 /// Composition root: everything the surfaces need, built once at startup.
@@ -41,10 +41,10 @@ impl Server {
             .context("failed to create the workbench data directories")?;
         config.check_git()?;
 
-        let db_path = paths.db_path();
         let store = Arc::new(
-            SqliteStore::open(&db_path)
-                .with_context(|| format!("failed to open {}", db_path.display()))?,
+            PostgresStore::connect(config.database_url())
+                .await
+                .context("failed to open the workbench database")?,
         );
         let sessions: Arc<dyn SessionStore> = store.clone();
         let store: Arc<dyn Store> = store;

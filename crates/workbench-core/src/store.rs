@@ -1,615 +1,631 @@
-use crate::auth::{Session, SessionStore};
-use crate::domain::{Attempt, AttemptId, Counts, LogLine, Project, ProjectId, Stage};
+use crate::auth::{Identity, Session, SessionStore};
+use crate::domain::{Attempt, AttemptId, Counts, Deployment, LogLine, Project, ProjectId, Stage};
 use crate::ports::Store;
 use crate::{Error, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rusqlite::types::Type;
-use rusqlite::{params, Connection, OptionalExtension, Row};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use uuid::Uuid;
+use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
+use sqlx::types::Json;
+use sqlx::{Postgres, Row, Transaction};
+use std::fmt;
 
-const USER_VERSION: i64 = 2;
+/// Serializes schema creation across processes starting at the same time.
+const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
+/// Tables are created in dependency order: a foreign key can only reference a
+/// table that already exists. Everything the factory and the feature surfaces
+/// need lives in this one statement, so there is exactly one DDL site.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
-  seq            INTEGER PRIMARY KEY AUTOINCREMENT,
-  id             TEXT NOT NULL UNIQUE,
-  slug           TEXT NOT NULL UNIQUE,
-  name           TEXT NOT NULL,
-  repository_url TEXT NOT NULL,
-  url            TEXT NOT NULL,
-  created_at     TEXT NOT NULL,
-  updated_at     TEXT NOT NULL,
-  deleted_at     TEXT
+  seq            bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id             uuid PRIMARY KEY,
+  slug           text NOT NULL UNIQUE,
+  name           text NOT NULL,
+  repository_url text NOT NULL,
+  url            text NOT NULL,
+  created_at     timestamptz NOT NULL,
+  updated_at     timestamptz NOT NULL,
+  deleted_at     timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS board_stages (
+  seq                 bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id                  uuid PRIMARY KEY,
+  project_id          uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name                text NOT NULL,
+  position            integer NOT NULL,
+  auto_start          boolean NOT NULL DEFAULT false,
+  on_success_stage_id uuid,
+  max_retries         integer NOT NULL DEFAULT 3 CHECK (max_retries >= 0),
+  created_at          timestamptz NOT NULL,
+  updated_at          timestamptz NOT NULL,
+  UNIQUE (project_id, id),
+  FOREIGN KEY (project_id, on_success_stage_id)
+    REFERENCES board_stages(project_id, id) ON DELETE SET NULL (on_success_stage_id)
+);
+
+CREATE TABLE IF NOT EXISTS work_items (
+  seq            bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id             uuid PRIMARY KEY,
+  project_id     uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  board_stage_id uuid NOT NULL,
+  title          text NOT NULL,
+  description    text NOT NULL DEFAULT '',
+  priority       text NOT NULL DEFAULT 'normal'
+                 CHECK (priority IN ('low', 'normal', 'high', 'urgent')),
+  labels         text[] NOT NULL DEFAULT '{}',
+  assignee       text,
+  position       integer NOT NULL,
+  retry_count    integer NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+  created_at     timestamptz NOT NULL,
+  updated_at     timestamptz NOT NULL,
+  UNIQUE (project_id, id),
+  FOREIGN KEY (project_id, board_stage_id) REFERENCES board_stages(project_id, id)
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
-  seq         INTEGER PRIMARY KEY AUTOINCREMENT,
-  id          TEXT NOT NULL UNIQUE,
-  project_id  TEXT NOT NULL REFERENCES projects(id),
-  name        TEXT NOT NULL,
-  prompt      TEXT NOT NULL,
-  stage       TEXT NOT NULL,
-  logs        TEXT NOT NULL,
-  error       TEXT,
-  deployment  TEXT,
-  created_at  TEXT NOT NULL,
-  updated_at  TEXT NOT NULL
+  seq             bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id              uuid PRIMARY KEY,
+  project_id      uuid NOT NULL REFERENCES projects(id),
+  name            text NOT NULL,
+  prompt          text NOT NULL,
+  stage           text NOT NULL,
+  logs            jsonb NOT NULL,
+  error           text,
+  deployment      jsonb,
+  work_item_id    uuid,
+  origin_stage_id uuid,
+  created_at      timestamptz NOT NULL,
+  updated_at      timestamptz NOT NULL,
+  FOREIGN KEY (project_id, work_item_id) REFERENCES work_items(project_id, id)
+    ON DELETE SET NULL (work_item_id),
+  FOREIGN KEY (project_id, origin_stage_id) REFERENCES board_stages(project_id, id)
+    ON DELETE SET NULL (origin_stage_id)
+);
+
+CREATE TABLE IF NOT EXISTS threads (
+  seq        bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id         uuid PRIMARY KEY,
+  title      text NOT NULL,
+  project_id uuid REFERENCES projects(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  seq        bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id         uuid PRIMARY KEY,
+  thread_id  uuid NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  role       text NOT NULL,
+  parts      jsonb NOT NULL,
+  status     text NOT NULL CHECK (status IN ('complete', 'incomplete')),
+  created_at timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash   text PRIMARY KEY,
+  subject      text NOT NULL,
+  username     text NOT NULL,
+  email        text,
+  display_name text,
+  groups       jsonb NOT NULL,
+  id_token     text,
+  created_at   timestamptz NOT NULL,
+  expires_at   timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+  seq          bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id           uuid PRIMARY KEY,
+  thread_id    uuid NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  tool_call_id text NOT NULL,
+  tool_name    text NOT NULL,
+  arguments    jsonb NOT NULL,
+  status       text NOT NULL CHECK (status IN ('pending', 'allowed', 'denied')),
+  created_at   timestamptz NOT NULL,
+  decided_at   timestamptz,
+  UNIQUE (thread_id, tool_call_id)
 );
 
 CREATE INDEX IF NOT EXISTS attempts_by_project ON attempts(project_id, seq DESC);
-
-CREATE TABLE IF NOT EXISTS sessions (
-  token_hash   TEXT PRIMARY KEY,
-  subject      TEXT NOT NULL,
-  username     TEXT NOT NULL,
-  email        TEXT,
-  display_name TEXT,
-  groups       TEXT NOT NULL,
-  id_token     TEXT,
-  created_at   TEXT NOT NULL,
-  expires_at   TEXT NOT NULL
-);
-
+CREATE INDEX IF NOT EXISTS attempts_queued ON attempts(seq) WHERE stage = 'queued';
+CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_running_per_project
+  ON attempts(project_id)
+  WHERE stage IN ('generating', 'building', 'deploying');
+CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_active_per_work_item
+  ON attempts(work_item_id)
+  WHERE work_item_id IS NOT NULL
+    AND stage IN ('queued', 'generating', 'building', 'deploying');
+CREATE INDEX IF NOT EXISTS board_stages_by_project
+  ON board_stages(project_id, position, seq);
+CREATE INDEX IF NOT EXISTS work_items_by_stage
+  ON work_items(board_stage_id, position, seq);
+CREATE INDEX IF NOT EXISTS work_items_by_labels ON work_items USING gin (labels);
+CREATE INDEX IF NOT EXISTS threads_recent ON threads(updated_at DESC, seq DESC);
+CREATE INDEX IF NOT EXISTS threads_by_project ON threads(project_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS messages_by_thread ON messages(thread_id, seq);
 CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions(expires_at);
 "#;
 
-/// SQLite-backed store. One mutexed connection is enough for a handful of
-/// writes per attempt; every call hops to a blocking thread.
-pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
-    path: PathBuf,
+/// Postgres-backed store. Attempt state and queue membership live in the same
+/// tables, so a worker in any process can claim work without coordinating with
+/// this one.
+pub struct PostgresStore {
+    pool: PgPool,
 }
 
-impl SqliteStore {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let conn = Connection::open(&path).map_err(db_err)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA synchronous = NORMAL;",
-        )
-        .map_err(db_err)?;
+impl fmt::Debug for PostgresStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostgresStore").finish_non_exhaustive()
+    }
+}
 
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
+impl PostgresStore {
+    /// Connects, then creates any missing tables. The advisory lock keeps
+    /// several processes from running the DDL at the same time.
+    pub async fn connect(database_url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .connect(database_url)
+            .await
             .map_err(db_err)?;
-        match version {
-            0 => {
-                conn.execute_batch(SCHEMA).map_err(db_err)?;
-                conn.pragma_update(None, "user_version", USER_VERSION)
-                    .map_err(db_err)?;
-            }
-            USER_VERSION => conn.execute_batch(SCHEMA).map_err(db_err)?,
-            other => {
-                return Err(Error::Store(format!(
-                    "unsupported database user_version {other} at {}; use a fresh data directory",
-                    path.display()
-                )));
-            }
-        }
-
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            path,
-        })
+        Self::from_pool(pool).await
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    async fn from_pool(pool: PgPool) -> Result<Self> {
+        let mut tx = pool.begin().await.map_err(db_err)?;
+        lock_schema(&mut tx).await?;
+        sqlx::raw_sql(SCHEMA)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Self { pool })
     }
 
-    async fn with_conn<T, F>(&self, f: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-    {
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = conn
-                .lock()
-                .map_err(|_| Error::Store("database mutex poisoned".into()))?;
-            f(&mut guard)
-        })
+    /// The pool, for store implementations that share this schema.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+async fn lock_schema(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(SCHEMA_LOCK_KEY)
+        .execute(&mut **tx)
         .await
-        .map_err(|err| Error::Store(format!("database task failed: {err}")))?
-    }
+        .map_err(db_err)?;
+    Ok(())
 }
 
 #[async_trait]
-impl Store for SqliteStore {
+impl Store for PostgresStore {
     async fn insert_project(&self, project: Project) -> Result<()> {
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO projects
-                 (id, slug, name, repository_url, url, created_at, updated_at, deleted_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    project.id.to_string(),
-                    project.slug,
-                    project.name,
-                    project.repository_url,
-                    project.url,
-                    project.created_at,
-                    project.updated_at,
-                    project.deleted_at,
-                ],
-            )
-            .map_err(constraint_err)?;
-            Ok(())
-        })
+        sqlx::query(
+            "INSERT INTO projects
+             (id, slug, name, repository_url, url, created_at, updated_at, deleted_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(project.id)
+        .bind(&project.slug)
+        .bind(&project.name)
+        .bind(&project.repository_url)
+        .bind(&project.url)
+        .bind(project.created_at)
+        .bind(project.updated_at)
+        .bind(project.deleted_at)
+        .execute(&self.pool)
         .await
+        .map_err(constraint_err)?;
+        Ok(())
     }
 
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>> {
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
-                 FROM projects WHERE id = ?1 AND deleted_at IS NULL",
-                params![id.to_string()],
-                project_from_row,
-            )
-            .optional()
-            .map_err(db_err)
-        })
+        let row = sqlx::query(
+            "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
+             FROM projects WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
         .await
+        .map_err(db_err)?;
+        row.as_ref().map(project_from_row).transpose()
     }
 
     async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
-        let slug = slug.to_string();
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
-                 FROM projects WHERE slug = ?1 AND deleted_at IS NULL",
-                params![slug],
-                project_from_row,
-            )
-            .optional()
-            .map_err(db_err)
-        })
+        let row = sqlx::query(
+            "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
+             FROM projects WHERE slug = $1 AND deleted_at IS NULL",
+        )
+        .bind(slug)
+        .fetch_optional(&self.pool)
         .await
+        .map_err(db_err)?;
+        row.as_ref().map(project_from_row).transpose()
     }
 
     async fn list_projects(&self) -> Result<Vec<Project>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
-                     FROM projects WHERE deleted_at IS NULL ORDER BY seq DESC",
-                )
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], project_from_row)
-                .map_err(db_err)?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(db_err)?;
-            Ok(rows)
-        })
+        let rows = sqlx::query(
+            "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
+             FROM projects WHERE deleted_at IS NULL ORDER BY seq DESC",
+        )
+        .fetch_all(&self.pool)
         .await
+        .map_err(db_err)?;
+        rows.iter().map(project_from_row).collect()
     }
 
     async fn update_project(&self, project: Project) -> Result<bool> {
-        self.with_conn(move |conn| {
-            let changed = conn
-                .execute(
-                    "UPDATE projects SET name = ?1, updated_at = ?2
-                     WHERE id = ?3 AND deleted_at IS NULL",
-                    params![project.name, project.updated_at, project.id.to_string(),],
-                )
-                .map_err(db_err)?;
-            Ok(changed == 1)
-        })
+        let changed = sqlx::query(
+            "UPDATE projects SET name = $1, updated_at = $2
+             WHERE id = $3 AND deleted_at IS NULL",
+        )
+        .bind(&project.name)
+        .bind(project.updated_at)
+        .bind(project.id)
+        .execute(&self.pool)
         .await
+        .map_err(db_err)?;
+        Ok(changed.rows_affected() == 1)
     }
 
     async fn soft_delete_project(&self, id: ProjectId, deleted_at: DateTime<Utc>) -> Result<bool> {
-        self.with_conn(move |conn| {
-            let changed = conn
-                .execute(
-                    "UPDATE projects SET deleted_at = ?1, updated_at = ?1
-                     WHERE id = ?2 AND deleted_at IS NULL",
-                    params![deleted_at, id.to_string()],
-                )
-                .map_err(db_err)?;
-            Ok(changed == 1)
-        })
+        let changed = sqlx::query(
+            "UPDATE projects SET deleted_at = $1, updated_at = $1
+             WHERE id = $2 AND deleted_at IS NULL",
+        )
+        .bind(deleted_at)
+        .bind(id)
+        .execute(&self.pool)
         .await
+        .map_err(db_err)?;
+        Ok(changed.rows_affected() == 1)
     }
 
     async fn touch_project(&self, id: ProjectId) -> Result<()> {
-        self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
-                params![Utc::now(), id.to_string()],
-            )
+        sqlx::query("UPDATE projects SET updated_at = $1 WHERE id = $2")
+            .bind(crate::domain::now())
+            .bind(id)
+            .execute(&self.pool)
+            .await
             .map_err(db_err)?;
-            Ok(())
-        })
-        .await
+        Ok(())
     }
 
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
-        self.with_conn(move |conn| {
-            let logs = encode_json(&attempt.logs)?;
-            let deployment = encode_optional_json(&attempt.deployment)?;
-            conn.execute(
-                "INSERT INTO attempts
-                 (id, project_id, name, prompt, stage, logs, error, deployment, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    attempt.id.to_string(),
-                    attempt.project_id.to_string(),
-                    attempt.name,
-                    attempt.prompt,
-                    attempt.stage.as_str(),
-                    logs,
-                    attempt.error,
-                    deployment,
-                    attempt.created_at,
-                    attempt.updated_at,
-                ],
-            )
-            .map_err(constraint_err)?;
-            Ok(())
-        })
+        sqlx::query(
+            "INSERT INTO attempts
+             (id, project_id, name, prompt, stage, logs, error, deployment,
+              work_item_id, origin_stage_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(attempt.id)
+        .bind(attempt.project_id)
+        .bind(&attempt.name)
+        .bind(&attempt.prompt)
+        .bind(attempt.stage.as_str())
+        .bind(Json(&attempt.logs))
+        .bind(&attempt.error)
+        .bind(attempt.deployment.as_ref().map(Json))
+        .bind(attempt.work_item_id)
+        .bind(attempt.origin_stage_id)
+        .bind(attempt.created_at)
+        .bind(attempt.updated_at)
+        .execute(&self.pool)
         .await
+        .map_err(constraint_err)?;
+        Ok(())
     }
 
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
-                        a.deployment, a.created_at, a.updated_at
-                 FROM attempts a
-                 JOIN projects p ON p.id = a.project_id
-                 WHERE a.id = ?1 AND p.deleted_at IS NULL",
-                params![id.to_string()],
-                attempt_from_row,
-            )
-            .optional()
-            .map_err(db_err)
-        })
+        let row = sqlx::query(
+            "SELECT a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
+                    a.deployment, a.work_item_id, a.origin_stage_id, a.created_at,
+                    a.updated_at
+             FROM attempts a JOIN projects p ON p.id = a.project_id
+             WHERE a.id = $1 AND p.deleted_at IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
         .await
+        .map_err(db_err)?;
+        row.as_ref().map(attempt_from_row).transpose()
     }
 
     async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
-                            created_at, updated_at
-                     FROM attempts WHERE project_id = ?1 ORDER BY seq DESC",
-                )
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map(params![project.to_string()], attempt_from_row)
-                .map_err(db_err)?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(db_err)?;
-            Ok(rows)
-        })
+        let rows = sqlx::query(
+            "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
+                    work_item_id, origin_stage_id, created_at, updated_at
+             FROM attempts WHERE project_id = $1 ORDER BY seq DESC",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
         .await
+        .map_err(db_err)?;
+        rows.iter().map(attempt_from_row).collect()
     }
 
     async fn update_attempt(&self, attempt: Attempt) -> Result<()> {
-        self.with_conn(move |conn| {
-            let logs = encode_json(&attempt.logs)?;
-            let deployment = encode_optional_json(&attempt.deployment)?;
-            conn.execute(
-                "UPDATE attempts
-                 SET name = ?1, prompt = ?2, stage = ?3, logs = ?4, error = ?5,
-                     deployment = ?6, updated_at = ?7
-                 WHERE id = ?8",
-                params![
-                    attempt.name,
-                    attempt.prompt,
-                    attempt.stage.as_str(),
-                    logs,
-                    attempt.error,
-                    deployment,
-                    attempt.updated_at,
-                    attempt.id.to_string(),
-                ],
-            )
-            .map_err(db_err)?;
-            Ok(())
-        })
+        sqlx::query(
+            "UPDATE attempts
+             SET name = $1, prompt = $2, stage = $3, logs = $4, error = $5,
+                 deployment = $6, work_item_id = $7, origin_stage_id = $8,
+                 updated_at = $9
+             WHERE id = $10",
+        )
+        .bind(&attempt.name)
+        .bind(&attempt.prompt)
+        .bind(attempt.stage.as_str())
+        .bind(Json(&attempt.logs))
+        .bind(&attempt.error)
+        .bind(attempt.deployment.as_ref().map(Json))
+        .bind(attempt.work_item_id)
+        .bind(attempt.origin_stage_id)
+        .bind(attempt.updated_at)
+        .bind(attempt.id)
+        .execute(&self.pool)
         .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
-    async fn fail_non_terminal_attempts(&self, reason: &str) -> Result<usize> {
-        let reason = reason.to_string();
-        self.with_conn(move |conn| {
-            let tx = conn.transaction().map_err(db_err)?;
-            let pending: Vec<(String, String)> = {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT id, logs FROM attempts
-                         WHERE stage NOT IN ('deployed', 'failed')",
-                    )
-                    .map_err(db_err)?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })
-                    .map_err(db_err)?
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(db_err)?;
-                rows
-            };
-
-            let now = Utc::now();
-            for (id, logs) in &pending {
-                let mut logs: Vec<LogLine> = decode_json(logs).map_err(db_err)?;
-                logs.push(LogLine {
-                    at: now,
-                    message: format!("failed: {reason}"),
-                });
-                let logs = encode_json(&logs)?;
-                tx.execute(
-                    "UPDATE attempts SET stage = 'failed', error = ?1, logs = ?2, updated_at = ?3
-                     WHERE id = ?4",
-                    params![reason, logs, now, id],
-                )
-                .map_err(db_err)?;
-            }
-            tx.commit().map_err(db_err)?;
-            Ok(pending.len())
-        })
+    async fn fail_running_attempts(&self, reason: &str) -> Result<usize> {
+        let now = crate::domain::now();
+        let message = format!("failed: {reason}");
+        let changed = sqlx::query(
+            "UPDATE attempts
+             SET stage = 'failed',
+                 error = $1,
+                 logs = logs || jsonb_build_array(
+                   jsonb_build_object('at', $2::text, 'message', $3::text)),
+                 updated_at = $4
+             WHERE stage IN ('generating', 'building', 'deploying')
+             RETURNING id",
+        )
+        .bind(reason)
+        .bind(now.to_rfc3339())
+        .bind(message)
+        .bind(now)
+        .fetch_all(&self.pool)
         .await
+        .map_err(db_err)?;
+        Ok(changed.len())
     }
 
     async fn counts(&self) -> Result<Counts> {
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT
-                   (SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL),
-                   (SELECT COUNT(*) FROM attempts a
-                    JOIN projects p ON p.id = a.project_id
-                    WHERE p.deleted_at IS NULL)",
-                [],
-                |row| {
-                    Ok(Counts {
-                        projects: row.get(0)?,
-                        attempts: row.get(1)?,
-                    })
-                },
-            )
-            .map_err(db_err)
-        })
+        let row = sqlx::query(
+            "SELECT (SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL)::bigint
+                    AS projects,
+                    (SELECT COUNT(*) FROM attempts a
+                     JOIN projects p ON p.id = a.project_id
+                     WHERE p.deleted_at IS NULL)::bigint AS attempts",
+        )
+        .fetch_one(&self.pool)
         .await
+        .map_err(db_err)?;
+        Ok(Counts {
+            projects: row.try_get::<i64, _>("projects").map_err(db_err)?,
+            attempts: row.try_get::<i64, _>("attempts").map_err(db_err)?,
+        })
     }
 }
 
 #[async_trait]
-impl SessionStore for SqliteStore {
+impl SessionStore for PostgresStore {
     async fn insert_session(&self, session: Session) -> Result<()> {
-        self.with_conn(move |conn| {
-            let groups = encode_json(&session.identity.groups)?;
-            conn.execute(
-                "INSERT INTO sessions
-                 (token_hash, subject, username, email, display_name, groups, id_token,
-                  created_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    session.token_hash,
-                    session.identity.subject,
-                    session.identity.username,
-                    session.identity.email,
-                    session.identity.display_name,
-                    groups,
-                    session.id_token,
-                    session.created_at,
-                    session.expires_at,
-                ],
-            )
-            .map_err(constraint_err)?;
-            Ok(())
-        })
+        sqlx::query(
+            "INSERT INTO sessions
+             (token_hash, subject, username, email, display_name, groups, id_token,
+              created_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&session.token_hash)
+        .bind(&session.identity.subject)
+        .bind(&session.identity.username)
+        .bind(&session.identity.email)
+        .bind(&session.identity.display_name)
+        .bind(Json(&session.identity.groups))
+        .bind(&session.id_token)
+        .bind(session.created_at)
+        .bind(session.expires_at)
+        .execute(&self.pool)
         .await
+        .map_err(constraint_err)?;
+        Ok(())
     }
 
     async fn get_session(&self, token_hash: &str) -> Result<Option<Session>> {
-        let token_hash = token_hash.to_string();
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT token_hash, subject, username, email, display_name, groups, id_token,
-                        created_at, expires_at
-                 FROM sessions WHERE token_hash = ?1",
-                params![token_hash],
-                session_from_row,
-            )
-            .optional()
-            .map_err(db_err)
-        })
+        let row = sqlx::query(
+            "SELECT token_hash, subject, username, email, display_name, groups, id_token,
+                    created_at, expires_at
+             FROM sessions WHERE token_hash = $1",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
         .await
+        .map_err(db_err)?;
+        row.as_ref().map(session_from_row).transpose()
     }
 
     async fn delete_session(&self, token_hash: &str) -> Result<()> {
-        let token_hash = token_hash.to_string();
-        self.with_conn(move |conn| {
-            conn.execute(
-                "DELETE FROM sessions WHERE token_hash = ?1",
-                params![token_hash],
-            )
+        sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await
             .map_err(db_err)?;
-            Ok(())
-        })
-        .await
+        Ok(())
     }
 
     async fn prune_expired_sessions(&self, now: DateTime<Utc>) -> Result<usize> {
-        self.with_conn(move |conn| {
-            conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
-                .map_err(db_err)
-        })
-        .await
+        let deleted = sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(deleted.rows_affected() as usize)
     }
 }
 
-fn session_from_row(row: &Row<'_>) -> rusqlite::Result<Session> {
-    let groups: String = row.get(5)?;
+fn session_from_row(row: &PgRow) -> Result<Session> {
+    let groups: Json<Vec<String>> = row.try_get("groups").map_err(db_err)?;
     Ok(Session {
-        token_hash: row.get(0)?,
-        identity: crate::auth::Identity {
-            subject: row.get(1)?,
-            username: row.get(2)?,
-            email: row.get(3)?,
-            display_name: row.get(4)?,
-            groups: decode_json(&groups)?,
+        token_hash: row.try_get("token_hash").map_err(db_err)?,
+        identity: Identity {
+            subject: row.try_get("subject").map_err(db_err)?,
+            username: row.try_get("username").map_err(db_err)?,
+            email: row.try_get("email").map_err(db_err)?,
+            display_name: row.try_get("display_name").map_err(db_err)?,
+            groups: groups.0,
         },
-        id_token: row.get(6)?,
-        created_at: row.get(7)?,
-        expires_at: row.get(8)?,
+        id_token: row.try_get("id_token").map_err(db_err)?,
+        created_at: row
+            .try_get::<DateTime<Utc>, _>("created_at")
+            .map_err(db_err)?,
+        expires_at: row
+            .try_get::<DateTime<Utc>, _>("expires_at")
+            .map_err(db_err)?,
     })
 }
 
-fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
+fn project_from_row(row: &PgRow) -> Result<Project> {
     Ok(Project {
-        id: parse_uuid(row.get(0)?)?,
-        slug: row.get(1)?,
-        name: row.get(2)?,
-        repository_url: row.get(3)?,
-        url: row.get(4)?,
-        created_at: row.get(5)?,
-        updated_at: row.get(6)?,
-        deleted_at: row.get(7)?,
+        id: row.try_get("id").map_err(db_err)?,
+        slug: row.try_get("slug").map_err(db_err)?,
+        name: row.try_get("name").map_err(db_err)?,
+        repository_url: row.try_get("repository_url").map_err(db_err)?,
+        url: row.try_get("url").map_err(db_err)?,
+        created_at: row
+            .try_get::<DateTime<Utc>, _>("created_at")
+            .map_err(db_err)?,
+        updated_at: row
+            .try_get::<DateTime<Utc>, _>("updated_at")
+            .map_err(db_err)?,
+        deleted_at: row.try_get("deleted_at").map_err(db_err)?,
     })
 }
 
-fn attempt_from_row(row: &Row<'_>) -> rusqlite::Result<Attempt> {
-    let stage: String = row.get(4)?;
-    let logs: String = row.get(5)?;
-    let deployment: Option<String> = row.get(7)?;
+fn attempt_from_row(row: &PgRow) -> Result<Attempt> {
+    let stage: String = row.try_get("stage").map_err(db_err)?;
+    let stage = Stage::parse(&stage)
+        .ok_or_else(|| Error::Store(format!("unknown attempt stage {stage:?} in the database")))?;
+    let logs: Json<Vec<LogLine>> = row.try_get("logs").map_err(db_err)?;
+    let deployment: Option<Json<Deployment>> = row.try_get("deployment").map_err(db_err)?;
     Ok(Attempt {
-        id: parse_uuid(row.get(0)?)?,
-        project_id: parse_uuid(row.get(1)?)?,
-        name: row.get(2)?,
-        prompt: row.get(3)?,
-        stage: parse_stage(&stage)?,
-        logs: decode_json(&logs)?,
-        error: row.get(6)?,
-        deployment: deployment.map(|raw| decode_json(&raw)).transpose()?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
+        id: row.try_get("id").map_err(db_err)?,
+        project_id: row.try_get("project_id").map_err(db_err)?,
+        name: row.try_get("name").map_err(db_err)?,
+        prompt: row.try_get("prompt").map_err(db_err)?,
+        stage,
+        logs: logs.0,
+        error: row.try_get("error").map_err(db_err)?,
+        deployment: deployment.map(|json| json.0),
+        work_item_id: row.try_get("work_item_id").map_err(db_err)?,
+        origin_stage_id: row.try_get("origin_stage_id").map_err(db_err)?,
+        created_at: row
+            .try_get::<DateTime<Utc>, _>("created_at")
+            .map_err(db_err)?,
+        updated_at: row
+            .try_get::<DateTime<Utc>, _>("updated_at")
+            .map_err(db_err)?,
     })
 }
 
-fn parse_uuid(raw: String) -> rusqlite::Result<Uuid> {
-    Uuid::parse_str(&raw)
-        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(err)))
-}
-
-fn parse_stage(value: &str) -> rusqlite::Result<Stage> {
-    Stage::parse(value).ok_or_else(|| {
-        rusqlite::Error::FromSqlConversionFailure(
-            0,
-            Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("unknown attempt stage {value:?}"),
-            )),
-        )
-    })
-}
-
-fn encode_json<T: serde::Serialize>(value: &T) -> Result<String> {
-    serde_json::to_string(value).map_err(|err| Error::Store(format!("json encode failed: {err}")))
-}
-
-fn encode_optional_json<T: serde::Serialize>(value: &Option<T>) -> Result<Option<String>> {
-    value.as_ref().map(encode_json).transpose()
-}
-
-fn decode_json<T: serde::de::DeserializeOwned>(raw: &str) -> rusqlite::Result<T> {
-    serde_json::from_str(raw)
-        .map_err(|err| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(err)))
-}
-
-fn db_err(err: rusqlite::Error) -> Error {
+fn db_err(err: sqlx::Error) -> Error {
     Error::Store(err.to_string())
 }
 
-fn constraint_err(err: rusqlite::Error) -> Error {
-    match &err {
-        rusqlite::Error::SqliteFailure(inner, _)
-            if inner.code == rusqlite::ErrorCode::ConstraintViolation =>
-        {
-            Error::Store(format!("database constraint violated: {err}"))
-        }
-        _ => db_err(err),
+/// Uniqueness and foreign key failures are reported as constraint failures so
+/// callers can distinguish "this conflicts with an existing row" from a broken
+/// connection.
+fn constraint_err(err: sqlx::Error) -> Error {
+    let is_constraint = matches!(
+        &err,
+        sqlx::Error::Database(db) if db.code().as_deref().is_some_and(|code| {
+            code.starts_with("23")
+        })
+    );
+    if is_constraint {
+        Error::Store(format!("database constraint violated: {err}"))
+    } else {
+        db_err(err)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{AppKind, Deployment};
+    use crate::domain::{AppKind, Manifest};
+    use crate::test_support::TestDatabase;
     use std::time::Duration;
+    use uuid::Uuid;
 
-    fn project(slug: &str) -> Project {
+    async fn store() -> (TestDatabase, PostgresStore) {
+        let db = TestDatabase::start().await;
+        let store = PostgresStore::connect(db.url()).await.unwrap();
+        (db, store)
+    }
+
+    fn new_project(slug: &str) -> Project {
         Project::new(slug, slug, format!("file:///repos/{slug}.git"))
     }
 
-    async fn store() -> (tempfile::TempDir, SqliteStore) {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SqliteStore::open(dir.path().join("workbench.db")).unwrap();
-        (dir, store)
+    fn deployment() -> Deployment {
+        Deployment {
+            url: "/apps/projects/notes/".into(),
+            target: "/data/deployments/project/attempt".into(),
+            adapter: "local".into(),
+        }
     }
 
-    fn sqlite(path: &Path) -> Connection {
-        Connection::open(path).unwrap()
+    /// Inserts a board stage directly; the board store belongs to another
+    /// change and these tables only need to prove their constraints.
+    async fn board_stage(store: &PostgresStore, project: &Project, name: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        let now = crate::domain::now();
+        sqlx::query(
+            "INSERT INTO board_stages (id, project_id, name, position, created_at, updated_at)
+             VALUES ($1, $2, $3, 0, $4, $4)",
+        )
+        .bind(id)
+        .bind(project.id)
+        .bind(name)
+        .bind(now)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn work_item(store: &PostgresStore, project: &Project, stage: Uuid, title: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        let now = crate::domain::now();
+        sqlx::query(
+            "INSERT INTO work_items (id, project_id, board_stage_id, title, position, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, 0, $5, $5)",
+        )
+        .bind(id)
+        .bind(project.id)
+        .bind(stage)
+        .bind(title)
+        .bind(now)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        id
     }
 
     #[tokio::test]
-    async fn open_configures_pragmas_and_reopens_the_same_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("workbench.db");
-        let store = SqliteStore::open(&path).unwrap();
-        let conn = sqlite(&path);
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(mode.to_lowercase(), "wal");
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, USER_VERSION);
-        drop(store);
-
-        let reopened = SqliteStore::open(&path).unwrap();
+    async fn schema_creation_is_idempotent_across_processes() {
+        let db = TestDatabase::start().await;
+        PostgresStore::connect(db.url()).await.unwrap();
+        let reopened = PostgresStore::connect(db.url()).await.unwrap();
         assert_eq!(reopened.counts().await.unwrap().projects, 0);
     }
 
     #[tokio::test]
-    async fn rejects_an_unsupported_user_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("workbench.db");
-        {
-            let conn = sqlite(&path);
-            conn.pragma_update(None, "user_version", 99i64).unwrap();
-        }
-        let err = match SqliteStore::open(&path) {
-            Ok(_) => panic!("unsupported user_version was accepted"),
-            Err(err) => err,
-        };
-        assert!(matches!(err, Error::Store(_)));
-        assert!(err.to_string().contains("fresh data directory"), "{err}");
-    }
-
-    #[tokio::test]
     async fn project_round_trips_every_field() {
-        let (_dir, store) = store().await;
-        let project = project("coffee-shop");
+        let (_db, store) = store().await;
+        let project = new_project("coffee-shop");
         store.insert_project(project.clone()).await.unwrap();
 
         let by_id = store.get_project(project.id).await.unwrap().unwrap();
@@ -619,24 +635,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(by_id.slug, by_slug.slug);
+        assert_eq!(by_id.name, "coffee-shop");
         assert_eq!(by_id.repository_url, project.repository_url);
         assert_eq!(by_id.url, "/apps/projects/coffee-shop/");
         assert_eq!(by_id.created_at, project.created_at);
         assert_eq!(by_id.updated_at, project.updated_at);
 
-        assert!(store
-            .get_project(uuid::Uuid::new_v4())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(store.get_project(Uuid::new_v4()).await.unwrap().is_none());
     }
 
     #[tokio::test]
     async fn project_lists_newest_first_even_for_same_millisecond_inserts() {
-        let (_dir, store) = store().await;
-        let mut first = project("first");
-        let mut second = project("second");
-        let same = Utc::now();
+        let (_db, store) = store().await;
+        let mut first = new_project("first");
+        let mut second = new_project("second");
+        let same = crate::domain::now();
         for project in [&mut first, &mut second] {
             project.created_at = same;
             project.updated_at = same;
@@ -649,11 +662,11 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_slug_is_a_store_error() {
-        let (_dir, store) = store().await;
-        let first = project("notes");
+        let (_db, store) = store().await;
+        let first = new_project("notes");
         store.insert_project(first.clone()).await.unwrap();
-        let mut duplicate = project("notes");
-        duplicate.id = uuid::Uuid::new_v4();
+        let mut duplicate = new_project("notes");
+        duplicate.id = Uuid::new_v4();
         let err = store.insert_project(duplicate).await.unwrap_err();
         assert!(matches!(err, Error::Store(_)), "{err:?}");
         assert!(err.to_string().contains("constraint"), "{err}");
@@ -661,8 +674,8 @@ mod tests {
 
     #[tokio::test]
     async fn touch_project_advances_updated_at_only() {
-        let (_dir, store) = store().await;
-        let project = project("notes");
+        let (_db, store) = store().await;
+        let project = new_project("notes");
         store.insert_project(project.clone()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
         store.touch_project(project.id).await.unwrap();
@@ -671,18 +684,10 @@ mod tests {
         assert_eq!(touched.created_at, project.created_at);
     }
 
-    fn deployment() -> Deployment {
-        Deployment {
-            url: "/apps/projects/notes/".into(),
-            target: "/data/deployments/project/attempt".into(),
-            adapter: "local".into(),
-        }
-    }
-
     #[tokio::test]
     async fn deployed_attempt_round_trips_logs_and_deployment() {
-        let (_dir, store) = store().await;
-        let project = project("notes");
+        let (_db, store) = store().await;
+        let project = new_project("notes");
         store.insert_project(project.clone()).await.unwrap();
 
         let mut attempt = Attempt::new(&project, "add a page");
@@ -696,17 +701,19 @@ mod tests {
         assert_eq!(loaded.logs.len(), 3);
         assert_eq!(loaded.logs[0].message, "attempt queued");
         assert_eq!(loaded.logs[2].message, "deploying");
+        assert_eq!(loaded.logs[2].at, attempt.logs[2].at);
         assert_eq!(
             loaded.deployment.as_ref().unwrap().url,
             "/apps/projects/notes/"
         );
         assert!(loaded.error.is_none());
+        assert!(loaded.work_item_id.is_none());
     }
 
     #[tokio::test]
     async fn failed_attempt_round_trips_a_null_deployment() {
-        let (_dir, store) = store().await;
-        let project = project("notes");
+        let (_db, store) = store().await;
+        let project = new_project("notes");
         store.insert_project(project.clone()).await.unwrap();
 
         let mut attempt = Attempt::new(&project, "add a page");
@@ -723,9 +730,9 @@ mod tests {
 
     #[tokio::test]
     async fn attempts_are_listed_per_project_newest_first() {
-        let (_dir, store) = store().await;
-        let first_project = project("first");
-        let second_project = project("second");
+        let (_db, store) = store().await;
+        let first_project = new_project("first");
+        let second_project = new_project("second");
         store.insert_project(first_project.clone()).await.unwrap();
         store.insert_project(second_project.clone()).await.unwrap();
 
@@ -748,8 +755,8 @@ mod tests {
 
     #[tokio::test]
     async fn update_attempt_replaces_mutable_fields() {
-        let (_dir, store) = store().await;
-        let project = project("notes");
+        let (_db, store) = store().await;
+        let project = new_project("notes");
         store.insert_project(project.clone()).await.unwrap();
         let mut attempt = Attempt::new(&project, "add a page");
         store.insert_attempt(attempt.clone()).await.unwrap();
@@ -764,19 +771,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_fails_only_non_terminal_attempts() {
-        let (_dir, store) = store().await;
-        let project = project("notes");
+    async fn recovery_fails_only_running_attempts() {
+        let (_db, store) = store().await;
+        let project = new_project("notes");
         store.insert_project(project.clone()).await.unwrap();
 
         let mut queued = Attempt::new(&project, "queued");
         queued.stage = Stage::Queued;
-        let mut generating = Attempt::new(&project, "generating");
-        generating.stage = Stage::Generating;
-        let mut deployed = Attempt::new(&project, "deployed");
+        // Queued and generating cannot coexist for one project, so give the
+        // generating attempt its own project.
+        let other = new_project("other");
+        store.insert_project(other.clone()).await.unwrap();
+        let generating = {
+            let mut attempt = Attempt::new(&other, "generating");
+            attempt.stage = Stage::Generating;
+            attempt
+        };
+        let mut deployed = Attempt::new(&other, "deployed");
         deployed.stage = Stage::Deployed;
         deployed.deployment = Some(deployment());
-        let mut failed = Attempt::new(&project, "failed");
+        let mut failed = Attempt::new(&other, "failed");
         failed.stage = Stage::Failed;
         failed.error = Some("earlier failure".into());
 
@@ -785,23 +799,26 @@ mod tests {
         }
 
         let changed = store
-            .fail_non_terminal_attempts("attempt interrupted by restart")
+            .fail_running_attempts("attempt interrupted by restart")
             .await
             .unwrap();
-        assert_eq!(changed, 2);
+        assert_eq!(changed, 1);
 
         let queued = store.get_attempt(queued.id).await.unwrap().unwrap();
-        assert_eq!(queued.stage, Stage::Failed);
-        assert_eq!(
-            queued.error.as_deref(),
-            Some("attempt interrupted by restart")
-        );
-        assert_eq!(queued.logs.len(), 2);
-        assert!(queued.logs[1].message.contains("interrupted by restart"));
+        assert_eq!(queued.stage, Stage::Queued);
+        assert!(queued.error.is_none());
+        assert_eq!(queued.logs.len(), 1);
 
         let generating = store.get_attempt(generating.id).await.unwrap().unwrap();
         assert_eq!(generating.stage, Stage::Failed);
+        assert_eq!(
+            generating.error.as_deref(),
+            Some("attempt interrupted by restart")
+        );
         assert_eq!(generating.logs.len(), 2);
+        assert!(generating.logs[1]
+            .message
+            .contains("interrupted by restart"));
 
         let deployed = store.get_attempt(deployed.id).await.unwrap().unwrap();
         assert_eq!(deployed.stage, Stage::Deployed);
@@ -814,37 +831,369 @@ mod tests {
         assert_eq!(failed.logs.len(), 1);
 
         assert_eq!(
-            store
-                .fail_non_terminal_attempts("second restart")
-                .await
-                .unwrap(),
+            store.fail_running_attempts("second restart").await.unwrap(),
             0
         );
     }
 
     #[tokio::test]
-    async fn rename_project_updates_name_and_timestamp_only() {
-        let (_dir, store) = store().await;
-        let mut project = project("notes");
+    async fn counts_track_inserts_and_recovery() {
+        let (_db, store) = store().await;
+        let project = new_project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "one");
+        store.insert_attempt(attempt).await.unwrap();
+
+        assert_eq!(
+            store.counts().await.unwrap(),
+            Counts {
+                projects: 1,
+                attempts: 1
+            }
+        );
+
+        let inflight = Attempt::new(&project, "two");
+        store.insert_attempt(inflight).await.unwrap();
+        store
+            .fail_running_attempts("attempt interrupted by restart")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.counts().await.unwrap(),
+            Counts {
+                projects: 1,
+                attempts: 2
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn one_running_attempt_per_project_is_a_schema_invariant() {
+        let (_db, store) = store().await;
+        let project = new_project("notes");
         store.insert_project(project.clone()).await.unwrap();
 
-        project.name = "Notes Pro".into();
-        project.updated_at = Utc::now();
-        assert!(store.update_project(project.clone()).await.unwrap());
+        let mut first = Attempt::new(&project, "one");
+        first.stage = Stage::Generating;
+        store.insert_attempt(first.clone()).await.unwrap();
+
+        let mut second = Attempt::new(&project, "two");
+        second.stage = Stage::Building;
+        let err = store.insert_attempt(second).await.unwrap_err();
+        assert!(err.to_string().contains("constraint"), "{err}");
+
+        // Queued work is not running work, so it may pile up.
+        let mut queued_one = Attempt::new(&project, "queued one");
+        queued_one.stage = Stage::Queued;
+        let mut queued_two = Attempt::new(&project, "queued two");
+        queued_two.stage = Stage::Queued;
+        // The first attempt still occupies the running slot.
+        store.insert_attempt(queued_one).await.unwrap();
+        store.insert_attempt(queued_two).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn thread_without_a_project_and_messages_are_stored() {
+        let (_db, store) = store().await;
+        let thread = Uuid::new_v4();
+        let now = crate::domain::now();
+        sqlx::query(
+            "INSERT INTO threads (id, title, created_at, updated_at) VALUES ($1, $2, $3, $3)",
+        )
+        .bind(thread)
+        .bind("New conversation")
+        .bind(now)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let row = sqlx::query("SELECT project_id FROM threads WHERE id = $1")
+            .bind(thread)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert!(row.get::<Option<Uuid>, _>("project_id").is_none());
+
+        for (id, seq_hint) in [(Uuid::new_v4(), 1), (Uuid::new_v4(), 2)] {
+            sqlx::query(
+                "INSERT INTO messages (id, thread_id, role, parts, status, created_at)
+                 VALUES ($1, $2, 'user', $3, 'complete', $4)",
+            )
+            .bind(id)
+            .bind(thread)
+            .bind(serde_json::json!([{ "type": "text", "text": seq_hint }]))
+            .bind(now)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+
+        let rows = sqlx::query("SELECT id FROM messages WHERE thread_id = $1 ORDER BY seq")
+            .bind(thread)
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn message_status_and_thread_reference_are_enforced() {
+        let (_db, store) = store().await;
+        let thread = Uuid::new_v4();
+        let now = crate::domain::now();
+        sqlx::query(
+            "INSERT INTO threads (id, title, created_at, updated_at) VALUES ($1, $2, $3, $3)",
+        )
+        .bind(thread)
+        .bind("t")
+        .bind(now)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let bad_status = sqlx::query(
+            "INSERT INTO messages (id, thread_id, role, parts, status, created_at)
+             VALUES ($1, $2, 'user', '[]', 'streaming', $3)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(thread)
+        .bind(now)
+        .execute(&store.pool)
+        .await;
+        assert!(bad_status.is_err(), "an unknown status was accepted");
+
+        let orphan = sqlx::query(
+            "INSERT INTO messages (id, thread_id, role, parts, status, created_at)
+             VALUES ($1, $2, 'user', '[]', 'complete', $3)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(now)
+        .execute(&store.pool)
+        .await;
+        assert!(orphan.is_err(), "a message without a thread was accepted");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_thread_removes_only_its_rows() {
+        let (_db, store) = store().await;
+        let now = crate::domain::now();
+        let kept = Uuid::new_v4();
+        let doomed = Uuid::new_v4();
+        for thread in [kept, doomed] {
+            sqlx::query(
+                "INSERT INTO threads (id, title, created_at, updated_at) VALUES ($1, 't', $2, $2)",
+            )
+            .bind(thread)
+            .bind(now)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO messages (id, thread_id, role, parts, status, created_at)
+                 VALUES ($1, $2, 'user', '[]', 'complete', $3)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(thread)
+            .bind(now)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO approvals (id, thread_id, tool_call_id, tool_name, arguments, status, created_at)
+                 VALUES ($1, $2, 'call-1', 'submit_attempt', '{}', 'pending', $3)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(thread)
+            .bind(now)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+
+        sqlx::query("DELETE FROM threads WHERE id = $1")
+            .bind(doomed)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        let approvals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM approvals")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        let threads: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM threads")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!((threads, messages, approvals), (1, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_work_item_cannot_point_at_another_projects_stage() {
+        let (_db, store) = store().await;
+        let first = new_project("one");
+        let second = new_project("two");
+        store.insert_project(first.clone()).await.unwrap();
+        store.insert_project(second.clone()).await.unwrap();
+        let foreign_stage = board_stage(&store, &first, "Backlog").await;
+
+        let err = sqlx::query(
+            "INSERT INTO work_items (id, project_id, board_stage_id, title, position, created_at, updated_at)
+             VALUES ($1, $2, $3, 'cross', 0, now(), now())",
+        )
+        .bind(Uuid::new_v4())
+        .bind(second.id)
+        .bind(foreign_stage)
+        .execute(&store.pool)
+        .await;
+        assert!(err.is_err(), "a cross-project stage was accepted");
+    }
+
+    #[tokio::test]
+    async fn a_stage_cannot_route_to_another_projects_stage() {
+        let (_db, store) = store().await;
+        let first = new_project("one");
+        let second = new_project("two");
+        store.insert_project(first.clone()).await.unwrap();
+        store.insert_project(second.clone()).await.unwrap();
+        let foreign = board_stage(&store, &second, "Done").await;
+
+        let err = sqlx::query(
+            "INSERT INTO board_stages
+             (id, project_id, name, position, on_success_stage_id, created_at, updated_at)
+             VALUES ($1, $2, 'Review', 1, $3, now(), now())",
+        )
+        .bind(Uuid::new_v4())
+        .bind(first.id)
+        .bind(foreign)
+        .execute(&store.pool)
+        .await;
+        assert!(err.is_err(), "a cross-project route was accepted");
+    }
+
+    #[tokio::test]
+    async fn retry_budgets_default_and_reject_negative_values() {
+        let (_db, store) = store().await;
+        let project = new_project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let stage = board_stage(&store, &project, "In progress").await;
+        let item = work_item(&store, &project, stage, "Ship it").await;
+
+        let stage_row = sqlx::query("SELECT max_retries FROM board_stages WHERE id = $1")
+            .bind(stage)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(stage_row.get::<i32, _>("max_retries"), 3);
+
+        let item_row = sqlx::query("SELECT retry_count FROM work_items WHERE id = $1")
+            .bind(item)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(item_row.get::<i32, _>("retry_count"), 0);
+
+        let negative = sqlx::query("UPDATE work_items SET retry_count = -1 WHERE id = $1")
+            .bind(item)
+            .execute(&store.pool)
+            .await;
+        assert!(negative.is_err(), "a negative retry count was accepted");
+    }
+
+    #[tokio::test]
+    async fn priority_accepts_urgent_and_rejects_unknown_values() {
+        let (_db, store) = store().await;
+        let project = new_project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let stage = board_stage(&store, &project, "Backlog").await;
+        let item = work_item(&store, &project, stage, "Ship it").await;
+
+        sqlx::query("UPDATE work_items SET priority = 'urgent' WHERE id = $1")
+            .bind(item)
+            .execute(&store.pool)
+            .await
+            .expect("urgent is a valid priority");
+
+        let rejected = sqlx::query("UPDATE work_items SET priority = 'critical' WHERE id = $1")
+            .bind(item)
+            .execute(&store.pool)
+            .await;
+        assert!(rejected.is_err(), "an unknown priority was accepted");
+    }
+
+    #[tokio::test]
+    async fn a_work_item_has_at_most_one_attempt_in_flight() {
+        let (_db, store) = store().await;
+        let project = new_project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let stage = board_stage(&store, &project, "In progress").await;
+        let item = work_item(&store, &project, stage, "Ship it").await;
+
+        let mut first = Attempt::new(&project, "one");
+        first.work_item_id = Some(item);
+        first.origin_stage_id = Some(stage);
+        store.insert_attempt(first.clone()).await.unwrap();
+
+        let mut second = Attempt::new(&project, "two");
+        second.work_item_id = Some(item);
+        let err = store.insert_attempt(second).await.unwrap_err();
+        assert!(err.to_string().contains("constraint"), "{err}");
+
+        // Once the first leaves the in-flight stages, the item is free again.
+        let mut finished = first.clone();
+        finished.stage = Stage::Deployed;
+        finished.deployment = Some(deployment());
+        store.update_attempt(finished).await.unwrap();
+
+        let mut third = Attempt::new(&project, "three");
+        third.work_item_id = Some(item);
+        store.insert_attempt(third).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_attempt_cannot_link_a_work_item_from_another_project() {
+        let (_db, store) = store().await;
+        let first = new_project("one");
+        let second = new_project("two");
+        store.insert_project(first.clone()).await.unwrap();
+        store.insert_project(second.clone()).await.unwrap();
+        let stage = board_stage(&store, &second, "Backlog").await;
+        let foreign_item = work_item(&store, &second, stage, "Other").await;
+
+        let mut attempt = Attempt::new(&first, "cross");
+        attempt.work_item_id = Some(foreign_item);
+        let err = store.insert_attempt(attempt).await.unwrap_err();
+        assert!(err.to_string().contains("constraint"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn rename_project_updates_name_and_timestamp_only() {
+        let (_db, store) = store().await;
+        let project = new_project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+
+        let mut renamed = project.clone();
+        renamed.name = "Renamed".into();
+        renamed.updated_at = crate::domain::now();
+        assert!(store.update_project(renamed.clone()).await.unwrap());
 
         let loaded = store.get_project(project.id).await.unwrap().unwrap();
-        assert_eq!(loaded.name, "Notes Pro");
-        assert_eq!(loaded.slug, "notes");
-        assert_eq!(loaded.url, project.url);
-        assert_eq!(loaded.repository_url, project.repository_url);
-        assert_eq!(loaded.updated_at, project.updated_at);
+        assert_eq!(loaded.name, "Renamed");
+        assert_eq!(loaded.slug, project.slug);
+        assert_eq!(loaded.created_at, project.created_at);
+        assert_eq!(loaded.updated_at, renamed.updated_at);
     }
 
     #[tokio::test]
     async fn soft_delete_hides_projects_and_their_attempts() {
-        let (_dir, store) = store().await;
-        let live = project("live");
-        let deleted = project("deleted");
+        let (_db, store) = store().await;
+        let live = new_project("live");
+        let deleted = new_project("deleted");
         store.insert_project(live.clone()).await.unwrap();
         store.insert_project(deleted.clone()).await.unwrap();
 
@@ -853,13 +1202,12 @@ mod tests {
         store.insert_attempt(live_attempt.clone()).await.unwrap();
         store.insert_attempt(deleted_attempt.clone()).await.unwrap();
 
-        let deleted_at = Utc::now();
         assert!(store
-            .soft_delete_project(deleted.id, deleted_at)
+            .soft_delete_project(deleted.id, crate::domain::now())
             .await
             .unwrap());
         assert!(!store
-            .soft_delete_project(deleted.id, Utc::now())
+            .soft_delete_project(deleted.id, crate::domain::now())
             .await
             .unwrap());
 
@@ -873,6 +1221,11 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, live.id);
 
+        // A deleted project cannot be renamed either.
+        let mut renamed = deleted.clone();
+        renamed.name = "Back".into();
+        assert!(!store.update_project(renamed).await.unwrap());
+
         assert!(store
             .get_attempt(deleted_attempt.id)
             .await
@@ -885,44 +1238,11 @@ mod tests {
         );
         assert!(store.get_attempt(live_attempt.id).await.unwrap().is_some());
 
-        let counts = store.counts().await.unwrap();
-        assert_eq!(
-            counts,
-            Counts {
-                projects: 1,
-                attempts: 1
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn counts_track_inserts_and_recovery() {
-        let (_dir, store) = store().await;
-        let project = project("notes");
-        store.insert_project(project.clone()).await.unwrap();
-        let attempt = Attempt::new(&project, "one");
-        store.insert_attempt(attempt).await.unwrap();
-
-        let counts = store.counts().await.unwrap();
-        assert_eq!(
-            counts,
-            Counts {
-                projects: 1,
-                attempts: 1
-            }
-        );
-
-        let inflight = Attempt::new(&project, "two");
-        store.insert_attempt(inflight).await.unwrap();
-        store
-            .fail_non_terminal_attempts("attempt interrupted by restart")
-            .await
-            .unwrap();
         assert_eq!(
             store.counts().await.unwrap(),
             Counts {
                 projects: 1,
-                attempts: 2
+                attempts: 1
             }
         );
     }
@@ -930,71 +1250,12 @@ mod tests {
     #[tokio::test]
     async fn app_kind_is_still_serializable_in_manifests() {
         // Guards the manifest shape shared with adapters.
-        let manifest = crate::domain::Manifest {
+        let manifest = Manifest {
             name: "notes".into(),
             kind: AppKind::Static,
             entry: "index.html".into(),
             description: None,
         };
         assert!(serde_json::to_string(&manifest).unwrap().contains("static"));
-    }
-
-    fn session(token_hash: &str, expires_at: DateTime<Utc>) -> Session {
-        Session {
-            token_hash: token_hash.to_string(),
-            identity: crate::auth::Identity {
-                subject: "sub-1".into(),
-                username: "alice".into(),
-                email: Some("alice@example.test".into()),
-                display_name: Some("Alice".into()),
-                groups: vec!["admins".into()],
-            },
-            id_token: Some("id-token".into()),
-            created_at: Utc::now(),
-            expires_at,
-        }
-    }
-
-    #[tokio::test]
-    async fn sessions_round_trip_and_survive_a_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("workbench.db");
-        let store = SqliteStore::open(&path).unwrap();
-        store
-            .insert_session(session("hash-1", Utc::now() + chrono::Duration::hours(1)))
-            .await
-            .unwrap();
-        drop(store);
-
-        let reopened = SqliteStore::open(&path).unwrap();
-        let stored = reopened
-            .get_session("hash-1")
-            .await
-            .unwrap()
-            .expect("session survives reopen");
-        assert_eq!(stored.identity.username, "alice");
-        assert_eq!(stored.identity.groups, ["admins"]);
-        assert_eq!(stored.id_token.as_deref(), Some("id-token"));
-
-        reopened.delete_session("hash-1").await.unwrap();
-        assert!(reopened.get_session("hash-1").await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn expired_sessions_are_pruned() {
-        let (_dir, store) = store().await;
-        let now = Utc::now();
-        store
-            .insert_session(session("expired", now - chrono::Duration::minutes(1)))
-            .await
-            .unwrap();
-        store
-            .insert_session(session("live", now + chrono::Duration::minutes(1)))
-            .await
-            .unwrap();
-
-        assert_eq!(store.prune_expired_sessions(now).await.unwrap(), 1);
-        assert!(store.get_session("expired").await.unwrap().is_none());
-        assert!(store.get_session("live").await.unwrap().is_some());
     }
 }

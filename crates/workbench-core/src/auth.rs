@@ -225,7 +225,7 @@ impl Authenticator for SessionAuthenticator {
         let Some(session) = self.sessions.get_session(&token_hash).await? else {
             return Ok(None);
         };
-        if session.is_expired(Utc::now()) {
+        if session.is_expired(crate::domain::now()) {
             self.sessions.delete_session(&token_hash).await?;
             return Ok(None);
         }

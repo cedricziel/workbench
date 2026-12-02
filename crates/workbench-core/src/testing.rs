@@ -423,8 +423,8 @@ impl Store for InsertFailingStore {
         self.inner.update_attempt(attempt).await
     }
 
-    async fn fail_non_terminal_attempts(&self, reason: &str) -> Result<usize> {
-        self.inner.fail_non_terminal_attempts(reason).await
+    async fn fail_running_attempts(&self, reason: &str) -> Result<usize> {
+        self.inner.fail_running_attempts(reason).await
     }
 
     async fn counts(&self) -> Result<Counts> {

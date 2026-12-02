@@ -31,6 +31,8 @@
 #   WORKBENCH_AUTH_SESSION_TTL    session seconds, default: 28800
 #   WORKBENCH_AUTH_COOKIE_SECURE  true (default) or false for plain HTTP
 #   WORKBENCH_AUTH_API_TOKENS     comma-separated name=token pairs, never printed
+#   WORKBENCH_DATABASE_PASSWORD   Postgres password, default: workbench
+#   POSTGRES_IMAGE                Postgres image, default: postgres:17-alpine
 set -euo pipefail
 
 die() {
@@ -88,6 +90,8 @@ export WORKBENCH_AUTH_SCOPES="${WORKBENCH_AUTH_SCOPES:-}"
 export WORKBENCH_AUTH_SESSION_TTL="${WORKBENCH_AUTH_SESSION_TTL:-}"
 export WORKBENCH_AUTH_COOKIE_SECURE="${WORKBENCH_AUTH_COOKIE_SECURE:-}"
 export WORKBENCH_AUTH_API_TOKENS="${WORKBENCH_AUTH_API_TOKENS:-}"
+export WORKBENCH_DATABASE_PASSWORD="${WORKBENCH_DATABASE_PASSWORD:-workbench}"
+export POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:17-alpine}"
 
 python3 - <<'PY'
 import json
@@ -122,6 +126,9 @@ AUTH_SCOPES = os.environ.get("WORKBENCH_AUTH_SCOPES", "")
 AUTH_SESSION_TTL = os.environ.get("WORKBENCH_AUTH_SESSION_TTL", "")
 AUTH_COOKIE_SECURE = os.environ.get("WORKBENCH_AUTH_COOKIE_SECURE", "")
 AUTH_API_TOKENS = os.environ.get("WORKBENCH_AUTH_API_TOKENS", "")
+DATABASE_PASSWORD = os.environ.get("WORKBENCH_DATABASE_PASSWORD", "workbench")
+POSTGRES_IMAGE = os.environ.get("POSTGRES_IMAGE", "postgres:17-alpine")
+DATABASE_URL = f"postgres://workbench:{DATABASE_PASSWORD}@postgres:5432/workbench"
 
 
 def fail(message):
@@ -255,13 +262,39 @@ class McpClient:
 def compose_config():
     return {
         "services": {
+            "postgres": {
+                "image": POSTGRES_IMAGE,
+                "restart": "unless-stopped",
+                "environment": {
+                    "POSTGRES_USER": "workbench",
+                    "POSTGRES_PASSWORD": DATABASE_PASSWORD,
+                    "POSTGRES_DB": "workbench",
+                },
+                "volumes": ["workbench-db:/var/lib/postgresql/data"],
+                "healthcheck": {
+                    "test": [
+                        "CMD",
+                        "pg_isready",
+                        "-U",
+                        "workbench",
+                        "-d",
+                        "workbench",
+                    ],
+                    "interval": "10s",
+                    "timeout": "5s",
+                    "retries": 5,
+                    "start_period": "10s",
+                },
+            },
             "workbench": {
                 "image": IMAGE,
                 "restart": "unless-stopped",
+                "depends_on": {"postgres": {"condition": "service_healthy"}},
                 "ports": [f"{PORT}:8787"],
                 "environment": {
                     "WORKBENCH_ADDR": "0.0.0.0:8787",
                     "WORKBENCH_DATA_DIR": "/data",
+                    "WORKBENCH_DATABASE_URL": DATABASE_URL,
                     "RUST_LOG": "info",
                     "WORKBENCH_FORGEJO_HOST": FORGEJO_HOST,
                     "WORKBENCH_FORGEJO_OWNER": FORGEJO_OWNER,
@@ -290,9 +323,9 @@ def compose_config():
                     "retries": 3,
                     "start_period": "10s",
                 },
-            }
+            },
         },
-        "volumes": {"workbench-data": {}},
+        "volumes": {"workbench-data": {}, "workbench-db": {}},
     }
 
 

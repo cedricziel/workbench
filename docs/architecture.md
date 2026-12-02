@@ -34,7 +34,7 @@ pipeline.
 client (web / HTTP / MCP / chat)
       │  create project (once)               │ submit attempt (prompt)
       ▼                                      ▼
-  Factory ──► Store (SQLite: projects, attempts, logs, deployments)
+  Factory ──► Store (Postgres: projects, attempts, logs, deployments)
       │
       │  per-project FIFO queue
       ▼
@@ -151,15 +151,15 @@ never replace live content.
 Current adapters:
 
 | Port           | Adapter             | Behavior                                                                   |
-| -------------- | ------------------- | -------------------------------------------------------------------------- |
-| `Store`        | `SqliteStore`       | WAL SQLite at `$DATA/workbench.db`; one mutexed connection.                |
+| ------------ | ------------------- | -------------------------------------------------------------------------- |
+| `Store`        | `PostgresStore`     | Postgres at `$WORKBENCH_DATABASE_URL`; pooled `sqlx` connections.          |
 | `Repository`   | `LocalRepository`   | Bare repos under `$DATA/repos/`; no credentials or network.                |
 | `Repository`   | `ForgejoRepository` | Forgejo HTTP API for creation/delete, git CLI for clone/commit/push.       |
 | `Agent`        | `TemplateAgent`     | Writes a static page from the prompt. Deterministic, no API key.           |
 | `Builder`      | `StaticBuilder`     | Copies to a clean artifact tree, validates `app.json` + entry.             |
 | `Deployer`     | `LocalDeployer`     | Stages `$DATA/deployments/<project-id>/<attempt-id>/`, switches `current`. |
-| `ChatModel`    | `OpenAiChatModel`   | OpenAI-compatible streaming chat completions with tool calls.              |
-| `AuthProvider` | `OidcProvider`      | Discovery, PKCE, code exchange, ID token validation, RP logout.            |
+| `ChatModel`   | `OpenAiChatModel`   | OpenAI-compatible streaming chat completions with tool calls.              |
+| `AuthProvider` | `OidcProvider`     | Discovery, PKCE, code exchange, ID token validation, RP logout.            |
 
 Repository operations shell out to the `git` CLI. A shared `GitRunner` sets
 `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`, strips `GIT_TRACE*`, and uses
@@ -182,19 +182,19 @@ change there; no surface or pipeline code moves.
 
 ### Startup and recovery
 
-1. Create `$WORKBENCH_DATA_DIR`, open `workbench.db`, create the schema.
-2. Mark every non-terminal attempt `failed` with "attempt interrupted by
-   restart" and append a log line; terminal attempts are untouched.
+1. Create `$WORKBENCH_DATA_DIR`, connect to `$WORKBENCH_DATABASE_URL`, create
+   any missing tables under an advisory lock.
+2. Mark every attempt in `generating`, `building`, or `deploying` `failed` with
+   "attempt interrupted by restart" and append a log line; `queued` attempts
+   stay queued, and terminal attempts are untouched.
 3. Point each live project's `current` at its newest `deployed` attempt, or
-   delete the pointer when there is none.
+   delete the pointer when there is none. Soft-deleted projects are left alone.
 4. Prune expired auth sessions when authentication is enabled.
 5. Build adapters; fail fast on invalid configuration, a missing `git` binary,
-   or an unsupported database `user_version`. The current schema version is `2`,
-   which adds `projects.deleted_at`; the same schema also creates the auth
-   `sessions` table. Older directories are abandoned rather than migrated.
+   or an unreachable database.
 
-There is no migration path. An older data directory is abandoned; use a fresh
-one.
+There is no migration path. An older database is abandoned; use a fresh one. A
+`workbench.db` left in the data directory is ignored.
 
 ### Planned adapters
 
@@ -413,9 +413,7 @@ not affected by HTTP authentication.
 ## On-disk layout
 
 ```
-$WORKBENCH_DATA_DIR/
-  workbench.db                     projects, attempts, and auth sessions (WAL)
-  workbench.db-wal, workbench.db-shm
+$WORKBENCH_DATA_DIR/                 file artifacts only; rows live in Postgres
   git-askpass.sh                   mode 0700, no secret
   repos/<slug>.git/                local bare repositories (default adapter)
   worktrees/<attempt-id>/          one fresh clone per attempt

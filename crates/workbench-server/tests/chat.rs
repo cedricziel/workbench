@@ -149,7 +149,7 @@ async fn sse_frames(response: axum::response::Response) -> Vec<String> {
 
 #[tokio::test]
 async fn chat_without_a_model_is_unavailable() {
-    let (server, _dir) = common::test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let response = common::call(
         &server.router(),
         Method::POST,
@@ -166,7 +166,7 @@ async fn chat_without_a_model_is_unavailable() {
 
 #[tokio::test]
 async fn chat_rejects_empty_bad_role_and_unknown_project() {
-    let (server, _dir) = common::test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let model = ScriptedModel::new(vec![text_turn("hello")]);
     let router = router_with(&server, model.clone());
 
@@ -191,7 +191,7 @@ async fn chat_rejects_empty_bad_role_and_unknown_project() {
 
 #[tokio::test]
 async fn chat_executes_mcp_tools_and_streams_results() {
-    let (server, _dir) = common::test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let project = common::create_project(&server.router(), Some("Coffee Shop")).await;
     let project_id = project["id"].as_str().unwrap().to_string();
 
@@ -246,7 +246,7 @@ async fn chat_executes_mcp_tools_and_streams_results() {
 
 #[tokio::test]
 async fn chat_ignores_client_supplied_tool_definitions() {
-    let (server, _dir) = common::test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let model = ScriptedModel::new(vec![text_turn("ok")]);
     let router = router_with(&server, model.clone());
 
@@ -271,7 +271,7 @@ async fn chat_ignores_client_supplied_tool_definitions() {
 
 #[tokio::test]
 async fn upstream_failure_before_streaming_is_bad_gateway() {
-    let (server, _dir) = common::test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let router = router_with(&server, Arc::new(FailingModel));
     let response = common::call(
         &router,
@@ -289,7 +289,7 @@ async fn upstream_failure_before_streaming_is_bad_gateway() {
 
 #[tokio::test]
 async fn chat_stops_after_eight_turns() {
-    let (server, _dir) = common::test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let turns = (0..9)
         .map(|_| call_turn("list_projects", json!({})))
         .collect();
@@ -313,7 +313,7 @@ async fn chat_stops_after_eight_turns() {
 
 #[tokio::test]
 async fn dropping_the_client_stops_the_run() {
-    let (server, _dir) = common::test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let model = ScriptedModel::new(vec![text_turn("hello")]);
     let chat = ChatService::new(model.clone(), Arc::clone(&server.factory));
     let (frames, responses) = mpsc::channel(1);

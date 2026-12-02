@@ -7,7 +7,7 @@ use common::*;
 /// local bare repository, and the stable URL serves the newer prompt.
 #[tokio::test]
 async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
-    let (server, dir) = test_server().await;
+    let (server, dir, _db) = test_server().await;
     let router = server.router();
 
     let project = create_project(&router, Some("Coffee Shop")).await;

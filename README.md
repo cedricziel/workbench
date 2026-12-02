@@ -142,7 +142,8 @@ Kanidm setup for the deployed instance is in
 | Variable                                  | Default                       | Purpose                                                                                                |
 | ----------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `WORKBENCH_ADDR`                          | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                           |
-| `WORKBENCH_DATA_DIR`                      | `.workbench`                  | SQLite database, repositories, worktrees, builds, deployments.                                         |
+| `WORKBENCH_DATABASE_URL`                  | —                             | Postgres URL holding projects, attempts, threads, and work items. Required.                            |
+| `WORKBENCH_DATA_DIR`                      | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                         |
 | `WORKBENCH_FORGEJO_HOST`                  | unset                         | Forgejo base URL reachable for API and git; unset selects local bare repositories.                     |
 | `WORKBENCH_FORGEJO_OWNER`                 | —                             | Organization that owns generated repositories; it must already exist. Required with host.              |
 | `WORKBENCH_FORGEJO_REPO_PREFIX`           | `workbench-`                  | Repository name prefix; the final name is `<prefix><slug>`.                                            |
@@ -171,6 +172,16 @@ Generate a bearer token with `openssl rand -hex 32` and register it as
 `name=<token>`. Rotate by replacing the entry and restarting. The token is
 compared in constant time and never appears in logs or responses.
 
+`WORKBENCH_DATABASE_URL` is required; serving without a database fails at
+startup. For local development:
+
+```sh
+docker run -d --name workbench-db -p 5432:5432 \
+  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench \
+  -e POSTGRES_DB=workbench postgres:17-alpine
+export WORKBENCH_DATABASE_URL=postgres://workbench:workbench@127.0.0.1:5432/workbench
+```
+
 Setting `WORKBENCH_FORGEJO_HOST` without an organization or token fails startup
 rather than silently falling back to local repositories. Repositories are
 created as `https://<host>/<organization>/<prefix><slug>`, so generated projects
@@ -188,7 +199,7 @@ setup, secrets, and manual deploy command.
 
 ```
 crates/
-  workbench-core/      domain, ports, pipeline, SQLite store
+  workbench-core/      domain, ports, pipeline, Postgres store
   workbench-adapters/  template agent, static builder, repository + deploy adapters
   workbench-server/    HTTP API + chat, MCP stdio/HTTP, binary, embedded UI assets
 ui/                    Vite + React + assistant-ui console
@@ -211,5 +222,6 @@ python3 scripts/test_deploy_truenas.py
 Behavioral smoke test (server, HTTP pipeline, deployed page, MCP handshake) is
 described in `.opencode/skills/verify/SKILL.md`.
 
-Workbench has no database migration path: point `WORKBENCH_DATA_DIR` at a fresh
-directory after upgrading from the earlier job-based layout.
+Workbench has no database migration path: an older database is abandoned, and
+`WORKBENCH_DATA_DIR` keeps only the file artifacts. Tests start a Postgres
+container per test, so `cargo test` needs Docker.

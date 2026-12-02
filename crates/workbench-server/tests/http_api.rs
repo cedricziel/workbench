@@ -8,7 +8,7 @@ use workbench_core::api;
 
 #[tokio::test]
 async fn ui_serves_the_shell_and_rejects_unknown_assets() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
 
     let index = call(&router, Method::GET, "/", None).await;
@@ -29,7 +29,7 @@ async fn ui_serves_the_shell_and_rejects_unknown_assets() {
 
 #[tokio::test]
 async fn route_status_matrix() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
 
     assert_eq!(
@@ -165,7 +165,7 @@ async fn route_status_matrix() {
 
 #[tokio::test]
 async fn removed_routes_are_gone() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
     let project = create_project(&router, Some("notes")).await;
     let project_id = project["id"].as_str().unwrap();
@@ -193,7 +193,7 @@ async fn removed_routes_are_gone() {
 
 #[tokio::test]
 async fn project_creation_parses_and_validates_the_body() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
 
     let default = create_project(&router, None).await;
@@ -240,7 +240,7 @@ async fn project_creation_parses_and_validates_the_body() {
 
 #[tokio::test]
 async fn duplicate_names_receive_distinct_slugs_and_identities() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
 
     let first = create_project(&router, Some("notes")).await;
@@ -261,7 +261,7 @@ async fn duplicate_names_receive_distinct_slugs_and_identities() {
 
 #[tokio::test]
 async fn attempt_submission_validates_prompt_and_project() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
     let project = create_project(&router, Some("notes")).await;
     let project_id = project["id"].as_str().unwrap();
@@ -312,7 +312,7 @@ async fn attempt_submission_validates_prompt_and_project() {
 
 #[tokio::test]
 async fn attempts_are_scoped_and_listed_newest_first() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
 
     let alpha = create_project(&router, Some("alpha")).await;
@@ -372,7 +372,7 @@ async fn attempts_are_scoped_and_listed_newest_first() {
 
 #[tokio::test]
 async fn openapi_describes_every_registered_operation() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let router = server.router();
 
     let response = call(&router, Method::GET, "/openapi.json", None).await;
@@ -406,7 +406,7 @@ async fn openapi_describes_every_registered_operation() {
 
 #[tokio::test]
 async fn project_management_renames_and_soft_deletes() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let router = server.router();
     let project = create_project(&router, Some("Coffee Shop")).await;
     let project_id = project["id"].as_str().unwrap().to_string();
@@ -557,7 +557,7 @@ async fn project_management_renames_and_soft_deletes() {
 
 #[tokio::test]
 async fn health_counts_projects_and_attempts() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
 
     let empty = json(call(&router, Method::GET, "/api/health", None).await).await;

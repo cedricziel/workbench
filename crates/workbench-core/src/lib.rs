@@ -8,6 +8,8 @@ mod factory;
 pub mod ports;
 pub mod recovery;
 pub mod store;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod util;
@@ -38,4 +40,4 @@ pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
 pub use ports::{Agent, Builder, ChatModel, Deployer, Repository, Store};
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
-pub use store::SqliteStore;
+pub use store::PostgresStore;

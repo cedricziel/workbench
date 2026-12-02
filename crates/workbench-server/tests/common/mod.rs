@@ -10,18 +10,24 @@ use axum::Router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
+use workbench_core::test_support::TestDatabase;
 use workbench_core::{Attempt, Config, Factory, Stage};
 use workbench_server::Server;
 
 const DEFAULT_TEST_TIMEOUT_SECS: u64 = 60;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-pub async fn test_server() -> (Server, tempfile::TempDir) {
+/// Starts a container and a server on a fresh data directory.
+///
+/// The container is returned so it outlives the server; dropping it removes the
+/// database.
+pub async fn test_server() -> (Server, tempfile::TempDir, TestDatabase) {
     let dir = tempfile::tempdir().expect("temp dir");
-    let server = Server::build_with_config(Config::local(dir.path()))
+    let db = TestDatabase::start().await;
+    let server = Server::build_with_config(Config::local(dir.path(), db.url()))
         .await
         .expect("server should build on a local data dir");
-    (server, dir)
+    (server, dir, db)
 }
 
 pub async fn call_raw(

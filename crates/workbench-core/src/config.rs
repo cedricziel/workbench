@@ -9,6 +9,7 @@ use std::time::Duration;
 pub const DEFAULT_DATA_DIR: &str = ".workbench";
 pub const DEFAULT_REPO_PREFIX: &str = "workbench-";
 pub const DATA_DIR_ENV: &str = "WORKBENCH_DATA_DIR";
+pub const DATABASE_URL_ENV: &str = "WORKBENCH_DATABASE_URL";
 pub const FORGEJO_HOST_ENV: &str = "WORKBENCH_FORGEJO_HOST";
 pub const FORGEJO_OWNER_ENV: &str = "WORKBENCH_FORGEJO_OWNER";
 pub const FORGEJO_PREFIX_ENV: &str = "WORKBENCH_FORGEJO_REPO_PREFIX";
@@ -253,6 +254,7 @@ impl AuthConfig {
 #[derive(Clone, Debug)]
 pub struct Config {
     data_dir: PathBuf,
+    database_url: String,
     forgejo: Option<ForgejoConfig>,
     model: Option<ModelConfig>,
     auth: Option<AuthConfig>,
@@ -444,10 +446,17 @@ impl Config {
             non_empty(FORGEJO_PREFIX_ENV).unwrap_or_else(|| DEFAULT_REPO_PREFIX.to_string());
         let model = model_config(&non_empty)?;
         let auth = auth_config(&non_empty)?;
+        let database_url = non_empty(DATABASE_URL_ENV).ok_or_else(|| {
+            Error::Config(format!(
+                "{DATABASE_URL_ENV} must be set, for example \
+                 postgres://user:password@host:5432/workbench"
+            ))
+        })?;
 
         let Some(host) = non_empty(FORGEJO_HOST_ENV) else {
             return Ok(Self {
                 data_dir: PathBuf::from(data_dir),
+                database_url,
                 forgejo: None,
                 model,
                 auth,
@@ -466,16 +475,19 @@ impl Config {
 
         Ok(Self {
             data_dir: PathBuf::from(data_dir),
+            database_url,
             forgejo: Some(ForgejoConfig::new(host, owner, repo_prefix, token)),
             model,
             auth,
         })
     }
 
-    /// Local, credential-free configuration rooted at `data_dir`.
-    pub fn local(data_dir: impl Into<PathBuf>) -> Self {
+    /// Local, credential-free configuration rooted at `data_dir`, using the
+    /// given database.
+    pub fn local(data_dir: impl Into<PathBuf>, database_url: impl Into<String>) -> Self {
         Self {
             data_dir: data_dir.into(),
+            database_url: database_url.into(),
             forgejo: None,
             model: None,
             auth: None,
@@ -484,6 +496,10 @@ impl Config {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn database_url(&self) -> &str {
+        &self.database_url
     }
 
     pub fn forgejo(&self) -> Option<&ForgejoConfig> {
@@ -526,10 +542,6 @@ impl Paths {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
-    }
-
-    pub fn db_path(&self) -> PathBuf {
-        self.data_dir.join("workbench.db")
     }
 
     pub fn repos_dir(&self) -> PathBuf {
@@ -597,11 +609,26 @@ mod tests {
     use std::collections::HashMap;
 
     fn config_with(pairs: &[(&str, &str)]) -> Result<Config> {
-        let map: HashMap<String, String> = pairs
+        let mut map: HashMap<String, String> = pairs
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
+        map.entry(DATABASE_URL_ENV.to_string())
+            .or_insert_with(|| "postgres://localhost/workbench".to_string());
         Config::from_lookup(|key| map.get(key).cloned())
+    }
+
+    #[test]
+    fn missing_database_url_is_a_config_error() {
+        let err = Config::from_lookup(|_| None).unwrap_err();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(err.to_string().contains(DATABASE_URL_ENV), "{err}");
+    }
+
+    #[test]
+    fn database_url_is_read_from_the_environment() {
+        let config = config_with(&[(DATABASE_URL_ENV, "postgres://db/workbench")]).unwrap();
+        assert_eq!(config.database_url(), "postgres://db/workbench");
     }
 
     #[test]
@@ -683,7 +710,9 @@ mod tests {
     fn model_is_absent_by_default() {
         let config = config_with(&[]).unwrap();
         assert!(config.model().is_none());
-        assert!(Config::local("/tmp/workbench").model().is_none());
+        assert!(Config::local("/tmp/workbench", "postgres://localhost/w")
+            .model()
+            .is_none());
     }
 
     #[test]
@@ -745,7 +774,9 @@ mod tests {
     fn auth_is_disabled_by_default() {
         let config = config_with(&[]).unwrap();
         assert!(config.auth().is_none());
-        assert!(Config::local("/tmp/workbench").auth().is_none());
+        assert!(Config::local("/tmp/workbench", "postgres://localhost/w")
+            .auth()
+            .is_none());
     }
 
     #[test]
@@ -934,7 +965,6 @@ mod tests {
         let worktrees = paths.worktrees_dir();
 
         for path in [
-            paths.db_path(),
             paths.repos_dir(),
             paths.worktrees_dir(),
             paths.builds_dir(),
@@ -945,7 +975,6 @@ mod tests {
         }
 
         for path in [
-            paths.db_path(),
             paths.repos_dir(),
             paths.builds_dir(),
             paths.deployments_dir(),
