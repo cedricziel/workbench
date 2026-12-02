@@ -54,14 +54,40 @@ impl TestDatabase {
             .get_host_port_ipv4(5432.tcp())
             .await
             .expect("the container should publish its port");
+        let url = format!("postgres://workbench:workbench@127.0.0.1:{port}/workbench");
+        wait_until_accepting(&url).await;
         Self {
             _permit: permit,
             _container: container,
-            url: format!("postgres://workbench:workbench@127.0.0.1:{port}/workbench"),
+            url,
         }
     }
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+}
+
+/// The log line above fires twice: initdb starts a temporary server, prints it,
+/// and shuts that server down before the real one starts. Waiting on the text
+/// alone therefore returns too early, so the fixture proves a connection works
+/// before handing the URL out.
+async fn wait_until_accepting(url: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(url)
+            .await
+        {
+            Ok(pool) => {
+                pool.close().await;
+                return;
+            }
+            Err(err) if std::time::Instant::now() >= deadline => {
+                panic!("Postgres never accepted connections: {err}")
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(150)).await,
+        }
     }
 }
