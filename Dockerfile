@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-bookworm AS ui
+FROM --platform=$BUILDPLATFORM node:22-bookworm AS ui
 WORKDIR /src
 
 RUN corepack enable && corepack prepare pnpm@12.15.0 --activate
@@ -11,7 +11,7 @@ RUN pnpm install --frozen-lockfile
 COPY ui ./
 RUN mkdir -p /crates/workbench-server/static && pnpm build
 
-FROM rust:slim-bookworm AS build
+FROM --platform=$TARGETPLATFORM rust:slim-bookworm AS build
 WORKDIR /src
 
 RUN apt-get update \
