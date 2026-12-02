@@ -299,13 +299,19 @@ class DeployScriptTest(unittest.TestCase):
 
         calls = tool_calls(state, "app_pull_images")
         self.assertEqual(calls, [{"target": "workbench", "redeploy": True}])
-        updates = tool_calls(state, "app_update_config")
+        updates = [
+            call
+            for call in tool_calls(state, "call_method")
+            if call.get("method") == "app.update"
+        ]
         self.assertEqual(len(updates), 1)
-        self.assertEqual(updates[0]["expected_revision"], "rev-1")
-        environment = updates[0]["changes"]["custom_compose_config"]["services"]["workbench"]["environment"]
+        app_name, update = updates[0]["params"]
+        self.assertEqual(app_name, "workbench")
+        self.assertEqual(update["values"], {})
+        environment = update["custom_compose_config"]["services"]["workbench"]["environment"]
         self.assertEqual(environment["WORKBENCH_MODEL"], "test-model")
         self.assertEqual(environment["WORKBENCH_MODEL_API_KEY"], MODEL_API_KEY)
-        self.assertFalse(tool_calls(state, "call_method"))
+        self.assertFalse(tool_calls(state, "app_update_config"))
         self.assertTrue(tool_calls(state, "jobs"))
 
     def test_failed_job_aborts(self):

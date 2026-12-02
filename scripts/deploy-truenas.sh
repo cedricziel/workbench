@@ -310,11 +310,17 @@ def apply_config(client):
         fail("apps(config) returned no revision")
     log("applying environment configuration")
     result = client.call(
-        "app_update_config",
+        "call_method",
         {
-            "target": APP,
-            "changes": {"custom_compose_config": compose_config()},
-            "expected_revision": revision,
+            "method": "app.update",
+            "params": [
+                APP,
+                {
+                    "custom_compose_config": compose_config(),
+                    "custom_compose_config_string": "",
+                    "values": {},
+                },
+            ],
         },
     )
     job_id = job_id_of(result)
