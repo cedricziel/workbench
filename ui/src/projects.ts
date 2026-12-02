@@ -1,3 +1,5 @@
+import { requireOk } from "./auth";
+
 export type Project = {
   id: string;
   slug: string;
@@ -10,7 +12,7 @@ export type Project = {
 };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, init);
+  const response = requireOk(await fetch(path, init));
   const body = (await response.json().catch(() => null)) as
     (T & { error?: string }) | null;
   if (!response.ok) {

@@ -101,7 +101,46 @@ built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
 `POST /mcp` must expose the same ten tools, and `/api/chat` must stream `[DONE]`
 with a model configured or return `503` without one.
 
-## 3. MCP smoke test
+## 3. Auth smoke test
+
+No live identity provider is needed: startup does not contact the issuer, so
+this exercises the middleware, bearer authenticator, and public routes.
+
+```sh
+set -euo pipefail
+PORT=18788
+DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-auth.XXXXXX")
+cargo build -p workbench-server
+WORKBENCH_ADDR=127.0.0.1:$PORT \
+WORKBENCH_DATA_DIR="$DATA" \
+WORKBENCH_AUTH=oidc \
+WORKBENCH_AUTH_ISSUER=http://127.0.0.1:1/oauth2/openid/workbench \
+WORKBENCH_AUTH_CLIENT_ID=workbench \
+WORKBENCH_AUTH_CLIENT_SECRET=smoke-secret \
+WORKBENCH_AUTH_REDIRECT_URL=http://127.0.0.1:$PORT/auth/callback \
+WORKBENCH_AUTH_COOKIE_SECURE=false \
+WORKBENCH_AUTH_API_TOKENS=ci=smoke-token \
+  ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
+PID=$!
+trap 'kill $PID 2>/dev/null || true; rm -rf "$DATA"' EXIT
+sleep 0.7
+
+# Public health, protected API, protected console.
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/health")" = "200" ]
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/projects")" = "401" ]
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")" = "302" ]
+
+# Bearer token works for the API, MCP, and identity endpoint.
+curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/api/projects"
+curl -fsS -H 'authorization: Bearer smoke-token' \
+  -X POST "http://127.0.0.1:$PORT/mcp" -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 7'
+curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/auth/me" \
+  | python3 -c 'import json,sys; me=json.load(sys.stdin); assert me["authenticated"] and me["username"] == "ci"'
+```
+
+## 4. MCP smoke test
 
 ```sh
 MCP_DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-mcp.XXXXXX")
@@ -174,7 +213,7 @@ that keeps the slug, a health snapshot, a queued attempt that
 `wait_for_attempt` can settle, and a delete that empties the list. MCP stdout
 must contain only JSON-RPC lines; the driver reads one line per request.
 
-## 4. Container smoke test (requires Docker)
+## 5. Container smoke test (requires Docker)
 
 ```sh
 set -euo pipefail
@@ -196,7 +235,7 @@ healthy, serve `/api/health`, and serve the built console shell. Create a
 project and submit an attempt as in step 2; the local bare-repository adapter
 needs no Forgejo variables.
 
-## 5. Deployment script
+## 6. Deployment script
 
 `python3 scripts/test_deploy_truenas.py` (step 1) covers the hive MCP deploy
 contract with a mock: initialize and session header, authorization, `apps`
@@ -214,6 +253,8 @@ deploy as part of routine checks.
 - Artifact validation and HTML escaping (unit tests).
 - MCP handshake, ten-tool inventory, HTTP transport, submission, waiting,
   rename, delete, health, invalid input (unit tests).
+- Auth config, sessions, bearer credentials, login callback, surface protection
+  (unit and integration tests).
 - Chat endpoint validation, SSE frames, tool execution, turn bound, and
   cancellation (unit tests).
 - UI SSE parser, project API client, and build (`pnpm test`, `pnpm build`).

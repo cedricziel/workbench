@@ -132,7 +132,54 @@ optional: without them the deploy still runs, but `/api/chat` returns `503` and
 the console shows the error. The key is passed through the app configuration
 and never printed by the deploy script.
 
-### 5. Port and public URL
+### 5. Authentication with Kanidm
+
+Workbench is an OIDC confidential client. Create it on the Kanidm instance
+that serves hive:
+
+```sh
+kanidm system oauth2 create workbench "Workbench" https://workbench.example.com
+kanidm system oauth2 add-redirect-url workbench \
+  https://workbench.example.com/auth/callback
+kanidm system oauth2 update-scope-map workbench <group> \
+  openid profile email groups
+kanidm system oauth2 show-basic-secret workbench
+```
+
+The landing page and redirect URL must match `WORKBENCH_AUTH_REDIRECT_URL`.
+`<group>` is the Kanidm group whose members may use workbench. If you also want
+RP-initiated logout, register the post-logout URL (normally the site root) as
+an additional redirect URL and set
+`WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL`. Some Kanidm versions do not publish
+`end_session_endpoint`; in that case logout clears the workbench session and
+returns to `/`, and Kanidm may sign the browser back in silently.
+
+Add the secrets:
+
+| Secret                                    | Value                                                                      |
+| ----------------------------------------- | -------------------------------------------------------------------------- |
+| `WORKBENCH_AUTH_ISSUER`                   | Per-client issuer, e.g. `https://idm.example.com/oauth2/openid/workbench`. |
+| `WORKBENCH_AUTH_CLIENT_ID`                | `workbench` (the client name).                                             |
+| `WORKBENCH_AUTH_CLIENT_SECRET`            | Output of `show-basic-secret`; never printed by the deploy script.         |
+| `WORKBENCH_AUTH_REDIRECT_URL`             | `https://workbench.example.com/auth/callback`.                             |
+| `WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL` | Optional site root registered with Kanidm.                                 |
+
+Optional repository variables:
+
+- `WORKBENCH_AUTH_SCOPES` — default `openid profile email groups`.
+- `WORKBENCH_AUTH_SESSION_TTL` — default `28800` seconds.
+
+For CI and remote MCP clients, add named tokens as a secret, comma-separated:
+
+| Secret                      | Value                                 |
+| --------------------------- | ------------------------------------- |
+| `WORKBENCH_AUTH_API_TOKENS` | `ci=<openssl rand -hex 32>,agent=...` |
+
+Then call the API or HTTP MCP with `Authorization: Bearer <token>`. If auth is
+disabled by leaving `WORKBENCH_AUTH` unset, the deployment stays open as before;
+the deploy script passes the variables through only when present.
+
+### 6. Port and public URL
 
 The app binds host port `30087` by default (`WORKBENCH_PORT` overrides it when
 running the script manually). Change the workflow env or the variable if that
@@ -152,7 +199,8 @@ are mirrored in [`deploy/truenas/compose.yaml`](../deploy/truenas/compose.yaml)
 for manual installs.
 
 Alternatively, install it once by hand: copy the compose file, replace
-`__IMAGE__`, `__PORT__`, and the four `__FORGEJO_*__` placeholders, then use
+`__IMAGE__`, `__PORT__`, the `__FORGEJO_*__` placeholders, and the
+`__AUTH_*__` placeholders, then use
 **Apps → Discover → Custom App → Install via YAML**. Use `""` for a Forgejo
 value you want to leave unset. Later pushes redeploy it through MCP.
 
@@ -167,6 +215,11 @@ IMAGE=code.58lab.org/cedricziel/workbench:latest \
 WORKBENCH_FORGEJO_HOST=http://192.168.178.6:30142 \
 WORKBENCH_FORGEJO_OWNER=workbench \
 WORKBENCH_FORGEJO_TOKEN=... \
+WORKBENCH_AUTH=oidc \
+WORKBENCH_AUTH_ISSUER=https://idm.example.com/oauth2/openid/workbench \
+WORKBENCH_AUTH_CLIENT_ID=workbench \
+WORKBENCH_AUTH_CLIENT_SECRET=... \
+WORKBENCH_AUTH_REDIRECT_URL=https://workbench.example.com/auth/callback \
 scripts/deploy-truenas.sh
 ```
 
@@ -200,10 +253,11 @@ wait phase).
   `:latest`. Revert the commit and push to roll back; the data directory from
   the newer version is not compatible with the older job-based model, so start
   fresh.
-- **Security:** the HTTP API and MCP have no authentication. Bind it to the LAN
-  or put it behind an authenticating proxy before exposing it. Generated apps
-  are served from the same unauthenticated surface. Keep `TRUENAS_API_KEY` and
-  `WORKBENCH_FORGEJO_TOKEN` in secrets only.
+- **Security:** set `WORKBENCH_AUTH=oidc` before exposing the app. Without it
+  the HTTP API and MCP are open, and generated apps are served from the same
+  surface. Keep `TRUENAS_API_KEY`, `WORKBENCH_FORGEJO_TOKEN`,
+  `WORKBENCH_AUTH_CLIENT_SECRET`, and `WORKBENCH_AUTH_API_TOKENS` in secrets
+  only. Session cookies are `Secure`; terminate TLS at the edge.
 
 ## Verifying the deploy path without hive
 
