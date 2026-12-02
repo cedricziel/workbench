@@ -101,12 +101,23 @@ bearer token; without auth it is open like the rest of the local surfaces.
 
 ## Console
 
-`/` is an assistant-ui thread next to a project sidebar. The sidebar lists live
-projects and lets you create, select, rename, and delete them; the selection is
-remembered in the browser and scopes the conversation to that app. The browser
-sends messages to `POST /api/chat`; a server-side model tool loop calls the MCP
-tools and streams text, tool calls, and build progress back. Conversations are
-in memory only; projects and attempts are durable.
+`/` is a console shell with `Overview`, `Board`, and `Chat` destinations next to
+a project sidebar. The sidebar lists live projects and lets you create, select,
+rename, and delete them; the selection is remembered in the browser and shared
+by all three destinations.
+
+Overview summarizes every live project's board: stage counts, items currently
+running, items needing attention, and the deployment link. Board shows a
+project's configurable stages as columns, lets you create and drag cards, and
+opens a side panel with attempt history and logs. A new project starts with
+`Backlog`, `In progress`, and `Done`; dropping a card into `In progress` starts
+an attempt, success moves it to `Done`, and failure retries in place up to the
+stage's budget.
+
+Chat is the assistant-ui thread. The browser sends messages to `POST /api/chat`;
+a server-side model tool loop calls the MCP tools and streams text, tool calls,
+and build progress back. Conversations are in memory only; projects, attempts,
+and boards are durable.
 
 Do not expose the console publicly without auth: it spends model tokens and can
 start builds.

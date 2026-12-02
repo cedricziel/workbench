@@ -66,7 +66,10 @@ surface cannot skip stages.
 | Type                | Meaning                                                                                       |
 | ------------------- | --------------------------------------------------------------------------------------------- |
 | `Project`           | Stable UUID, unique slug, repository URL, deployment URL, timestamps, and soft-delete marker. |
-| `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment.                       |
+| `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment, optional work item.   |
+| `BoardStage`        | Ordered project column: name, position, auto-start, success target, retry budget.             |
+| `WorkItem`          | Durable board card: title, description, priority, labels, assignee, stage, retry count.       |
+| `Board`             | Ordered stages with their ordered items and each item's latest linked attempt.                 |
 | `GenerationRequest` | `prompt` plus the project `name` passed to the agent.                                         |
 | `Manifest`          | Standard app contract written by the agent (`app.json`).                                      |
 | `GeneratedProject`  | Agent output: directory + manifest.                                                           |
@@ -76,6 +79,23 @@ surface cannot skip stages.
 A project's `url` is assigned at creation as `/apps/projects/<slug>/` and never
 changes. Slugs are lowercase ASCII, hyphen-separated, at most 48 characters;
 duplicates get the smallest free numeric suffix (`-2`, `-3`, …).
+
+### Work board
+
+Every project owns ordered `BoardStage`s and `WorkItem`s. A new project seeds
+`Backlog`, `In progress`, and `Done`; `In progress` auto-starts work, routes
+success to `Done`, and retries failures up to its budget. A stage can be
+renamed, reordered, switched to auto-start, given a success target, and given a
+retry budget. Success targets must form an acyclic graph inside the project;
+an edit that would close a cycle is refused.
+
+Moving a card into an auto-start stage queues an attempt from the card's
+description (or its title when the description is empty). The attempt records
+`work_item_id` and the stage it started from. One card has at most one active
+attempt. On success the card moves to the success target when it is still in the
+starting stage, and the target may start another run; on failure the card retries
+in place while the budget lasts, then stays marked failed. A manual move during
+a run wins over both routing and retry. Manual starts and moves reset the budget.
 
 ### App contract
 
@@ -260,7 +280,7 @@ and write every project. That remains on the roadmap.
 
 | Method | Path                                                    | Purpose                                              |
 | ------ | ------------------------------------------------------- | ---------------------------------------------------- |
-| GET    | `/`                                                     | Conversational console (assistant-ui).               |
+| GET    | `/`                                                     | Console shell; Overview is the landing destination.  |
 | GET    | `/auth/login`                                           | Start OIDC login; redirects to the provider.         |
 | GET    | `/auth/callback`                                        | Validate state and ID token; set session cookie.     |
 | GET    | `/auth/logout`                                          | Delete the session; redirect to the provider or `/`. |
@@ -277,6 +297,18 @@ and write every project. That remains on the roadmap.
 | POST   | `/api/projects/:id/attempts`                            | `{ "prompt" }` → `201` queued attempt.               |
 | GET    | `/api/projects/:id/attempts`                            | That project's attempts, newest first.               |
 | GET    | `/api/attempts/:id`                                     | One attempt with stage, logs, deployment.            |
+| GET    | `/api/overview`                                         | Cross-project stage counts and running/attention.    |
+| GET    | `/api/projects/:id/board`                               | Ordered stages, items, and latest attempts.          |
+| POST   | `/api/projects/:id/stages`                              | `{ name, auto_start?, on_success_stage_id?, ... }`.  |
+| PATCH  | `/api/projects/:id/stages/:stage_id`                    | Rename, reorder, or change stage policy.             |
+| DELETE | `/api/projects/:id/stages/:stage_id`                    | Delete an empty stage.                               |
+| POST   | `/api/projects/:id/work-items`                          | `{ board_stage_id, title, ... }` → card.             |
+| GET    | `/api/projects/:id/work-items/:item_id`                 | Card plus its attempt history.                       |
+| PATCH  | `/api/projects/:id/work-items/:item_id`                 | Edit card fields.                                    |
+| POST   | `/api/projects/:id/work-items/:item_id/move`            | Move to a stage and position.                        |
+| DELETE | `/api/projects/:id/work-items/:item_id`                 | Delete a card with no active attempt.                |
+| POST   | `/api/projects/:id/work-items/:item_id/start`           | Start a linked attempt.                              |
+| GET    | `/projects/:slug`, `/projects/:slug/board`, `/projects/:slug/chat` | Console routes served by the SPA shell.     |
 | GET    | `/apps/projects/:slug`                                  | `308` to the trailing-slash URL.                     |
 | GET    | `/apps/projects/:slug/`, `/apps/projects/:slug/{*path}` | Serve the current deployment, or `404`.              |
 
@@ -338,6 +370,7 @@ server-sent events:
 | `project.deleted`      | project JSON with `deleted_at` set               |
 | `attempt.queued`       | attempt JSON                                     |
 | `attempt.updated`      | attempt JSON with stage, logs, error, deployment |
+| `board.updated`        | `{ project_id }`; refetch that board               |
 | `deployment.activated` | `{ project_id, attempt_id, url }`                |
 
 Each frame is `event: <type>`, `id: <sequence>`, `data: <JSON>`. The sequence is
@@ -370,6 +403,17 @@ Tools (generated from the operation registry, plus `wait_for_attempt`):
 | `list_attempts`    | `id` (project)         | Attempt array, newest first.                                          |
 | `get_attempt`      | `id` (attempt)         | Attempt JSON with stage/logs.                                         |
 | `wait_for_attempt` | `id`, `timeout_ms?`    | Attempt when terminal or the timeout elapses (default 60s, max 300s). |
+| `get_overview`     | —                      | Live project summaries with stage counts and attention.               |
+| `get_board`        | `id` (project)         | Ordered stages, items, and latest attempts.                           |
+| `create_stage`     | `project_id`, `name`, policy fields | Stage JSON.                                              |
+| `update_stage`     | `project_id`, `stage_id`, fields | Updated stage JSON; cycles refused.                         |
+| `delete_stage`     | `project_id`, `stage_id` | `{ "deleted": true }`; empty stages only.                         |
+| `create_work_item` | `project_id`, `board_stage_id`, `title`, fields | Card JSON.                                      |
+| `get_work_item`    | `project_id`, `item_id` | Card plus attempt history.                                        |
+| `update_work_item` | `project_id`, `item_id`, fields | Updated card JSON.                                        |
+| `move_work_item`   | `project_id`, `item_id`, `board_stage_id`, `position?` | Moved card JSON.                      |
+| `delete_work_item` | `project_id`, `item_id` | `{ "deleted": true }`; no active attempt.                         |
+| `start_work_item`  | `project_id`, `item_id` | Queued linked attempt JSON.                                       |
 
 Successful results carry the JSON as text content and as `structuredContent`
 (objects as-is, arrays wrapped as `{"items": [...]}`). Each tool advertises
