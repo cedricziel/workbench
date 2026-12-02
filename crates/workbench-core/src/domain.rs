@@ -199,6 +199,137 @@ pub struct Counts {
     pub attempts: i64,
 }
 
+/// Who produced a conversation message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// A tool call requested by the model, independent of any provider's wire
+/// format.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// The result of executing one tool call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatToolResult {
+    pub call_id: String,
+    pub result: serde_json::Value,
+    pub is_error: bool,
+}
+
+/// One provider-neutral message in the model conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: ChatRole,
+    pub text: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ChatToolCall>,
+    #[serde(default)]
+    pub tool_results: Vec<ChatToolResult>,
+}
+
+impl ChatMessage {
+    pub fn system(text: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::System,
+            text: text.into(),
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
+        }
+    }
+
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::User,
+            text: text.into(),
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
+        }
+    }
+
+    pub fn assistant(text: impl Into<String>, tool_calls: Vec<ChatToolCall>) -> Self {
+        Self {
+            role: ChatRole::Assistant,
+            text: text.into(),
+            tool_calls,
+            tool_results: Vec::new(),
+        }
+    }
+
+    pub fn tool_results(results: Vec<ChatToolResult>) -> Self {
+        Self {
+            role: ChatRole::Tool,
+            text: String::new(),
+            tool_calls: Vec::new(),
+            tool_results: results,
+        }
+    }
+}
+
+/// A tool as advertised to the model. Parsed directly from the MCP
+/// `tools/list` entries so both surfaces stay in sync.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+}
+
+/// One completed assistant turn from the model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatTurn {
+    pub text: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ChatToolCall>,
+}
+
+/// A part of the assistant message streamed to the browser. Field names match
+/// assistant-ui's message parts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatPart {
+    Text {
+        text: String,
+    },
+    ToolCall {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        #[serde(rename = "toolName")]
+        tool_name: String,
+        #[serde(default)]
+        args: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(default, rename = "isError")]
+        is_error: bool,
+    },
+}
+
+/// Streaming state of one assistant message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatStatus {
+    Running,
+    Complete,
+}
+
+/// One cumulative assistant message snapshot sent over SSE.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatTranscript {
+    pub content: Vec<ChatPart>,
+    pub status: ChatStatus,
+}
+
 /// Lowercase, hyphen-separated ASCII. Falls back to nothing rather than
 /// emitting invalid path characters.
 pub fn slugify(input: &str) -> String {

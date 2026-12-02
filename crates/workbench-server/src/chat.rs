@@ -1,0 +1,356 @@
+use crate::mcp::Toolset;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use workbench_core::{
+    ChatMessage, ChatModel, ChatPart, ChatRole, ChatStatus, ChatToolCall, ChatToolResult,
+    ChatTranscript, ChatTurn, Error, Factory, Project, ProjectId, Result,
+};
+
+/// Eight model turns per request: enough for project lookup, creation,
+/// submission, and a wait or two, without letting a confused model spin.
+const MAX_TURNS: usize = 8;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatRequest {
+    pub messages: Vec<ChatRequestMessage>,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatRequestMessage {
+    pub role: ChatRole,
+    pub content: Vec<ChatPart>,
+}
+
+/// Frames the HTTP layer turns into server-sent events.
+#[derive(Debug, Clone)]
+pub enum ChatFrame {
+    Content(ChatTranscript),
+    Error(String),
+    Done,
+}
+
+/// Runs the model tool loop against the shared MCP toolset. The browser never
+/// executes a tool.
+pub struct ChatService {
+    model: Arc<dyn ChatModel>,
+    toolset: Toolset,
+    factory: Arc<Factory>,
+}
+
+impl ChatService {
+    pub fn new(model: Arc<dyn ChatModel>, factory: Arc<Factory>) -> Self {
+        Self {
+            model,
+            toolset: Toolset::new(Arc::clone(&factory)),
+            factory,
+        }
+    }
+
+    pub fn model_name(&self) -> &'static str {
+        self.model.name()
+    }
+
+    /// Drives one conversation turn. Errors are delivered as an `Error` frame
+    /// unless the client has already disconnected.
+    pub async fn run(&self, request: ChatRequest, frames: mpsc::Sender<ChatFrame>) {
+        if let Err(err) = self.run_inner(request, &frames).await {
+            tracing::warn!(error = %err, "conversation run failed");
+            let _ = frames.send(ChatFrame::Error(err.to_string())).await;
+        }
+    }
+
+    async fn run_inner(
+        &self,
+        request: ChatRequest,
+        frames: &mpsc::Sender<ChatFrame>,
+    ) -> Result<()> {
+        let project = match request.project_id {
+            Some(id) => Some(self.factory.get_project(id).await?),
+            None => None,
+        };
+
+        let tools = self.toolset.definitions();
+        let mut history = vec![ChatMessage::system(system_prompt(project.as_ref()))];
+        history.extend(convert_history(request.messages)?);
+
+        let mut transcript = ChatTranscript {
+            content: Vec::new(),
+            status: ChatStatus::Running,
+        };
+
+        for _ in 0..MAX_TURNS {
+            let (delta_tx, mut delta_rx) = mpsc::channel(64);
+            let model = Arc::clone(&self.model);
+            let history_for_turn = history.clone();
+            let tools_for_turn = tools.clone();
+            let mut turn_future = tokio::spawn(async move {
+                model.chat(history_for_turn, tools_for_turn, delta_tx).await
+            });
+            let mut streamed = false;
+            let mut deltas_closed = false;
+            let mut turn_text = String::new();
+            let mut text_index: Option<usize> = None;
+            let turn: ChatTurn;
+
+            loop {
+                tokio::select! {
+                    _ = frames.closed() => {
+                        turn_future.abort();
+                        return Ok(());
+                    }
+                    delta = delta_rx.recv(), if !deltas_closed => {
+                        match delta {
+                            Some(delta) => {
+                                streamed = true;
+                                turn_text.push_str(&delta);
+                                let index = push_text(&mut transcript, &delta);
+                                text_index.get_or_insert(index);
+                                if frames.send(ChatFrame::Content(transcript.clone())).await.is_err() {
+                                    turn_future.abort();
+                                    return Ok(());
+                                }
+                            }
+                            None => deltas_closed = true,
+                        }
+                    }
+                    result = &mut turn_future => {
+                        match result {
+                            Ok(Ok(completed)) => {
+                                turn = completed;
+                                break;
+                            }
+                            Ok(Err(err)) => return Err(err),
+                            Err(join) if join.is_cancelled() => return Ok(()),
+                            Err(join) => {
+                                return Err(Error::Chat(format!("model task failed: {join}")));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !streamed && !turn.text.is_empty() {
+                push_text(&mut transcript, &turn.text);
+                if frames
+                    .send(ChatFrame::Content(transcript.clone()))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            } else if let Some(index) = text_index {
+                if turn_text != turn.text {
+                    if let Some(ChatPart::Text { text }) = transcript.content.get_mut(index) {
+                        if turn.text.starts_with(&turn_text) {
+                            text.push_str(&turn.text[turn_text.len()..]);
+                        } else {
+                            *text = turn.text.clone();
+                        }
+                    }
+                }
+            }
+
+            if turn.tool_calls.is_empty() {
+                transcript.status = ChatStatus::Complete;
+                let _ = frames.send(ChatFrame::Content(transcript)).await;
+                let _ = frames.send(ChatFrame::Done).await;
+                return Ok(());
+            }
+
+            for call in &turn.tool_calls {
+                transcript.content.push(ChatPart::ToolCall {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    args: call.arguments.clone(),
+                    result: None,
+                    is_error: false,
+                });
+            }
+            if frames
+                .send(ChatFrame::Content(transcript.clone()))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+
+            let mut results = Vec::new();
+            for call in &turn.tool_calls {
+                if frames.is_closed() {
+                    return Ok(());
+                }
+                let (payload, is_error) = self.execute(&call.name, &call.arguments).await;
+                if let Some(ChatPart::ToolCall {
+                    result,
+                    is_error: rendered_error,
+                    ..
+                }) = transcript.content.iter_mut().find(|part| {
+                    matches!(
+                        part,
+                        ChatPart::ToolCall { tool_call_id, .. } if tool_call_id == &call.id
+                    )
+                }) {
+                    *result = Some(payload.clone());
+                    *rendered_error = is_error;
+                }
+                results.push(ChatToolResult {
+                    call_id: call.id.clone(),
+                    result: payload,
+                    is_error,
+                });
+                if frames
+                    .send(ChatFrame::Content(transcript.clone()))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+
+            history.push(ChatMessage::assistant(
+                turn.text.clone(),
+                turn.tool_calls.clone(),
+            ));
+            history.push(ChatMessage::tool_results(results));
+        }
+
+        push_text(
+            &mut transcript,
+            "\n\nStopped after eight model turns. The build may still be running; ask me to check the attempt.",
+        );
+        transcript.status = ChatStatus::Complete;
+        let _ = frames.send(ChatFrame::Content(transcript)).await;
+        let _ = frames.send(ChatFrame::Done).await;
+        Ok(())
+    }
+
+    /// Runs one tool through the shared MCP dispatch and returns the payload
+    /// shown to both the model and the UI.
+    async fn execute(&self, name: &str, arguments: &Value) -> (Value, bool) {
+        match self.toolset.call(name, arguments.clone()).await {
+            Ok(result) => {
+                let is_error = result
+                    .get("isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                (tool_payload(&result), is_error)
+            }
+            Err((_, message)) => (json!({ "error": message }), true),
+        }
+    }
+}
+
+fn system_prompt(project: Option<&Project>) -> String {
+    let mut prompt = String::from(
+        "You are the workbench operator, a software factory. You create projects, \
+         submit build attempts, and report deployments by calling tools. Always use \
+         the tools for state changes; never claim a deployment without a tool result. \
+         Workflow: resolve or create the project first, submit one attempt per \
+         requested change with submit_attempt, then call wait_for_attempt until the \
+         attempt is deployed or failed, and report the deployment URL or the error. \
+         Do not invent ids. Prefer listing or reading before creating something new.",
+    );
+    match project {
+        Some(project) => prompt.push_str(&format!(
+            "\n\nThe selected project is {} ({}). Submit attempts to this project \
+             unless the user explicitly asks for a different one.",
+            project.slug, project.id
+        )),
+        None => prompt.push_str(
+            "\n\nNo project is selected. Resolve one with list_projects or get_project, \
+             or create one with create_project, before submitting an attempt.",
+        ),
+    }
+    prompt
+}
+
+fn convert_history(messages: Vec<ChatRequestMessage>) -> Result<Vec<ChatMessage>> {
+    let mut history = Vec::new();
+    for message in messages {
+        match message.role {
+            ChatRole::User => history.push(ChatMessage::user(text_of(&message.content))),
+            ChatRole::Assistant => {
+                let text = text_of(&message.content);
+                let mut calls = Vec::new();
+                let mut results = Vec::new();
+                for part in message.content {
+                    if let ChatPart::ToolCall {
+                        tool_call_id,
+                        tool_name,
+                        args,
+                        result,
+                        is_error,
+                    } = part
+                    {
+                        calls.push(ChatToolCall {
+                            id: tool_call_id.clone(),
+                            name: tool_name,
+                            arguments: args,
+                        });
+                        if let Some(result) = result {
+                            results.push(ChatToolResult {
+                                call_id: tool_call_id,
+                                result,
+                                is_error,
+                            });
+                        }
+                    }
+                }
+                history.push(ChatMessage::assistant(text, calls));
+                if !results.is_empty() {
+                    history.push(ChatMessage::tool_results(results));
+                }
+            }
+            _ => {
+                return Err(Error::InvalidRequest(
+                    "messages may only use user or assistant roles".into(),
+                ))
+            }
+        }
+    }
+    Ok(history)
+}
+
+fn text_of(content: &[ChatPart]) -> String {
+    content
+        .iter()
+        .filter_map(|part| match part {
+            ChatPart::Text { text } => Some(text.as_str()),
+            ChatPart::ToolCall { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn push_text(transcript: &mut ChatTranscript, delta: &str) -> usize {
+    if let Some(ChatPart::Text { text }) = transcript.content.last_mut() {
+        text.push_str(delta);
+    } else {
+        transcript.content.push(ChatPart::Text {
+            text: delta.to_string(),
+        });
+    }
+    transcript.content.len() - 1
+}
+
+/// Tools return text for compatibility and `structuredContent` for typed
+/// clients; the model and the UI both get the structured form.
+fn tool_payload(result: &Value) -> Value {
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return result
+            .get("content")
+            .and_then(|content| content.get(0))
+            .and_then(|part| part.get("text"))
+            .and_then(Value::as_str)
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_else(|| result.clone());
+    }
+    result
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or_else(|| result.clone())
+}

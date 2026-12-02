@@ -2,6 +2,7 @@ use crate::{Error, Result};
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const DEFAULT_DATA_DIR: &str = ".workbench";
 pub const DEFAULT_REPO_PREFIX: &str = "workbench-";
@@ -10,6 +11,11 @@ pub const FORGEJO_HOST_ENV: &str = "WORKBENCH_FORGEJO_HOST";
 pub const FORGEJO_OWNER_ENV: &str = "WORKBENCH_FORGEJO_OWNER";
 pub const FORGEJO_PREFIX_ENV: &str = "WORKBENCH_FORGEJO_REPO_PREFIX";
 pub const FORGEJO_TOKEN_ENV: &str = "WORKBENCH_FORGEJO_TOKEN";
+pub const MODEL_BASE_URL_ENV: &str = "WORKBENCH_MODEL_BASE_URL";
+pub const MODEL_NAME_ENV: &str = "WORKBENCH_MODEL";
+pub const MODEL_API_KEY_ENV: &str = "WORKBENCH_MODEL_API_KEY";
+pub const MODEL_TIMEOUT_ENV: &str = "WORKBENCH_MODEL_TIMEOUT";
+pub const DEFAULT_MODEL_TIMEOUT_SECS: u64 = 60;
 
 /// Forgejo settings. `owner` is the organization that owns generated
 /// repositories; the token is deliberately unreadable through `Debug` so a
@@ -65,11 +71,100 @@ impl fmt::Debug for ForgejoConfig {
     }
 }
 
+/// OpenAI-compatible chat model settings. The key is deliberately unreadable
+/// through `Debug` so a logged config cannot leak it.
+#[derive(Clone)]
+pub struct ModelConfig {
+    base_url: String,
+    model: String,
+    api_key: String,
+    timeout: Duration,
+}
+
+impl ModelConfig {
+    pub fn new(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            model: model.into(),
+            api_key: api_key.into(),
+            timeout,
+        }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
+impl fmt::Debug for ModelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelConfig")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &"<redacted>")
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
 /// Runtime configuration read once at startup.
 #[derive(Clone, Debug)]
 pub struct Config {
     data_dir: PathBuf,
     forgejo: Option<ForgejoConfig>,
+    model: Option<ModelConfig>,
+}
+
+/// Reads the model settings. All three required variables must be present or
+/// absent together; a partial set is a startup error rather than a silently
+/// disabled chat.
+fn model_config(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<ModelConfig>> {
+    match (
+        lookup(MODEL_BASE_URL_ENV),
+        lookup(MODEL_NAME_ENV),
+        lookup(MODEL_API_KEY_ENV),
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(base_url), Some(model), Some(api_key)) => {
+            let timeout = match lookup(MODEL_TIMEOUT_ENV) {
+                None => Duration::from_secs(DEFAULT_MODEL_TIMEOUT_SECS),
+                Some(value) => {
+                    let secs = value.parse::<u64>().map_err(|_| {
+                        Error::Config(format!(
+                            "{MODEL_TIMEOUT_ENV} must be a whole number of seconds"
+                        ))
+                    })?;
+                    if secs == 0 {
+                        return Err(Error::Config(format!(
+                            "{MODEL_TIMEOUT_ENV} must be greater than zero"
+                        )));
+                    }
+                    Duration::from_secs(secs)
+                }
+            };
+            Ok(Some(ModelConfig::new(base_url, model, api_key, timeout)))
+        }
+        _ => Err(Error::Config(format!(
+            "{MODEL_BASE_URL_ENV}, {MODEL_NAME_ENV}, and {MODEL_API_KEY_ENV} must be set together"
+        ))),
+    }
 }
 
 impl Config {
@@ -89,9 +184,14 @@ impl Config {
         let data_dir = non_empty(DATA_DIR_ENV).unwrap_or_else(|| DEFAULT_DATA_DIR.to_string());
         let repo_prefix =
             non_empty(FORGEJO_PREFIX_ENV).unwrap_or_else(|| DEFAULT_REPO_PREFIX.to_string());
+        let model = model_config(&non_empty)?;
 
         let Some(host) = non_empty(FORGEJO_HOST_ENV) else {
-            return Ok(Self::local(data_dir));
+            return Ok(Self {
+                data_dir: PathBuf::from(data_dir),
+                forgejo: None,
+                model,
+            });
         };
         let owner = non_empty(FORGEJO_OWNER_ENV).ok_or_else(|| {
             Error::Config(format!(
@@ -107,6 +207,7 @@ impl Config {
         Ok(Self {
             data_dir: PathBuf::from(data_dir),
             forgejo: Some(ForgejoConfig::new(host, owner, repo_prefix, token)),
+            model,
         })
     }
 
@@ -115,6 +216,7 @@ impl Config {
         Self {
             data_dir: data_dir.into(),
             forgejo: None,
+            model: None,
         }
     }
 
@@ -124,6 +226,10 @@ impl Config {
 
     pub fn forgejo(&self) -> Option<&ForgejoConfig> {
         self.forgejo.as_ref()
+    }
+
+    pub fn model(&self) -> Option<&ModelConfig> {
+        self.model.as_ref()
     }
 
     pub fn paths(&self) -> Paths {
@@ -305,6 +411,68 @@ mod tests {
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("super-secret-token"), "{rendered}");
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn model_is_absent_by_default() {
+        let config = config_with(&[]).unwrap();
+        assert!(config.model().is_none());
+        assert!(Config::local("/tmp/workbench").model().is_none());
+    }
+
+    #[test]
+    fn complete_model_config_is_read() {
+        let config = config_with(&[
+            (MODEL_BASE_URL_ENV, "https://ai.example.test/v1/"),
+            (MODEL_NAME_ENV, "deepseek-v4.1-flash"),
+            (MODEL_API_KEY_ENV, "super-secret-key"),
+        ])
+        .unwrap();
+        let model = config.model().unwrap();
+        assert_eq!(model.base_url(), "https://ai.example.test/v1");
+        assert_eq!(model.model(), "deepseek-v4.1-flash");
+        assert_eq!(
+            model.timeout(),
+            Duration::from_secs(DEFAULT_MODEL_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn partial_model_config_is_rejected() {
+        let err = config_with(&[
+            (MODEL_BASE_URL_ENV, "https://ai.example.test/v1"),
+            (MODEL_NAME_ENV, "deepseek-v4.1-flash"),
+        ])
+        .unwrap_err();
+        assert!(matches!(err, Error::Config(_)));
+        assert!(err.to_string().contains(MODEL_API_KEY_ENV));
+    }
+
+    #[test]
+    fn model_key_is_redacted_from_debug_output() {
+        let config = config_with(&[
+            (MODEL_BASE_URL_ENV, "https://ai.example.test/v1"),
+            (MODEL_NAME_ENV, "deepseek-v4.1-flash"),
+            (MODEL_API_KEY_ENV, "super-secret-key"),
+        ])
+        .unwrap();
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("super-secret-key"), "{rendered}");
+        assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn model_timeout_must_be_positive_number() {
+        for value in ["soon", "0"] {
+            let err = config_with(&[
+                (MODEL_BASE_URL_ENV, "https://ai.example.test/v1"),
+                (MODEL_NAME_ENV, "deepseek-v4.1-flash"),
+                (MODEL_API_KEY_ENV, "super-secret-key"),
+                (MODEL_TIMEOUT_ENV, value),
+            ])
+            .unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{value}: {err}");
+        }
     }
 
     #[test]

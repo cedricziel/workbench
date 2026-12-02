@@ -20,6 +20,8 @@ pub enum Error {
     InvalidRequest(String),
     #[error("configuration error: {0}")]
     Config(String),
+    #[error("chat failed: {0}")]
+    Chat(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

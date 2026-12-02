@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use uuid::Uuid;
-use workbench_core::{Attempt, Factory};
+use workbench_core::{Attempt, Factory, ToolDefinition};
 
 /// One tool surface shared by the stdio transport, the HTTP transport, and the
 /// conversational orchestrator. Framing lives in the transport, never here.
+#[derive(Clone)]
 pub struct Toolset {
     factory: Arc<Factory>,
 }
@@ -20,6 +21,20 @@ impl Toolset {
 
     pub fn tools(&self) -> Value {
         tools()
+    }
+
+    /// The same inventory, typed for the chat model.
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        self.tools()
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| serde_json::from_value(tool.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Dispatches one tool call. `Err` is a protocol-level error such as an

@@ -14,15 +14,15 @@
 
 ## 2. Model adapter and chat endpoint (PR 2)
 
-- [ ] 2.1 Add chat domain types (`ChatRole`, `ChatMessage`, `ChatPart`, `ToolDefinition`, `ToolCall`, `ChatTurn`, `ChatEvent`) to `workbench-core/src/domain.rs` and a `ChatModel` trait to `ports.rs` with a channel-based streaming signature; verify unit tests cover message/tool-call construction.
-- [ ] 2.2 Add a scripted `ChatModel` implementation to `workbench-core/src/testing.rs` that replays text deltas and tool calls; verify a unit test drives a scripted turn through the channel.
-- [ ] 2.3 Add `ModelConfig` to `crates/workbench-core/src/config.rs` reading `WORKBENCH_MODEL_BASE_URL`, `WORKBENCH_MODEL`, `WORKBENCH_MODEL_API_KEY`, and optional `WORKBENCH_MODEL_TIMEOUT`; require all-or-none, redact the key in `Debug`, and verify tests cover absent, complete, and partial configuration.
-- [ ] 2.4 Add `workbench-adapters/src/openai.rs` implementing the OpenAI-compatible streaming chat completions request with `reqwest` + rustls, assembling indexed tool-call fragments and forwarding text deltas; verify tests against a local mock HTTP server cover text streaming, tool calls, and an upstream 500.
-- [ ] 2.5 Add `crates/workbench-server/src/chat.rs` with the orchestrator: system prompt, optional project scope, cumulative content parts, tool execution through `Toolset`, an eight-turn bound, and cancellation between turns; verify scripted-model tests cover a build flow, a tool error, the turn bound, and cancellation.
-- [ ] 2.6 Add `POST /api/chat` with body validation (`400`), unknown project (`404`), no model (`503`), pre-stream upstream failure (`502`), SSE frames with cumulative content and `[DONE]`, and cancellation on client disconnect; verify `tower::oneshot` tests assert the status codes and frame sequence.
-- [ ] 2.7 Wire the model adapter and chat service in `Server::build`/`AppState`, add the dependencies to the workspace, and expose the chat service only when model config is present; verify startup succeeds with and without model config and `/api/chat` returns `503` in the latter case.
-- [ ] 2.8 Document the model variables in `README.md` and the chat endpoint in `docs/architecture.md`; verify the env names match `config.rs` and the examples use placeholder secrets.
-- [ ] 2.9 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`; verify all three pass.
+- [x] 2.1 Add chat domain types (`ChatRole`, `ChatMessage`, `ChatPart`, `ToolDefinition`, `ToolCall`, `ChatTurn`, `ChatEvent`) to `workbench-core/src/domain.rs` and a `ChatModel` trait to `ports.rs` with a channel-based streaming signature; verify unit tests cover message/tool-call construction.
+- [x] 2.2 Add a scripted `ChatModel` implementation to `workbench-core/src/testing.rs` that replays text deltas and tool calls; verify a unit test drives a scripted turn through the channel.
+- [x] 2.3 Add `ModelConfig` to `crates/workbench-core/src/config.rs` reading `WORKBENCH_MODEL_BASE_URL`, `WORKBENCH_MODEL`, `WORKBENCH_MODEL_API_KEY`, and optional `WORKBENCH_MODEL_TIMEOUT`; require all-or-none, redact the key in `Debug`, and verify tests cover absent, complete, and partial configuration.
+- [x] 2.4 Add `workbench-adapters/src/openai.rs` implementing the OpenAI-compatible streaming chat completions request with `reqwest` + rustls, assembling indexed tool-call fragments and forwarding text deltas; verify tests against a local mock HTTP server cover text streaming, tool calls, and an upstream 500.
+- [x] 2.5 Add `crates/workbench-server/src/chat.rs` with the orchestrator: system prompt, optional project scope, cumulative content parts, tool execution through `Toolset`, an eight-turn bound, and cancellation between turns; verify scripted-model tests cover a build flow, a tool error, the turn bound, and cancellation.
+- [x] 2.6 Add `POST /api/chat` with body validation (`400`), unknown project (`404`), no model (`503`), pre-stream upstream failure (`502`), SSE frames with cumulative content and `[DONE]`, and cancellation on client disconnect; verify `tower::oneshot` tests assert the status codes and frame sequence.
+- [x] 2.7 Wire the model adapter and chat service in `Server::build`/`AppState`, add the dependencies to the workspace, and expose the chat service only when model config is present; verify startup succeeds with and without model config and `/api/chat` returns `503` in the latter case.
+- [x] 2.8 Document the model variables in `README.md` and the chat endpoint in `docs/architecture.md`; verify the env names match `config.rs` and the examples use placeholder secrets.
+- [x] 2.9 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`; verify all three pass.
 
 ## 3. assistant-ui frontend (PR 3)
 

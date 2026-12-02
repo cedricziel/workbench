@@ -83,7 +83,15 @@ non-empty `prompt`.
 | `WORKBENCH_FORGEJO_OWNER`       | —                | Organization that owns generated repositories; it must already exist. Required with host. |
 | `WORKBENCH_FORGEJO_REPO_PREFIX` | `workbench-`     | Repository name prefix; the final name is `<prefix><slug>`.                               |
 | `WORKBENCH_FORGEJO_TOKEN`       | —                | Forgejo API and push token. Required with host; never logged.                             |
+| `WORKBENCH_MODEL_BASE_URL`      | unset            | OpenAI-compatible base URL, e.g. `https://ai.example.com/v1`.                             |
+| `WORKBENCH_MODEL`               | —                | Model ID that supports tool calling.                                                      |
+| `WORKBENCH_MODEL_API_KEY`       | —                | Model API key; kept server-side and never logged.                                         |
+| `WORKBENCH_MODEL_TIMEOUT`       | `60`             | Model request timeout in seconds.                                                         |
 | `RUST_LOG`                      | `info`           | Log filter (logs go to stderr).                                                           |
+
+The three `WORKBENCH_MODEL_*` credentials must be set together or not at all. With
+no model configured, the console still loads but `POST /api/chat` returns `503`.
+The model must implement OpenAI-compatible chat completions with tool calls.
 
 Setting `WORKBENCH_FORGEJO_HOST` without an organization or token fails startup
 rather than silently falling back to local repositories. Repositories are

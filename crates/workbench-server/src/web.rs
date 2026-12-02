@@ -1,3 +1,4 @@
+use crate::chat::{ChatFrame, ChatRequest, ChatService};
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, State};
@@ -6,11 +7,15 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
 use uuid::Uuid;
-use workbench_core::{Error, Factory, Manifest};
+use workbench_core::{ChatRole, Error, Factory, Manifest};
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 
@@ -19,6 +24,7 @@ pub struct AppState {
     pub factory: Arc<Factory>,
     /// Root of `deployments/<project-id>/<attempt-id>/...` version trees.
     pub deployments_dir: PathBuf,
+    pub chat: Option<Arc<ChatService>>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -26,6 +32,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/mcp", post(mcp_post).get(mcp_get).delete(mcp_delete))
         .route("/api/health", get(health))
+        .route("/api/chat", post(chat_turn))
         .route("/api/projects", post(create_project).get(list_projects))
         .route("/api/projects/{id}", get(get_project))
         .route(
@@ -103,6 +110,82 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
         .split_once("://")
         .map(|(_, authority)| authority.eq_ignore_ascii_case(host))
         .unwrap_or(false)
+}
+
+async fn chat_turn(
+    State(state): State<AppState>,
+    body: Result<Json<ChatRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            return ApiError::BadRequest(format!("invalid JSON body: {rejection}")).into_response()
+        }
+    };
+    if request.messages.is_empty() {
+        return ApiError::BadRequest("`messages` must not be empty".into()).into_response();
+    }
+    if request
+        .messages
+        .iter()
+        .any(|message| !matches!(message.role, ChatRole::User | ChatRole::Assistant))
+    {
+        return ApiError::BadRequest("messages may only use the user or assistant role".into())
+            .into_response();
+    }
+    if let Some(project_id) = request.project_id {
+        if let Err(err) = state.factory.get_project(project_id).await {
+            return ApiError::from(err).into_response();
+        }
+    }
+    let Some(service) = state.chat.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "no model is configured" })),
+        )
+            .into_response();
+    };
+
+    let (frames, mut responses) = mpsc::channel(32);
+    tokio::spawn(async move {
+        service.run(request, frames).await;
+    });
+
+    match responses.recv().await {
+        Some(ChatFrame::Content(first)) => {
+            let stream = tokio_stream::once(ChatFrame::Content(first))
+                .chain(ReceiverStream::new(responses))
+                .map(sse_frame);
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header("x-accel-buffering", "no")
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Some(ChatFrame::Error(error)) => {
+            (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response()
+        }
+        _ => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "model produced no response" })),
+        )
+            .into_response(),
+    }
+}
+
+fn sse_frame(frame: ChatFrame) -> Result<Bytes, Infallible> {
+    let body = match frame {
+        ChatFrame::Content(transcript) => {
+            let json = serde_json::to_string(&transcript).unwrap_or_else(|_| "{}".to_string());
+            format!("data: {json}\n\n")
+        }
+        ChatFrame::Error(error) => {
+            format!("data: {}\n\n", json!({ "error": error }))
+        }
+        ChatFrame::Done => "data: [DONE]\n\n".to_string(),
+    };
+    Ok(Bytes::from(body))
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {

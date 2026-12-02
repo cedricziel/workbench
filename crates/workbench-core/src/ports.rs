@@ -1,16 +1,31 @@
 use crate::domain::{
-    Artifact, Attempt, AttemptId, Counts, Deployment, GeneratedProject, GenerationRequest, Project,
-    ProjectId,
+    Artifact, Attempt, AttemptId, ChatMessage, ChatTurn, Counts, Deployment, GeneratedProject,
+    GenerationRequest, Project, ProjectId, ToolDefinition,
 };
 use crate::Result;
 use async_trait::async_trait;
 use std::path::Path;
+use tokio::sync::mpsc;
 
 /// Turns a natural-language request into files in a project working tree.
 #[async_trait]
 pub trait Agent: Send + Sync {
     fn name(&self) -> &'static str;
     async fn generate(&self, request: &GenerationRequest, dir: &Path) -> Result<GeneratedProject>;
+}
+
+/// Drives the conversational control plane: one streaming model turn against
+/// the MCP tool definitions. Text deltas are sent on `deltas` as they arrive;
+/// the complete turn (text plus any tool calls) is returned at the end.
+#[async_trait]
+pub trait ChatModel: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn chat(
+        &self,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDefinition>,
+        deltas: mpsc::Sender<String>,
+    ) -> Result<ChatTurn>;
 }
 
 /// Turns a generated project into a deployable artifact.

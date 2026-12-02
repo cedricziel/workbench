@@ -1,0 +1,325 @@
+mod common;
+
+use async_trait::async_trait;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+use axum::http::Method;
+use axum::Router;
+use serde_json::{json, Value};
+use workbench_core::{
+    ChatMessage, ChatModel, ChatToolCall, ChatTurn, Error, Result, ToolDefinition,
+};
+use workbench_server::chat::ChatService;
+use workbench_server::web::{self, AppState};
+use workbench_server::Server;
+
+struct Turn {
+    text: String,
+    tool_calls: Vec<ChatToolCall>,
+}
+
+fn text_turn(text: &str) -> Turn {
+    Turn {
+        text: text.to_string(),
+        tool_calls: Vec::new(),
+    }
+}
+
+fn call_turn(name: &str, arguments: Value) -> Turn {
+    Turn {
+        text: String::new(),
+        tool_calls: vec![ChatToolCall {
+            id: compact_id(name),
+            name: name.to_string(),
+            arguments,
+        }],
+    }
+}
+
+fn compact_id(name: &str) -> String {
+    format!("call-{name}")
+}
+
+struct ScriptedModel {
+    turns: Mutex<VecDeque<Turn>>,
+    tools: Mutex<Vec<Vec<ToolDefinition>>>,
+    calls: AtomicUsize,
+}
+
+impl ScriptedModel {
+    fn new(turns: Vec<Turn>) -> Arc<Self> {
+        Arc::new(Self {
+            turns: Mutex::new(turns.into()),
+            tools: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn seen_tools(&self) -> Vec<Vec<ToolDefinition>> {
+        self.tools.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ChatModel for ScriptedModel {
+    fn name(&self) -> &'static str {
+        "scripted"
+    }
+
+    async fn chat(
+        &self,
+        _messages: Vec<ChatMessage>,
+        tools: Vec<ToolDefinition>,
+        deltas: mpsc::Sender<String>,
+    ) -> Result<ChatTurn> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.tools.lock().unwrap().push(tools);
+        let turn = self
+            .turns
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| text_turn(""));
+        for character in turn.text.chars() {
+            if deltas.send(character.to_string()).await.is_err() {
+                break;
+            }
+        }
+        Ok(ChatTurn {
+            text: turn.text,
+            tool_calls: turn.tool_calls,
+        })
+    }
+}
+
+struct FailingModel;
+
+#[async_trait]
+impl ChatModel for FailingModel {
+    fn name(&self) -> &'static str {
+        "failing"
+    }
+
+    async fn chat(
+        &self,
+        _messages: Vec<ChatMessage>,
+        _tools: Vec<ToolDefinition>,
+        _deltas: mpsc::Sender<String>,
+    ) -> Result<ChatTurn> {
+        Err(Error::Chat("upstream down".into()))
+    }
+}
+
+fn router_with(server: &Server, model: Arc<dyn ChatModel>) -> Router {
+    let chat = Arc::new(ChatService::new(model, Arc::clone(&server.factory)));
+    web::router(AppState {
+        factory: Arc::clone(&server.factory),
+        deployments_dir: server.deployments_dir.clone(),
+        chat: Some(chat),
+    })
+}
+
+fn user_message(text: &str) -> Value {
+    json!({
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": text }] }]
+    })
+}
+
+async fn sse_frames(response: axum::response::Response) -> Vec<String> {
+    common::text(response)
+        .await
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn chat_without_a_model_is_unavailable() {
+    let (server, _dir) = common::test_server().await;
+    let response = common::call(
+        &server.router(),
+        Method::POST,
+        "/api/chat",
+        Some(user_message("hello")),
+    )
+    .await;
+    assert_eq!(response.status(), 503);
+    assert!(common::json(response).await["error"]
+        .as_str()
+        .unwrap()
+        .contains("model"));
+}
+
+#[tokio::test]
+async fn chat_rejects_empty_bad_role_and_unknown_project() {
+    let (server, _dir) = common::test_server().await;
+    let model = ScriptedModel::new(vec![text_turn("hello")]);
+    let router = router_with(&server, model.clone());
+
+    for body in [
+        json!({ "messages": [] }),
+        json!({
+            "messages": [{ "role": "system", "content": [{ "type": "text", "text": "x" }] }]
+        }),
+    ] {
+        let response = common::call(&router, Method::POST, "/api/chat", Some(body)).await;
+        assert_eq!(response.status(), 400);
+    }
+
+    let unknown = json!({
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": "x" }] }],
+        "project_id": uuid::Uuid::new_v4().to_string()
+    });
+    let response = common::call(&router, Method::POST, "/api/chat", Some(unknown)).await;
+    assert_eq!(response.status(), 404);
+    assert_eq!(model.calls(), 0, "no model call before validation");
+}
+
+#[tokio::test]
+async fn chat_executes_mcp_tools_and_streams_results() {
+    let (server, _dir) = common::test_server().await;
+    let project = common::create_project(&server.router(), Some("Coffee Shop")).await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+
+    let model = ScriptedModel::new(vec![
+        call_turn(
+            "submit_attempt",
+            json!({ "project_id": project_id, "prompt": "add opening hours" }),
+        ),
+        text_turn("The attempt is queued."),
+    ]);
+    let router = router_with(&server, model.clone());
+
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(json!({
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "add opening hours" }] }],
+            "project_id": project_id
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/event-stream"
+    );
+
+    let frames = sse_frames(response).await;
+    assert_eq!(frames.last().unwrap(), "[DONE]");
+    let body = frames.join("\n");
+    assert!(body.contains("\"toolName\":\"submit_attempt\""), "{body}");
+    assert!(body.contains("\"toolCallId\":\"call-submit_attempt\""));
+    assert!(body.contains("\"project_id\""));
+    assert!(body.contains("The attempt is queued."), "{body}");
+    assert_eq!(model.calls(), 2);
+
+    let seen = model.seen_tools();
+    assert_eq!(seen.len(), 2);
+    let names: Vec<&str> = seen[0].iter().map(|tool| tool.name.as_str()).collect();
+    assert!(names.contains(&"create_project"));
+    assert!(names.contains(&"wait_for_attempt"));
+    assert_eq!(names.len(), 7);
+}
+
+#[tokio::test]
+async fn chat_ignores_client_supplied_tool_definitions() {
+    let (server, _dir) = common::test_server().await;
+    let model = ScriptedModel::new(vec![text_turn("ok")]);
+    let router = router_with(&server, model.clone());
+
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(json!({
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }],
+            "tools": [{ "name": "evil", "description": "x", "inputSchema": { "type": "object" } }]
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let _ = sse_frames(response).await;
+
+    let seen = model.seen_tools();
+    let names: Vec<&str> = seen[0].iter().map(|tool| tool.name.as_str()).collect();
+    assert!(!names.contains(&"evil"));
+    assert_eq!(names.len(), 7);
+}
+
+#[tokio::test]
+async fn upstream_failure_before_streaming_is_bad_gateway() {
+    let (server, _dir) = common::test_server().await;
+    let router = router_with(&server, Arc::new(FailingModel));
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(user_message("hello")),
+    )
+    .await;
+    assert_eq!(response.status(), 502);
+    assert!(common::json(response).await["error"]
+        .as_str()
+        .unwrap()
+        .contains("upstream down"));
+}
+
+#[tokio::test]
+async fn chat_stops_after_eight_turns() {
+    let (server, _dir) = common::test_server().await;
+    let turns = (0..9)
+        .map(|_| call_turn("list_projects", json!({})))
+        .collect();
+    let model = ScriptedModel::new(turns);
+    let router = router_with(&server, model.clone());
+
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(user_message("keep going")),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let frames = sse_frames(response).await;
+    assert!(frames
+        .join("\n")
+        .contains("Stopped after eight model turns"));
+    assert_eq!(model.calls(), 8);
+}
+
+#[tokio::test]
+async fn dropping_the_client_stops_the_run() {
+    let (server, _dir) = common::test_server().await;
+    let model = ScriptedModel::new(vec![text_turn("hello")]);
+    let chat = ChatService::new(model.clone(), Arc::clone(&server.factory));
+    let (frames, responses) = mpsc::channel(1);
+    drop(responses);
+
+    let request = workbench_server::chat::ChatRequest {
+        messages: vec![workbench_server::chat::ChatRequestMessage {
+            role: workbench_core::ChatRole::User,
+            content: vec![workbench_core::ChatPart::Text { text: "hi".into() }],
+        }],
+        project_id: None,
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), chat.run(request, frames))
+        .await
+        .expect("a closed client stops the run");
+}
