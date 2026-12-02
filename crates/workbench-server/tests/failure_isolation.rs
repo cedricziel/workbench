@@ -7,7 +7,7 @@ use common::*;
 /// history, the published app, and future submissions all survive.
 #[tokio::test]
 async fn a_repository_failure_does_not_disturb_the_published_app() {
-    let (server, dir) = test_server().await;
+    let (server, dir, _db) = test_server().await;
     let router = server.router();
 
     let project = create_project(&router, Some("coffee-shop")).await;

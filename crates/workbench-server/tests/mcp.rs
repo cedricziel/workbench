@@ -48,7 +48,7 @@ fn tools_of(response: &Value) -> Vec<Value> {
 
 #[tokio::test]
 async fn tool_inventory_is_project_first() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
 
     let response = rpc(
         &server,
@@ -107,7 +107,7 @@ async fn tool_inventory_is_project_first() {
 
 #[tokio::test]
 async fn create_and_list_projects() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
 
     let created = tool_call(&server, "create_project", json!({ "name": "Coffee Shop" })).await;
     assert_eq!(created["isError"], false);
@@ -139,7 +139,7 @@ async fn create_and_list_projects() {
 
 #[tokio::test]
 async fn get_project_requires_a_known_uuid() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let project = payload(&tool_call(&server, "create_project", json!({})).await);
 
     let missing = tool_call(&server, "get_project", json!({})).await;
@@ -169,7 +169,7 @@ async fn get_project_requires_a_known_uuid() {
 
 #[tokio::test]
 async fn submit_attempt_requires_project_and_prompt() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let project = payload(&tool_call(&server, "create_project", json!({ "name": "notes" })).await);
     let project_id = project["id"].as_str().unwrap().to_string();
 
@@ -201,7 +201,7 @@ async fn submit_attempt_requires_project_and_prompt() {
 
 #[tokio::test]
 async fn attempts_are_listed_per_project_and_readable_by_id() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let alpha = payload(&tool_call(&server, "create_project", json!({ "name": "alpha" })).await);
     let beta = payload(&tool_call(&server, "create_project", json!({ "name": "beta" })).await);
     let alpha_id = alpha["id"].as_str().unwrap();
@@ -263,7 +263,7 @@ async fn attempts_are_listed_per_project_and_readable_by_id() {
 
 #[tokio::test]
 async fn transport_contract_is_unchanged() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
 
     let initialized = rpc(
         &server,
@@ -318,10 +318,12 @@ async fn transport_contract_is_unchanged() {
 #[tokio::test]
 async fn stdio_writes_only_json_rpc_on_stdout() {
     let dir = tempfile::tempdir().expect("temp dir");
+    let db = workbench_core::test_support::TestDatabase::start().await;
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_workbench"));
     command
         .arg("mcp")
         .env("WORKBENCH_DATA_DIR", dir.path())
+        .env("WORKBENCH_DATABASE_URL", db.url())
         .env_remove("WORKBENCH_FORGEJO_HOST")
         .env_remove("WORKBENCH_FORGEJO_OWNER")
         .env_remove("WORKBENCH_FORGEJO_REPO_PREFIX")
@@ -447,7 +449,7 @@ async fn project_management_tools_rename_and_soft_delete() {
 
 #[tokio::test]
 async fn get_project_resolves_by_slug_and_rejects_ambiguity() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let project =
         payload(&tool_call(&server, "create_project", json!({ "name": "Coffee Shop" })).await);
 
@@ -476,7 +478,7 @@ async fn get_project_resolves_by_slug_and_rejects_ambiguity() {
 
 #[tokio::test]
 async fn tool_results_are_structured_and_annotated() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
 
     let created = tool_call(&server, "create_project", json!({ "name": "Coffee Shop" })).await;
     assert_eq!(created["isError"], false);
@@ -531,7 +533,7 @@ async fn tool_results_are_structured_and_annotated() {
 
 #[tokio::test]
 async fn initialize_instructions_name_the_workflow() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let response = rpc(
         &server,
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
@@ -551,7 +553,7 @@ async fn initialize_instructions_name_the_workflow() {
 
 #[tokio::test]
 async fn wait_for_attempt_returns_terminal_timeout_and_errors() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let project = payload(&tool_call(&server, "create_project", json!({ "name": "notes" })).await);
     let project_id = Uuid::parse_str(project["id"].as_str().unwrap()).unwrap();
     let project = server.factory.get_project(project_id).await.unwrap();
@@ -632,7 +634,7 @@ async fn http_post(server: &Server, message: Value) -> (StatusCode, Value) {
 
 #[tokio::test]
 async fn http_transport_is_stateless_and_matches_stdio() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
 
     let (status, initialized) = http_post(
         &server,
@@ -689,7 +691,7 @@ async fn http_transport_is_stateless_and_matches_stdio() {
 
 #[tokio::test]
 async fn http_transport_rejects_cross_origin_and_unsupported_methods() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
 
     let request = Request::builder()
         .method(Method::POST)

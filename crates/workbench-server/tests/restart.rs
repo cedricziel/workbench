@@ -3,13 +3,15 @@ mod common;
 use axum::http::Method;
 use common::*;
 use serde_json::json;
+use workbench_core::test_support::TestDatabase;
 use workbench_core::{Attempt, Config, Project, Stage};
 use workbench_server::Server;
 
 #[tokio::test]
 async fn restart_preserves_projects_attempts_and_the_served_page() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let server = Server::build_with_config(Config::local(dir.path()))
+    let db = TestDatabase::start().await;
+    let server = Server::build_with_config(Config::local(dir.path(), db.url()))
         .await
         .expect("initial build");
     let router = server.router();
@@ -38,7 +40,7 @@ async fn restart_preserves_projects_attempts_and_the_served_page() {
     drop(router);
     drop(server);
 
-    let server = Server::build_with_config(Config::local(dir.path()))
+    let server = Server::build_with_config(Config::local(dir.path(), db.url()))
         .await
         .expect("rebuild on the same data dir");
     let router = server.router();

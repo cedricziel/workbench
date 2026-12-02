@@ -6,8 +6,14 @@ use axum::http::{header, Method, StatusCode};
 use common::*;
 use workbench_server::Server;
 
-async fn deployed_project() -> (Server, tempfile::TempDir, String, PathBuf) {
-    let (server, dir) = test_server().await;
+async fn deployed_project() -> (
+    Server,
+    tempfile::TempDir,
+    workbench_core::test_support::TestDatabase,
+    String,
+    PathBuf,
+) {
+    let (server, dir, db) = test_server().await;
     let router = server.router();
     let project = create_project(&router, Some("coffee-shop")).await;
     let project_id = project["id"].as_str().unwrap().to_string();
@@ -22,12 +28,12 @@ async fn deployed_project() -> (Server, tempfile::TempDir, String, PathBuf) {
     wait_for_deployed(server.factory.as_ref(), uuid(&attempt["id"])).await;
 
     let version = current_version_dir(&server.deployments_dir, &project_id).await;
-    (server, dir, project_id, version)
+    (server, dir, db, project_id, version)
 }
 
 #[tokio::test]
 async fn serves_the_deployed_index_and_nested_files() {
-    let (server, _dir, _project_id, version) = deployed_project().await;
+    let (server, _dir, _db, _project_id, version) = deployed_project().await;
     let router = server.router();
 
     let redirect = call(&router, Method::GET, "/apps/projects/coffee-shop", None).await;
@@ -95,7 +101,7 @@ async fn serves_the_deployed_index_and_nested_files() {
 
 #[tokio::test]
 async fn rejects_traversal_and_symlink_escapes() {
-    let (server, dir, _project_id, version) = deployed_project().await;
+    let (server, dir, _db, _project_id, version) = deployed_project().await;
     let router = server.router();
 
     // A file just outside the version tree that must never be served.
@@ -137,7 +143,7 @@ async fn rejects_traversal_and_symlink_escapes() {
 
 #[tokio::test]
 async fn unknown_slugs_and_missing_pointers_are_not_found() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
 
     let unknown = call(&router, Method::GET, "/apps/projects/nope/", None).await;
