@@ -1004,7 +1004,7 @@ mod tests {
 
     #[tokio::test]
     async fn project_lifecycle_publishes_events_in_order() {
-        let h = harness();
+        let h = harness().await;
         let mut receiver = h.factory.subscribe();
 
         let project = h.factory.create_project(Some("Coffee Shop")).await.unwrap();
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_mutations_publish_no_event() {
-        let h = harness();
+        let h = harness().await;
         let mut receiver = h.factory.subscribe();
 
         h.repository.fail_provision();
@@ -1060,7 +1060,7 @@ mod tests {
 
     #[tokio::test]
     async fn attempt_pipeline_publishes_queued_then_each_stage() {
-        let h = harness();
+        let h = harness().await;
         let mut receiver = h.factory.subscribe();
         let project = h.factory.create_project(Some("Pipeline")).await.unwrap();
         assert_eq!(next_event(&mut receiver).await.name(), "project.created");
@@ -1116,7 +1116,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_attempt_publishes_a_failed_update() {
-        let h = harness();
+        let h = harness().await;
         h.builder.fail();
         let mut receiver = h.factory.subscribe();
         let project = h.factory.create_project(Some("Failing")).await.unwrap();

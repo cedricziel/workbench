@@ -57,7 +57,7 @@ fn data(block: &str) -> Value {
 
 #[tokio::test]
 async fn event_stream_starts_with_resync_and_forwards_project_events() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let router = server.router();
 
     let response = call(&router, Method::GET, "/api/events", None).await;
@@ -102,7 +102,7 @@ async fn event_stream_starts_with_resync_and_forwards_project_events() {
 
 #[tokio::test]
 async fn dropping_a_subscriber_leaves_the_factory_and_other_subscribers_running() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let router = server.router();
 
     let dropped = call(&router, Method::GET, "/api/events", None).await;
@@ -127,7 +127,7 @@ async fn dropping_a_subscriber_leaves_the_factory_and_other_subscribers_running(
 
 #[tokio::test]
 async fn event_stream_rejects_a_cross_origin_browser_request() {
-    let (server, _dir) = test_server().await;
+    let (server, _dir, _db) = test_server().await;
     let request = Request::builder()
         .method(Method::GET)
         .uri("/api/events")
