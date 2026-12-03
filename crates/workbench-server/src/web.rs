@@ -1362,8 +1362,9 @@ async fn serve_app_file(
 /// Resolves `slug` through the store, then the project's `current` pointer, and
 /// serves the requested file from that immutable version tree.
 async fn serve_app(state: &AppState, slug: &str, path: &str) -> Response {
-    let Some(version) = current_version(state, slug).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    let version = match current_version(state, slug).await {
+        Ok(version) => version,
+        Err(missing) => return missing.into_response(),
     };
     let Ok(base) = tokio::fs::canonicalize(&version).await else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1400,17 +1401,87 @@ async fn serve_app(state: &AppState, slug: &str, path: &str) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// The version directory the project currently serves, if it has one.
-async fn current_version(state: &AppState, slug: &str) -> Option<PathBuf> {
-    let project = state.factory.get_project_by_slug(slug).await.ok()??;
+/// Why `/apps/projects/<slug>/` has nothing to serve.
+enum AppMissing {
+    UnknownProject(String),
+    NoDeployment { slug: String, name: String },
+}
+
+impl IntoResponse for AppMissing {
+    fn into_response(self) -> Response {
+        let page = match self {
+            Self::UnknownProject(slug) => error_page(
+                "No such project",
+                &format!(
+                    "No project has the slug <code>{}</code>.",
+                    escape_html(&slug)
+                ),
+                "/",
+                "Back to the console",
+            ),
+            Self::NoDeployment { slug, name } => {
+                let slug = escape_html(&slug);
+                error_page(
+                    "No deployment yet",
+                    &format!(
+                        "<strong>{}</strong> has not been deployed. \
+                         <code>/apps/projects/{slug}/</code> starts serving after the \
+                         project's first successful deployment.",
+                        escape_html(&name),
+                    ),
+                    &format!("/projects/{slug}/attempts"),
+                    "See the project's attempts",
+                )
+            }
+        };
+        (
+            StatusCode::NOT_FOUND,
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            page,
+        )
+            .into_response()
+    }
+}
+
+/// `body` and `link` must already be escaped.
+fn error_page(title: &str, body: &str, link: &str, link_text: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+         <title>{title}</title></head>\
+         <body style=\"font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1rem\">\
+         <h1>{title}</h1><p>{body}</p><p><a href=\"{link}\">{link_text}</a></p></body></html>"
+    )
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// The version directory the project currently serves, or why it has none.
+async fn current_version(state: &AppState, slug: &str) -> Result<PathBuf, AppMissing> {
+    let Some(project) = state.factory.get_project_by_slug(slug).await.ok().flatten() else {
+        return Err(AppMissing::UnknownProject(slug.to_string()));
+    };
+    let no_deployment = || AppMissing::NoDeployment {
+        slug: project.slug.clone(),
+        name: project.name.clone(),
+    };
     let project_dir = state.deployments_dir.join(project.id.to_string());
     let pointer = tokio::fs::read_to_string(project_dir.join("current"))
         .await
-        .ok()?;
+        .map_err(|_| no_deployment())?;
     // The pointer is written by `LocalDeployer`; parsing it as a UUID keeps a
     // corrupt or tampered pointer from becoming a path segment.
-    let attempt = Uuid::parse_str(pointer.trim()).ok()?;
-    Some(project_dir.join(attempt.to_string()))
+    let attempt = Uuid::parse_str(pointer.trim()).map_err(|_| no_deployment())?;
+    Ok(project_dir.join(attempt.to_string()))
 }
 
 /// The manifest entry file is the document root; fall back to `index.html`.

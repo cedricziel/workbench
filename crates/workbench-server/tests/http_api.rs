@@ -469,6 +469,64 @@ async fn route_status_matrix() {
 }
 
 #[tokio::test]
+async fn app_url_explains_why_it_is_not_serving() {
+    let (server, _dir, _db) = common::test_server().await;
+    let router = server.router();
+    create_project(&router, Some("coffee-shop")).await;
+
+    let undeployed = call(&router, Method::GET, "/apps/projects/coffee-shop/", None).await;
+    assert_eq!(undeployed.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        undeployed.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(undeployed.headers()[header::CACHE_CONTROL], "no-store");
+    let body = text(undeployed).await;
+    assert!(body.contains("No deployment yet"), "{body}");
+    assert!(body.contains("coffee-shop"), "{body}");
+    assert!(
+        body.contains(r#"href="/projects/coffee-shop/attempts""#),
+        "{body}"
+    );
+
+    let unknown = call(&router, Method::GET, "/apps/projects/nope/", None).await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        unknown.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(unknown.headers()[header::CACHE_CONTROL], "no-store");
+    let body = text(unknown).await;
+    assert!(body.contains("No such project"), "{body}");
+    assert!(body.contains(r#"href="/""#), "{body}");
+
+    // HEAD is what the console probes with; it must carry the same status.
+    let head = call(&router, Method::HEAD, "/apps/projects/coffee-shop/", None).await;
+    assert_eq!(head.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn app_url_error_pages_escape_the_slug() {
+    let (server, _dir, _db) = common::test_server().await;
+    let router = server.router();
+
+    let response = call(
+        &router,
+        Method::GET,
+        "/apps/projects/%3Cscript%3Ealert(1)%3C%2Fscript%3E/",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = text(response).await;
+    assert!(!body.contains("<script>"), "{body}");
+    assert!(
+        body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
 async fn removed_routes_are_gone() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
