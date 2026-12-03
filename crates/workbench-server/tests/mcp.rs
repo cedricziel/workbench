@@ -743,3 +743,115 @@ async fn http_transport_rejects_cross_origin_and_unsupported_methods() {
     let delete = common::call(&server.router(), Method::DELETE, "/mcp", None).await;
     assert_eq!(delete.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[tokio::test]
+async fn resources_expose_projects_attempts_and_logs() {
+    let (server, _dir, _db) = test_server().await;
+    let project =
+        payload(&tool_call(&server, "create_project", json!({ "name": "Resources" })).await);
+    let slug = project["slug"].as_str().unwrap();
+    let attempt = payload(
+        &tool_call(
+            &server,
+            "submit_attempt",
+            json!({ "project_id": project["id"], "prompt": "resource smoke" }),
+        )
+        .await,
+    );
+
+    let (status, listed) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "resources/list",
+            "params": { "_meta": modern_meta() }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let uris: Vec<&str> = listed["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|resource| resource["uri"].as_str().unwrap())
+        .collect();
+    assert!(uris.contains(&"workbench://projects"), "{uris:?}");
+    assert_eq!(listed["result"]["cacheScope"], "public");
+
+    let (status, templates) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/templates/list",
+            "params": { "_meta": modern_meta() }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let templates: Vec<&str> = templates["result"]["resourceTemplates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|template| template["uriTemplate"].as_str().unwrap())
+        .collect();
+    assert!(
+        templates.contains(&"workbench://projects/{slug}/board"),
+        "{templates:?}"
+    );
+
+    let project_uri = format!("workbench://projects/{slug}");
+    let (status, read) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": project_uri, "_meta": modern_meta() }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        read["result"]["contents"][0]["mimeType"],
+        "application/json"
+    );
+    let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(text).unwrap()["slug"], slug);
+    assert_eq!(read["result"]["cacheScope"], "private");
+
+    let logs_uri = format!(
+        "workbench://attempts/{}/logs",
+        attempt["id"].as_str().unwrap()
+    );
+    let (status, logs) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": { "uri": logs_uri, "_meta": modern_meta() }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(logs["result"]["contents"][0]["mimeType"], "text/markdown");
+    assert!(logs["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("## Logs"));
+
+    let (status, missing) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "resources/read",
+            "params": { "uri": "workbench://projects/missing", "_meta": modern_meta() }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing["error"]["code"], -32602);
+}

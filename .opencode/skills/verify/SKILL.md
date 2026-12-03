@@ -136,6 +136,15 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
   | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 40, names; print(names)'
 
+curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -H 'mcp-protocol-version: 2026-07-28' \
+  -H 'mcp-method: resources/read' \
+  -H "mcp-name: workbench://projects/$SLUG" \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"workbench://projects/$SLUG\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}" \
+  | python3 -c 'import json,sys; text=json.load(sys.stdin)["result"]["contents"][0]["text"]; assert json.loads(text)["slug"] == sys.argv[1]' "$SLUG"
+
 if [ -n "${WORKBENCH_MODEL_API_KEY:-}" ]; then
   curl -sS -N --max-time 120 "http://127.0.0.1:$PORT/api/chat" \
     -H 'content-type: application/json' \
@@ -154,7 +163,7 @@ fi
 `/api/health` must report `status: ok` with one project and one attempt.
 `GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
 built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
-`POST /mcp` must answer `server/discover` and expose the same forty tools, and `/api/chat` must stream `[DONE]`
+`POST /mcp` must answer `server/discover`, expose the same forty tools, and read a project resource, and `/api/chat` must stream `[DONE]`
 with a model configured or return `503` without one.
 
 ## 3. Auth smoke test
