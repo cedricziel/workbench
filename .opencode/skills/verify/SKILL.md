@@ -154,7 +154,7 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'mcp-protocol-version: 2026-07-28' \
   -H 'mcp-method: tools/list' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
-  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 49, names; print(names)'
+  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 50, names; print(names)'
 
 curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'content-type: application/json' \
@@ -208,7 +208,7 @@ fi
 `/api/health` must report `status: ok` with one project and one attempt.
 `GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
 built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
-`POST /mcp` must answer `server/discover`, expose the same forty-nine tools, and read a project resource, and `/api/chat` must stream `[DONE]`
+`POST /mcp` must answer `server/discover`, expose the same fifty tools, and read a project resource, and `/api/chat` must stream `[DONE]`
 with a model configured or return `503` without one.
 
 ## 3. Auth smoke test
@@ -260,7 +260,7 @@ curl -fsS -H 'authorization: Bearer smoke-token' \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -H 'mcp-protocol-version: 2026-07-28' -H 'mcp-method: tools/list' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
-  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 49'
+  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 50'
 curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/auth/me" \
   | python3 -c 'import json,sys; me=json.load(sys.stdin); assert me["authenticated"] and me["username"] == "ci"'
 
@@ -282,6 +282,7 @@ curl -fsS -H 'authorization: Bearer smoke-token' -D - -o /dev/null "http://127.0
 ```sh
 MCP_DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-mcp.XXXXXX")
 python3 - "$MCP_DATA" "$DATABASE_URL" <<'PY'
+import hashlib
 import json
 import os
 import subprocess
@@ -328,8 +329,25 @@ def tool(name, arguments):
 discover = call("server/discover")["result"]
 assert discover["supportedVersions"] == ["2026-07-28"], discover
 assert discover["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "workbench"
+assert discover["capabilities"]["extensions"]["io.modelcontextprotocol/skills"] == {"directoryRead": True}, discover
+assert "skill://workbench-factory/SKILL.md" in discover["instructions"], discover
 names = sorted(item["name"] for item in call("tools/list")["result"]["tools"])
-assert names == sorted(["get_health", "create_project", "list_projects", "get_project", "update_project", "delete_project", "submit_attempt", "list_attempts", "get_attempt", "get_overview", "get_board", "create_stage", "update_stage", "delete_stage", "create_work_item", "get_work_item", "update_work_item", "move_work_item", "delete_work_item", "start_work_item", "list_deliveries", "get_delivery", "list_agents", "create_agent", "get_agent", "update_agent", "delete_agent", "list_skills", "create_skill", "get_skill", "update_skill", "delete_skill", "list_triggers", "create_trigger", "get_trigger", "update_trigger", "delete_trigger", "list_runs", "get_run", "wait_for_attempt"]), names
+EXPECTED_TOOLS = [
+    "get_health", "create_project", "list_projects", "get_project",
+    "update_project", "delete_project", "submit_attempt", "list_attempts",
+    "get_attempt", "get_overview", "get_board", "create_stage",
+    "update_stage", "delete_stage", "create_work_item", "get_work_item",
+    "update_work_item", "move_work_item", "delete_work_item", "start_work_item",
+    "list_deliveries", "get_delivery", "list_agents", "create_agent",
+    "get_agent", "update_agent", "delete_agent", "list_skills",
+    "create_skill", "get_skill", "read_skill_file", "update_skill",
+    "delete_skill", "list_triggers", "create_trigger", "get_trigger",
+    "update_trigger", "delete_trigger", "list_runs", "get_run",
+    "open_workspace", "close_workspace", "list_workspace_files", "read_workspace_file",
+    "write_workspace_file", "delete_workspace_file", "get_workspace_diff", "run_workspace_check",
+    "publish_workspace", "wait_for_attempt",
+]
+assert names == sorted(EXPECTED_TOOLS), names
 
 project = tool("create_project", {"name": "MCP Smoke"})
 assert project["url"] == "/apps/projects/mcp-smoke/", project
@@ -350,6 +368,23 @@ deleted = tool("delete_project", {"id": project["id"]})
 assert deleted["deleted_at"], deleted
 assert tool("list_projects", {}) == []
 
+skills = call("skills/list")["result"]["skills"]
+assert skills[0]["uri"] == "skill://workbench-factory/SKILL.md", skills
+assert [s["frontmatter"]["name"] for s in skills[:6]] == [
+    "workbench-factory", "changing-code", "diagnosing-failures",
+    "event-agents", "shipping-attempts", "working-the-board",
+], skills
+fetched = call("skills/get", {"uri": "skill://workbench-factory/SKILL.md"})["result"]["skill"]
+assert fetched == skills[0], fetched
+for file in fetched["resources"]:
+    read = call("resources/read", {"uri": file["uri"]})["result"]["contents"][0]
+    data = read["text"].encode()
+    assert len(data) == file["size"], file
+    assert "sha256:" + hashlib.sha256(data).hexdigest() == file["digest"], file
+listing = call("resources/directory/read", {"uri": "skill://workbench-factory/"})["result"]["resources"]
+assert any(r["uri"] == "skill://workbench-factory/references/" and r["mimeType"] == "inode/directory" for r in listing), listing
+assert call("skills/get", {"uri": "skill://missing/SKILL.md"})["error"]["code"] == -32602
+
 process.stdin.close()
 process.wait(timeout=10)
 print("MCP OK")
@@ -357,10 +392,15 @@ PY
 rm -rf "$MCP_DATA"
 ```
 
-Expect discovery to report `2026-07-28`, forty tools, a project with a repository URL and slug URL, a rename
-that keeps the slug, a health snapshot, a queued attempt that
-`wait_for_attempt` can settle, and a delete that empties the list. MCP stdout
-must contain only JSON-RPC lines; the driver reads one line per request.
+Expect discovery to report `2026-07-28`, the Skills extension with directory
+reads, instructions that name `skill://workbench-factory/SKILL.md`, and fifty
+tools. Expect a project with a repository URL and slug URL, a rename that keeps
+the slug, a health snapshot, a queued attempt that `wait_for_attempt` can
+settle, and a delete that empties the list. `skills/list` must start with
+`workbench-factory`; every file in its manifest must read back with the listed
+size and `sha256:` digest, the skill directory must list `references/` as
+`inode/directory`, and an unknown skill must be `-32602`. MCP stdout must
+contain only JSON-RPC lines; the driver reads one line per request.
 
 ## 5. Container smoke test (requires Docker)
 
@@ -534,7 +574,7 @@ PY
 - Postgres persistence and restart recovery (unit tests).
 - Repository commit/push and deployment pointer behavior (unit tests).
 - Artifact validation and HTML escaping (unit tests).
-- MCP handshake, forty-tool inventory, HTTP transport, submission, waiting,
+- MCP handshake, fifty-tool inventory, skills list and digests, HTTP transport, submission, waiting,
   rename, delete, health, invalid input (unit tests).
 - Webhook signature verification, normalization, owner scope, idempotent
   delivery storage, trigger dispatch, and delivery reads (unit and integration
