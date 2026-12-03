@@ -50,7 +50,7 @@ WORKBENCH_MODEL_API_KEY="${WORKBENCH_MODEL_API_KEY:-}" \
   ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null || true; docker rm -f "$DB" >/dev/null 2>&1 || true; rm -rf "$DATA"' EXIT
-sleep 0.7
+for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break; sleep 0.2; done
 
 # Subscribe before mutating so project.created and project.updated are captured.
 curl -sS -N --max-time 4 "http://127.0.0.1:$PORT/api/events" >"$DATA/events.sse" 2>/dev/null &
@@ -148,10 +148,6 @@ curl -fsS "http://127.0.0.1:$PORT/apps/projects/$SLUG/" | grep -q "smoke test pa
 curl -fsS "http://127.0.0.1:$PORT/api/health"
 curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'id="root"'
 
-DELETED=$(curl -sS -X DELETE "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID")
-printf '%s' "$DELETED" | python3 -c 'import json,sys; assert json.load(sys.stdin)["deleted_at"]'
-[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
-
 curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'content-type: application/json' \
   -H 'accept: application/json, text/event-stream' \
@@ -168,6 +164,10 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H "mcp-name: workbench://projects/$SLUG" \
   -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"workbench://projects/$SLUG\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}" \
   | python3 -c 'import json,sys; text=json.load(sys.stdin)["result"]["contents"][0]["text"]; assert json.loads(text)["slug"] == sys.argv[1]' "$SLUG"
+
+DELETED=$(curl -sS -X DELETE "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID")
+printf '%s' "$DELETED" | python3 -c 'import json,sys; assert json.load(sys.stdin)["deleted_at"]'
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
 
 curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'content-type: application/json' \
@@ -517,6 +517,10 @@ PY
   (unit and integration tests).
 - Chat endpoint validation, SSE frames, tool execution, turn bound, and
   cancellation (unit tests).
+- Write-tool approvals: a write tool pauses with `requires_action`; allow,
+  deny, unknown, and replayed decisions resolve server-side, and the resumed
+  run streams only the continuation (integration tests). The console's
+  Allow/Deny round trip is covered by `pnpm test:e2e`.
 - UI SSE parser, project API client, and build (`pnpm test`, `pnpm build`).
 - UI production bundle boots and renders the console (`pnpm test:e2e`, which
   builds and serves the bundle with `vite preview`).
