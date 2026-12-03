@@ -83,6 +83,25 @@ async fn tool_inventory_is_project_first() {
             "move_work_item",
             "delete_work_item",
             "start_work_item",
+            "list_deliveries",
+            "get_delivery",
+            "list_agents",
+            "create_agent",
+            "get_agent",
+            "update_agent",
+            "delete_agent",
+            "list_skills",
+            "create_skill",
+            "get_skill",
+            "update_skill",
+            "delete_skill",
+            "list_triggers",
+            "create_trigger",
+            "get_trigger",
+            "update_trigger",
+            "delete_trigger",
+            "list_runs",
+            "get_run",
             "wait_for_attempt",
         ]
     );
@@ -382,7 +401,7 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
     assert_eq!(messages[0]["id"], 1);
     assert_eq!(messages[0]["result"]["serverInfo"]["name"], "workbench");
     assert_eq!(messages[1]["id"], 2);
-    assert_eq!(tools_of(&messages[1]).len(), 21);
+    assert_eq!(tools_of(&messages[1]).len(), 40);
     assert!(
         !output.stderr.is_empty(),
         "logs belong on stderr, not stdout"

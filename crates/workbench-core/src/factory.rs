@@ -1,3 +1,7 @@
+use crate::agents::{
+    render_prompt, validate_agent, validate_skill, validate_trigger, AgentDefinition, AgentPatch,
+    Run, RunStatus, Skill, SkillPatch, Trigger, TriggerPatch,
+};
 use crate::config::Paths;
 use crate::domain::{
     allocate_slug, default_board_stages, normalize_labels, Attempt, AttemptId, Board, BoardStage,
@@ -5,13 +9,16 @@ use crate::domain::{
     WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
 };
 use crate::event::{Event, PublishedEvent};
-use crate::ports::{Agent, BoardStore, Builder, Deployer, Repository, Store};
+use crate::ports::{Agent, BoardStore, Builder, Deployer, EventStore, Repository, Store};
+use crate::runner::{AgentRunner, RunInput};
+use crate::webhook::{Delivery, DeliveryStatus, WebhookEvent, WebhookReceipt};
 use crate::{Error, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, mpsc, Notify};
+use uuid::Uuid;
 
 /// Orchestrates the standard pipeline: checkout + generate -> commit -> build
 /// -> stage deploy -> persist `deployed` -> activate.
@@ -34,6 +41,9 @@ pub struct Factory {
     dispatch_started: AtomicBool,
     events: broadcast::Sender<PublishedEvent>,
     sequence: AtomicU64,
+    event_store: Option<Arc<dyn EventStore>>,
+    agent_runner: Option<Arc<AgentRunner>>,
+    run_queue: RunQueue,
 }
 
 /// How long a worker sleeps when nothing woke it. A missed notification costs
@@ -65,7 +75,33 @@ impl Factory {
             dispatch_started: AtomicBool::new(false),
             events: broadcast::channel(EVENT_BUFFER).0,
             sequence: AtomicU64::new(0),
+            event_store: None,
+            agent_runner: None,
+            run_queue: RunQueue::new(),
         }
+    }
+
+    /// Injects the webhook/agent store and executor. Tests and the local
+    /// skeleton can omit them; dispatch then records a configuration failure.
+    pub fn with_events(
+        mut self,
+        event_store: Arc<dyn EventStore>,
+        runner: Option<Arc<AgentRunner>>,
+    ) -> Self {
+        self.event_store = Some(event_store);
+        self.agent_runner = runner;
+        self
+    }
+
+    fn event_store(&self) -> Result<&Arc<dyn EventStore>> {
+        self.event_store
+            .as_ref()
+            .ok_or_else(|| Error::Store("event store is not configured".to_string()))
+    }
+
+    /// Handle for tests and fixtures that seed deliveries or runs directly.
+    pub fn event_store_handle(&self) -> Option<Arc<dyn EventStore>> {
+        self.event_store.clone()
     }
 }
 
@@ -113,6 +149,11 @@ impl Factory {
                     "failed to settle a recovered work item"
                 );
             }
+        }
+        if let Some(event_store) = &self.event_store {
+            event_store
+                .fail_non_terminal_runs(crate::recovery::RESTART_REASON)
+                .await?;
         }
         Ok(failed.len())
     }
@@ -241,6 +282,422 @@ impl Factory {
 
     pub async fn counts(&self) -> Result<Counts> {
         self.store.counts().await
+    }
+
+    /// Records a verified webhook delivery. The owner scope and trigger match
+    /// are decided here so every surface gets the same policy. Returns the
+    /// receipt and whether the provider delivery was already known.
+    pub async fn receive_webhook(
+        self: &Arc<Self>,
+        event: WebhookEvent,
+        owner: &str,
+        payload: &str,
+    ) -> Result<(WebhookReceipt, bool)> {
+        let store = self.event_store()?;
+        let mut delivery = Delivery::new(&event);
+        if !event.repository.owner.eq_ignore_ascii_case(owner) {
+            delivery.status = DeliveryStatus::Ignored;
+            delivery.reason = Some("repository outside configured owner".to_string());
+        }
+        let receipt = WebhookReceipt::from(&delivery);
+
+        if let Some(existing) = store.insert_delivery(delivery.clone(), payload).await? {
+            return Ok((WebhookReceipt::from(&existing), true));
+        }
+
+        if delivery.status == DeliveryStatus::Ignored {
+            tracing::info!(
+                delivery = %receipt.id,
+                provider = event.provider.as_str(),
+                event = %event.event,
+                status = receipt.status.as_str(),
+                "webhook delivery ignored"
+            );
+            return Ok((receipt, false));
+        }
+
+        match self.dispatch(&event, delivery.id).await {
+            Ok(Some(run)) => {
+                store
+                    .set_delivery_outcome(delivery.id, DeliveryStatus::Queued, None, Some(run.id))
+                    .await?;
+                delivery.status = DeliveryStatus::Queued;
+                delivery.run_id = Some(run.id);
+            }
+            Ok(None) => {
+                let reason = "no matching trigger";
+                store
+                    .set_delivery_outcome(delivery.id, DeliveryStatus::Ignored, Some(reason), None)
+                    .await?;
+                delivery.status = DeliveryStatus::Ignored;
+                delivery.reason = Some(reason.to_string());
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                store
+                    .set_delivery_outcome(delivery.id, DeliveryStatus::Failed, Some(&reason), None)
+                    .await?;
+                delivery.status = DeliveryStatus::Failed;
+                delivery.reason = Some(reason);
+            }
+        }
+
+        let receipt = WebhookReceipt::from(&delivery);
+        tracing::info!(
+            delivery = %receipt.id,
+            provider = event.provider.as_str(),
+            event = %event.event,
+            status = receipt.status.as_str(),
+            "webhook delivery recorded"
+        );
+        Ok((receipt, false))
+    }
+
+    async fn dispatch(
+        self: &Arc<Self>,
+        event: &WebhookEvent,
+        delivery_id: Uuid,
+    ) -> Result<Option<Run>> {
+        let store = self.event_store()?;
+        let Some(trigger) = store
+            .list_triggers()
+            .await?
+            .into_iter()
+            .find(|trigger| trigger.matches(event))
+        else {
+            return Ok(None);
+        };
+        if self.agent_runner.is_none() {
+            return Err(Error::Run("model is not configured".to_string()));
+        }
+        let prompt = render_prompt(&trigger.prompt, event)?;
+        let run = Run::new(
+            delivery_id,
+            trigger.agent.clone(),
+            trigger.name.clone(),
+            event.repository.full_name.clone(),
+            event.number,
+            event.head_sha.clone(),
+            prompt,
+        );
+        store.insert_run(run.clone()).await?;
+        self.run_queue
+            .enqueue(Arc::clone(self), run.agent.clone(), run.id, event.clone());
+        Ok(Some(run))
+    }
+
+    async fn process_run(&self, run_id: Uuid, event: WebhookEvent) {
+        let store = match self.event_store() {
+            Ok(store) => store,
+            Err(err) => {
+                tracing::error!(run = %run_id, error = %err, "event store is not configured");
+                return;
+            }
+        };
+        let mut run = match store.get_run(run_id).await {
+            Ok(Some(run)) => run,
+            Ok(None) => {
+                tracing::error!(run = %run_id, "queued run disappeared");
+                return;
+            }
+            Err(err) => {
+                tracing::error!(run = %run_id, error = %err, "queued run is unreadable");
+                return;
+            }
+        };
+        if run.status.is_terminal() {
+            return;
+        }
+        run.status = RunStatus::Running;
+        run.log("run started");
+        if let Err(err) = store.update_run(run.clone()).await {
+            tracing::error!(run = %run_id, error = %err, "could not mark run running");
+            return;
+        }
+
+        let mut logs = Vec::new();
+        let result = match self.agent_runner.as_ref() {
+            None => Err(Error::Run("model is not configured".to_string())),
+            Some(runner) => match self.load_run_input(store, run.clone(), event).await {
+                Ok(input) => runner.execute(&input, &mut logs).await,
+                Err(err) => Err(err),
+            },
+        };
+
+        for line in logs {
+            run.log(line);
+        }
+        match result {
+            Ok(output) => {
+                run.status = RunStatus::Succeeded;
+                run.output = Some(output);
+                run.log("run succeeded");
+            }
+            Err(err) => {
+                run.status = RunStatus::Failed;
+                run.error = Some(err.to_string());
+                run.log(format!("failed: {err}"));
+            }
+        }
+        if let Err(err) = store.update_run(run).await {
+            tracing::error!(run = %run_id, error = %err, "could not persist run outcome");
+        }
+    }
+
+    async fn load_run_input(
+        &self,
+        store: &Arc<dyn EventStore>,
+        run: Run,
+        event: WebhookEvent,
+    ) -> Result<RunInput> {
+        let agent = store
+            .get_agent(&run.agent)
+            .await?
+            .ok_or_else(|| Error::AgentNotFound(run.agent.clone()))?;
+        let mut skills = Vec::with_capacity(agent.skills.len());
+        for name in &agent.skills {
+            skills.push(
+                store
+                    .get_skill(name)
+                    .await?
+                    .ok_or_else(|| Error::SkillNotFound(name.clone()))?,
+            );
+        }
+        Ok(RunInput {
+            run_id: run.id,
+            agent,
+            skills,
+            event,
+            prompt: run.prompt,
+        })
+    }
+
+    pub async fn get_delivery(&self, id: Uuid) -> Result<Delivery> {
+        self.event_store()?
+            .get_delivery(id)
+            .await?
+            .ok_or(Error::DeliveryNotFound(id))
+    }
+
+    pub async fn list_deliveries(&self) -> Result<Vec<Delivery>> {
+        self.event_store()?.list_deliveries().await
+    }
+
+    pub async fn create_agent(&self, agent: AgentDefinition) -> Result<AgentDefinition> {
+        validate_agent(&agent)?;
+        let store = self.event_store()?;
+        if store.get_agent(&agent.name).await?.is_some() {
+            return Err(Error::Conflict(format!(
+                "agent `{}` already exists",
+                agent.name
+            )));
+        }
+        self.ensure_skills_exist(&agent.skills).await?;
+        store.insert_agent(agent.clone()).await?;
+        Ok(agent)
+    }
+
+    pub async fn get_agent(&self, name: &str) -> Result<AgentDefinition> {
+        self.event_store()?
+            .get_agent(name)
+            .await?
+            .ok_or_else(|| Error::AgentNotFound(name.to_string()))
+    }
+
+    pub async fn list_agents(&self) -> Result<Vec<AgentDefinition>> {
+        self.event_store()?.list_agents().await
+    }
+
+    pub async fn update_agent(&self, name: &str, patch: AgentPatch) -> Result<AgentDefinition> {
+        let store = self.event_store()?;
+        let mut agent = store
+            .get_agent(name)
+            .await?
+            .ok_or_else(|| Error::AgentNotFound(name.to_string()))?;
+        agent.apply(patch);
+        validate_agent(&agent)?;
+        self.ensure_skills_exist(&agent.skills).await?;
+        if !store.update_agent(agent.clone()).await? {
+            return Err(Error::AgentNotFound(name.to_string()));
+        }
+        Ok(agent)
+    }
+
+    pub async fn delete_agent(&self, name: &str) -> Result<AgentDefinition> {
+        let store = self.event_store()?;
+        let agent = store
+            .get_agent(name)
+            .await?
+            .ok_or_else(|| Error::AgentNotFound(name.to_string()))?;
+        if store
+            .list_triggers()
+            .await?
+            .iter()
+            .any(|trigger| trigger.agent == name)
+        {
+            return Err(Error::Conflict(format!(
+                "agent `{name}` is referenced by a trigger"
+            )));
+        }
+        if !store.delete_agent(name).await? {
+            return Err(Error::AgentNotFound(name.to_string()));
+        }
+        Ok(agent)
+    }
+
+    pub async fn create_skill(&self, skill: Skill) -> Result<Skill> {
+        validate_skill(&skill)?;
+        let store = self.event_store()?;
+        if store.get_skill(&skill.name).await?.is_some() {
+            return Err(Error::Conflict(format!(
+                "skill `{}` already exists",
+                skill.name
+            )));
+        }
+        store.insert_skill(skill.clone()).await?;
+        Ok(skill)
+    }
+
+    pub async fn get_skill(&self, name: &str) -> Result<Skill> {
+        self.event_store()?
+            .get_skill(name)
+            .await?
+            .ok_or_else(|| Error::SkillNotFound(name.to_string()))
+    }
+
+    pub async fn list_skills(&self) -> Result<Vec<Skill>> {
+        self.event_store()?.list_skills().await
+    }
+
+    pub async fn update_skill(&self, name: &str, patch: SkillPatch) -> Result<Skill> {
+        let store = self.event_store()?;
+        let mut skill = store
+            .get_skill(name)
+            .await?
+            .ok_or_else(|| Error::SkillNotFound(name.to_string()))?;
+        skill.apply(patch);
+        validate_skill(&skill)?;
+        if !store.update_skill(skill.clone()).await? {
+            return Err(Error::SkillNotFound(name.to_string()));
+        }
+        Ok(skill)
+    }
+
+    pub async fn delete_skill(&self, name: &str) -> Result<Skill> {
+        let store = self.event_store()?;
+        let skill = store
+            .get_skill(name)
+            .await?
+            .ok_or_else(|| Error::SkillNotFound(name.to_string()))?;
+        if store
+            .list_agents()
+            .await?
+            .iter()
+            .any(|agent| agent.skills.iter().any(|used| used == name))
+        {
+            return Err(Error::Conflict(format!(
+                "skill `{name}` is referenced by an agent"
+            )));
+        }
+        if !store.delete_skill(name).await? {
+            return Err(Error::SkillNotFound(name.to_string()));
+        }
+        Ok(skill)
+    }
+
+    pub async fn create_trigger(&self, trigger: Trigger) -> Result<Trigger> {
+        validate_trigger(&trigger)?;
+        let store = self.event_store()?;
+        self.ensure_agent_exists(&trigger.agent).await?;
+        if store
+            .list_triggers()
+            .await?
+            .iter()
+            .any(|existing| existing.name == trigger.name)
+        {
+            return Err(Error::Conflict(format!(
+                "trigger `{}` already exists",
+                trigger.name
+            )));
+        }
+        store.insert_trigger(trigger.clone()).await?;
+        Ok(trigger)
+    }
+
+    pub async fn get_trigger(&self, id: Uuid) -> Result<Trigger> {
+        self.event_store()?
+            .get_trigger(id)
+            .await?
+            .ok_or(Error::TriggerNotFound(id))
+    }
+
+    pub async fn list_triggers(&self) -> Result<Vec<Trigger>> {
+        self.event_store()?.list_triggers().await
+    }
+
+    pub async fn update_trigger(&self, id: Uuid, patch: TriggerPatch) -> Result<Trigger> {
+        let store = self.event_store()?;
+        let mut trigger = store
+            .get_trigger(id)
+            .await?
+            .ok_or(Error::TriggerNotFound(id))?;
+        trigger.apply(patch);
+        validate_trigger(&trigger)?;
+        self.ensure_agent_exists(&trigger.agent).await?;
+        if store
+            .list_triggers()
+            .await?
+            .iter()
+            .any(|existing| existing.name == trigger.name && existing.id != id)
+        {
+            return Err(Error::Conflict(format!(
+                "trigger `{}` already exists",
+                trigger.name
+            )));
+        }
+        if !store.update_trigger(trigger.clone()).await? {
+            return Err(Error::TriggerNotFound(id));
+        }
+        Ok(trigger)
+    }
+
+    pub async fn delete_trigger(&self, id: Uuid) -> Result<Trigger> {
+        let store = self.event_store()?;
+        let trigger = store
+            .get_trigger(id)
+            .await?
+            .ok_or(Error::TriggerNotFound(id))?;
+        if !store.delete_trigger(id).await? {
+            return Err(Error::TriggerNotFound(id));
+        }
+        Ok(trigger)
+    }
+
+    pub async fn get_run(&self, id: Uuid) -> Result<Run> {
+        self.event_store()?
+            .get_run(id)
+            .await?
+            .ok_or(Error::RunNotFound(id))
+    }
+
+    pub async fn list_runs(&self) -> Result<Vec<Run>> {
+        self.event_store()?.list_runs().await
+    }
+
+    async fn ensure_agent_exists(&self, name: &str) -> Result<()> {
+        if self.event_store()?.get_agent(name).await?.is_none() {
+            return Err(Error::InvalidRequest(format!("agent not found: {name}")));
+        }
+        Ok(())
+    }
+
+    async fn ensure_skills_exist(&self, names: &[String]) -> Result<()> {
+        for name in names {
+            if self.event_store()?.get_skill(name).await?.is_none() {
+                return Err(Error::InvalidRequest(format!("skill not found: {name}")));
+            }
+        }
+        Ok(())
     }
 
     pub async fn board(&self, project: ProjectId) -> Result<Board> {
@@ -742,6 +1199,59 @@ impl Factory {
     }
 }
 
+/// One job queued for an agent run.
+struct RunJob {
+    run_id: Uuid,
+    event: WebhookEvent,
+}
+
+/// One unbounded channel per agent. Runs on one agent are FIFO; different
+/// agents run in parallel. The event travels in memory because a restart fails
+/// every non-terminal run instead of resuming it.
+struct RunQueue {
+    workers: Mutex<HashMap<String, mpsc::UnboundedSender<RunJob>>>,
+}
+
+impl RunQueue {
+    fn new() -> Self {
+        Self {
+            workers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, mpsc::UnboundedSender<RunJob>>> {
+        self.workers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn enqueue(&self, factory: Arc<Factory>, agent: String, run_id: Uuid, event: WebhookEvent) {
+        let mut workers = self.lock();
+        if let Some(sender) = workers.get(&agent) {
+            if sender
+                .send(RunJob {
+                    run_id,
+                    event: event.clone(),
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        workers.insert(agent, sender.clone());
+        let _ = sender.send(RunJob { run_id, event });
+        drop(workers);
+
+        tokio::spawn(async move {
+            while let Some(job) = receiver.recv().await {
+                factory.process_run(job.run_id, job.event).await;
+            }
+        });
+    }
+}
+
 impl Factory {
     /// Starts the worker pool. Idempotent, and safe to call after recovery so a
     /// queued attempt left by a restart runs without a new submission.
@@ -804,11 +1314,18 @@ async fn wait_for_work(factory: &Factory) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::{AgentDefinition, Skill, Trigger};
+    use crate::ports::{Checkout, CheckoutRequest, ForgeClient, Workspace};
+    use crate::runner::AgentRunner;
     use crate::test_support::TestDatabase;
     use crate::testing::{
         FakeAgent, FakeBuilder, FakeDeployer, FakeRepository, InsertFailingStore, NoWakeupStore,
+        ScriptedChatModel, ScriptedTurn,
     };
-    use crate::PostgresStore;
+    use crate::webhook::{Forge, RepoRef, WebhookEvent, WebhookEventKind};
+    use crate::{ChatToolCall, DeliveryStatus, PostgresStore};
+    use serde_json::json;
+    use std::path::Path;
     use std::time::Duration;
 
     struct Harness {
@@ -1688,5 +2205,189 @@ mod tests {
             h.factory.list_attempts(id).await.unwrap_err(),
             Error::ProjectNotFound(_)
         ));
+    }
+
+    struct FakeRunWorkspace;
+
+    #[async_trait::async_trait]
+    impl Workspace for FakeRunWorkspace {
+        async fn prepare(&self, _request: &CheckoutRequest, dir: &Path) -> Result<Checkout> {
+            tokio::fs::create_dir_all(dir).await?;
+            tokio::fs::write(dir.join("app.txt"), "hello\n").await?;
+            Ok(Checkout {
+                head_sha: "abc123".to_string(),
+                diff: "+hello\n".to_string(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingForge {
+        comments: std::sync::Mutex<Vec<(String, u64, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ForgeClient for RecordingForge {
+        fn forge(&self) -> Forge {
+            Forge::Forgejo
+        }
+
+        async fn comment(&self, repository: &RepoRef, number: u64, body: &str) -> Result<()> {
+            self.comments.lock().unwrap().push((
+                repository.full_name.clone(),
+                number,
+                body.to_string(),
+            ));
+            Ok(())
+        }
+    }
+
+    fn webhook_event(delivery_id: &str, owner: &str) -> WebhookEvent {
+        WebhookEvent {
+            provider: Forge::Forgejo,
+            kind: WebhookEventKind::PullRequest,
+            delivery_id: delivery_id.to_string(),
+            event: "pull_request".to_string(),
+            action: "opened".to_string(),
+            actor: "alice".to_string(),
+            repository: RepoRef {
+                owner: owner.to_string(),
+                name: "app-web".to_string(),
+                full_name: format!("{owner}/app-web"),
+                html_url: String::new(),
+            },
+            number: Some(7),
+            title: Some("Add search".to_string()),
+            body: None,
+            url: None,
+            head_sha: Some("abc123".to_string()),
+            base_ref: Some("main".to_string()),
+            reference: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_dispatch_runs_an_agent_and_posts_a_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("data"));
+        paths.create_all().unwrap();
+        let db = TestDatabase::start().await;
+        let store = Arc::new(PostgresStore::connect(db.url()).await.unwrap());
+        let board: Arc<dyn BoardStore> = store.clone();
+        let event_store: Arc<dyn EventStore> = store.clone();
+        let model = ScriptedChatModel::new(vec![
+            ScriptedTurn::with_tools(
+                "",
+                vec![ChatToolCall {
+                    id: "call-1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: json!({ "path": "app.txt" }),
+                }],
+            ),
+            ScriptedTurn::with_tools(
+                "",
+                vec![ChatToolCall {
+                    id: "call-2".to_string(),
+                    name: "post_comment".to_string(),
+                    arguments: json!({ "body": "LGTM" }),
+                }],
+            ),
+            ScriptedTurn::text("Reviewed."),
+        ]);
+        let forge = Arc::new(RecordingForge::default());
+        let mut forges: HashMap<Forge, Arc<dyn ForgeClient>> = HashMap::new();
+        forges.insert(Forge::Forgejo, forge.clone());
+        let runner = Arc::new(AgentRunner::new(
+            model,
+            Arc::new(FakeRunWorkspace),
+            forges,
+            paths.runs_dir(),
+            Duration::from_secs(10),
+        ));
+        let factory = Arc::new(
+            Factory::new(
+                store,
+                board,
+                FakeRepository::new(),
+                FakeAgent::new(),
+                FakeBuilder::new(),
+                FakeDeployer::new(),
+                paths,
+            )
+            .with_events(event_store, Some(runner)),
+        );
+
+        factory
+            .create_skill(Skill::new("rust", "Rust", "Prefer small functions."))
+            .await
+            .unwrap();
+        factory
+            .create_agent(AgentDefinition::new(
+                "code-review",
+                "Reviews",
+                "Review the change.",
+                vec!["read_file".to_string(), "post_comment".to_string()],
+                vec!["rust".to_string()],
+                None,
+            ))
+            .await
+            .unwrap();
+        factory
+            .create_trigger(Trigger::new(
+                "review",
+                "code-review",
+                Forge::Forgejo,
+                WebhookEventKind::PullRequest,
+                vec!["opened".to_string()],
+                Vec::new(),
+                "Review {{full_name}} #{{number}}",
+                true,
+            ))
+            .await
+            .unwrap();
+
+        let (receipt, duplicate) = factory
+            .receive_webhook(webhook_event("delivery-1", "acme"), "acme", "{}")
+            .await
+            .unwrap();
+        assert!(!duplicate);
+        assert_eq!(receipt.status, DeliveryStatus::Queued);
+        let run_id = receipt.run_id.expect("run id");
+        let run = loop {
+            let run = factory.get_run(run_id).await.unwrap();
+            if run.status.is_terminal() {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.error);
+        assert_eq!(run.output.as_deref(), Some("Reviewed."));
+        assert!(run
+            .logs
+            .iter()
+            .any(|line| line.message.contains("post_comment")));
+
+        {
+            let comments = forge.comments.lock().unwrap();
+            assert_eq!(comments.len(), 1);
+            assert_eq!(comments[0].0, "acme/app-web");
+            assert_eq!(comments[0].1, 7);
+            assert_eq!(comments[0].2, "LGTM");
+        }
+
+        let (again, duplicate) = factory
+            .receive_webhook(webhook_event("delivery-1", "acme"), "acme", "{}")
+            .await
+            .unwrap();
+        assert!(duplicate);
+        assert_eq!(again.id, receipt.id);
+        assert_eq!(factory.list_runs().await.unwrap().len(), 1);
+
+        let (ignored, _) = factory
+            .receive_webhook(webhook_event("delivery-2", "mallory"), "acme", "{}")
+            .await
+            .unwrap();
+        assert_eq!(ignored.status, DeliveryStatus::Ignored);
+        assert_eq!(factory.list_runs().await.unwrap().len(), 1);
     }
 }

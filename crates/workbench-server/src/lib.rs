@@ -4,15 +4,18 @@ pub mod mcp;
 pub mod web;
 
 use anyhow::Context;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use workbench_adapters::{
-    write_askpass_script, ForgejoRepository, LocalDeployer, LocalRepository, OidcProvider,
-    OpenAiChatModel, StaticBuilder, TemplateAgent,
+    write_askpass_script, ForgejoClient, ForgejoRepository, ForgejoWebhook, GitWorkspace,
+    GithubClient, GithubWebhook, LocalDeployer, LocalRepository, OidcProvider, OpenAiChatModel,
+    StaticBuilder, TemplateAgent,
 };
 use workbench_core::{
-    AuthService, BearerAuthenticator, BoardStore, Config, ConversationStore, Factory,
-    PostgresStore, Repository, SessionAuthenticator, SessionStore, Store,
+    AgentRunner, AuthService, BearerAuthenticator, BoardStore, ChatModel, Config,
+    ConversationStore, EventStore, Factory, Forge, ForgeClient, PostgresStore, Repository,
+    SessionAuthenticator, SessionStore, Store, WebhookProvider,
 };
 
 /// Composition root: everything the surfaces need, built once at startup.
@@ -25,6 +28,7 @@ pub struct Server {
     chat: Option<Arc<chat::ChatService>>,
     conversations: Arc<dyn ConversationStore>,
     auth: Option<Arc<AuthService>>,
+    webhooks: Vec<Arc<dyn WebhookProvider>>,
 }
 
 impl Server {
@@ -50,6 +54,7 @@ impl Server {
         let sessions: Arc<dyn SessionStore> = store.clone();
         let board: Arc<dyn BoardStore> = store.clone();
         let conversations: Arc<dyn ConversationStore> = store.clone();
+        let event_store: Arc<dyn EventStore> = store.clone();
         let store: Arc<dyn Store> = store;
         write_askpass_script(&paths.askpass_path())?;
 
@@ -83,7 +88,55 @@ impl Server {
         let deployments_dir = paths.deployments_dir();
         let deployer = Arc::new(LocalDeployer::new(deployments_dir.clone()));
 
-        let mut factory = Factory::new(store, board, repository, agent, builder, deployer, paths);
+        let mut webhooks: Vec<Arc<dyn WebhookProvider>> = Vec::new();
+        if let Some(webhooks_config) = config.webhooks() {
+            if let Some(forgejo) = webhooks_config.forgejo() {
+                webhooks.push(Arc::new(ForgejoWebhook::new(forgejo)));
+            }
+            if let Some(github) = webhooks_config.github() {
+                webhooks.push(Arc::new(GithubWebhook::new(github)));
+            }
+        }
+
+        let model: Option<Arc<dyn ChatModel>> = match config.model() {
+            Some(model) => Some(Arc::new(OpenAiChatModel::new(model)?)),
+            None => None,
+        };
+
+        let mut forges: HashMap<Forge, Arc<dyn ForgeClient>> = HashMap::new();
+        if let Some(forgejo) = config.forgejo() {
+            if config
+                .webhooks()
+                .and_then(|webhooks| webhooks.forgejo())
+                .is_some()
+            {
+                forges.insert(Forge::Forgejo, Arc::new(ForgejoClient::new(forgejo)?));
+            }
+        }
+        if let Some(github) = config.webhooks().and_then(|webhooks| webhooks.github()) {
+            forges.insert(Forge::Github, Arc::new(GithubClient::new(github)?));
+        }
+
+        let runner = match (&model, config.webhooks()) {
+            (Some(model), Some(webhooks_config)) => {
+                let workspace = Arc::new(GitWorkspace::new(
+                    config.forgejo(),
+                    webhooks_config.github(),
+                    paths.askpass_path(),
+                ));
+                Some(Arc::new(AgentRunner::new(
+                    Arc::clone(model),
+                    workspace,
+                    forges,
+                    paths.runs_dir(),
+                    config.run_timeout(),
+                )))
+            }
+            _ => None,
+        };
+
+        let mut factory = Factory::new(store, board, repository, agent, builder, deployer, paths)
+            .with_events(event_store, runner);
         factory.set_concurrency(config.concurrency());
         let factory = Arc::new(factory);
         factory.recover().await?;
@@ -91,22 +144,19 @@ impl Server {
         // nothing new is submitted.
         factory.start_dispatch();
 
-        let chat = match config.model() {
-            Some(model) => {
-                let model = Arc::new(OpenAiChatModel::new(model)?);
-                Some(Arc::new(chat::ChatService::new(
-                    model,
-                    Arc::clone(&factory),
-                    Arc::clone(&conversations),
-                )))
-            }
-            None => None,
-        };
+        let chat = model.map(|model| {
+            Arc::new(chat::ChatService::new(
+                model,
+                Arc::clone(&factory),
+                Arc::clone(&conversations),
+            ))
+        });
 
         tracing::info!(
             deployments = %deployments_dir.display(),
             conversation = chat.is_some(),
             authentication = auth.as_ref().map(|auth| auth.provider_name()),
+            webhooks = webhooks.len(),
             "workbench server initialized"
         );
         Ok(Self {
@@ -115,6 +165,7 @@ impl Server {
             chat,
             conversations,
             auth,
+            webhooks,
         })
     }
 
@@ -129,6 +180,7 @@ impl Server {
             chat: self.chat.clone(),
             conversations: Arc::clone(&self.conversations),
             auth: self.auth.clone(),
+            webhooks: self.webhooks.clone(),
         }
     }
 

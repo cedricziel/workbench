@@ -1,4 +1,5 @@
 mod crypto;
+mod forge;
 mod forgejo;
 mod git;
 mod local;
@@ -6,7 +7,10 @@ mod local_repository;
 mod oidc;
 mod openai;
 mod template;
+mod webhook;
+mod workspace;
 
+pub use forge::{ForgejoClient, GithubClient};
 pub use forgejo::ForgejoRepository;
 pub use git::{write_askpass_script, GitRunner, ASKPASS_SCRIPT, REMOVED_GIT_ENV};
 pub use local::{LocalDeployer, StaticBuilder};
@@ -14,3 +18,5 @@ pub use local_repository::LocalRepository;
 pub use oidc::OidcProvider;
 pub use openai::OpenAiChatModel;
 pub use template::TemplateAgent;
+pub use webhook::{ForgejoWebhook, GithubWebhook};
+pub use workspace::GitWorkspace;

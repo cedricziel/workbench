@@ -148,32 +148,79 @@ tests. Health checks use `/api/health`, which is always public.
 Kanidm setup for the deployed instance is in
 [docs/deployment.md](docs/deployment.md#4-authentication-with-kanidm).
 
+## Webhooks
+
+Webhook ingress is opt-in per source-control provider:
+
+- **Forgejo** — set `WORKBENCH_FORGEJO_WEBHOOK_SECRET` and point the repository
+  or organization hook at `/webhooks/forgejo`. The existing
+  `WORKBENCH_FORGEJO_HOST`, `WORKBENCH_FORGEJO_OWNER`, and
+  `WORKBENCH_FORGEJO_TOKEN` settings are required.
+- **GitHub** — set `WORKBENCH_GITHUB_WEBHOOK_SECRET`, `WORKBENCH_GITHUB_OWNER`,
+  and `WORKBENCH_GITHUB_TOKEN`, and point the hook at `/webhooks/github`.
+
+Deliveries are authenticated with an HMAC-SHA256 signature over the raw body
+(`X-Forgejo-Signature`/`X-Gitea-Signature`, or `X-Hub-Signature-256`), capped at
+1 MiB, and accepted only for the configured owner. Every accepted delivery is
+stored idempotently by provider delivery id and readable at
+`GET /api/deliveries` and `GET /api/deliveries/:id`; the same reads are MCP
+tools. A delivery that matches no trigger, or comes from outside the owner
+scope, is stored as `ignored` with a reason. Unconfigured providers return
+`404`.
+
+To react to an event, define a skill, an agent, and a trigger through the API or
+MCP (there is no console page yet):
+
+- `POST /api/skills` with `{ name, description, body }`.
+- `POST /api/agents` with `{ name, description, system_prompt, tools, skills,
+max_turns? }`. Tools are limited to `list_files`, `read_file`, `search`,
+  `git_diff`, and `post_comment`.
+- `POST /api/triggers` with `{ name, agent, provider, event, actions?,
+repositories?, prompt, enabled? }`. The prompt may use `{{full_name}}`,
+  `{{number}}`, `{{actor}}`, and the other documented placeholders.
+
+A matching event checks out the pull request head or pushed ref, runs the agent
+with the listed skills, and stores the run at `GET /api/runs/:id`. The only
+write is a comment on the triggering issue or pull request. Runs are FIFO per
+agent and bounded by `WORKBENCH_RUN_TIMEOUT`. Definition CRUD and delivery/run
+reads are also MCP tools.
+
+Webhook routes are public in the auth middleware because the signature is the
+credential. A session cookie or bearer token does not substitute for it.
+
 ## Configuration
 
-| Variable                                  | Default                       | Purpose                                                                                                |
-| ----------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `WORKBENCH_ADDR`                          | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                           |
-| `WORKBENCH_DATABASE_URL`                  | —                             | Postgres URL holding projects, attempts, threads, and work items. Required.                            |
-| `WORKBENCH_DATA_DIR`                      | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                         |
-| `WORKBENCH_FORGEJO_HOST`                  | unset                         | Forgejo base URL reachable for API and git; unset selects local bare repositories.                     |
-| `WORKBENCH_FORGEJO_OWNER`                 | —                             | Organization that owns generated repositories; it must already exist. Required with host.              |
-| `WORKBENCH_FORGEJO_REPO_PREFIX`           | `workbench-`                  | Repository name prefix; the final name is `<prefix><slug>`.                                            |
-| `WORKBENCH_FORGEJO_TOKEN`                 | —                             | Forgejo API and push token. Required with host; never logged.                                          |
-| `WORKBENCH_MODEL_BASE_URL`                | unset                         | OpenAI-compatible base URL, e.g. `https://ai.example.com/v1`.                                          |
-| `WORKBENCH_MODEL`                         | —                             | Model ID that supports tool calling.                                                                   |
-| `WORKBENCH_MODEL_API_KEY`                 | —                             | Model API key; kept server-side and never logged.                                                      |
-| `WORKBENCH_MODEL_TIMEOUT`                 | `60`                          | Model request timeout in seconds.                                                                      |
-| `WORKBENCH_AUTH`                          | `disabled`                    | `disabled` or `oidc`. Any other auth variable requires `oidc`.                                         |
-| `WORKBENCH_AUTH_ISSUER`                   | —                             | OIDC issuer, e.g. `https://idm.example.com/oauth2/openid/workbench`. Do not append the discovery path. |
-| `WORKBENCH_AUTH_CLIENT_ID`                | —                             | OIDC client id.                                                                                        |
-| `WORKBENCH_AUTH_CLIENT_SECRET`            | —                             | OIDC client secret; kept server-side and never logged.                                                 |
-| `WORKBENCH_AUTH_REDIRECT_URL`             | —                             | Callback URL registered with the provider, e.g. `https://workbench.example.com/auth/callback`.         |
-| `WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL` | —                             | Optional post-logout URL registered with the provider.                                                 |
-| `WORKBENCH_AUTH_SCOPES`                   | `openid profile email groups` | Space- or comma-separated scopes.                                                                      |
-| `WORKBENCH_AUTH_SESSION_TTL`              | `28800`                       | Session lifetime in seconds.                                                                           |
-| `WORKBENCH_AUTH_COOKIE_SECURE`            | `true`                        | Set `false` only for plain-HTTP development; production must keep `Secure`.                            |
-| `WORKBENCH_AUTH_API_TOKENS`               | unset                         | Optional `name=token` pairs, comma-separated, for API and MCP clients.                                 |
-| `RUST_LOG`                                | `info`                        | Log filter (logs go to stderr).                                                                        |
+| Variable                                  | Default                       | Purpose                                                                                                         |
+| ----------------------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `WORKBENCH_ADDR`                          | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                                    |
+| `WORKBENCH_DATABASE_URL`                  | —                             | Postgres URL holding projects, attempts, threads, work items, deliveries, agents, triggers, and runs. Required. |
+| `WORKBENCH_DATA_DIR`                      | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                                  |
+| `WORKBENCH_FORGEJO_HOST`                  | unset                         | Forgejo base URL reachable for API and git; unset selects local bare repositories.                              |
+| `WORKBENCH_FORGEJO_OWNER`                 | —                             | Organization that owns generated repositories; it must already exist. Required with host.                       |
+| `WORKBENCH_FORGEJO_REPO_PREFIX`           | `workbench-`                  | Repository name prefix; the final name is `<prefix><slug>`.                                                     |
+| `WORKBENCH_FORGEJO_TOKEN`                 | —                             | Forgejo API and push token. Required with host; never logged.                                                   |
+| `WORKBENCH_FORGEJO_WEBHOOK_SECRET`        | unset                         | Enables `/webhooks/forgejo`; requires the Forgejo host, owner, and token. Never logged.                         |
+| `WORKBENCH_GITHUB_WEBHOOK_SECRET`         | unset                         | Enables `/webhooks/github`; requires `WORKBENCH_GITHUB_OWNER` and `WORKBENCH_GITHUB_TOKEN`.                     |
+| `WORKBENCH_GITHUB_OWNER`                  | —                             | GitHub owner or organization whose deliveries are accepted.                                                     |
+| `WORKBENCH_GITHUB_TOKEN`                  | —                             | GitHub API and clone token; never logged.                                                                       |
+| `WORKBENCH_GITHUB_API_URL`                | `https://api.github.com`      | GitHub API base URL, for GitHub Enterprise.                                                                     |
+| `WORKBENCH_GITHUB_CLONE_URL`              | `https://github.com`          | GitHub clone base URL, for GitHub Enterprise.                                                                   |
+| `WORKBENCH_RUN_TIMEOUT`                   | `600`                         | Wall-clock budget for one event-agent run, in seconds.                                                          |
+| `WORKBENCH_MODEL_BASE_URL`                | unset                         | OpenAI-compatible base URL, e.g. `https://ai.example.com/v1`.                                                   |
+| `WORKBENCH_MODEL`                         | —                             | Model ID that supports tool calling.                                                                            |
+| `WORKBENCH_MODEL_API_KEY`                 | —                             | Model API key; kept server-side and never logged.                                                               |
+| `WORKBENCH_MODEL_TIMEOUT`                 | `60`                          | Model request timeout in seconds.                                                                               |
+| `WORKBENCH_AUTH`                          | `disabled`                    | `disabled` or `oidc`. Any other auth variable requires `oidc`.                                                  |
+| `WORKBENCH_AUTH_ISSUER`                   | —                             | OIDC issuer, e.g. `https://idm.example.com/oauth2/openid/workbench`. Do not append the discovery path.          |
+| `WORKBENCH_AUTH_CLIENT_ID`                | —                             | OIDC client id.                                                                                                 |
+| `WORKBENCH_AUTH_CLIENT_SECRET`            | —                             | OIDC client secret; kept server-side and never logged.                                                          |
+| `WORKBENCH_AUTH_REDIRECT_URL`             | —                             | Callback URL registered with the provider, e.g. `https://workbench.example.com/auth/callback`.                  |
+| `WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL` | —                             | Optional post-logout URL registered with the provider.                                                          |
+| `WORKBENCH_AUTH_SCOPES`                   | `openid profile email groups` | Space- or comma-separated scopes.                                                                               |
+| `WORKBENCH_AUTH_SESSION_TTL`              | `28800`                       | Session lifetime in seconds.                                                                                    |
+| `WORKBENCH_AUTH_COOKIE_SECURE`            | `true`                        | Set `false` only for plain-HTTP development; production must keep `Secure`.                                     |
+| `WORKBENCH_AUTH_API_TOKENS`               | unset                         | Optional `name=token` pairs, comma-separated, for API and MCP clients.                                          |
+| `RUST_LOG`                                | `info`                        | Log filter (logs go to stderr).                                                                                 |
 
 The three `WORKBENCH_MODEL_*` credentials must be set together or not at all. With
 no model configured, the console still loads but `POST /api/chat` returns `503`.
@@ -211,7 +258,7 @@ setup, secrets, and manual deploy command.
 ```
 crates/
   workbench-core/      domain, ports, pipeline, Postgres store
-  workbench-adapters/  template agent, static builder, repository + deploy adapters
+  workbench-adapters/  template agent, builder, repository, webhook, forge, workspace adapters
   workbench-server/    HTTP API + chat, MCP stdio/HTTP, binary, embedded UI assets
 ui/                    Vite + React + assistant-ui console
 deploy/truenas/        TrueNAS SCALE compose template

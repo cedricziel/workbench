@@ -1,13 +1,16 @@
+use crate::agents::{AgentDefinition, Run, Skill, Trigger};
 use crate::domain::{
     Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId, ChatDelta, ChatMessage,
     ChatTurn, Counts, Deployment, GeneratedProject, GenerationRequest, NewThreadMessage, Overview,
     Project, ProjectId, Thread, ThreadDetail, ThreadId, ToolDefinition, WorkItem, WorkItemDetail,
     WorkItemId,
 };
+use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
 use async_trait::async_trait;
 use std::path::Path;
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 /// Turns a natural-language request into files in a project working tree.
 #[async_trait]
@@ -178,4 +181,81 @@ pub trait ConversationStore: Send + Sync {
     async fn delete_thread(&self, id: ThreadId) -> Result<bool>;
     /// Replaces the thread's active message path. Used after each chat turn.
     async fn replace_messages(&self, id: ThreadId, messages: Vec<NewThreadMessage>) -> Result<()>;
+}
+
+/// Webhook deliveries, agent definitions, triggers, and runs. Implemented by
+/// the same store as [`Store`], but kept separate so the project/attempt
+/// contract stays narrow.
+#[async_trait]
+pub trait EventStore: Send + Sync {
+    /// Inserts a delivery. Returns `Some(existing)` when the provider already
+    /// delivered this id, otherwise `None` on a fresh insert.
+    async fn insert_delivery(&self, delivery: Delivery, payload: &str) -> Result<Option<Delivery>>;
+    /// Records the dispatch outcome. Returns whether the row changed.
+    async fn set_delivery_outcome(
+        &self,
+        id: Uuid,
+        status: DeliveryStatus,
+        reason: Option<&str>,
+        run_id: Option<Uuid>,
+    ) -> Result<bool>;
+    async fn get_delivery(&self, id: Uuid) -> Result<Option<Delivery>>;
+    async fn list_deliveries(&self) -> Result<Vec<Delivery>>;
+
+    async fn insert_agent(&self, agent: AgentDefinition) -> Result<()>;
+    async fn get_agent(&self, name: &str) -> Result<Option<AgentDefinition>>;
+    async fn list_agents(&self) -> Result<Vec<AgentDefinition>>;
+    async fn update_agent(&self, agent: AgentDefinition) -> Result<bool>;
+    async fn delete_agent(&self, name: &str) -> Result<bool>;
+
+    async fn insert_skill(&self, skill: Skill) -> Result<()>;
+    async fn get_skill(&self, name: &str) -> Result<Option<Skill>>;
+    async fn list_skills(&self) -> Result<Vec<Skill>>;
+    async fn update_skill(&self, skill: Skill) -> Result<bool>;
+    async fn delete_skill(&self, name: &str) -> Result<bool>;
+
+    async fn insert_trigger(&self, trigger: Trigger) -> Result<()>;
+    async fn get_trigger(&self, id: Uuid) -> Result<Option<Trigger>>;
+    async fn list_triggers(&self) -> Result<Vec<Trigger>>;
+    async fn update_trigger(&self, trigger: Trigger) -> Result<bool>;
+    async fn delete_trigger(&self, id: Uuid) -> Result<bool>;
+
+    async fn insert_run(&self, run: Run) -> Result<()>;
+    async fn get_run(&self, id: Uuid) -> Result<Option<Run>>;
+    async fn list_runs(&self) -> Result<Vec<Run>>;
+    async fn update_run(&self, run: Run) -> Result<()>;
+    /// Marks every queued or running run failed after a restart.
+    async fn fail_non_terminal_runs(&self, reason: &str) -> Result<usize>;
+}
+
+/// What a run needs checked out before the model starts.
+#[derive(Debug, Clone)]
+pub struct CheckoutRequest {
+    pub forge: Forge,
+    pub repository: RepoRef,
+    pub number: Option<u64>,
+    pub head_sha: Option<String>,
+    pub base_ref: Option<String>,
+    pub reference: Option<String>,
+    pub kind: WebhookEventKind,
+}
+
+/// A prepared working tree plus the capped base-to-head patch.
+#[derive(Debug, Clone)]
+pub struct Checkout {
+    pub head_sha: String,
+    pub diff: String,
+}
+
+/// Clones the triggering repository at the event's revision.
+#[async_trait]
+pub trait Workspace: Send + Sync {
+    async fn prepare(&self, request: &CheckoutRequest, dir: &Path) -> Result<Checkout>;
+}
+
+/// Writes to the forge on behalf of a run.
+#[async_trait]
+pub trait ForgeClient: Send + Sync {
+    fn forge(&self) -> Forge;
+    async fn comment(&self, repository: &RepoRef, number: u64, body: &str) -> Result<()>;
 }

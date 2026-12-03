@@ -328,6 +328,291 @@ pub const OPERATIONS: &[Operation] = &[
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"}},"required":["project_id","item_id"],"additionalProperties":false}"#,
         },
     },
+    Operation {
+        id: "list_deliveries",
+        summary: "List webhook deliveries, newest first.",
+        method: "GET",
+        path: "/api/deliveries",
+        request: None,
+        response: "DeliveryList",
+        status: 200,
+        mcp: McpTool {
+            name: "list_deliveries",
+            description: "List webhook deliveries, newest first.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "get_delivery",
+        summary: "Read one webhook delivery with its status and run link.",
+        method: "GET",
+        path: "/api/deliveries/{id}",
+        request: None,
+        response: "Delivery",
+        status: 200,
+        mcp: McpTool {
+            name: "get_delivery",
+            description: "Fetch one webhook delivery, including its status, reason, and run id.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Delivery UUID."}},"required":["id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "list_agents",
+        summary: "List event-agent definitions.",
+        method: "GET",
+        path: "/api/agents",
+        request: None,
+        response: "AgentList",
+        status: 200,
+        mcp: McpTool {
+            name: "list_agents",
+            description: "List agent definitions, newest first.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "create_agent",
+        summary: "Create an event-agent definition.",
+        method: "POST",
+        path: "/api/agents",
+        request: Some("CreateAgent"),
+        response: "Agent",
+        status: 201,
+        mcp: McpTool {
+            name: "create_agent",
+            description: "Create an agent definition with a system prompt, tools, and skills.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"system_prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"skills":{"type":"array","items":{"type":"string"}},"max_turns":{"type":"integer","minimum":1,"maximum":16}},"required":["name","description","system_prompt","tools","skills"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "get_agent",
+        summary: "Read one agent definition.",
+        method: "GET",
+        path: "/api/agents/{name}",
+        request: None,
+        response: "Agent",
+        status: 200,
+        mcp: McpTool {
+            name: "get_agent",
+            description: "Fetch one agent definition by name.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "update_agent",
+        summary: "Update an agent definition.",
+        method: "PATCH",
+        path: "/api/agents/{name}",
+        request: Some("UpdateAgent"),
+        response: "Agent",
+        status: 200,
+        mcp: McpTool {
+            name: "update_agent",
+            description: "Update an agent's prompt, tools, skills, or turn budget.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"system_prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"skills":{"type":"array","items":{"type":"string"}},"max_turns":{"type":"integer","minimum":1,"maximum":16}},"required":["name"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "delete_agent",
+        summary: "Delete an unreferenced agent definition.",
+        method: "DELETE",
+        path: "/api/agents/{name}",
+        request: None,
+        response: "Agent",
+        status: 200,
+        mcp: McpTool {
+            name: "delete_agent",
+            description: "Delete an agent that no trigger references.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "list_skills",
+        summary: "List reusable skills.",
+        method: "GET",
+        path: "/api/skills",
+        request: None,
+        response: "SkillList",
+        status: 200,
+        mcp: McpTool {
+            name: "list_skills",
+            description: "List skills, newest first.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "create_skill",
+        summary: "Create a reusable skill.",
+        method: "POST",
+        path: "/api/skills",
+        request: Some("CreateSkill"),
+        response: "Skill",
+        status: 201,
+        mcp: McpTool {
+            name: "create_skill",
+            description: "Create a skill with a description and Markdown body.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"}},"required":["name","description","body"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "get_skill",
+        summary: "Read one skill.",
+        method: "GET",
+        path: "/api/skills/{name}",
+        request: None,
+        response: "Skill",
+        status: 200,
+        mcp: McpTool {
+            name: "get_skill",
+            description: "Fetch one skill by name.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "update_skill",
+        summary: "Update a skill.",
+        method: "PATCH",
+        path: "/api/skills/{name}",
+        request: Some("UpdateSkill"),
+        response: "Skill",
+        status: 200,
+        mcp: McpTool {
+            name: "update_skill",
+            description: "Update a skill's description or body.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "delete_skill",
+        summary: "Delete an unreferenced skill.",
+        method: "DELETE",
+        path: "/api/skills/{name}",
+        request: None,
+        response: "Skill",
+        status: 200,
+        mcp: McpTool {
+            name: "delete_skill",
+            description: "Delete a skill that no agent references.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "list_triggers",
+        summary: "List event-to-agent triggers.",
+        method: "GET",
+        path: "/api/triggers",
+        request: None,
+        response: "TriggerList",
+        status: 200,
+        mcp: McpTool {
+            name: "list_triggers",
+            description: "List triggers in matching order.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "create_trigger",
+        summary: "Create an event-to-agent trigger.",
+        method: "POST",
+        path: "/api/triggers",
+        request: Some("CreateTrigger"),
+        response: "Trigger",
+        status: 201,
+        mcp: McpTool {
+            name: "create_trigger",
+            description: "Map a provider event and action to an agent and prompt template.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"agent":{"type":"string"},"provider":{"type":"string","enum":["forgejo","github"]},"event":{"type":"string","enum":["pull_request","issue","issue_comment","pull_request_comment","push"]},"actions":{"type":"array","items":{"type":"string"}},"repositories":{"type":"array","items":{"type":"string"}},"prompt":{"type":"string"},"enabled":{"type":"boolean"}},"required":["name","agent","provider","event","prompt"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "get_trigger",
+        summary: "Read one trigger.",
+        method: "GET",
+        path: "/api/triggers/{id}",
+        request: None,
+        response: "Trigger",
+        status: 200,
+        mcp: McpTool {
+            name: "get_trigger",
+            description: "Fetch one trigger by UUID.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "update_trigger",
+        summary: "Update a trigger.",
+        method: "PATCH",
+        path: "/api/triggers/{id}",
+        request: Some("UpdateTrigger"),
+        response: "Trigger",
+        status: 200,
+        mcp: McpTool {
+            name: "update_trigger",
+            description: "Update a trigger's event, agent, actions, repositories, prompt, or flag.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"agent":{"type":"string"},"provider":{"type":"string","enum":["forgejo","github"]},"event":{"type":"string","enum":["pull_request","issue","issue_comment","pull_request_comment","push"]},"actions":{"type":"array","items":{"type":"string"}},"repositories":{"type":"array","items":{"type":"string"}},"prompt":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "delete_trigger",
+        summary: "Delete a trigger.",
+        method: "DELETE",
+        path: "/api/triggers/{id}",
+        request: None,
+        response: "Trigger",
+        status: 200,
+        mcp: McpTool {
+            name: "delete_trigger",
+            description: "Delete one trigger by UUID.",
+            read_only: false,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "list_runs",
+        summary: "List event-agent runs.",
+        method: "GET",
+        path: "/api/runs",
+        request: None,
+        response: "RunList",
+        status: 200,
+        mcp: McpTool {
+            name: "list_runs",
+            description: "List runs, newest first.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "get_run",
+        summary: "Read one event-agent run.",
+        method: "GET",
+        path: "/api/runs/{id}",
+        request: None,
+        response: "Run",
+        status: 200,
+        mcp: McpTool {
+            name: "get_run",
+            description: "Fetch one run with its status, logs, and output.",
+            read_only: true,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
+        },
+    },
 ];
 
 fn schema(raw: &str) -> Value {
@@ -348,6 +633,16 @@ fn paths(path: &str) -> Vec<String> {
 fn tag(path: &str) -> &'static str {
     if path.starts_with("/api/attempts") {
         "attempts"
+    } else if path.starts_with("/api/deliveries") {
+        "deliveries"
+    } else if path.starts_with("/api/agents") {
+        "agents"
+    } else if path.starts_with("/api/skills") {
+        "skills"
+    } else if path.starts_with("/api/triggers") {
+        "triggers"
+    } else if path.starts_with("/api/runs") {
+        "runs"
     } else if path == "/api/health" {
         "system"
     } else {
@@ -802,6 +1097,265 @@ fn component_schemas() -> Value {
             "properties": {
                 "board_stage_id": { "type": "string", "format": "uuid" },
                 "position": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+        },
+        "Delivery": {
+            "type": "object",
+            "required": [
+                "id", "provider", "provider_delivery_id", "event", "action",
+                "repository", "number", "actor", "status", "reason", "run_id",
+                "received_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "provider": {
+                    "type": "string",
+                    "enum": ["forgejo", "github"]
+                },
+                "provider_delivery_id": { "type": "string" },
+                "event": { "type": "string" },
+                "action": { "type": "string" },
+                "repository": { "type": "string" },
+                "number": {
+                    "type": ["integer", "null"],
+                    "minimum": 0
+                },
+                "actor": { "type": "string" },
+                "status": {
+                    "type": "string",
+                    "enum": ["received", "ignored", "queued", "failed"]
+                },
+                "reason": { "type": ["string", "null"] },
+                "run_id": {
+                    "type": ["string", "null"],
+                    "format": "uuid"
+                },
+                "received_at": { "type": "string", "format": "date-time" }
+            }
+        },
+        "DeliveryList": {
+            "type": "array",
+            "items": response_schema("Delivery")
+        },
+        "Agent": {
+            "type": "object",
+            "required": [
+                "name", "description", "system_prompt", "tools", "skills",
+                "max_turns", "created_at", "updated_at"
+            ],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "system_prompt": { "type": "string" },
+                "tools": { "type": "array", "items": { "type": "string" } },
+                "skills": { "type": "array", "items": { "type": "string" } },
+                "max_turns": { "type": "integer", "minimum": 1, "maximum": 16 },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        },
+        "AgentList": {
+            "type": "array",
+            "items": response_schema("Agent")
+        },
+        "CreateAgent": {
+            "type": "object",
+            "required": ["name", "description", "system_prompt", "tools", "skills"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 48 },
+                "description": { "type": "string", "minLength": 1 },
+                "system_prompt": { "type": "string", "minLength": 1 },
+                "tools": { "type": "array", "items": { "type": "string" } },
+                "skills": { "type": "array", "items": { "type": "string" } },
+                "max_turns": { "type": "integer", "minimum": 1, "maximum": 16 }
+            },
+            "additionalProperties": false
+        },
+        "UpdateAgent": {
+            "type": "object",
+            "properties": {
+                "description": { "type": "string", "minLength": 1 },
+                "system_prompt": { "type": "string", "minLength": 1 },
+                "tools": { "type": "array", "items": { "type": "string" } },
+                "skills": { "type": "array", "items": { "type": "string" } },
+                "max_turns": { "type": "integer", "minimum": 1, "maximum": 16 }
+            },
+            "additionalProperties": false
+        },
+        "Skill": {
+            "type": "object",
+            "required": ["name", "description", "body", "created_at", "updated_at"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "body": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        },
+        "SkillList": {
+            "type": "array",
+            "items": response_schema("Skill")
+        },
+        "CreateSkill": {
+            "type": "object",
+            "required": ["name", "description", "body"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 48 },
+                "description": { "type": "string", "minLength": 1 },
+                "body": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+        },
+        "UpdateSkill": {
+            "type": "object",
+            "properties": {
+                "description": { "type": "string", "minLength": 1 },
+                "body": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+        },
+        "Trigger": {
+            "type": "object",
+            "required": [
+                "id", "name", "agent", "provider", "event", "actions",
+                "repositories", "prompt", "enabled", "created_at", "updated_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "agent": { "type": "string" },
+                "provider": { "type": "string", "enum": ["forgejo", "github"] },
+                "event": {
+                    "type": "string",
+                    "enum": [
+                        "pull_request", "issue", "issue_comment",
+                        "pull_request_comment", "push"
+                    ]
+                },
+                "actions": { "type": "array", "items": { "type": "string" } },
+                "repositories": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "prompt": { "type": "string" },
+                "enabled": { "type": "boolean" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        },
+        "TriggerList": {
+            "type": "array",
+            "items": response_schema("Trigger")
+        },
+        "CreateTrigger": {
+            "type": "object",
+            "required": ["name", "agent", "provider", "event", "prompt"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 48 },
+                "agent": { "type": "string" },
+                "provider": { "type": "string", "enum": ["forgejo", "github"] },
+                "event": {
+                    "type": "string",
+                    "enum": [
+                        "pull_request", "issue", "issue_comment",
+                        "pull_request_comment", "push"
+                    ]
+                },
+                "actions": { "type": "array", "items": { "type": "string" } },
+                "repositories": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "prompt": { "type": "string", "minLength": 1 },
+                "enabled": { "type": "boolean" }
+            },
+            "additionalProperties": false
+        },
+        "UpdateTrigger": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 48 },
+                "agent": { "type": "string" },
+                "provider": { "type": "string", "enum": ["forgejo", "github"] },
+                "event": {
+                    "type": "string",
+                    "enum": [
+                        "pull_request", "issue", "issue_comment",
+                        "pull_request_comment", "push"
+                    ]
+                },
+                "actions": { "type": "array", "items": { "type": "string" } },
+                "repositories": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "prompt": { "type": "string", "minLength": 1 },
+                "enabled": { "type": "boolean" }
+            },
+            "additionalProperties": false
+        },
+        "Run": {
+            "type": "object",
+            "required": [
+                "id", "delivery_id", "agent", "trigger", "status", "repository",
+                "number", "head_sha", "prompt", "logs", "output", "error",
+                "created_at", "updated_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "delivery_id": {
+                    "type": ["string", "null"],
+                    "format": "uuid"
+                },
+                "agent": { "type": "string" },
+                "trigger": { "type": "string" },
+                "status": {
+                    "type": "string",
+                    "enum": ["queued", "running", "succeeded", "failed"]
+                },
+                "repository": { "type": "string" },
+                "number": {
+                    "type": ["integer", "null"],
+                    "minimum": 0
+                },
+                "head_sha": { "type": ["string", "null"] },
+                "prompt": { "type": "string" },
+                "logs": {
+                    "type": "array",
+                    "items": response_schema("LogLine")
+                },
+                "output": { "type": ["string", "null"] },
+                "error": { "type": ["string", "null"] },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        },
+        "RunList": {
+            "type": "array",
+            "items": response_schema("Run")
+        },
+        "CreateProject": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" }
+            },
+            "additionalProperties": false
+        },
+        "UpdateProject": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+        },
+        "SubmitAttempt": {
+            "type": "object",
+            "required": ["prompt"],
+            "properties": {
+                "prompt": { "type": "string", "minLength": 1 }
             },
             "additionalProperties": false
         }

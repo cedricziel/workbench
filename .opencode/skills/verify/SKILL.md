@@ -130,7 +130,7 @@ printf '%s' "$DELETED" | python3 -c 'import json,sys; assert json.load(sys.stdin
 
 curl -sS -X POST "http://127.0.0.1:$PORT/mcp" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 21, names; print(names)'
+  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 40, names; print(names)'
 
 if [ -n "${WORKBENCH_MODEL_API_KEY:-}" ]; then
   curl -sS -N --max-time 120 "http://127.0.0.1:$PORT/api/chat" \
@@ -150,7 +150,7 @@ fi
 `/api/health` must report `status: ok` with one project and one attempt.
 `GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
 built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
-`POST /mcp` must expose the same twenty-one tools, and `/api/chat` must stream `[DONE]`
+`POST /mcp` must expose the same forty tools, and `/api/chat` must stream `[DONE]`
 with a model configured or return `503` without one.
 
 ## 3. Auth smoke test
@@ -187,7 +187,7 @@ curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/api/pro
 curl -fsS -H 'authorization: Bearer smoke-token' \
   -X POST "http://127.0.0.1:$PORT/mcp" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 21'
+  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 40'
 curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/auth/me" \
   | python3 -c 'import json,sys; me=json.load(sys.stdin); assert me["authenticated"] and me["username"] == "ci"'
 ```
@@ -233,7 +233,7 @@ def tool(name, arguments):
 
 assert call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "verify"}})["result"]["serverInfo"]["name"] == "workbench"
 names = sorted(item["name"] for item in call("tools/list")["result"]["tools"])
-assert names == sorted(["get_health", "create_project", "list_projects", "get_project", "update_project", "delete_project", "submit_attempt", "list_attempts", "get_attempt", "wait_for_attempt"]), names
+assert names == sorted(["get_health", "create_project", "list_projects", "get_project", "update_project", "delete_project", "submit_attempt", "list_attempts", "get_attempt", "get_overview", "get_board", "create_stage", "update_stage", "delete_stage", "create_work_item", "get_work_item", "update_work_item", "move_work_item", "delete_work_item", "start_work_item", "list_deliveries", "get_delivery", "list_agents", "create_agent", "get_agent", "update_agent", "delete_agent", "list_skills", "create_skill", "get_skill", "update_skill", "delete_skill", "list_triggers", "create_trigger", "get_trigger", "update_trigger", "delete_trigger", "list_runs", "get_run", "wait_for_attempt"]), names
 
 project = tool("create_project", {"name": "MCP Smoke"})
 assert project["url"] == "/apps/projects/mcp-smoke/", project
@@ -298,14 +298,151 @@ validation. A live deploy needs `TRUENAS_API_KEY` and network access to
 `https://hive-mcp.58lab.org/mcp`; see `docs/deployment.md`. Do not run a live
 deploy as part of routine checks.
 
+## 7. Webhook smoke test
+
+Starts a throwaway Postgres container and server, signs a GitHub delivery, and
+checks storage, retry idempotency, a tampered signature, and trigger dispatch
+without a model.
+
+```sh
+set -euo pipefail
+PORT=18791
+DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-webhooks.XXXXXX")
+DB=workbench-webhooks-$$
+docker run -d --name "$DB" -p 127.0.0.1::5432 \
+  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench \
+  -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
+DB_PORT=$(docker port "$DB" 5432/tcp | head -1 | sed 's/.*://')
+for _ in $(seq 1 60); do
+  docker exec "$DB" pg_isready -U workbench -d workbench >/dev/null 2>&1 && break
+  sleep 0.5
+done
+WORKBENCH_ADDR=127.0.0.1:$PORT WORKBENCH_DATA_DIR="$DATA" \
+WORKBENCH_DATABASE_URL="postgres://workbench:workbench@127.0.0.1:$DB_PORT/workbench" \
+WORKBENCH_GITHUB_WEBHOOK_SECRET=hook-secret WORKBENCH_GITHUB_OWNER=acme \
+WORKBENCH_GITHUB_TOKEN=fake-token \
+  ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
+PID=$!
+trap 'kill $PID 2>/dev/null || true; docker rm -f "$DB" >/dev/null 2>&1 || true; rm -rf "$DATA"' EXIT
+for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break; sleep 0.1; done
+
+python3 - "$PORT" <<'PY'
+import hashlib
+import hmac
+import json
+import sys
+import urllib.error
+import urllib.request
+
+base = f"http://127.0.0.1:{sys.argv[1]}"
+payload = json.dumps({
+    "action": "opened",
+    "number": 7,
+    "pull_request": {
+        "number": 7,
+        "title": "Add search",
+        "html_url": "https://github.com/acme/widgets/pull/7",
+        "head": {"sha": "abc123", "ref": "feature"},
+        "base": {"ref": "main"},
+    },
+    "repository": {
+        "name": "widgets",
+        "full_name": "acme/widgets",
+        "html_url": "https://github.com/acme/widgets",
+        "owner": {"login": "acme"},
+    },
+    "sender": {"login": "alice"},
+}).encode()
+signature = "sha256=" + hmac.new(b"hook-secret", payload, hashlib.sha256).hexdigest()
+
+
+def post(body, sig, delivery="smoke-1"):
+    request = urllib.request.Request(
+        base + "/webhooks/github",
+        data=body,
+        method="POST",
+        headers={
+            "content-type": "application/json",
+            "x-github-event": "pull_request",
+            "x-github-delivery": delivery,
+            "x-hub-signature-256": sig,
+        },
+    )
+    try:
+        with urllib.request.urlopen(request) as response:
+            return response.status, json.load(response)
+    except urllib.error.HTTPError as error:
+        return error.code, None
+
+
+status, receipt = post(payload, signature)
+assert status == 202 and receipt["status"] == "ignored", (status, receipt)
+assert post(payload, signature)[0] == 200
+assert post(payload + b" ", signature)[0] == 401
+
+
+def post_json(path, body):
+    request = urllib.request.Request(
+        base + path,
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={"content-type": "application/json"},
+    )
+    with urllib.request.urlopen(request) as response:
+        assert response.status in (200, 201), response.status
+        return json.load(response)
+
+
+post_json("/api/skills", {
+    "name": "rust",
+    "description": "Rust guidance",
+    "body": "Prefer small functions.",
+})
+post_json("/api/agents", {
+    "name": "code-review",
+    "description": "Reviews pull requests",
+    "system_prompt": "Review the change.",
+    "tools": ["read_file", "post_comment"],
+    "skills": ["rust"],
+})
+post_json("/api/triggers", {
+    "name": "review-prs",
+    "agent": "code-review",
+    "provider": "github",
+    "event": "pull_request",
+    "repositories": ["acme/widgets"],
+    "prompt": "Review {{full_name}} #{{number}}",
+})
+
+status, failed = post(payload, signature, delivery="smoke-2")
+assert status == 202 and failed["status"] == "failed", (status, failed)
+assert "model is not configured" in failed["reason"], failed
+with urllib.request.urlopen(base + "/api/runs") as response:
+    assert json.load(response) == []
+
+with urllib.request.urlopen(base + "/api/deliveries") as response:
+    rows = json.load(response)
+assert len(rows) == 2, rows
+ignored = next(row for row in rows if row["provider_delivery_id"] == "smoke-1")
+assert ignored["status"] == "ignored" and ignored["run_id"] is None, ignored
+with urllib.request.urlopen(base + "/api/deliveries/" + ignored["id"]) as response:
+    one = json.load(response)
+assert one["status"] == "ignored" and one["run_id"] is None, one
+print("webhooks OK")
+PY
+```
+
 ## What this covers
 
 - Pipeline transitions, per-project ordering, and terminal state (unit tests).
 - Postgres persistence and restart recovery (unit tests).
 - Repository commit/push and deployment pointer behavior (unit tests).
 - Artifact validation and HTML escaping (unit tests).
-- MCP handshake, ten-tool inventory, HTTP transport, submission, waiting,
+- MCP handshake, forty-tool inventory, HTTP transport, submission, waiting,
   rename, delete, health, invalid input (unit tests).
+- Webhook signature verification, normalization, owner scope, idempotent
+  delivery storage, trigger dispatch, and delivery reads (unit and integration
+  tests).
 - Auth config, sessions, bearer credentials, login callback, surface protection
   (unit and integration tests).
 - Chat endpoint validation, SSE frames, tool execution, turn bound, and

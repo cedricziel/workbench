@@ -1,19 +1,32 @@
+#![recursion_limit = "512"]
+
+pub mod agents;
 pub mod api;
 pub mod auth;
 pub mod config;
 pub mod domain;
 pub mod error;
 pub mod event;
+mod event_store;
 mod factory;
 pub mod ports;
 pub mod recovery;
+pub mod runner;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod util;
+pub mod webhook;
 
+pub use agents::{
+    glob_matches, render_prompt, repository_matches, validate_agent, validate_name, validate_skill,
+    validate_trigger, AgentDefinition, AgentPatch, Run, RunStatus, Skill, SkillPatch, Trigger,
+    TriggerPatch, AGENT_TOOLS, DEFAULT_MAX_TURNS, MAX_AGENT_PROMPT_LEN, MAX_DESCRIPTION_LEN,
+    MAX_NAME_LEN, MAX_REPOSITORY_PATTERNS, MAX_REPOSITORY_PATTERN_LEN, MAX_SKILLS_PER_AGENT,
+    MAX_SKILL_BODY_LEN, MAX_TRIGGER_PROMPT_LEN, MAX_TURNS, PLACEHOLDERS,
+};
 pub use auth::{
     cookie_value, hash_session_token, random_session_token, sanitize_return_to, ApiToken,
     AuthProvider, AuthService, Authenticator, AuthorizationStart, BearerAuthenticator,
@@ -22,12 +35,14 @@ pub use auth::{
 };
 pub use config::{
     check_git_available, check_git_available_with_path, AuthConfig, Config, ForgejoConfig,
-    ModelConfig, OidcConfig, Paths, AUTH_API_TOKENS_ENV, AUTH_CLIENT_ID_ENV,
-    AUTH_CLIENT_SECRET_ENV, AUTH_COOKIE_SECURE_ENV, AUTH_ISSUER_ENV, AUTH_MODE_ENV,
-    AUTH_POST_LOGOUT_REDIRECT_URL_ENV, AUTH_REDIRECT_URL_ENV, AUTH_SCOPES_ENV,
-    AUTH_SESSION_TTL_ENV, DEFAULT_AUTH_SCOPES, DEFAULT_AUTH_SESSION_TTL_SECS, DEFAULT_DATA_DIR,
-    DEFAULT_MODEL_TIMEOUT_SECS, DEFAULT_REPO_PREFIX, MODEL_API_KEY_ENV, MODEL_BASE_URL_ENV,
-    MODEL_NAME_ENV, MODEL_TIMEOUT_ENV,
+    ForgejoWebhookConfig, GithubConfig, ModelConfig, OidcConfig, Paths, WebhooksConfig,
+    AUTH_API_TOKENS_ENV, AUTH_CLIENT_ID_ENV, AUTH_CLIENT_SECRET_ENV, AUTH_COOKIE_SECURE_ENV,
+    AUTH_ISSUER_ENV, AUTH_MODE_ENV, AUTH_POST_LOGOUT_REDIRECT_URL_ENV, AUTH_REDIRECT_URL_ENV,
+    AUTH_SCOPES_ENV, AUTH_SESSION_TTL_ENV, DEFAULT_AUTH_SCOPES, DEFAULT_AUTH_SESSION_TTL_SECS,
+    DEFAULT_DATA_DIR, DEFAULT_GITHUB_API_URL, DEFAULT_GITHUB_CLONE_URL, DEFAULT_MODEL_TIMEOUT_SECS,
+    DEFAULT_REPO_PREFIX, DEFAULT_RUN_TIMEOUT_SECS, FORGEJO_WEBHOOK_SECRET_ENV, GITHUB_API_URL_ENV,
+    GITHUB_CLONE_URL_ENV, GITHUB_OWNER_ENV, GITHUB_TOKEN_ENV, GITHUB_WEBHOOK_SECRET_ENV,
+    MODEL_API_KEY_ENV, MODEL_BASE_URL_ENV, MODEL_NAME_ENV, MODEL_TIMEOUT_ENV, RUN_TIMEOUT_ENV,
 };
 pub use domain::{
     allocate_slug, app_url, default_board_stages, normalize_labels, slugify, AppKind, Artifact,
@@ -43,7 +58,13 @@ pub use error::{Error, Result};
 pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
 pub use ports::{
-    Agent, BoardStore, Builder, ChatModel, ConversationStore, Deployer, Repository, Store,
+    Agent, BoardStore, Builder, ChatModel, Checkout, CheckoutRequest, ConversationStore, Deployer,
+    EventStore, ForgeClient, Repository, Store, Workspace,
 };
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
+pub use runner::{AgentRunner, RunInput};
 pub use store::PostgresStore;
+pub use webhook::{
+    hmac_sha256_hex, sha256_hex, verify_hmac_sha256_hex, Delivery, DeliveryStatus, Forge, RepoRef,
+    WebhookEvent, WebhookEventKind, WebhookProvider, WebhookReceipt, WebhookRequest,
+};
