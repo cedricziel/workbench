@@ -1,23 +1,25 @@
 use anyhow::{bail, Context};
 use std::net::SocketAddr;
+use workbench_server::telemetry::{self, TelemetryConfig};
 use workbench_server::{mcp, web, Server};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // stdout belongs to the MCP transport; keep logs on stderr.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    let config = TelemetryConfig::from_env()?;
+    let telemetry = telemetry::init(&config)?;
+    let result = run(&config).await;
+    telemetry.shutdown();
+    result
+}
 
+async fn run(telemetry_config: &TelemetryConfig) -> anyhow::Result<()> {
     let command = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "serve".to_string());
     let server = Server::build()
         .await
-        .context("failed to initialize the workbench server")?;
+        .context("failed to initialize the workbench server")?
+        .with_telemetry(telemetry_config);
 
     match command.as_str() {
         "serve" => {

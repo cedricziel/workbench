@@ -20,11 +20,14 @@ use crate::runner::{AgentRunner, RunInput};
 use crate::webhook::{Delivery, DeliveryStatus, WebhookEvent, WebhookReceipt};
 use crate::workspaces;
 use crate::{Error, Result};
+use opentelemetry::metrics::{Histogram, Meter};
+use opentelemetry::KeyValue;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify};
+use tracing::Instrument;
 use uuid::Uuid;
 
 /// Orchestrates the standard pipeline: checkout + generate -> commit -> build
@@ -54,6 +57,7 @@ pub struct Factory {
     event_store: Option<Arc<dyn EventStore>>,
     agent_runner: Option<Arc<AgentRunner>>,
     run_queue: RunQueue,
+    attempt_duration: Histogram<f64>,
 }
 
 /// How long a worker sleeps when nothing woke it. A missed notification costs
@@ -95,7 +99,13 @@ impl Factory {
             event_store: None,
             agent_runner: None,
             run_queue: RunQueue::new(),
+            attempt_duration: attempt_duration(&opentelemetry::global::meter("workbench")),
         }
+    }
+
+    /// Records metrics on `meter` instead of the global meter provider.
+    pub fn set_meter(&mut self, meter: &Meter) {
+        self.attempt_duration = attempt_duration(meter);
     }
 
     /// Injects the webhook/agent store and executor. Tests and the local
@@ -120,6 +130,14 @@ impl Factory {
     pub fn event_store_handle(&self) -> Option<Arc<dyn EventStore>> {
         self.event_store.clone()
     }
+}
+
+fn attempt_duration(meter: &Meter) -> Histogram<f64> {
+    meter
+        .f64_histogram("workbench.attempt.duration")
+        .with_unit("s")
+        .with_description("Duration of attempt runs, from generating to a terminal stage.")
+        .build()
 }
 
 /// Slow subscribers are told to resync rather than growing an unbounded queue.
@@ -1364,14 +1382,32 @@ impl Factory {
 
     /// Runs one attempt to a terminal stage. Failures are recorded on the
     /// attempt and returned; the queue worker only logs them.
+    #[tracing::instrument(
+        name = "attempt",
+        skip_all,
+        fields(
+            workbench.attempt.id = %id,
+            workbench.project.id = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        )
+    )]
     pub async fn run_attempt(self: &Arc<Self>, id: AttemptId) -> Result<()> {
         let mut attempt = self.get_attempt(id).await?;
         if attempt.stage.is_terminal() {
             return Ok(());
         }
         let project = self.get_project(attempt.project_id).await?;
+        tracing::Span::current()
+            .record("workbench.project.id", tracing::field::display(project.id));
 
-        match self.execute(&mut attempt, &project).await {
+        let started = Instant::now();
+        let result = self.execute(&mut attempt, &project).await;
+        let outcome = if result.is_ok() { "deployed" } else { "failed" };
+        self.attempt_duration.record(
+            started.elapsed().as_secs_f64(),
+            &[KeyValue::new("workbench.attempt.outcome", outcome)],
+        );
+        match result {
             Ok(()) => {
                 self.touch_project(project.id).await?;
                 if let Err(err) = self.settle_attempt(&attempt).await {
@@ -1384,6 +1420,7 @@ impl Factory {
                 Ok(())
             }
             Err(err) => {
+                tracing::Span::current().record("otel.status_code", "error");
                 attempt.stage = Stage::Failed;
                 attempt.error = Some(err.to_string());
                 attempt.deployment = None;
@@ -1424,43 +1461,56 @@ impl Factory {
             tokio::fs::remove_dir_all(&worktree).await?;
         }
 
-        self.transition(
-            attempt,
-            Stage::Generating,
-            format!("generating with `{}` agent", self.agent.name()),
-        )
-        .await?;
-        self.repository.checkout(project, &worktree).await?;
-        let request = GenerationRequest {
-            prompt: attempt.prompt.clone(),
-            name: Some(attempt.name.clone()),
-        };
-        let generated = self.agent.generate(&request, &worktree).await?;
-        let summary = attempt.prompt.lines().next().unwrap_or_default().trim();
-        self.repository
-            .commit_and_push(project, attempt.id, &worktree, summary)
+        let generated = async {
+            self.transition(
+                attempt,
+                Stage::Generating,
+                format!("generating with `{}` agent", self.agent.name()),
+            )
             .await?;
-        attempt.log(format!(
-            "committed and pushed to {}",
-            project.repository_url
-        ));
-        self.persist_attempt(attempt).await?;
-
-        self.transition(
-            attempt,
-            Stage::Building,
-            format!("building with `{}`", self.builder.name()),
-        )
+            self.repository.checkout(project, &worktree).await?;
+            let request = GenerationRequest {
+                prompt: attempt.prompt.clone(),
+                name: Some(attempt.name.clone()),
+            };
+            let generated = self.agent.generate(&request, &worktree).await?;
+            let summary = attempt.prompt.lines().next().unwrap_or_default().trim();
+            self.repository
+                .commit_and_push(project, attempt.id, &worktree, summary)
+                .await?;
+            attempt.log(format!(
+                "committed and pushed to {}",
+                project.repository_url
+            ));
+            self.persist_attempt(attempt).await?;
+            Ok::<_, Error>(generated)
+        }
+        .instrument(tracing::info_span!("generating"))
         .await?;
-        let artifact = self.builder.build(&generated).await?;
 
-        self.transition(
-            attempt,
-            Stage::Deploying,
-            format!("deploying with `{}`", self.deployer.name()),
-        )
+        let artifact = async {
+            self.transition(
+                attempt,
+                Stage::Building,
+                format!("building with `{}`", self.builder.name()),
+            )
+            .await?;
+            self.builder.build(&generated).await
+        }
+        .instrument(tracing::info_span!("building"))
         .await?;
-        let deployment = self.deployer.stage(&artifact, project, attempt.id).await?;
+
+        let deployment = async {
+            self.transition(
+                attempt,
+                Stage::Deploying,
+                format!("deploying with `{}`", self.deployer.name()),
+            )
+            .await?;
+            self.deployer.stage(&artifact, project, attempt.id).await
+        }
+        .instrument(tracing::info_span!("deploying"))
+        .await?;
 
         // Persist `deployed` before the pointer moves: content must never be
         // served before the attempt reports itself deployed.
@@ -1680,20 +1730,27 @@ mod tests {
     }
 
     async fn harness_without_pull_requests() -> Harness {
-        harness_full(crate::factory::DEFAULT_CONCURRENCY, |store| store, None).await
+        harness_full(
+            crate::factory::DEFAULT_CONCURRENCY,
+            |store| store,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn harness_with<F>(concurrency: usize, wrap: F) -> Harness
     where
         F: FnOnce(Arc<PostgresStore>) -> Arc<dyn Store>,
     {
-        harness_full(concurrency, wrap, Some(FakePullRequests::new())).await
+        harness_full(concurrency, wrap, Some(FakePullRequests::new()), None).await
     }
 
     async fn harness_full<F>(
         concurrency: usize,
         wrap: F,
         pull_requests: Option<Arc<FakePullRequests>>,
+        meter: Option<&Meter>,
     ) -> Harness
     where
         F: FnOnce(Arc<PostgresStore>) -> Arc<dyn Store>,
@@ -1723,6 +1780,9 @@ mod tests {
             paths,
         );
         factory.set_concurrency(concurrency);
+        if let Some(meter) = meter {
+            factory.set_meter(meter);
+        }
         let factory = Arc::new(factory);
         Harness {
             _dir: dir,
@@ -3019,5 +3079,133 @@ mod tests {
             .unwrap();
         assert_eq!(ignored.status, DeliveryStatus::Ignored);
         assert_eq!(factory.list_runs().await.unwrap().len(), 1);
+    }
+
+    mod telemetry {
+        use super::*;
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry::trace::{Status, TracerProvider as _};
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+        };
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct Telemetry {
+            spans: InMemorySpanExporter,
+            tracer: SdkTracerProvider,
+            metrics: InMemoryMetricExporter,
+            meter: SdkMeterProvider,
+            _subscriber: tracing::subscriber::DefaultGuard,
+        }
+
+        fn telemetry() -> Telemetry {
+            let spans = InMemorySpanExporter::default();
+            let tracer = SdkTracerProvider::builder()
+                .with_simple_exporter(spans.clone())
+                .build();
+            let subscriber = tracing_subscriber::registry()
+                .with(tracing_opentelemetry::layer().with_tracer(tracer.tracer("test")));
+            let metrics = InMemoryMetricExporter::default();
+            let meter = SdkMeterProvider::builder()
+                .with_reader(PeriodicReader::builder(metrics.clone()).build())
+                .build();
+            Telemetry {
+                spans,
+                tracer,
+                metrics,
+                meter,
+                _subscriber: tracing::subscriber::set_default(subscriber),
+            }
+        }
+
+        impl Telemetry {
+            fn spans(&self) -> Vec<SpanData> {
+                self.tracer.force_flush().unwrap();
+                self.spans.get_finished_spans().unwrap()
+            }
+
+            fn outcomes(&self) -> Vec<String> {
+                self.meter.force_flush().unwrap();
+                let exported = self.metrics.get_finished_metrics().unwrap();
+                let metric = exported
+                    .iter()
+                    .flat_map(|resource| resource.scope_metrics())
+                    .flat_map(|scope| scope.metrics())
+                    .find(|metric| metric.name() == "workbench.attempt.duration")
+                    .expect("attempt duration exported");
+                assert_eq!(metric.unit(), "s");
+                let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = metric.data() else {
+                    panic!("expected an f64 histogram");
+                };
+                histogram
+                    .data_points()
+                    .flat_map(|point| point.attributes().map(|kv| kv.value.to_string()))
+                    .collect()
+            }
+        }
+
+        async fn run(h: &Harness) -> AttemptId {
+            let project = h.factory.create_project(Some("notes")).await.unwrap();
+            let attempt = Attempt::new(&project, "add a page");
+            h.store.insert_attempt(attempt.clone()).await.unwrap();
+            let _ = h.factory.run_attempt(attempt.id).await;
+            attempt.id
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn deployed_attempt_nests_stage_spans_and_records_its_duration() {
+            let telemetry = telemetry();
+            let meter = telemetry.meter.meter("test");
+            let h = harness_full(DEFAULT_CONCURRENCY, |store| store, None, Some(&meter)).await;
+            let id = run(&h).await;
+
+            let spans = telemetry.spans();
+            let attempt = spans
+                .iter()
+                .find(|span| span.name == "attempt")
+                .expect("attempt span");
+            assert!(attempt
+                .attributes
+                .iter()
+                .any(|kv| kv.key.as_str() == "workbench.attempt.id"
+                    && kv.value.to_string() == id.to_string()));
+            assert!(attempt
+                .attributes
+                .iter()
+                .any(|kv| kv.key.as_str() == "workbench.project.id"));
+            assert_eq!(attempt.status, Status::Unset);
+            for stage in ["generating", "building", "deploying"] {
+                let span = spans
+                    .iter()
+                    .find(|span| span.name == stage)
+                    .unwrap_or_else(|| panic!("{stage} span"));
+                assert_eq!(
+                    span.parent_span_id,
+                    attempt.span_context.span_id(),
+                    "{stage}"
+                );
+            }
+            assert_eq!(telemetry.outcomes(), vec!["deployed".to_string()]);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn failed_attempt_marks_the_span_and_metric() {
+            let telemetry = telemetry();
+            let meter = telemetry.meter.meter("test");
+            let h = harness_full(DEFAULT_CONCURRENCY, |store| store, None, Some(&meter)).await;
+            h.builder.fail();
+            run(&h).await;
+
+            let spans = telemetry.spans();
+            let attempt = spans
+                .iter()
+                .find(|span| span.name == "attempt")
+                .expect("attempt span");
+            assert!(matches!(attempt.status, Status::Error { .. }));
+            assert!(spans.iter().all(|span| span.name != "deploying"));
+            assert_eq!(telemetry.outcomes(), vec!["failed".to_string()]);
+        }
     }
 }

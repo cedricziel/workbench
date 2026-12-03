@@ -612,6 +612,114 @@ Worktrees, builds, and deployments are siblings, never inside a worktree, so
   line; a crash between recording `deployed` and switching the pointer is
   repaired at startup.
 
+## Telemetry
+
+`workbench_server::telemetry` exports traces, logs, and metrics over OTLP/HTTP.
+`main` calls `telemetry::init` before anything else and `Telemetry::shutdown`
+after the command returns, which flushes the providers.
+
+**Enablement.** `TelemetryConfig::from_env` reads the standard `OTEL_*`
+variables (listed in the README). A signal is active when it has an endpoint,
+`OTEL_SDK_DISABLED` is not `true`, and its `OTEL_<SIGNAL>_EXPORTER` is not
+`none`. A base `OTEL_EXPORTER_OTLP_ENDPOINT` gets `/v1/traces`, `/v1/logs`, or
+`/v1/metrics` appended; a per-signal endpoint is used as given. The protocol is
+`http/protobuf` or `http/json`. `grpc`, an unknown protocol, or an unknown
+exporter value fails startup. With no active signal, `init` still installs the
+stderr subscriber.
+
+**Subscriber layers.** `init` builds one `tracing` registry:
+
+- a `fmt` layer on stderr, filtered by `RUST_LOG` (default `info`). Stdout
+  belongs to the MCP stdio transport.
+- when traces are active, a `tracing-opentelemetry` layer: every `tracing` span
+  becomes an OTel span.
+- when logs are active, an OpenTelemetry log bridge: every `tracing` event
+  becomes a log record correlated with the current span.
+
+The two exporting layers use the same `RUST_LOG` filter and also switch off the
+`opentelemetry`, `hyper`, `h2`, `reqwest`, and `tower` targets, so the
+exporter's own HTTP traffic is never exported. `init` also installs the W3C
+trace-context propagator and the global tracer and meter providers.
+
+**HTTP.** `instrument_request` is the outermost layer on the router, outside
+`auth::require_auth`, so requests that auth rejects are still traced. It opens
+a server span named `<METHOD> <route template>` (the method alone when no route
+matched) and continues an incoming `traceparent`. Attributes are
+`http.request.method`, `http.route`, `url.path` (no query string), and
+`http.response.status_code`. A `5xx` response sets the span status to error.
+Paths under `/otlp/` are skipped.
+
+**Pipeline.** `Factory::run_attempt` runs inside an `attempt` span with
+`workbench.attempt.id` and `workbench.project.id`; a failed attempt sets the
+span status to error. `execute` opens child spans `generating`, `building`,
+and `deploying`, one per stage.
+
+**Metrics.**
+
+| Name                           | Unit | Attributes                                                       |
+| ------------------------------ | ---- | ---------------------------------------------------------------- |
+| `http.server.request.duration` | `s`  | `http.request.method`, `http.route`, `http.response.status_code` |
+| `workbench.attempt.duration`   | `s`  | `workbench.attempt.outcome` (`deployed` or `failed`)             |
+
+Both are histograms. `http.route` is omitted when no route matched.
+
+### Browser relay
+
+The console exports browser telemetry through the server so collector
+credentials stay server-side. `relay::Relay` is built from the same
+`TelemetryConfig` as backend export and installed by `Server::with_telemetry`.
+
+`POST /otlp/v1/traces` and `POST /otlp/v1/logs` forward the request body and its
+`Content-Type` (and `Content-Encoding`, if present) unchanged to that signal's
+collector endpoint, resolved as for backend export. The server adds its export
+headers, signal-specific or `OTEL_EXPORTER_OTLP_HEADERS`. Client cookies and
+`Authorization` are not forwarded. The response carries the collector's status,
+body, and content type.
+
+| Status | Cause                                                               |
+| ------ | ------------------------------------------------------------------- |
+| `404`  | Signal not exported: no endpoint, exporter `none`, or SDK disabled. |
+| `415`  | Content-Type is not `application/json` or `application/x-protobuf`. |
+| `413`  | Body over 1 MiB (`MAX_RELAY_BODY`).                                 |
+| `502`  | Collector unreachable, or no answer within 10 s.                    |
+
+Both routes are in `auth::is_public`, so they work with `WORKBENCH_AUTH=oidc`.
+The trade-off is deliberate: anyone who can reach the server can push up to
+1 MiB per request to the collector, and there is no rate limit yet.
+`instrument_request` skips `/otlp/`, so relayed exports are not server spans.
+
+**Console handoff.** When traces or logs are exported, `web::console_html`
+inserts `<script type="application/json" id="workbench-telemetry">` before
+`</head>`. `TelemetryConfig::browser_settings` supplies the JSON:
+`serviceName` (`<service name>-ui`), `serviceVersion`, `resourceAttributes`
+(`OTEL_RESOURCE_ATTRIBUTES` without `service.name`), and the booleans `traces`
+and `logs`. `<` is escaped as `\u003c`. No endpoint or header appears in the
+page.
+
+**Browser SDK.** `ui/src/main.tsx` calls `readTelemetrySettings`
+(`ui/src/telemetry.ts`), which returns `null` when the element is missing,
+malformed, or has both `traces` and `logs` false. Otherwise `main.tsx` awaits a
+dynamic `import("./telemetry-sdk")` before the first render, so the initial
+requests are traced. That module is its own chunk (about 35 kB gzip) and is
+never fetched without settings. A failed start logs a `console.warn` and the
+console still renders.
+
+`startTelemetry` in `ui/src/telemetry-sdk.ts` calls `startBrowserSdk` with
+fetch, document-load, navigation, errors, user-action, and web-vitals
+instrumentations. Traces export to `<origin>/otlp/v1/traces` and logs to
+`<origin>/otlp/v1/logs`. The SDK starts both signals, so a signal the server
+does not export gets a processor that drops everything and nothing reaches its
+relay route. The fetch instrumentation ignores `/otlp/` URLs, so exports are
+not traced. It adds `traceparent` to same-origin requests only, which links
+browser spans to the server spans from `instrument_request`. The SDK has no
+metrics, so there is no browser metrics path.
+
+Packages are pinned exactly in `ui/package.json`: `@opentelemetry/browser-sdk`
+0.9.2, `@opentelemetry/browser-instrumentation` 0.13.0 (imported from its
+`experimental/*` subpaths), and `@opentelemetry/api` 1.10.0.
+`ui/e2e/telemetry.spec.ts` covers the no-settings case (no SDK chunk, no
+`/otlp/` request) and the traced case (relay export and `traceparent`).
+
 ## Deploying workbench itself
 
 Workbench is a container image built from the repository `Dockerfile`, served
