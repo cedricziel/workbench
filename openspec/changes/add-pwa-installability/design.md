@@ -13,33 +13,62 @@ path except an explicit public list. The Rust CI job does not build the UI, so
 
 ### Build-stamped service worker without a library
 
-`ui/src/sw.js` is a plain template. A small Vite plugin in `vite.config.ts`
-reads it during `generateBundle`, replaces `__BUILD_ID__` with a hash of the
-emitted file names, and emits `sw.js` at the output root. A new build changes
-the worker's bytes, so browsers install the new worker. The worker's cache
-name includes the build ID, and `activate` deletes every other workbench
-cache. Workbox would also work, but it adds a dependency and generated code
-for about 60 lines of fetch handling.
+`ui/sw/sw.js` is a plain template. A small Vite plugin (`ui/sw/plugin.ts`,
+build only) runs in `closeBundle`, after Vite has written every file,
+including those copied from `public/`. It hashes each output file's path and
+contents into a build ID and lists the emitted `assets/*` files. It then
+writes `sw.js` to the output root with `__BUILD_ID__` and `__PRECACHE__`
+filled in. Any change to any built byte (code, CSS, HTML, manifest or icon)
+changes the worker's bytes. Browsers then install the new worker. Workbox
+would also work, but it adds a dependency and generated code for about 80
+lines of fetch handling.
 
 The UI registers the worker only in production builds
-(`import.meta.env.PROD`). This keeps the Vite dev server and the Playwright
-smoke test free of caching.
+(`import.meta.env.PROD`) and passes `updateViaCache: "none"`, so update checks
+never come from the HTTP cache. This keeps the Vite dev server and the
+Playwright smoke test free of caching.
 
-### Runtime caching, no precache
+### Cache busting
 
-`/` and `/assets/*` are behind auth. A precache list fetched during `install`
-would fail or cache a login redirect when the session has expired. The worker
-fills its cache from real responses instead:
+There are two layers, and both are keyed to content:
+
+1. **HTTP cache (server headers).**
+
+   | Path | `Cache-Control` |
+   | --- | --- |
+   | `/assets/*` (content-hashed names) | `private, max-age=31536000, immutable` |
+   | `/`, client routes, `/manifest.webmanifest`, `/icons/*`, `/sw.js` | `no-cache` |
+
+   `private` keeps shared proxies from storing auth-protected assets. Files
+   with stable names always revalidate. `404` responses carry no caching
+   header.
+2. **Worker cache.** The cache is named `workbench-<build ID>`. `install`
+   caches this build's asset list and the shell, then calls `skipWaiting`.
+   `activate` deletes every other `workbench-*` cache and claims open clients.
+   A new deploy therefore drops all assets and the shell from the old build
+   at once. Stale files never mix across builds.
+
+The worker caches only `/assets/*` and the shell. The manifest and icons stay
+network-only. The OS already holds the installed icon, and their names are not
+content-hashed.
+
+### Best-effort precache
+
+`/` and `/assets/*` are behind auth. During `install` the worker fetches each
+file on its own list and the shell `/` with same-origin credentials. It keeps
+only `200`, non-redirected responses, and the shell must also be HTML. A
+failed fetch, such as an expired session, does not fail the install. The
+runtime fill below covers those files later.
 
 | Request | Strategy |
 | --- | --- |
-| Navigation (`mode: navigate`) to a console route | Network first. Store a `200`, same-origin, non-redirected response as the shell. Offline: serve the stored shell, or else a built-in offline page. |
-| `GET /assets/*`, `/icons/*`, `/manifest.webmanifest` | Cache first, then store a `200` response. Asset names are content-hashed. |
-| `/api/*`, `/auth/*`, `/mcp*`, `/apps/*`, `/webhooks/*`, `/.well-known/*`, `/openapi.json`, non-GET | Not intercepted. |
+| Navigation (`mode: navigate`) to a console route | Network first. Store a `200`, same-origin, non-redirected HTML response as the shell. Offline: serve the stored shell, or else a built-in offline page. |
+| `GET /assets/*` | Cache first. Store a `200` response. |
+| Everything else, including `/api/*`, `/auth/*`, `/mcp*`, `/apps/*`, `/webhooks/*`, manifest, icons, and non-GET | Not intercepted. |
 
 Online behavior stays the same. Every navigation reaches the server, so auth
-redirects and fresh `index.html` still arrive. The cache only acts when the
-fetch rejects.
+redirects and fresh `index.html` still arrive. The cached shell is used only
+when the fetch rejects.
 
 ### Logout clears the cache
 
@@ -52,8 +81,8 @@ worker looks at, and it never answers that request from the cache.
 
 `web.rs` adds `GET /manifest.webmanifest`, `GET /sw.js` and
 `GET /icons/{*path}`. All three read from the embedded `UI_ASSETS` and return
-`404` when the file was not built. `sw.js` sends `Cache-Control: no-cache` so
-that update checks reach the server. `content_type` learns `webmanifest`.
+`404` when the file was not built. Cache headers follow the table above, so
+`/` and `/assets/*` gain headers too. `content_type` learns `webmanifest`.
 `auth::is_public` gets the two exact paths and the `/icons/` prefix.
 
 ### Icons

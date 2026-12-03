@@ -43,33 +43,61 @@ return `404`.
 ### Requirement: Service worker delivery
 
 The server SHALL serve the service worker at `GET /sw.js` with a JavaScript
-content type and `Cache-Control: no-cache`. Each UI build SHALL produce a
-service worker whose content and cache name differ when the built assets
-differ. Production builds of the console SHALL register `/sw.js` with scope
-`/`. Development builds SHALL NOT register it.
+content type. Production builds of the console SHALL register `/sw.js` with
+scope `/` and `updateViaCache` `none`. Development builds SHALL NOT register
+it.
 
-#### Scenario: Worker revalidates
+#### Scenario: Worker is served
 
-- **WHEN** a browser requests `/sw.js`
-- **THEN** the response carries `Cache-Control: no-cache`
+- **WHEN** a browser requests `/sw.js` from a built console
+- **THEN** the response is `200` with a JavaScript content type
+
+### Requirement: Content-keyed cache busting
+
+Each UI build SHALL produce a service worker whose bytes and cache name are
+derived from the contents of every other built file, so that any change to a
+built file yields a new worker. The worker SHALL keep one cache per build and
+SHALL delete caches from other builds when it activates.
+
+The server SHALL send `Cache-Control: private, max-age=31536000, immutable`
+for files under `/assets/*`, and `Cache-Control: no-cache` for the console
+HTML, `/manifest.webmanifest`, `/icons/*`, and `/sw.js`. Error responses SHALL
+NOT carry a long-lived caching header.
+
+#### Scenario: Content change without a name change
+
+- **WHEN** a built file changes content but keeps its name
+- **THEN** the next build's worker has a different build ID and cache name
 
 #### Scenario: New build replaces the cache
 
 - **WHEN** a new console build is deployed and its worker activates
 - **THEN** caches created by earlier builds are deleted
+- **AND** the new cache holds only that build's assets and shell
+
+#### Scenario: Hashed asset is immutable
+
+- **WHEN** a browser requests an existing file under `/assets/`
+- **THEN** the response carries `Cache-Control: private, max-age=31536000, immutable`
+
+#### Scenario: Stable names revalidate
+
+- **WHEN** a browser requests `/`, `/manifest.webmanifest`, an icon, or `/sw.js`
+- **THEN** the response carries `Cache-Control: no-cache`
 
 ### Requirement: Offline console shell
 
-The service worker SHALL handle console navigations network first. It SHALL
-store a successful, same-origin, non-redirected HTML response as the shell.
-It SHALL serve the stored shell only when the network request fails, and SHALL
-serve a built-in offline page when no shell is stored. It SHALL serve
-`/assets/*`, `/icons/*` and the manifest from its cache when present and fill
-the cache from successful responses. It SHALL NOT intercept non-GET requests
-or requests to `/api/*`, `/auth/*`, `/mcp`, `/apps/*`, `/webhooks/*`,
-`/.well-known/*`, or `/openapi.json`, except that a navigation to
-`/auth/logout` SHALL first delete the worker's caches and then go to the
-network.
+The service worker SHALL try, without failing its install, to cache its
+build's assets and the shell `/`. It SHALL keep only successful, non-redirected
+responses. It SHALL handle console navigations network first. It SHALL store a
+successful, same-origin, non-redirected HTML response as the shell. It SHALL
+serve the stored shell only when the network request fails, and SHALL serve a
+built-in offline page when no shell is stored. It SHALL serve `GET /assets/*`
+from its cache when present and fill the cache from successful responses. It
+SHALL NOT intercept any other request, including non-GET requests and requests
+to `/api/*`, `/auth/*`, `/mcp`, `/apps/*`, `/webhooks/*`, the manifest, and
+icons. The one exception is a navigation to `/auth/logout`: the worker SHALL
+first delete its caches and then go to the network.
 
 #### Scenario: Online navigation reaches the server
 
@@ -80,6 +108,11 @@ network.
 
 - **WHEN** the console was loaded once and the network is unavailable
 - **THEN** opening a console route shows the cached console shell
+
+#### Scenario: Expired session during install
+
+- **WHEN** the worker installs while precache requests are redirected to login
+- **THEN** the install succeeds and no redirect is stored
 
 #### Scenario: API calls are never cached
 

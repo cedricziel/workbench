@@ -17,6 +17,10 @@ the console.
   caches the console shell and hashed assets so that the installed app opens
   offline. API, event stream, auth, MCP, deployed apps and webhooks always go
   to the network.
+- **Bust caches by content.** The worker's build ID hashes every built file,
+  and each build gets its own cache, which replaces the old one. Hashed
+  assets are served as immutable. HTML, manifest, icons and the worker always
+  revalidate.
 - Show an **offline banner** in the console while the browser reports no
   connection.
 - Make `/manifest.webmanifest`, `/icons/*` and `/sw.js` **public** when OIDC
