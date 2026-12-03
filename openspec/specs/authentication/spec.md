@@ -202,12 +202,14 @@ not authenticate.
 ### Requirement: Protected HTTP surfaces
 
 When OIDC mode is enabled, every HTTP route SHALL require authentication except
-`GET /api/health`, `GET /auth/login`, `GET /auth/callback`, and
-`GET /auth/logout`. This includes `/`, `/api/*`, `/mcp`, static assets, and
-`/apps/projects/*`. Unauthenticated API and MCP requests SHALL return `401`
-with a JSON `error` and `WWW-Authenticate: Bearer`; unauthenticated browser
-navigation SHALL redirect to `/auth/login` with a local return path. No
-protected response body SHALL be served before authentication succeeds.
+`GET /api/health`, `GET /auth/login`, `GET /auth/callback`,
+`GET /auth/logout`, and the install metadata `GET /manifest.webmanifest`,
+`GET /sw.js`, and `GET /icons/*`. This includes `/`, `/api/*`, `/mcp`, static
+assets under `/assets/*`, and `/apps/projects/*`. Unauthenticated API and MCP
+requests SHALL return `401` with a JSON `error` and `WWW-Authenticate: Bearer`;
+unauthenticated browser navigation SHALL redirect to `/auth/login` with a local
+return path. No protected response body SHALL be served before authentication
+succeeds.
 
 #### Scenario: API request without a credential
 
@@ -231,6 +233,12 @@ Bearer`
 
 - **WHEN** a client calls `GET /api/health` without a credential
 - **THEN** the response is `200` with status `ok`
+
+#### Scenario: Install metadata is public
+
+- **WHEN** a browser requests `/manifest.webmanifest`, `/sw.js`, or an icon
+  under `/icons/` without a session
+- **THEN** the response is not a login redirect or `401`
 
 #### Scenario: Authenticated request reaches the surface
 
