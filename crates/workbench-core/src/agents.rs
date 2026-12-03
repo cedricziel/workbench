@@ -158,8 +158,12 @@ impl Skill {
             created_at: Some(created_at),
             updated_at: Some(updated_at),
         };
-        skill.files = vec![skills::file_entry(SKILL_FILE, &skill.skill_md())];
+        skill.refresh_files();
         skill
+    }
+
+    fn refresh_files(&mut self) {
+        self.files = vec![skills::file_entry(SKILL_FILE, &self.skill_md())];
     }
 
     /// The skill's `SKILL.md`, byte-for-byte what `read_skill_file` returns.
@@ -182,7 +186,7 @@ impl Skill {
         if let Some(value) = patch.body {
             self.body = value;
         }
-        self.files = vec![skills::file_entry(SKILL_FILE, &self.skill_md())];
+        self.refresh_files();
         self.updated_at = Some(Utc::now());
     }
 }

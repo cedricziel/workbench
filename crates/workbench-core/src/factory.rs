@@ -926,13 +926,11 @@ impl Factory {
             })
             .collect::<Vec<_>>()
             .join("/");
-        let text = match skills::builtin_file(name, &path) {
-            Some(text) => Some(text),
-            None if skills::is_builtin(name) => None,
-            None => {
-                let skill = self.get_skill(name).await?;
-                (path == skills::SKILL_FILE).then(|| skill.skill_md())
-            }
+        let text = if skills::is_builtin(name) {
+            skills::builtin_file(name, &path)
+        } else {
+            let skill = self.get_skill(name).await?;
+            (path == skills::SKILL_FILE).then(|| skill.skill_md())
         };
         let text = text.ok_or_else(|| Error::SkillFileNotFound {
             skill: name.to_string(),
