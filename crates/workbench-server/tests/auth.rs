@@ -353,13 +353,23 @@ async fn deployed_apps_require_a_session() {
 
     let state = login(&fixture, "/").await;
     let cookie = cookie(&callback(&fixture, &state, "good-code").await);
-    let authenticated = get(
-        &fixture.router,
-        &format!("/apps/projects/{slug}/"),
-        &[("cookie", &cookie)],
-    )
-    .await;
-    assert_eq!(authenticated.status(), StatusCode::OK);
+    // Deployment activation writes the `current` pointer just after the
+    // attempt reaches `deployed`; retry until the version is servable.
+    let mut authenticated = None;
+    for _ in 0..50 {
+        let response = get(
+            &fixture.router,
+            &format!("/apps/projects/{slug}/"),
+            &[("cookie", &cookie)],
+        )
+        .await;
+        if response.status() == StatusCode::OK {
+            authenticated = Some(response);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let authenticated = authenticated.expect("deployed app becomes servable");
     assert!(text(authenticated).await.contains("gated page"));
 }
 

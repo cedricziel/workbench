@@ -2190,7 +2190,7 @@ mod tests {
     #[tokio::test]
     async fn a_manual_move_during_a_run_wins_over_success_routing() {
         let h = harness().await;
-        h.agent.hold_for(Duration::from_millis(80));
+        h.agent.hold_for(Duration::from_millis(500));
         let project = h.factory.create_project(Some("manual")).await.unwrap();
         let board = h.factory.board(project.id).await.unwrap();
         let backlog = board.stages[0].stage.id;
@@ -2213,6 +2213,14 @@ mod tests {
             .await
             .unwrap();
 
+        // Wait until the run is actually generating, so the manual move
+        // happens while it is in flight rather than after success routing.
+        for _ in 0..100 {
+            if h.factory.get_attempt(attempt.id).await.unwrap().stage == Stage::Generating {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         h.factory
             .move_work_item(project.id, item.id, backlog, None)
             .await
