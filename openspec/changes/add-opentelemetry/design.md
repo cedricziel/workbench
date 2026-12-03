@@ -91,8 +91,9 @@ installed, the API is a no-op.
 `POST /otlp/v1/traces` and `POST /otlp/v1/logs` forward the request body and
 `Content-Type` to the signal's OTLP endpoint: the signal-specific endpoint as
 given, otherwise `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1/traces` or `/v1/logs`
-appended. Headers from `OTEL_EXPORTER_OTLP_HEADERS` and the signal-specific
-headers variable are added, so collector credentials stay on the server. The
+appended. The signal-specific headers variable, or `OTEL_EXPORTER_OTLP_HEADERS`
+when it is unset, supplies the headers, so collector credentials stay on the
+server. The
 upstream status and body are returned; a transport failure or timeout returns
 `502`.
 
