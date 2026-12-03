@@ -249,6 +249,11 @@ logs `verified <image> running with digest <digest>` and, when
 `GITHUB_STEP_SUMMARY` is set, writes the image, digest, and previous image
 there.
 
+## Releases
+
+Tags are milestones, not deploy gates: pushing `vX.Y.Z` retags the existing image
+and creates a release, and never deploys. See [releasing.md](releasing.md).
+
 ## Build identity
 
 The binary is built with the commit and build time (`GIT_SHA` and `BUILD_TIME`
