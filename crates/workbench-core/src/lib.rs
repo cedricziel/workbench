@@ -12,6 +12,7 @@ mod factory;
 pub mod ports;
 pub mod recovery;
 pub mod runner;
+pub mod skills;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -23,10 +24,10 @@ pub mod workspaces;
 
 pub use agents::{
     glob_matches, render_prompt, repository_matches, validate_agent, validate_name, validate_skill,
-    validate_trigger, AgentDefinition, AgentPatch, Run, RunStatus, Skill, SkillPatch, Trigger,
-    TriggerPatch, AGENT_TOOLS, DEFAULT_MAX_TURNS, MAX_AGENT_PROMPT_LEN, MAX_DESCRIPTION_LEN,
-    MAX_NAME_LEN, MAX_REPOSITORY_PATTERNS, MAX_REPOSITORY_PATTERN_LEN, MAX_SKILLS_PER_AGENT,
-    MAX_SKILL_BODY_LEN, MAX_TRIGGER_PROMPT_LEN, MAX_TURNS, PLACEHOLDERS,
+    validate_trigger, AgentDefinition, AgentPatch, Run, RunStatus, Skill, SkillFile, SkillPatch,
+    Trigger, TriggerPatch, AGENT_TOOLS, DEFAULT_MAX_TURNS, MAX_AGENT_PROMPT_LEN,
+    MAX_DESCRIPTION_LEN, MAX_NAME_LEN, MAX_REPOSITORY_PATTERNS, MAX_REPOSITORY_PATTERN_LEN,
+    MAX_SKILLS_PER_AGENT, MAX_SKILL_BODY_LEN, MAX_TRIGGER_PROMPT_LEN, MAX_TURNS, PLACEHOLDERS,
 };
 pub use auth::{
     cookie_value, hash_session_token, random_session_token, sanitize_return_to, ApiToken,

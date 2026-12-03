@@ -1676,15 +1676,28 @@ fn component_schemas() -> Value {
             },
             "additionalProperties": false
         },
+        "SkillFile": {
+            "type": "object",
+            "required": ["path", "size", "digest"],
+            "properties": {
+                "path": { "type": "string" },
+                "size": { "type": "integer", "minimum": 0 },
+                "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+            }
+        },
         "Skill": {
             "type": "object",
-            "required": ["name", "description", "body", "created_at", "updated_at"],
+            "required": [
+                "name", "description", "body", "builtin", "files", "created_at", "updated_at"
+            ],
             "properties": {
                 "name": { "type": "string" },
                 "description": { "type": "string" },
                 "body": { "type": "string" },
-                "created_at": { "type": "string", "format": "date-time" },
-                "updated_at": { "type": "string", "format": "date-time" }
+                "builtin": { "type": "boolean" },
+                "files": { "type": "array", "items": response_schema("SkillFile") },
+                "created_at": { "type": ["string", "null"], "format": "date-time" },
+                "updated_at": { "type": ["string", "null"], "format": "date-time" }
             }
         },
         "SkillList": {
