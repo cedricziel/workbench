@@ -192,6 +192,8 @@ fn is_public(path: &str) -> bool {
                 | "/auth/logout"
                 | "/webhooks/forgejo"
                 | "/webhooks/github"
+                | "/otlp/v1/traces"
+                | "/otlp/v1/logs"
                 | "/mcp/server-card"
                 | "/.well-known/ai-catalog.json"
                 | "/.well-known/oauth-protected-resource"

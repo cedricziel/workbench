@@ -160,6 +160,26 @@ impl TelemetryConfig {
         }
     }
 
+    /// Settings for the console's browser SDK, or `None` when neither traces
+    /// nor logs are exported.
+    pub fn browser_settings(&self) -> Option<serde_json::Value> {
+        if self.traces.is_none() && self.logs.is_none() {
+            return None;
+        }
+        let attributes: serde_json::Map<String, serde_json::Value> = self
+            .resource_attributes
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone().into()))
+            .collect();
+        Some(serde_json::json!({
+            "serviceName": format!("{}-ui", self.service_name),
+            "serviceVersion": env!("CARGO_PKG_VERSION"),
+            "resourceAttributes": attributes,
+            "traces": self.traces.is_some(),
+            "logs": self.logs.is_some(),
+        }))
+    }
+
     fn resource(&self) -> Resource {
         Resource::builder()
             .with_service_name(self.service_name.clone())

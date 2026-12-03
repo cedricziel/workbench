@@ -5,19 +5,21 @@ use workbench_server::{mcp, web, Server};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let telemetry = telemetry::init(&TelemetryConfig::from_env()?)?;
-    let result = run().await;
+    let config = TelemetryConfig::from_env()?;
+    let telemetry = telemetry::init(&config)?;
+    let result = run(&config).await;
     telemetry.shutdown();
     result
 }
 
-async fn run() -> anyhow::Result<()> {
+async fn run(telemetry_config: &TelemetryConfig) -> anyhow::Result<()> {
     let command = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "serve".to_string());
     let server = Server::build()
         .await
-        .context("failed to initialize the workbench server")?;
+        .context("failed to initialize the workbench server")?
+        .with_telemetry(telemetry_config);
 
     match command.as_str() {
         "serve" => {
