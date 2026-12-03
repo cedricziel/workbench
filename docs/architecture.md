@@ -342,6 +342,7 @@ and write every project. That remains on the roadmap.
 | GET    | `/api/deliveries/:id`                                              | One delivery with status, reason, and run link.      |
 | GET    | `/api/agents`, `/api/agents/:name`                                 | List, create, read, update, delete agents.           |
 | GET    | `/api/skills`, `/api/skills/:name`                                 | List, create, read, update, delete skills.           |
+| GET    | `/api/skills/:name/file?path=`                                     | One file of a skill: `{ path, media_type, text }`.   |
 | GET    | `/api/triggers`, `/api/triggers/:id`                               | List, create, read, update, delete triggers.         |
 | GET    | `/api/runs`, `/api/runs/:id`                                       | Event-agent runs with logs and output.               |
 | POST   | `/webhooks/forgejo`                                                | Forgejo delivery ingress, authenticated by HMAC.     |
@@ -520,18 +521,49 @@ Tools (generated from the operation registry, plus `wait_for_attempt`):
 | `publish_workspace`     | `id`, `title`, `body?`                                 | `{ branch, pull_request_url }`.                                       |
 
 Agent, skill, and trigger management (`list`, `create`, `get`, `update`,
-`delete`) and delivery/run reads (`list_deliveries`, `get_delivery`,
-`list_runs`, `get_run`) are generated from the same registry. Webhook ingress
-has no MCP tool.
+`delete`), skill file reads (`read_skill_file`), and delivery/run reads
+(`list_deliveries`, `get_delivery`, `list_runs`, `get_run`) are generated from
+the same registry. Webhook ingress has no MCP tool.
 
 With authentication enabled, `GET /.well-known/oauth-protected-resource` names the MCP resource and OIDC issuer. `GET /mcp/server-card` publishes the Server Card and `/.well-known/ai-catalog.json` points at it; both are public, cacheable, and derived from the request host. When a client declares `io.modelcontextprotocol/tasks`, `submit_attempt` and `start_work_item` materialize an in-process task backed by the durable attempt; `tasks/get` polls it, `tasks/cancel` is cooperative, and `wait_for_attempt` remains the fallback. Prompts (`ship_feature`, `fix_failed_attempt`, `triage_board`, `review_deployment`) are user-invoked workflows over the same tools and resources.
 
 Resources mirror the same state without a tool call. `workbench://projects`,
-`workbench://deliveries`, `workbench://agents`, `workbench://skills`,
-`workbench://triggers`, and `workbench://runs` list the roots; templates cover
-one project, its board and attempts, one attempt and its logs, and one of each
-other entity. Reads return JSON, or Markdown for logs, with `cacheScope`
-`private`. Unknown resources are `-32602`.
+`workbench://deliveries`, `workbench://agents`, `workbench://triggers`, and
+`workbench://runs` list the roots; templates cover one project, its board and
+attempts, one attempt and its logs, and one of each other entity. Reads return
+JSON, or Markdown for logs, with `cacheScope` `private`. Unknown resources are
+`-32602`. Skills are not under `workbench://`; they are served by the Skills
+extension below.
+
+**Skills extension.** The server declares `io.modelcontextprotocol/skills` with
+`directoryRead`. `skills/list` returns the factory catalog in order: the
+built-in skills (`workbench-factory` first), then stored skills newest first.
+Each entry is at `skill://<name>/SKILL.md`, with the frontmatter `name` and
+`description` and a manifest of every file: its `skill://<name>/<path>` URI,
+`sha256:` digest, and size. `skills/get` returns one entry. `resources/read` of
+a manifest URI returns the same text and media type as `read_skill_file`, so a
+client can verify each file against the manifest. `resources/directory/read`
+lists the direct children of `skill://<name>/` or of a subdirectory such as
+`skill://<name>/references/`, marking directories `inode/directory`. These
+methods, and skill file reads, carry `ttlMs` of 30 seconds and `cacheScope`
+`private`; an unknown skill or file is `-32602`.
+
+The six built-in skills (`workbench-factory`, `shipping-attempts`,
+`working-the-board`, `changing-code`, `diagnosing-failures`, `event-agents`) are
+embedded in `workbench-core` and are never stored: creating, updating, or
+deleting one returns `409`, and an agent cannot list one in `skills`. A stored
+skill has one file, `SKILL.md`. A few references are generated from code:
+`workbench-factory/references/tools.md` from the operation registry, and
+`event-agents/references/agent-tools.md` and `placeholders.md` from the agent
+tool and trigger placeholder lists.
+
+The `server/discover` instructions are `workbench_core::skills::guidance()`: the
+`workbench-factory` body, an index of the other built-in skills, and how to load
+one. The console operator's system prompt is the same text plus a line about the
+selected project, so both surfaces give agents the same advice. Each prompt
+names the built-in skill for its workflow: `ship_feature` and
+`review_deployment` name `shipping-attempts`, `fix_failed_attempt` names
+`diagnosing-failures`, and `triage_board` names `working-the-board`.
 
 Successful results carry the JSON as text content and the exact value as
 `structuredContent`; arrays stay arrays. Every result includes
