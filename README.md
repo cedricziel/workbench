@@ -148,8 +148,8 @@ stage's budget.
 
 Chat is the assistant-ui thread. The browser sends messages to `POST /api/chat`;
 a server-side model tool loop calls the MCP tools and streams text, tool calls,
-and build progress back. Conversations are in memory only; projects, attempts,
-and boards are durable.
+and build progress back. Threads are stored, optionally scoped to a project, and write tools ask for
+approval in the chat before they run.
 
 Do not expose the console publicly without auth: it spends model tokens and can
 start builds.

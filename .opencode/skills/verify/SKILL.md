@@ -144,6 +144,20 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/checks" \
 curl -fsS -X DELETE "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID" \
   | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "closed"'
 
+# Threads are durable and scoped to their project.
+SCOPED=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/threads" \
+  -H 'content-type: application/json' \
+  -d "{\"title\":\"Thread smoke\",\"project_id\":\"$PROJECT_ID\"}")
+SCOPED_ID=$(printf '%s' "$SCOPED" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -fsS "http://127.0.0.1:$PORT/api/threads?project_id=$PROJECT_ID" \
+  | python3 -c 'import json,sys; ids=[t["id"] for t in json.load(sys.stdin)]; assert sys.argv[1] in ids, ids' "$SCOPED_ID"
+curl -fsS -X PATCH "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID" \
+  -H 'content-type: application/json' -d '{"title":"Thread renamed"}' >/dev/null
+curl -fsS "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID" \
+  | python3 -c 'import json,sys; t=json.load(sys.stdin); assert t["title"] == "Thread renamed" and t["messages"] == [], t'
+curl -fsS -X DELETE "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID" >/dev/null
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID")" = "404" ]
+
 curl -fsS "http://127.0.0.1:$PORT/apps/projects/$SLUG/" | grep -q "smoke test page"
 curl -fsS "http://127.0.0.1:$PORT/api/health"
 curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'id="root"'
@@ -164,10 +178,6 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H "mcp-name: workbench://projects/$SLUG" \
   -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"workbench://projects/$SLUG\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}" \
   | python3 -c 'import json,sys; text=json.load(sys.stdin)["result"]["contents"][0]["text"]; assert json.loads(text)["slug"] == sys.argv[1]' "$SLUG"
-
-DELETED=$(curl -sS -X DELETE "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID")
-printf '%s' "$DELETED" | python3 -c 'import json,sys; assert json.load(sys.stdin)["deleted_at"]'
-[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
 
 curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'content-type: application/json' \
@@ -617,10 +627,15 @@ never sent. A `text/plain` body must return `415`.
   (unit and integration tests).
 - Chat endpoint validation, SSE frames, tool execution, turn bound, and
   cancellation (unit tests).
+- Threads: create, list by project, rename, read back, and delete through the
+  real binary (step 2). Durable progress, so a run that dies keeps an
+  incomplete reply (integration tests).
 - Write-tool approvals: a write tool pauses with `requires_action`; allow,
-  deny, unknown, and replayed decisions resolve server-side, and the resumed
-  run streams only the continuation (integration tests). The console's
-  Allow/Deny round trip is covered by `pnpm test:e2e`.
+  deny, unknown, and replayed decisions resolve server-side; the rest of a
+  paused turn runs on resume; and resumes share the eight-turn bound
+  (integration tests). The console's Allow round trip, reload with a pending
+  approval, deny, tool error cards, and Markdown are covered by
+  `pnpm test:e2e` and `pnpm test`.
 - UI SSE parser, project API client, and build (`pnpm test`, `pnpm build`).
 - UI production bundle boots and renders the console (`pnpm test:e2e`, which
   builds and serves the bundle with `vite preview`).

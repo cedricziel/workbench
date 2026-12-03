@@ -871,3 +871,91 @@ async fn an_undecided_call_still_gets_a_result_for_the_model() {
     assert_eq!(results, [("call-dropped", true)]);
     assert!(server.factory.list_projects().await.unwrap().is_empty());
 }
+
+/// Answers with scripted turns, then reports the next call and never
+/// returns, like a server that dies mid-run.
+struct StallingModel {
+    turns: Mutex<VecDeque<Turn>>,
+    stalled: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl ChatModel for StallingModel {
+    fn name(&self) -> &'static str {
+        "stalling"
+    }
+
+    async fn chat(
+        &self,
+        _messages: Vec<ChatMessage>,
+        _tools: Vec<ToolDefinition>,
+        _deltas: mpsc::Sender<ChatDelta>,
+    ) -> Result<ChatTurn> {
+        let next = self.turns.lock().unwrap().pop_front();
+        match next {
+            Some(turn) => Ok(ChatTurn {
+                text: turn.text,
+                reasoning: String::new(),
+                tool_calls: turn.tool_calls,
+            }),
+            None => {
+                self.stalled.notify_one();
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_never_finishes_keeps_what_it_did() {
+    let (server, _dir, _db) = common::test_server().await;
+    let model = Arc::new(StallingModel {
+        turns: Mutex::new(vec![call_turn("list_projects", json!({}))].into()),
+        stalled: tokio::sync::Notify::new(),
+    });
+    let chat = Arc::new(ChatService::new(
+        model.clone(),
+        Arc::clone(&server.factory),
+        server.conversations(),
+    ));
+    let thread_id = uuid::Uuid::parse_str(&thread(&server, None).await).unwrap();
+    let (frames, mut responses) = mpsc::channel(64);
+    let request = workbench_server::chat::ChatRequest {
+        thread_id,
+        messages: vec![workbench_server::chat::ChatRequestMessage {
+            role: workbench_core::ChatRole::User,
+            content: vec![workbench_core::ChatPart::Text {
+                text: "list them".into(),
+            }],
+        }],
+    };
+    let run = tokio::spawn({
+        let chat = Arc::clone(&chat);
+        async move { chat.run(request, frames).await }
+    });
+    let drain = tokio::spawn(async move { while responses.recv().await.is_some() {} });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), model.stalled.notified())
+        .await
+        .expect("the second model turn starts");
+    run.abort();
+    drain.abort();
+
+    let detail = server
+        .conversations()
+        .get_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.messages.len(), 2);
+    assert_eq!(detail.messages[0].role, workbench_core::ChatRole::User);
+    let reply = &detail.messages[1];
+    assert_eq!(reply.status, workbench_core::MessageStatus::Incomplete);
+    assert!(matches!(
+        reply.content.as_slice(),
+        [workbench_core::ChatPart::ToolCall {
+            result: Some(_),
+            ..
+        }]
+    ));
+}
