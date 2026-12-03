@@ -268,6 +268,29 @@ pub fn builtin_skills() -> Vec<Skill> {
         .collect()
 }
 
+/// The advice both surfaces give a model: the router skill, an index of the
+/// other built-in skills, and how to load one.
+pub fn guidance() -> String {
+    let router = find(ROUTER).expect("the router skill is embedded");
+    let mut out = router.skill.body.trim_end().to_string();
+    out.push_str("\n\nSkills for specific jobs:\n");
+    for builtin in CATALOG
+        .iter()
+        .filter(|builtin| builtin.skill.name != ROUTER)
+    {
+        out.push_str(&format!(
+            "- {}: {}\n",
+            builtin.skill.name, builtin.skill.description
+        ));
+    }
+    out.push_str(
+        "\nLoad a skill before its job: call `get_skill` with its name, read its reference \
+         files with `read_skill_file`, or read `skill://<name>/SKILL.md` where your client \
+         supports skill resources.",
+    );
+    out
+}
+
 pub fn builtin_skill(name: &str) -> Option<Skill> {
     find(name).map(|builtin| builtin.skill.clone())
 }
@@ -410,6 +433,28 @@ mod tests {
     fn every_registry_operation_lands_in_a_listed_area() {
         for operation in api::OPERATIONS {
             assert!(AREAS.contains(&area(operation.path)), "{}", operation.id);
+        }
+    }
+
+    #[test]
+    fn guidance_is_the_router_body_an_index_and_a_loading_line() {
+        let text = guidance();
+        let router = builtin_skill(ROUTER).unwrap();
+        assert!(text.starts_with(router.body.trim_end()));
+        for skill in builtin_skills().iter().filter(|skill| skill.name != ROUTER) {
+            assert!(
+                text.contains(&format!("- {}: {}\n", skill.name, skill.description)),
+                "{}",
+                skill.name
+            );
+        }
+        assert!(!text.contains(&format!("- {ROUTER}:")));
+        for needle in [
+            "`get_skill`",
+            "`read_skill_file`",
+            "skill://<name>/SKILL.md",
+        ] {
+            assert!(text.contains(needle), "{needle}");
         }
     }
 }
