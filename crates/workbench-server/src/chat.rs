@@ -85,7 +85,7 @@ impl ChatService {
         };
         self.maybe_title(&thread, &request.messages).await?;
 
-        let user_messages = user_messages(&request.messages);
+        let prior_messages = thread_messages(&request.messages);
         let tools = self.toolset.definitions();
         let mut history = vec![ChatMessage::system(system_prompt(project.as_ref()))];
         history.extend(convert_history(request.messages)?);
@@ -101,7 +101,7 @@ impl ChatService {
             ($status:expr) => {{
                 self.persist_turn(
                     request.thread_id,
-                    &user_messages,
+                    &prior_messages,
                     Some(&transcript),
                     $status,
                 )
@@ -166,7 +166,7 @@ impl ChatService {
                                 let _ = self
                                     .persist_turn(
                                         request.thread_id,
-                                        &user_messages,
+                                        &prior_messages,
                                         Some(&transcript),
                                         MessageStatus::Incomplete,
                                     )
@@ -302,7 +302,7 @@ impl ChatService {
         let _ = frames.send(ChatFrame::Done).await;
         self.persist_turn(
             request.thread_id,
-            &user_messages,
+            &prior_messages,
             Some(&transcript),
             MessageStatus::Complete,
         )
@@ -340,11 +340,11 @@ impl ChatService {
     async fn persist_turn(
         &self,
         thread_id: ThreadId,
-        user_messages: &[NewThreadMessage],
+        prior: &[NewThreadMessage],
         transcript: Option<&ChatTranscript>,
         status: MessageStatus,
     ) -> Result<()> {
-        let mut messages = user_messages.to_vec();
+        let mut messages = prior.to_vec();
         if let Some(transcript) = transcript {
             if !transcript.content.is_empty() {
                 messages.push(NewThreadMessage {
@@ -479,12 +479,11 @@ fn text_of(content: &[ChatPart]) -> String {
         .join("\n")
 }
 
-fn user_messages(messages: &[ChatRequestMessage]) -> Vec<NewThreadMessage> {
+fn thread_messages(messages: &[ChatRequestMessage]) -> Vec<NewThreadMessage> {
     messages
         .iter()
-        .filter(|message| message.role == ChatRole::User)
         .map(|message| NewThreadMessage {
-            role: ChatRole::User,
+            role: message.role,
             content: message.content.clone(),
             status: MessageStatus::Complete,
         })

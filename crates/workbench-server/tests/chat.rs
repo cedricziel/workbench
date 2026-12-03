@@ -361,6 +361,40 @@ async fn creating_a_project_scopes_an_unscoped_thread() {
 }
 
 #[tokio::test]
+async fn chat_keeps_earlier_assistant_replies() {
+    let (server, _dir, _db) = common::test_server().await;
+    let router = router_with(&server, ScriptedModel::new(vec![text_turn("second")]));
+    let thread_id = thread(&server, None).await;
+    let body = json!({
+        "thread_id": thread_id,
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "one" }] },
+            { "role": "assistant", "content": [{ "type": "text", "text": "first" }] },
+            { "role": "user", "content": [{ "type": "text", "text": "two" }] }
+        ]
+    });
+    let response = common::call(&router, Method::POST, "/api/chat", Some(body)).await;
+    let _ = sse_frames(response).await;
+
+    let detail = server
+        .conversations()
+        .get_thread_detail(uuid::Uuid::parse_str(&thread_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let texts: Vec<_> = detail
+        .messages
+        .iter()
+        .map(|message| message.content.clone())
+        .collect();
+    assert_eq!(
+        texts,
+        ["one", "first", "two", "second"]
+            .map(|text| vec![workbench_core::ChatPart::Text { text: text.into() }])
+    );
+}
+
+#[tokio::test]
 async fn chat_persists_the_turn_and_titles_the_thread() {
     let (server, _dir, _db) = common::test_server().await;
     let model = ScriptedModel::new(vec![text_turn("hello")]);
