@@ -13,7 +13,7 @@ export type ServerPart =
 
 export type ServerFrame = {
   content: ServerPart[];
-  status: "running" | "complete";
+  status: "running" | "complete" | "requires_action";
 };
 
 /**

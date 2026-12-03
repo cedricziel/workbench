@@ -256,3 +256,70 @@ test("selects the project created in an unscoped thread", async ({ page }) => {
     page.getByRole("button", { name: /New Shop/ }),
   ).toHaveAttribute("aria-current", "true");
 });
+
+test("asks for approval before a write tool", async ({ page }) => {
+  const thread = {
+    id: "thread-1",
+    title: "Approval",
+    project_id: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+  let approved: boolean | undefined;
+  let calls = 0;
+
+  await page.route("**/auth/me", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
+  );
+  await page.route("**/api/projects", (route) => route.fulfill({ json: [] }));
+  await page.route(/\/api\/events/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: ": connected\n\n",
+    }),
+  );
+  await page.route(/\/api\/threads/, (route) => {
+    const url = new URL(route.request().url());
+    return route.fulfill({
+      json: url.pathname.endsWith("/threads")
+        ? [thread]
+        : { ...thread, messages: [] },
+    });
+  });
+  await page.route("**/api/chat", (route) => {
+    calls += 1;
+    if (calls === 1) {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        body: 'data: {"content":[{"type":"tool-call","toolCallId":"call-1","toolName":"create_project","args":{"name":"Shop"},"approval":{"id":"appr-1"}}],"status":"requires_action"}\n\n',
+      });
+    }
+    const body = route.request().postDataJSON() as {
+      messages: { content: { approval?: { approved?: boolean } }[] }[];
+    };
+    approved = body.messages
+      .flatMap((message) => message.content)
+      .find((part) => part.approval)?.approval?.approved;
+    return route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: 'data: {"content":[{"type":"tool-call","toolCallId":"call-1","toolName":"create_project","args":{"name":"Shop"},"result":{"error":"boom"},"isError":true},{"type":"text","text":"done"}],"status":"complete"}\n\ndata: [DONE]\n\n',
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Chat" }).click();
+  await page
+    .getByPlaceholder("Describe the app or the change…")
+    .fill("create a shop");
+  await page.getByRole("button", { name: "Send" }).click();
+
+  await expect(page.getByRole("button", { name: "Allow" })).toBeVisible();
+  await page.getByRole("button", { name: "Allow" }).click();
+  await expect.poll(() => approved).toBe(true);
+  await expect(page.getByText("boom")).toBeVisible();
+  await expect(page.getByText("done")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Allow" })).toHaveCount(0);
+});

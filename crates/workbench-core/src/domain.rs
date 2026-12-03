@@ -653,6 +653,28 @@ pub struct ThreadDetail {
     pub messages: Vec<ThreadMessage>,
 }
 
+/// Decision state for a write-tool approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Allowed,
+    Denied,
+}
+
+/// A persisted request to run one write tool.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: Uuid,
+    pub thread_id: ThreadId,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub arguments: serde_json::Value,
+    pub status: ApprovalStatus,
+    pub created_at: DateTime<Utc>,
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
 /// A message about to be written. The store assigns the id and timestamp.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewThreadMessage {

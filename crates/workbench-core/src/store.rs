@@ -1,10 +1,10 @@
 use crate::auth::{Identity, Session, SessionStore};
 use crate::domain::{
-    Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId, ChatRole,
-    CodeWorkspace, CodeWorkspaceId, CodeWorkspaceStatus, Counts, Deployment, LogLine,
-    MessageStatus, NewThreadMessage, Overview, Priority, Project, ProjectId, ProjectOverview,
-    RepositoryOrigin, Stage, StageCount, Thread, ThreadDetail, ThreadId, ThreadMessage, WorkItem,
-    WorkItemDetail, WorkItemId,
+    Approval, ApprovalStatus, Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn,
+    BoardStageId, ChatRole, CodeWorkspace, CodeWorkspaceId, CodeWorkspaceStatus, Counts,
+    Deployment, LogLine, MessageStatus, NewThreadMessage, Overview, Priority, Project, ProjectId,
+    ProjectOverview, RepositoryOrigin, Stage, StageCount, Thread, ThreadDetail, ThreadId,
+    ThreadMessage, WorkItem, WorkItemDetail, WorkItemId,
 };
 use crate::ports::{BoardStore, ConversationStore, Store};
 use crate::{Error, Result};
@@ -1611,6 +1611,101 @@ impl ConversationStore for PostgresStore {
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
+
+    async fn create_approval(
+        &self,
+        thread_id: ThreadId,
+        tool_call_id: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<Approval> {
+        let created_at = crate::domain::now();
+        let inserted = sqlx::query(
+            "INSERT INTO approvals
+             (id, thread_id, tool_call_id, tool_name, arguments, status, created_at)
+             VALUES ($1, $2, $3, $4, $5, 'pending', $6)
+             ON CONFLICT (thread_id, tool_call_id) DO NOTHING
+             RETURNING id, thread_id, tool_call_id, tool_name, arguments, status, created_at,
+                       decided_at",
+        )
+        .bind(Uuid::new_v4())
+        .bind(thread_id)
+        .bind(tool_call_id)
+        .bind(tool_name)
+        .bind(Json(arguments))
+        .bind(created_at)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(constraint_err)?;
+        match inserted {
+            Some(row) => approval_from_row(&row),
+            None => self
+                .get_approval(thread_id, tool_call_id)
+                .await?
+                .ok_or_else(|| Error::Store("approval insert vanished".into())),
+        }
+    }
+
+    async fn get_approval(
+        &self,
+        thread_id: ThreadId,
+        tool_call_id: &str,
+    ) -> Result<Option<Approval>> {
+        let row = sqlx::query(
+            "SELECT id, thread_id, tool_call_id, tool_name, arguments, status, created_at,
+                    decided_at
+             FROM approvals WHERE thread_id = $1 AND tool_call_id = $2",
+        )
+        .bind(thread_id)
+        .bind(tool_call_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.as_ref().map(approval_from_row).transpose()
+    }
+
+    async fn decide_approval(
+        &self,
+        thread_id: ThreadId,
+        tool_call_id: &str,
+        approved: bool,
+    ) -> Result<Option<Approval>> {
+        let decided_at = crate::domain::now();
+        let row = sqlx::query(
+            "UPDATE approvals SET status = $3, decided_at = $4
+             WHERE thread_id = $1 AND tool_call_id = $2 AND status = 'pending'
+             RETURNING id, thread_id, tool_call_id, tool_name, arguments, status, created_at,
+                       decided_at",
+        )
+        .bind(thread_id)
+        .bind(tool_call_id)
+        .bind(if approved { "allowed" } else { "denied" })
+        .bind(decided_at)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.as_ref().map(approval_from_row).transpose()
+    }
+}
+
+fn approval_from_row(row: &PgRow) -> Result<Approval> {
+    let arguments: Json<serde_json::Value> = row.try_get("arguments").map_err(db_err)?;
+    let status: String = row.try_get("status").map_err(db_err)?;
+    Ok(Approval {
+        id: row.try_get("id").map_err(db_err)?,
+        thread_id: row.try_get("thread_id").map_err(db_err)?,
+        tool_call_id: row.try_get("tool_call_id").map_err(db_err)?,
+        tool_name: row.try_get("tool_name").map_err(db_err)?,
+        arguments: arguments.0,
+        status: match status.as_str() {
+            "pending" => ApprovalStatus::Pending,
+            "allowed" => ApprovalStatus::Allowed,
+            "denied" => ApprovalStatus::Denied,
+            other => return Err(Error::Store(format!("unknown approval status: {other}"))),
+        },
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        decided_at: row.try_get("decided_at").map_err(db_err)?,
+    })
 }
 
 fn thread_from_row(row: &PgRow) -> Result<Thread> {

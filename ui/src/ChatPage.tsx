@@ -404,7 +404,13 @@ function safeTool(
   return function SafeTool(props: ToolProps) {
     return (
       <ToolBoundary toolName={name}>
-        <Tool {...props} />
+        {props.approval &&
+        props.approval.approved === undefined &&
+        props.result === undefined ? (
+          <ApprovalCard {...props} />
+        ) : (
+          <Tool {...props} />
+        )}
       </ToolBoundary>
     );
   };
@@ -422,6 +428,36 @@ const toolComponents = {
   },
   Fallback: safeTool("tool", ToolFallback),
 };
+
+function ApprovalCard({
+  toolName,
+  args,
+  approval,
+  respondToApproval,
+}: ToolProps) {
+  if (!approval || !respondToApproval) return null;
+  return (
+    <Card title={`Approve ${toolName}`} tone="running">
+      <p>The assistant wants to run a write tool.</p>
+      <pre className="args">{JSON.stringify(args, null, 2)}</pre>
+      <div className="composer-actions">
+        <button
+          type="button"
+          onClick={() => respondToApproval({ approved: true })}
+        >
+          Allow
+        </button>
+        <button
+          type="button"
+          className="stop"
+          onClick={() => respondToApproval({ approved: false })}
+        >
+          Deny
+        </button>
+      </div>
+    </Card>
+  );
+}
 
 function ToolGroup({ children }: { children: ReactNode }) {
   return <div className="tool-group">{children}</div>;
@@ -590,11 +626,6 @@ function ThreadViewport() {
 }
 
 
-function useThreadRuntimeHook() {
-  const remoteId = useAuiState((state) => state.threadListItem.remoteId);
-  return useFactoryRuntime(remoteId ?? "");
-}
-
 function ThreadListItem() {
   const aui = useAui();
   const item = useAuiState((state) => state.threadListItem);
@@ -649,7 +680,7 @@ export function ChatPage() {
   const adapter = useThreadListAdapter(projectId);
   const runtime = useRemoteThreadListRuntime({
     adapter,
-    runtimeHook: useThreadRuntimeHook,
+    runtimeHook: useFactoryRuntime,
   });
 
   return (
