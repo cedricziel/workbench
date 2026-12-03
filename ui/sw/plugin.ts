@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Plugin } from "vite";
 
@@ -49,15 +49,15 @@ export function serviceWorker(templatePath: string): Plugin {
   };
 }
 
-async function collect(root: string, dir = root): Promise<BuiltFile[]> {
-  const entries = await readdir(dir, { withFileTypes: true });
-  const nested = await Promise.all(
-    entries.map(async (entry): Promise<BuiltFile[]> => {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) return collect(root, full);
-      const relative = path.relative(root, full).split(path.sep).join("/");
-      return [{ path: relative, contents: await readFile(full) }];
+async function collect(root: string): Promise<BuiltFile[]> {
+  const paths = await readdir(root, { recursive: true });
+  const files = await Promise.all(
+    paths.map(async (relative) => {
+      const full = path.join(root, relative);
+      return (await stat(full)).isFile()
+        ? [{ path: relative.split(path.sep).join("/"), contents: await readFile(full) }]
+        : [];
     }),
   );
-  return nested.flat();
+  return files.flat();
 }

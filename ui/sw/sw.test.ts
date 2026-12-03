@@ -47,8 +47,31 @@ class FakeCaches {
       put: async (input: string | Request, response: Response) => {
         store.set(key(input), response);
       },
-      match: async (input: string | Request) => store.get(key(input))?.clone(),
+      match: async (
+        input: string | Request,
+        options: { ignoreVary?: boolean } = {},
+      ) => {
+        const hit = store.get(key(input));
+        const varies = hit?.headers.get("vary") && typeof input !== "string";
+        if (!hit || (varies && !options.ignoreVary)) return undefined;
+        // Real caches keep the response type; clone() on a fake would not.
+        const copy = hit.clone();
+        Object.defineProperty(copy, "type", { value: hit.type });
+        return copy;
+      },
     };
+  }
+  async match(
+    input: string | Request,
+    options: { ignoreVary?: boolean; cacheName?: string } = {},
+  ) {
+    const names = options.cacheName ? [options.cacheName] : [...this.stores.keys()];
+    for (const name of names) {
+      if (!this.stores.has(name)) continue;
+      const hit = await (await this.open(name)).match(input, options);
+      if (hit) return hit;
+    }
+    return undefined;
   }
   async keys() {
     return [...this.stores.keys()];
@@ -137,7 +160,9 @@ describe("service worker", () => {
   beforeEach(() => {
     sw = loadWorker(build);
     sw.network.set("/", () => html("shell v1"));
-    sw.network.set("/assets/index-abc.js", () => serverResponse("code"));
+    sw.network.set("/assets/index-abc.js", () =>
+      serverResponse("code", { headers: { vary: "Origin" } }),
+    );
   });
 
   it("precaches the shell and this build's assets on install", async () => {
@@ -154,6 +179,15 @@ describe("service worker", () => {
     sw.network.set("/assets/index-abc.js", loginRedirect);
     await sw.install();
     expect(sw.caches.stores.get(sw.cacheName)?.size).toBe(0);
+  });
+
+  it("reuses unchanged assets from the previous build's cache", async () => {
+    const old = await sw.caches.open("workbench-oldbuild");
+    await old.put("/assets/index-abc.js", serverResponse("code"));
+    sw.fetched.length = 0;
+    await sw.install();
+    expect(sw.fetched).toEqual(["/"]);
+    expect(sw.caches.stores.get(sw.cacheName)?.size).toBe(2);
   });
 
   it("deletes other builds' caches on activate and claims clients", async () => {

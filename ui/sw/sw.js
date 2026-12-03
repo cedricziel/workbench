@@ -35,17 +35,7 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(
-    (async () => {
-      const names = await caches.keys();
-      await Promise.all(
-        names
-          .filter((name) => name.startsWith(PREFIX) && name !== CACHE)
-          .map((name) => caches.delete(name)),
-      );
-      await self.clients.claim();
-    })(),
-  );
+  event.waitUntil(clearCaches(CACHE).then(() => self.clients.claim()));
 });
 
 self.addEventListener("fetch", (event) => {
@@ -67,39 +57,45 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
+// A Vary header (e.g. Origin from a proxy) must not hide a stored response.
+const lookup = (request, cacheName) =>
+  caches.match(request, { ignoreVary: true, cacheName });
+
 // Best effort: an expired session must not fail the install.
 async function precache() {
   const cache = await caches.open(CACHE);
-  await Promise.all(
-    [SHELL, ...PRECACHE].map(async (url) => {
-      try {
-        const response = await fetch(url, {
-          credentials: "same-origin",
-          redirect: "manual",
-          cache: "no-cache",
-        });
-        if (cacheable(response) && (url !== SHELL || isHtml(response))) {
-          await cache.put(url, response);
-        }
-      } catch {
-        // Filled at runtime instead.
-      }
-    }),
-  );
+  await Promise.all([
+    store(cache, SHELL, () => fetchFresh(SHELL), isHtml),
+    // Hashed names: reuse a copy from the previous build before downloading.
+    ...PRECACHE.map((url) =>
+      store(cache, url, async () => (await lookup(url)) || fetchFresh(url, "default")),
+    ),
+  ]);
+}
+
+const fetchFresh = (url, cache = "no-cache") =>
+  fetch(url, { credentials: "same-origin", redirect: "manual", cache });
+
+async function store(cache, url, load, accept = () => true) {
+  try {
+    const response = await load();
+    if (cacheable(response) && accept(response)) await cache.put(url, response);
+  } catch {
+    // Filled at runtime instead.
+  }
 }
 
 async function networkFirst(event) {
-  const cache = await caches.open(CACHE);
   try {
     const response = await fetch(event.request);
     if (cacheable(response) && isHtml(response)) {
-      event.waitUntil(cache.put(SHELL, response.clone()));
+      const copy = response.clone();
+      event.waitUntil(caches.open(CACHE).then((cache) => cache.put(SHELL, copy)));
     }
     return response;
   } catch {
-    const shell = await cache.match(SHELL);
     return (
-      shell ||
+      (await lookup(SHELL, CACHE)) ||
       new Response(OFFLINE_PAGE, {
         status: 503,
         headers: { "content-type": "text/html; charset=utf-8" },
@@ -109,19 +105,22 @@ async function networkFirst(event) {
 }
 
 async function cacheFirst(event) {
-  const cache = await caches.open(CACHE);
-  const hit = await cache.match(event.request);
+  const hit = await lookup(event.request, CACHE);
   if (hit) return hit;
   const response = await fetch(event.request);
   if (cacheable(response)) {
-    event.waitUntil(cache.put(event.request, response.clone()));
+    const copy = response.clone();
+    event.waitUntil(caches.open(CACHE).then((cache) => cache.put(event.request, copy)));
   }
   return response;
 }
 
-async function clearCaches() {
+/** Deletes every workbench cache except `keep`. */
+async function clearCaches(keep) {
   const names = await caches.keys();
   await Promise.all(
-    names.filter((name) => name.startsWith(PREFIX)).map((name) => caches.delete(name)),
+    names
+      .filter((name) => name.startsWith(PREFIX) && name !== keep)
+      .map((name) => caches.delete(name)),
   );
 }
