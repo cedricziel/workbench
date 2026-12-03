@@ -13,6 +13,7 @@ mod webhook;
 mod workspace;
 
 pub use checks::{CargoChecker, DEFAULT_CHECK_TIMEOUT};
+pub use crypto::install_provider as install_crypto_provider;
 pub use forge::{ForgejoClient, GithubClient};
 pub use forgejo::ForgejoRepository;
 pub use git::{write_askpass_script, GitRunner, ASKPASS_SCRIPT, REMOVED_GIT_ENV};

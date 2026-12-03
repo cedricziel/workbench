@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod chat;
 pub mod mcp;
+pub mod telemetry;
 pub mod web;
 
 use anyhow::Context;

@@ -161,6 +161,10 @@ pub fn router(state: AppState) -> Router {
             middleware_state,
             auth::require_auth,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            crate::telemetry::HttpMetrics::global(),
+            crate::telemetry::instrument_request,
+        ))
 }
 
 pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
