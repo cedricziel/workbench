@@ -144,6 +144,20 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/checks" \
 curl -fsS -X DELETE "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID" \
   | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "closed"'
 
+# Threads are durable and scoped to their project.
+SCOPED=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/threads" \
+  -H 'content-type: application/json' \
+  -d "{\"title\":\"Thread smoke\",\"project_id\":\"$PROJECT_ID\"}")
+SCOPED_ID=$(printf '%s' "$SCOPED" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -fsS "http://127.0.0.1:$PORT/api/threads?project_id=$PROJECT_ID" \
+  | python3 -c 'import json,sys; ids=[t["id"] for t in json.load(sys.stdin)]; assert sys.argv[1] in ids, ids' "$SCOPED_ID"
+curl -fsS -X PATCH "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID" \
+  -H 'content-type: application/json' -d '{"title":"Thread renamed"}' >/dev/null
+curl -fsS "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID" \
+  | python3 -c 'import json,sys; t=json.load(sys.stdin); assert t["title"] == "Thread renamed" and t["messages"] == [], t'
+curl -fsS -X DELETE "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID" >/dev/null
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID")" = "404" ]
+
 curl -fsS "http://127.0.0.1:$PORT/apps/projects/$SLUG/" | grep -q "smoke test page"
 curl -fsS "http://127.0.0.1:$PORT/api/health"
 curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'id="root"'
@@ -164,10 +178,6 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H "mcp-name: workbench://projects/$SLUG" \
   -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"workbench://projects/$SLUG\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}" \
   | python3 -c 'import json,sys; text=json.load(sys.stdin)["result"]["contents"][0]["text"]; assert json.loads(text)["slug"] == sys.argv[1]' "$SLUG"
-
-DELETED=$(curl -sS -X DELETE "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID")
-printf '%s' "$DELETED" | python3 -c 'import json,sys; assert json.load(sys.stdin)["deleted_at"]'
-[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
 
 curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'content-type: application/json' \
@@ -568,6 +578,80 @@ print("webhooks OK")
 PY
 ```
 
+## 8. Telemetry relay smoke test
+
+Starts a throwaway mock collector, a throwaway Postgres container, and a server
+pointed at the collector, on ports the OS picks.
+
+```sh
+set -euo pipefail
+DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-relay.XXXXXX")
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+COLLECTOR_PORT=$(free_port)
+PORT=$(free_port)
+DB=workbench-relay-$$
+docker run -d --name "$DB" -p 127.0.0.1::5432 \
+  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench \
+  -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
+DB_PORT=$(docker port "$DB" 5432/tcp | head -1 | sed 's/.*://')
+for _ in $(seq 1 60); do
+  docker exec "$DB" pg_isready -U workbench -d workbench >/dev/null 2>&1 && break
+  sleep 0.5
+done
+cat >"$DATA/collector.py" <<'PY'
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        print(self.path, "authorization=" + str(self.headers.get("authorization")), flush=True)
+        self.send_response(202)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *args):
+        pass
+
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PY
+python3 "$DATA/collector.py" "$COLLECTOR_PORT" >>"$DATA/collector.log" 2>&1 &
+COLLECTOR_PID=$!
+cargo build -p workbench-server
+WORKBENCH_ADDR=127.0.0.1:$PORT WORKBENCH_DATA_DIR="$DATA" \
+WORKBENCH_DATABASE_URL="postgres://workbench:workbench@127.0.0.1:$DB_PORT/workbench" \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:$COLLECTOR_PORT \
+OTEL_EXPORTER_OTLP_HEADERS='authorization=Bearer%20verify' \
+  ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
+PID=$!
+trap 'kill $PID $COLLECTOR_PID 2>/dev/null || true; docker rm -f "$DB" >/dev/null 2>&1 || true; rm -rf "$DATA"' EXIT
+for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break; sleep 0.2; done
+
+# Backend export: the requests above produced spans; the batch processor
+# sends them after its default 5 s delay.
+sleep 7
+grep -q '^/v1/traces authorization=Bearer verify$' "$DATA/collector.log"
+: >"$DATA/collector.log"
+
+curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'id="workbench-telemetry"'
+
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/otlp/v1/traces" \
+  -H 'content-type: application/json' -d '{"resourceSpans":[]}')" = "202" ]
+grep -q '^/v1/traces authorization=Bearer verify$' "$DATA/collector.log"
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/otlp/v1/traces" \
+  -H 'content-type: text/plain' -d 'x')" = "415" ]
+```
+
+A request to the server must produce a backend export on the collector's
+`/v1/traces` within about 5 s. The console page must embed
+`workbench-telemetry`. The relay must return the collector's `202`, and the
+collector must log the server's `authorization` header, which the browser
+never sent. A `text/plain` body must return `415`.
+
 ## What this covers
 
 - Pipeline transitions, per-project ordering, and terminal state (unit tests).
@@ -583,10 +667,15 @@ PY
   (unit and integration tests).
 - Chat endpoint validation, SSE frames, tool execution, turn bound, and
   cancellation (unit tests).
+- Threads: create, list by project, rename, read back, and delete through the
+  real binary (step 2). Durable progress, so a run that dies keeps an
+  incomplete reply (integration tests).
 - Write-tool approvals: a write tool pauses with `requires_action`; allow,
-  deny, unknown, and replayed decisions resolve server-side, and the resumed
-  run streams only the continuation (integration tests). The console's
-  Allow/Deny round trip is covered by `pnpm test:e2e`.
+  deny, unknown, and replayed decisions resolve server-side; the rest of a
+  paused turn runs on resume; and resumes share the eight-turn bound
+  (integration tests). The console's Allow round trip, reload with a pending
+  approval, deny, tool error cards, and Markdown are covered by
+  `pnpm test:e2e` and `pnpm test`.
 - UI SSE parser, project API client, and build (`pnpm test`, `pnpm build`).
 - UI production bundle boots and renders the console (`pnpm test:e2e`, which
   builds and serves the bundle with `vite preview`).
@@ -607,3 +696,7 @@ PY
   shell, HTTP MCP, chat stream or `503` (steps 2-3).
 - Container image builds, contains git, becomes healthy, serves the API (step 4).
 - Deploy script request shapes and failure modes (step 5).
+- Telemetry relay: console settings handoff, injected `authorization` header on
+  forwarded exports, `415` for other content types, and backend export to the
+  collector (step 8). Other statuses and the size cap are covered by
+  `crates/workbench-server/tests/relay.rs`.

@@ -323,3 +323,159 @@ test("asks for approval before a write tool", async ({ page }) => {
   await expect(page.getByText("done")).toBeVisible();
   await expect(page.getByRole("button", { name: "Allow" })).toHaveCount(0);
 });
+
+test("restores a pending approval after a reload and denies it", async ({
+  page,
+}) => {
+  const thread = {
+    id: "thread-1",
+    title: "Pending",
+    project_id: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+  const messages = [
+    {
+      id: "m1",
+      thread_id: "thread-1",
+      role: "user",
+      content: [{ type: "text", text: "create a shop" }],
+      status: "complete",
+      created_at: "2026-01-01T00:00:00Z",
+    },
+    {
+      id: "m2",
+      thread_id: "thread-1",
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          toolCallId: "call-1",
+          toolName: "create_project",
+          args: { name: "Shop" },
+          approval: { id: "appr-1" },
+        },
+      ],
+      status: "incomplete",
+      created_at: "2026-01-01T00:00:01Z",
+    },
+  ];
+  let resumed: { role: string; content: { approval?: unknown }[] }[] = [];
+
+  await page.route("**/auth/me", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
+  );
+  await page.route("**/api/projects", (route) => route.fulfill({ json: [] }));
+  await page.route(/\/api\/events/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: ": connected\n\n",
+    }),
+  );
+  await page.route(/\/api\/threads/, (route) => {
+    const url = new URL(route.request().url());
+    return route.fulfill({
+      json: url.pathname.endsWith("/threads")
+        ? [thread]
+        : { ...thread, messages },
+    });
+  });
+  await page.route("**/api/chat", (route) => {
+    resumed = (
+      route.request().postDataJSON() as { messages: typeof resumed }
+    ).messages;
+    return route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: 'data: {"content":[{"type":"tool-call","toolCallId":"call-1","toolName":"create_project","args":{"name":"Shop"},"result":{"error":"the action was denied"},"isError":true},{"type":"text","text":"Okay, I left it."}],"status":"complete"}\n\ndata: [DONE]\n\n',
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Chat" }).click();
+  await page.getByRole("button", { name: "Pending" }).click();
+
+  await expect(page.getByRole("button", { name: "Deny" })).toBeVisible();
+  await page.getByRole("button", { name: "Deny" }).click();
+
+  await expect(page.getByText("Okay, I left it.")).toBeVisible();
+  await expect(page.getByText("the action was denied")).toBeVisible();
+  expect(resumed.map((message) => message.role)).toEqual([
+    "user",
+    "assistant",
+  ]);
+  expect(resumed[1].content[0].approval).toEqual({
+    id: "appr-1",
+    approved: false,
+  });
+});
+
+test("switching projects swaps the thread list without moving threads", async ({
+  page,
+}) => {
+  const project = (id: string, name: string) => ({
+    id,
+    slug: name.toLowerCase(),
+    name,
+    url: `/apps/projects/${name.toLowerCase()}/`,
+    repository_url: `file:///data/repos/${name.toLowerCase()}.git`,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    deleted_at: null,
+  });
+  const thread = (id: string, title: string, projectId: string) => ({
+    id,
+    title,
+    project_id: projectId,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  });
+  const threads = [
+    thread("thread-a", "Alpha talk", "project-a"),
+    thread("thread-b", "Beta talk", "project-b"),
+  ];
+  const writes: string[] = [];
+
+  await page.route("**/auth/me", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
+  );
+  await page.route("**/api/projects", (route) =>
+    route.fulfill({
+      json: [project("project-a", "Alpha"), project("project-b", "Beta")],
+    }),
+  );
+  await page.route(/\/api\/events/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: ": connected\n\n",
+    }),
+  );
+  await page.route(/\/api\/threads/, (route) => {
+    const request = route.request();
+    if (request.method() !== "GET") writes.push(request.method());
+    const url = new URL(request.url());
+    const scope = url.searchParams.get("project_id");
+    const id = url.pathname.split("/").filter(Boolean)[2];
+    if (id) {
+      const match = threads.find((item) => item.id === id);
+      return route.fulfill({ json: { ...match, messages: [] } });
+    }
+    return route.fulfill({
+      json: scope ? threads.filter((item) => item.project_id === scope) : [],
+    });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Chat" }).click();
+  await page.getByRole("button", { name: /Alpha/ }).first().click();
+  await expect(page.getByRole("button", { name: "Alpha talk" })).toBeVisible();
+  await page.getByRole("button", { name: "Alpha talk" }).click();
+  await expect(page.getByRole("button", { name: "Beta talk" })).toHaveCount(0);
+
+  await page.getByRole("button", { name: /Beta/ }).first().click();
+  await expect(page.getByRole("button", { name: "Beta talk" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Alpha talk" })).toHaveCount(0);
+  expect(writes).toEqual([]);
+});

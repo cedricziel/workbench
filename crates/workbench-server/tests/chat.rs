@@ -39,6 +39,20 @@ fn call_turn(name: &str, arguments: Value) -> Turn {
     }
 }
 
+fn calls_turn(calls: &[(&str, &str, Value)]) -> Turn {
+    Turn {
+        text: String::new(),
+        tool_calls: calls
+            .iter()
+            .map(|(id, name, arguments)| ChatToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: arguments.clone(),
+            })
+            .collect(),
+    }
+}
+
 fn compact_id(name: &str) -> String {
     format!("call-{name}")
 }
@@ -46,6 +60,7 @@ fn compact_id(name: &str) -> String {
 struct ScriptedModel {
     turns: Mutex<VecDeque<Turn>>,
     tools: Mutex<Vec<Vec<ToolDefinition>>>,
+    messages: Mutex<Vec<Vec<ChatMessage>>>,
     calls: AtomicUsize,
 }
 
@@ -54,12 +69,17 @@ impl ScriptedModel {
         Arc::new(Self {
             turns: Mutex::new(turns.into()),
             tools: Mutex::new(Vec::new()),
+            messages: Mutex::new(Vec::new()),
             calls: AtomicUsize::new(0),
         })
     }
 
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    fn seen_messages(&self) -> Vec<Vec<ChatMessage>> {
+        self.messages.lock().unwrap().clone()
     }
 
     fn seen_tools(&self) -> Vec<Vec<ToolDefinition>> {
@@ -75,11 +95,12 @@ impl ChatModel for ScriptedModel {
 
     async fn chat(
         &self,
-        _messages: Vec<ChatMessage>,
+        messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
         deltas: mpsc::Sender<ChatDelta>,
     ) -> Result<ChatTurn> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.messages.lock().unwrap().push(messages);
         self.tools.lock().unwrap().push(tools);
         let turn = self
             .turns
@@ -643,4 +664,298 @@ async fn dropping_the_client_stops_the_run() {
         .unwrap();
     assert_eq!(detail.messages.len(), 1);
     assert_eq!(detail.messages[0].role, workbench_core::ChatRole::User);
+}
+
+/// Resumes the paused reply stored for the thread, deciding every pending
+/// approval in it, and returns the SSE frames.
+async fn resume_stored(
+    server: &Server,
+    router: &Router,
+    thread_id: &str,
+    approved: bool,
+) -> Vec<String> {
+    let detail = server
+        .conversations()
+        .get_thread_detail(uuid::Uuid::parse_str(thread_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut messages: Vec<Value> = detail
+        .messages
+        .iter()
+        .map(|message| json!({ "role": message.role, "content": message.content }))
+        .collect();
+    let last = messages.last_mut().unwrap();
+    for part in last["content"].as_array_mut().unwrap() {
+        if part["approval"].is_object() && part["approval"]["approved"].is_null() {
+            part["approval"]["approved"] = json!(approved);
+        }
+    }
+    let body = json!({ "thread_id": thread_id, "messages": messages });
+    let response = common::call(router, Method::POST, "/api/chat", Some(body)).await;
+    assert_eq!(response.status(), 200);
+    sse_frames(response).await
+}
+
+async fn stored_reply(server: &Server, thread_id: &str) -> Vec<workbench_core::ChatPart> {
+    let detail = server
+        .conversations()
+        .get_thread_detail(uuid::Uuid::parse_str(thread_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    detail.messages.last().unwrap().content.clone()
+}
+
+fn settled(parts: &[workbench_core::ChatPart]) -> Vec<(String, bool)> {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            workbench_core::ChatPart::ToolCall {
+                tool_call_id,
+                result,
+                ..
+            } => Some((tool_call_id.clone(), result.is_some())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_resumed_reply_runs_the_rest_of_its_turn() {
+    let (server, _dir, _db) = common::test_server().await;
+    let thread_id = thread(&server, None).await;
+    let model = ScriptedModel::new(vec![
+        calls_turn(&[
+            (
+                "call-write",
+                "create_project",
+                json!({ "name": "Rest Shop" }),
+            ),
+            ("call-read", "list_projects", json!({})),
+        ]),
+        text_turn("reported"),
+    ]);
+    let router = router_with(&server, model.clone());
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(user_message("create a shop", &thread_id)),
+    )
+    .await;
+    let _ = sse_frames(response).await;
+    assert_eq!(
+        settled(&stored_reply(&server, &thread_id).await),
+        [("call-write".into(), false), ("call-read".into(), false)]
+    );
+
+    let frames = resume_stored(&server, &router, &thread_id, true).await;
+    assert!(frames.iter().any(|frame| frame == "[DONE]"), "{frames:?}");
+    let parts = stored_reply(&server, &thread_id).await;
+    assert_eq!(
+        settled(&parts),
+        [("call-write".into(), true), ("call-read".into(), true)]
+    );
+    let last: Value = serde_json::from_str(&frames[frames.len() - 2]).unwrap();
+    let streamed: Vec<_> = last["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|part| part["toolCallId"].as_str())
+        .collect();
+    assert_eq!(streamed, ["call-write", "call-read"]);
+}
+
+#[tokio::test]
+async fn a_second_write_in_the_same_turn_pauses_again() {
+    let (server, _dir, _db) = common::test_server().await;
+    let thread_id = thread(&server, None).await;
+    let model = ScriptedModel::new(vec![
+        calls_turn(&[
+            ("call-a", "create_project", json!({ "name": "First Shop" })),
+            ("call-b", "create_project", json!({ "name": "Second Shop" })),
+        ]),
+        text_turn("reported"),
+    ]);
+    let router = router_with(&server, model.clone());
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(user_message("create two shops", &thread_id)),
+    )
+    .await;
+    let _ = sse_frames(response).await;
+
+    let frames = resume_stored(&server, &router, &thread_id, true).await;
+    let body = frames.join("\n");
+    assert!(body.contains("\"status\":\"requires_action\""), "{body}");
+    assert_eq!(server.factory.list_projects().await.unwrap().len(), 1);
+    assert_eq!(model.calls(), 1);
+
+    let frames = resume_stored(&server, &router, &thread_id, true).await;
+    assert!(frames.iter().any(|frame| frame == "[DONE]"), "{frames:?}");
+    assert_eq!(server.factory.list_projects().await.unwrap().len(), 2);
+    assert_eq!(model.calls(), 2);
+}
+
+#[tokio::test]
+async fn approval_resumes_count_toward_the_turn_bound() {
+    let (server, _dir, _db) = common::test_server().await;
+    let thread_id = thread(&server, None).await;
+    let turns = (0..12)
+        .map(|index| {
+            calls_turn(&[(
+                &format!("call-{index}"),
+                "create_project",
+                json!({ "name": format!("Loop Shop {index}") }),
+            )])
+        })
+        .collect();
+    let model = ScriptedModel::new(turns);
+    let router = router_with(&server, model.clone());
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(user_message("loop", &thread_id)),
+    )
+    .await;
+    let _ = sse_frames(response).await;
+
+    let mut finished = false;
+    for _ in 0..12 {
+        let frames = resume_stored(&server, &router, &thread_id, true).await;
+        if frames.iter().any(|frame| frame == "[DONE]") {
+            assert!(frames
+                .join("\n")
+                .contains("Stopped after eight model turns"));
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "the run never hit the turn bound");
+    assert_eq!(model.calls(), 8);
+}
+
+#[tokio::test]
+async fn an_undecided_call_still_gets_a_result_for_the_model() {
+    let (server, _dir, _db) = common::test_server().await;
+    let model = ScriptedModel::new(vec![text_turn("ok")]);
+    let router = router_with(&server, model.clone());
+    let thread_id = thread(&server, None).await;
+    let body = json!({
+        "thread_id": thread_id,
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "create a shop" }] },
+            { "role": "assistant", "content": [{
+                "type": "tool-call",
+                "toolCallId": "call-dropped",
+                "toolName": "create_project",
+                "args": { "name": "Dropped Shop" },
+                "approval": { "id": uuid::Uuid::new_v4() }
+            }]},
+            { "role": "user", "content": [{ "type": "text", "text": "never mind" }] }
+        ]
+    });
+    let response = common::call(&router, Method::POST, "/api/chat", Some(body)).await;
+    let _ = sse_frames(response).await;
+
+    let seen = model.seen_messages();
+    let results: Vec<_> = seen[0]
+        .iter()
+        .flat_map(|message| message.tool_results.iter())
+        .map(|result| (result.call_id.as_str(), result.is_error))
+        .collect();
+    assert_eq!(results, [("call-dropped", true)]);
+    assert!(server.factory.list_projects().await.unwrap().is_empty());
+}
+
+/// Answers with scripted turns, then reports the next call and never
+/// returns, like a server that dies mid-run.
+struct StallingModel {
+    turns: Mutex<VecDeque<Turn>>,
+    stalled: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl ChatModel for StallingModel {
+    fn name(&self) -> &'static str {
+        "stalling"
+    }
+
+    async fn chat(
+        &self,
+        _messages: Vec<ChatMessage>,
+        _tools: Vec<ToolDefinition>,
+        _deltas: mpsc::Sender<ChatDelta>,
+    ) -> Result<ChatTurn> {
+        let next = self.turns.lock().unwrap().pop_front();
+        match next {
+            Some(turn) => Ok(ChatTurn {
+                text: turn.text,
+                reasoning: String::new(),
+                tool_calls: turn.tool_calls,
+            }),
+            None => {
+                self.stalled.notify_one();
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_never_finishes_keeps_what_it_did() {
+    let (server, _dir, _db) = common::test_server().await;
+    let model = Arc::new(StallingModel {
+        turns: Mutex::new(vec![call_turn("list_projects", json!({}))].into()),
+        stalled: tokio::sync::Notify::new(),
+    });
+    let chat = Arc::new(ChatService::new(
+        model.clone(),
+        Arc::clone(&server.factory),
+        server.conversations(),
+    ));
+    let thread_id = uuid::Uuid::parse_str(&thread(&server, None).await).unwrap();
+    let (frames, mut responses) = mpsc::channel(64);
+    let request = workbench_server::chat::ChatRequest {
+        thread_id,
+        messages: vec![workbench_server::chat::ChatRequestMessage {
+            role: workbench_core::ChatRole::User,
+            content: vec![workbench_core::ChatPart::Text {
+                text: "list them".into(),
+            }],
+        }],
+    };
+    let run = tokio::spawn({
+        let chat = Arc::clone(&chat);
+        async move { chat.run(request, frames).await }
+    });
+    let drain = tokio::spawn(async move { while responses.recv().await.is_some() {} });
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), model.stalled.notified())
+        .await
+        .expect("the second model turn starts");
+    run.abort();
+    drain.abort();
+
+    let detail = server
+        .conversations()
+        .get_thread_detail(thread_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.messages.len(), 2);
+    assert_eq!(detail.messages[0].role, workbench_core::ChatRole::User);
+    let reply = &detail.messages[1];
+    assert_eq!(reply.status, workbench_core::MessageStatus::Incomplete);
+    assert!(matches!(
+        reply.content.as_slice(),
+        [workbench_core::ChatPart::ToolCall {
+            result: Some(_),
+            ..
+        }]
+    ));
 }

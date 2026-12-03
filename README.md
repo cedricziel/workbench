@@ -150,8 +150,8 @@ stage's budget.
 
 Chat is the assistant-ui thread. The browser sends messages to `POST /api/chat`;
 a server-side model tool loop calls the MCP tools and streams text, tool calls,
-and build progress back. Conversations are in memory only; projects, attempts,
-and boards are durable.
+and build progress back. Threads are stored, optionally scoped to a project, and write tools ask for
+approval in the chat before they run.
 
 Do not expose the console publicly without auth: it spends model tokens and can
 start builds.
@@ -159,8 +159,8 @@ start builds.
 ## Authentication
 
 Authentication is disabled unless `WORKBENCH_AUTH=oidc`. When enabled, every
-HTTP route except `GET /api/health` and the `/auth/*` login routes requires a
-credential:
+HTTP route except `GET /api/health`, the `/auth/*` login routes, and the
+[browser telemetry relay](#telemetry) requires a credential:
 
 - **Browser** — OIDC authorization code with PKCE. `/auth/login` redirects to
   the provider, `/auth/callback` validates the state and ID token and sets an
@@ -254,7 +254,14 @@ credential. A session cookie or bearer token does not substitute for it.
 | `WORKBENCH_AUTH_SESSION_TTL`              | `28800`                       | Session lifetime in seconds.                                                                                    |
 | `WORKBENCH_AUTH_COOKIE_SECURE`            | `true`                        | Set `false` only for plain-HTTP development; production must keep `Secure`.                                     |
 | `WORKBENCH_AUTH_API_TOKENS`               | unset                         | Optional `name=token` pairs, comma-separated, for API and MCP clients.                                          |
-| `RUST_LOG`                                | `info`                        | Log filter (logs go to stderr).                                                                                 |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`             | unset                         | OTLP/HTTP base URL. Setting it turns telemetry on; `/v1/traces`, `/v1/logs`, `/v1/metrics` are appended.        |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`             | `http/protobuf`               | `http/protobuf` or `http/json`. `grpc` and anything else fail startup.                                          |
+| `OTEL_EXPORTER_OTLP_HEADERS`              | unset                         | `key=value` pairs, comma-separated, percent-decoded, e.g. `authorization=Bearer%20token`.                       |
+| `OTEL_{TRACES,LOGS,METRICS}_EXPORTER`     | `otlp`                        | `otlp` or `none`, per signal. Any other value fails startup.                                                    |
+| `OTEL_SDK_DISABLED`                       | `false`                       | `true` turns every signal off even when an endpoint is set.                                                     |
+| `OTEL_SERVICE_NAME`                       | `workbench`                   | `service.name`; falls back to `service.name` in `OTEL_RESOURCE_ATTRIBUTES`.                                     |
+| `OTEL_RESOURCE_ATTRIBUTES`                | unset                         | Extra resource attributes as `key=value` pairs. `service.version` is the crate version.                         |
+| `RUST_LOG`                                | `info`                        | Log filter for stderr and exported logs and spans.                                                              |
 
 The three `WORKBENCH_MODEL_*` credentials must be set together or not at all. With
 no model configured, the console still loads but `POST /api/chat` returns `503`.
@@ -279,6 +286,54 @@ rather than silently falling back to local repositories. Repositories are
 created as `https://<host>/<organization>/<prefix><slug>`, so generated projects
 are segregated from personal namespaces and the organization must exist before
 the first project is created.
+
+## Telemetry
+
+Telemetry is off until you set an OTLP endpoint. Workbench then exports
+traces, logs, and metrics over OTLP/HTTP:
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com:4318
+export OTEL_EXPORTER_OTLP_HEADERS='authorization=Bearer%20token'
+export OTEL_SERVICE_NAME=workbench
+```
+
+To send one signal elsewhere, set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`.
+A signal endpoint is used as given, with no path appended. Each signal also
+accepts its own `_PROTOCOL` and `_HEADERS` variable, and the signal-specific
+headers replace the generic ones. Other `OTEL_*` variables, such as timeouts,
+compression, `OTEL_TRACES_SAMPLER`, and batch or metric export intervals, apply
+as the Rust OpenTelemetry SDK reads them. Workbench flushes on a normal exit; a
+kill can lose up to one batch interval of data. See
+[Telemetry](docs/architecture.md#telemetry) for the spans and metrics.
+
+When traces or logs are exported, the console page also carries the settings
+for browser telemetry in a `workbench-telemetry` JSON script element. The
+browser never sees the collector endpoint or its headers. It posts to
+`POST /otlp/v1/traces` and `POST /otlp/v1/logs`, and the server forwards each
+body to that signal's collector endpoint with the server's export headers. A
+signal that is not exported returns `404`; a Content-Type other than
+`application/json` or `application/x-protobuf` returns `415`; a body over
+1 MiB returns `413`; an unreachable or slow (10 s) collector returns `502`.
+Otherwise the collector's status and body come back unchanged.
+
+The console reads that element before its first render. With traces or logs on,
+it loads the OpenTelemetry browser SDK (a separate chunk, about 35 kB gzip) and
+waits for it to start, so the initial requests are traced. With no element, the
+chunk is never downloaded. If the SDK fails to start, the console logs a
+warning and renders anyway. The SDK records fetch requests, document load,
+navigation (including route changes), unhandled errors, clicks, and web vitals.
+Fetch requests to the console origin carry a W3C `traceparent` header, so a
+browser span and the server's request span share one trace. Cross-origin
+requests do not, and `/otlp/` requests are not traced. Resource attributes are
+`service.name` (the backend name plus `-ui`, default `workbench-ui`),
+`service.version`, and `OTEL_RESOURCE_ATTRIBUTES` without `service.name`. The
+browser SDK has no metrics support, so browser metrics are not exported.
+
+These two routes are public even with `WORKBENCH_AUTH=oidc`, so the browser can
+export without a session. Anyone who can reach the server can push up to 1 MiB
+per request to your collector. There is no rate limit.
 
 ## Deployment
 

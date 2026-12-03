@@ -147,8 +147,13 @@ CREATE TABLE IF NOT EXISTS approvals (
   status       text NOT NULL CHECK (status IN ('pending', 'allowed', 'denied')),
   created_at   timestamptz NOT NULL,
   decided_at   timestamptz,
+  turns_used   integer NOT NULL DEFAULT 0,
   UNIQUE (thread_id, tool_call_id)
 );
+
+-- Approval tables created before the turn bound spanned resumes gain the
+-- column with a zero count.
+ALTER TABLE approvals ADD COLUMN IF NOT EXISTS turns_used integer NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
   seq                  bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
@@ -1618,15 +1623,16 @@ impl ConversationStore for PostgresStore {
         tool_call_id: &str,
         tool_name: &str,
         arguments: serde_json::Value,
+        turns_used: u32,
     ) -> Result<Approval> {
         let created_at = crate::domain::now();
         let inserted = sqlx::query(
             "INSERT INTO approvals
-             (id, thread_id, tool_call_id, tool_name, arguments, status, created_at)
-             VALUES ($1, $2, $3, $4, $5, 'pending', $6)
+             (id, thread_id, tool_call_id, tool_name, arguments, status, created_at, turns_used)
+             VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7)
              ON CONFLICT (thread_id, tool_call_id) DO NOTHING
              RETURNING id, thread_id, tool_call_id, tool_name, arguments, status, created_at,
-                       decided_at",
+                       decided_at, turns_used",
         )
         .bind(Uuid::new_v4())
         .bind(thread_id)
@@ -1634,6 +1640,7 @@ impl ConversationStore for PostgresStore {
         .bind(tool_name)
         .bind(Json(arguments))
         .bind(created_at)
+        .bind(i32::try_from(turns_used).map_err(|_| Error::Store("turn count overflow".into()))?)
         .fetch_optional(&self.pool)
         .await
         .map_err(constraint_err)?;
@@ -1653,7 +1660,7 @@ impl ConversationStore for PostgresStore {
     ) -> Result<Option<Approval>> {
         let row = sqlx::query(
             "SELECT id, thread_id, tool_call_id, tool_name, arguments, status, created_at,
-                    decided_at
+                    decided_at, turns_used
              FROM approvals WHERE thread_id = $1 AND tool_call_id = $2",
         )
         .bind(thread_id)
@@ -1675,7 +1682,7 @@ impl ConversationStore for PostgresStore {
             "UPDATE approvals SET status = $3, decided_at = $4
              WHERE thread_id = $1 AND tool_call_id = $2 AND status = 'pending'
              RETURNING id, thread_id, tool_call_id, tool_name, arguments, status, created_at,
-                       decided_at",
+                       decided_at, turns_used",
         )
         .bind(thread_id)
         .bind(tool_call_id)
@@ -1705,6 +1712,8 @@ fn approval_from_row(row: &PgRow) -> Result<Approval> {
         },
         created_at: row.try_get("created_at").map_err(db_err)?,
         decided_at: row.try_get("decided_at").map_err(db_err)?,
+        turns_used: u32::try_from(row.try_get::<i32, _>("turns_used").map_err(db_err)?)
+            .map_err(|_| Error::Store("negative turn count".into()))?,
     })
 }
 

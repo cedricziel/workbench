@@ -218,6 +218,7 @@ pub trait ConversationStore: Send + Sync {
         tool_call_id: &str,
         tool_name: &str,
         arguments: serde_json::Value,
+        turns_used: u32,
     ) -> Result<Approval>;
     async fn get_approval(
         &self,

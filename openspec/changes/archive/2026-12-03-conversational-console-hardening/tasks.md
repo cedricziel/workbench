@@ -19,7 +19,7 @@
 - [x] 5.6 Add live-region and label semantics (`role="log"`, `aria-live`, `aria-busy`, labeled controls); verify a snapshot exposes the log and labels.
 - [x] 5.7 Set `unstable_insertNewlineOnTouchEnter` and an explicit Send button on touch; verify Enter inserts a newline on a coarse pointer.
 - [x] 5.8 Move the CSS to light/dark palettes and ensure status is not color-only; verify both schemes render readable cards and badges.
-- [ ] 5.9 Add a project-scope context with `refreshProjects`/`selectProject`/`selectThread`; verify a project created in an unscoped thread is selected, and switching projects reloads the per-project thread list without reassigning the active thread.
+- [x] 5.9 Add a project-scope context with `refreshProjects`/`selectProject`/`selectThread`; verify a project created in an unscoped thread is selected, and switching projects reloads the per-project thread list without reassigning the active thread.
 - [x] 5.10 Split the Markdown and tool renderers with lazy imports or Vite manual chunks; verify the initial chunk warning is gone and the console still renders.
 
 ## 6. Reasoning
@@ -33,7 +33,7 @@
 - [x] 7.2 Wire the conversation store in `Server::build`; verify the schema is created idempotently, existing project/attempt rows are unchanged, and no separate conversation database is created.
 - [x] 7.3 Add `GET/POST /api/threads` and `GET/PATCH/DELETE /api/threads/:id` with `project_id` filtering, validation, project existence checks, and `409` for moving a scoped thread; verify API tests for create, list order/filter, rename, adoption, delete, and errors.
 - [x] 7.4 Require `thread_id` on `POST /api/chat`, replace the thread's active message path each turn, and persist the assistant result; verify a reload returns the same transcript.
-- [ ] 7.5 Persist a partial assistant message as `incomplete` on client disconnect and mark in-flight messages `incomplete` on restart; verify both paths.
+- [x] 7.5 Persist a partial assistant message as `incomplete` on client disconnect and mark in-flight messages `incomplete` on restart; verify both paths.
 - [x] 7.6 Derive and edit thread titles; verify the first user message titles an untitled thread and an explicit title is preserved.
 - [x] 7.7 Implement the assistant-ui thread-list and history adapters and a per-project sidebar using `ThreadListPrimitive`; verify new thread, project filter, switch, rename, delete, and reload.
 - [x] 7.8 Associate a thread with the selected project at creation, adopt a project created in an unscoped thread, reject moving a scoped thread, and clear the association when the project disappears; verify each path.
@@ -42,16 +42,16 @@
 ## 8. Write-tool approvals
 
 - [x] 8.1 Add `requires_action` to the chat status and an `approval` field to tool-call parts; verify serialization and the streaming contract tests.
-- [ ] 8.2 Pause before any tool with `readOnlyHint:false`, persist the pending approval, and stream the approval part without executing; verify no project or attempt is created before a decision.
-- [ ] 8.3 Resume on allow by verifying the approval id against the thread, executing the tool, and continuing the model loop; verify the result and final reply.
-- [ ] 8.4 Resume on deny with a declined tool result and let the model respond; verify no write and a readable error card.
-- [ ] 8.5 Reject unknown, mismatched, or already-decided approvals without executing; verify tests.
-- [ ] 8.6 Render Allow/Deny in the write-tool card with `respondToApproval`, yield `requires-action` from the adapter, and resume the runtime; verify allow, deny, and reload-with-pending in component tests.
-- [ ] 8.7 Count approval resumptions toward the eight-turn bound; verify the bound still stops a looping run.
+- [x] 8.2 Pause before any tool with `readOnlyHint:false`, persist the pending approval, and stream the approval part without executing; verify no project or attempt is created before a decision.
+- [x] 8.3 Resume on allow by verifying the approval id against the thread, executing the tool, and continuing the model loop; verify the result and final reply.
+- [x] 8.4 Resume on deny with a declined tool result and let the model respond; verify no write and a readable error card.
+- [x] 8.5 Reject unknown, mismatched, or already-decided approvals without executing; verify tests.
+- [x] 8.6 Render Allow/Deny in the write-tool card with `respondToApproval`, yield `requires-action` from the adapter, and resume the runtime; verify allow, deny, and reload-with-pending in component tests.
+- [x] 8.7 Count approval resumptions toward the eight-turn bound; verify the bound still stops a looping run.
 
 ## 9. Verification and documentation
 
 - [x] 9.1 Add a Playwright smoke test with mocked `/api/projects` and `/api/chat` that renders the console, a tool card, and an error card; verify it runs in CI or is explicitly skipped when browsers are unavailable.
-- [ ] 9.2 Update `.opencode/skills/verify/SKILL.md` with thread create/list/reload/delete, tool error, approval, and Markdown checks; verify the skill against a local instance.
-- [ ] 9.3 Update `docs/architecture.md` and `README.md` with the additive conversation tables in Postgres, per-project thread API, approval flow, and the active-branch limitation; verify the documented routes and env names.
-- [ ] 9.4 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cd ui && pnpm test && pnpm build`, and `python3 scripts/test_deploy_truenas.py`; verify all pass.
+- [x] 9.2 Update `.opencode/skills/verify/SKILL.md` with thread create/list/reload/delete, tool error, approval, and Markdown checks; verify the skill against a local instance.
+- [x] 9.3 Update `docs/architecture.md` and `README.md` with the additive conversation tables in Postgres, per-project thread API, approval flow, and the active-branch limitation; verify the documented routes and env names.
+- [x] 9.4 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cd ui && pnpm test && pnpm build`, and `python3 scripts/test_deploy_truenas.py`; verify all pass.

@@ -143,17 +143,28 @@ export function toUiMessages(
           argsText: JSON.stringify(part.args ?? {}),
           result: part.result,
           isError: part.isError,
+          ...(part.approval ? { approval: part.approval } : {}),
         } as ThreadAssistantMessagePart;
       }
       return part;
     });
+    // A reply paused for a decision stays open so its card can still be
+    // answered after a reload.
+    const pending = content.some(
+      (part) =>
+        part.type === "tool-call" &&
+        part.result === undefined &&
+        part.approval !== undefined &&
+        part.approval.approved === undefined,
+    );
     return {
       id: message.id,
       createdAt,
       role: "assistant",
       content,
-      status:
-        message.status === "complete"
+      status: pending
+        ? { type: "requires-action", reason: "tool-calls" }
+        : message.status === "complete"
           ? { type: "complete", reason: "stop" }
           : { type: "incomplete", reason: "cancelled" },
       metadata: {
