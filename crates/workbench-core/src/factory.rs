@@ -3252,7 +3252,25 @@ mod tests {
             _subscriber: tracing::subscriber::DefaultGuard,
         }
 
+        /// Keeps `tracing` from caching a callsite as disabled.
+        ///
+        /// While one thread-local subscriber is the only live dispatcher,
+        /// `tracing-core` registers a new callsite against the registering
+        /// thread's own dispatcher. A parallel test that reaches a stage span
+        /// first, with no subscriber, caches it as `never` for every thread,
+        /// and the telemetry test then sees no such span. A global
+        /// subscriber answers `always` for those threads, so the cached
+        /// interest no longer depends on which thread gets there first.
+        fn keep_callsites_enabled() {
+            static GLOBAL: std::sync::Once = std::sync::Once::new();
+            GLOBAL.call_once(|| {
+                tracing::subscriber::set_global_default(tracing_subscriber::registry())
+                    .expect("no other test installs a global subscriber");
+            });
+        }
+
         fn telemetry() -> Telemetry {
+            keep_callsites_enabled();
             let spans = InMemorySpanExporter::default();
             let tracer = SdkTracerProvider::builder()
                 .with_simple_exporter(spans.clone())
@@ -3340,6 +3358,19 @@ mod tests {
                 );
             }
             assert_eq!(telemetry.outcomes(), vec!["deployed".to_string()]);
+        }
+
+        fn probe() {
+            let _span = tracing::info_span!("probe").entered();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn span_first_reached_by_another_thread_is_still_recorded() {
+            let telemetry = telemetry();
+            std::thread::spawn(probe).join().unwrap();
+            probe();
+
+            assert!(telemetry.spans().iter().any(|span| span.name == "probe"));
         }
 
         #[tokio::test(flavor = "current_thread")]
