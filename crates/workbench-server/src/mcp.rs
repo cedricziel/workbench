@@ -1396,12 +1396,7 @@ impl ServerHandler for WorkbenchHandler {
         let Some((name, workbench_core::skills::SKILL_FILE)) = split_skill_uri(&uri) else {
             return Err(skill_not_found(&uri));
         };
-        let skill = self
-            .toolset
-            .factory
-            .get_skill(name)
-            .await
-            .map_err(|err| skill_error(&uri, err))?;
+        let skill = self.skill(&uri, name).await?;
         Ok(rmcp::model::GetSkillResult::new(wire_skill(&skill))
             .with_ttl_ms(SKILLS_TTL_MS)
             .with_cache_scope(rmcp::model::CacheScope::Private))
@@ -1414,12 +1409,7 @@ impl ServerHandler for WorkbenchHandler {
     ) -> std::result::Result<rmcp::model::ReadResourceDirectoryResult, ErrorData> {
         let uri = request.uri;
         let (name, path) = split_skill_uri(&uri).ok_or_else(|| skill_not_found(&uri))?;
-        let skill = self
-            .toolset
-            .factory
-            .get_skill(name)
-            .await
-            .map_err(|err| skill_error(&uri, err))?;
+        let skill = self.skill(&uri, name).await?;
         let children = skill_directory(&skill, path.trim_end_matches('/'))
             .ok_or_else(|| skill_not_found(&uri))?;
         Ok(
@@ -1711,6 +1701,14 @@ impl WorkbenchHandler {
             }
             _ => Err(resource_not_found(uri)),
         }
+    }
+
+    async fn skill(&self, uri: &str, name: &str) -> std::result::Result<Skill, ErrorData> {
+        self.toolset
+            .factory
+            .get_skill(name)
+            .await
+            .map_err(|err| skill_error(uri, err))
     }
 
     async fn read_skill_file(
