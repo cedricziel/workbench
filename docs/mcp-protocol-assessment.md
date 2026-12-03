@@ -351,13 +351,15 @@ depends on.
 - `workbench://skills` and `workbench://skills/{name}` are removed;
   `skill://` replaces them. This is the breaking MCP change in v0.2.0.
 
-**Migrating from v0.1.x**
+**Migration from `workbench://skills`**
 
-| Before (v0.1.x)             | Now (v0.2.0)                                                                                      |
-| --------------------------- | ------------------------------------------------------------------------------------------------- |
-| `workbench://skills`        | The `skill://` resources (`skills/list`), or the `list_skills` tool                               |
-| `workbench://skills/{name}` | `skill://{name}/SKILL.md` (`skills/get`), or the `get_skill` tool                                 |
-| Files inside a skill        | `read_skill_file` (`name`, `path`), or `resources/read` of the file's `skill://{name}/{path}` URI |
+| Removed                     | Replacement                                  |
+| --------------------------- | -------------------------------------------- |
+| `workbench://skills`        | `skill://` resources, from `skills/list`     |
+| `workbench://skills/{name}` | `skill://{name}/SKILL.md`, from `skills/get` |
+| a file inside a skill       | the `read_skill_file` tool                   |
+
+Clients without the extension call `get_skill` and `read_skill_file`.
 
 **Why**: the first version of this proposal deferred skills in favor of
 prompts. What changed is the guidance problem: an agent that connected over MCP
