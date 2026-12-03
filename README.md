@@ -175,7 +175,7 @@ signed-in user can see and act on every project. Per-user ownership is not part
 of this change.
 
 With no auth configured, `/` and the API stay open for local development and
-tests. Health checks use `/api/health`, which is always public.
+tests. Health checks use `/api/health`, which is always public. It also reports the build `version`, `commit`, and `built_at`.
 
 Kanidm setup for the deployed instance is in
 [docs/deployment.md](docs/deployment.md#4-authentication-with-kanidm).
@@ -362,7 +362,14 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python3 scripts/test_deploy_truenas.py
+python3 scripts/test_registry_digest.py
+python3 scripts/test_release_check.py
+python3 scripts/test_registry_retag.py
+python3 scripts/test_release_notes.py
+python3 scripts/test_forgejo_release.py
 ```
+
+Releases are tags; see [docs/releasing.md](docs/releasing.md).
 
 Behavioral smoke test (server, HTTP pipeline, deployed page, MCP handshake) is
 described in `.opencode/skills/verify/SKILL.md`.

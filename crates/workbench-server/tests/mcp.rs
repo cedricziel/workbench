@@ -11,7 +11,8 @@ use rmcp::ServerHandler;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
-use workbench_core::{api, Attempt, Stage};
+use workbench_core::{api, Attempt, Counts, Stage};
+use workbench_server::build_info::BuildInfo;
 use workbench_server::mcp::{Toolset, WorkbenchHandler};
 use workbench_server::Server;
 
@@ -339,6 +340,10 @@ async fn discovery_reports_the_modern_revision_and_refuses_legacy_handshakes() {
     let info = handler.get_info();
     assert_eq!(info.protocol_version.as_str(), "2026-07-28");
     assert_eq!(info.server_info.name, "workbench");
+    assert_eq!(
+        info.server_info.version,
+        BuildInfo::CURRENT.display_version()
+    );
     assert!(info.capabilities.tools.is_some());
     let versions = handler.supported_protocol_versions();
     assert_eq!(versions.len(), 1);
@@ -482,7 +487,10 @@ async fn project_management_tools_rename_and_soft_delete() {
     let health = payload(&tool_call(&server, "get_health", json!({})).await);
     assert_eq!(
         health,
-        json!({ "status": "ok", "projects": 1, "attempts": 0 })
+        BuildInfo::CURRENT.health(Counts {
+            projects: 1,
+            attempts: 0
+        })
     );
 
     let deleted = tool_call(
@@ -507,7 +515,10 @@ async fn project_management_tools_rename_and_soft_delete() {
     let health = payload(&tool_call(&server, "get_health", json!({})).await);
     assert_eq!(
         health,
-        json!({ "status": "ok", "projects": 0, "attempts": 0 })
+        BuildInfo::CURRENT.health(Counts {
+            projects: 0,
+            attempts: 0
+        })
     );
 }
 
@@ -1071,6 +1082,17 @@ async fn submit_attempt_becomes_a_pollable_task() {
 }
 
 #[tokio::test]
+async fn get_health_matches_the_http_health_body() {
+    let (server, _dir, _db) = test_server().await;
+
+    let http =
+        common::json(common::call(&server.router(), Method::GET, "/api/health", None).await).await;
+    let mcp = payload(&tool_call(&server, "get_health", json!({})).await);
+    assert_eq!(mcp, http);
+    assert_eq!(mcp["commit"], BuildInfo::CURRENT.commit);
+}
+
+#[tokio::test]
 async fn server_card_and_catalog_are_public_and_cacheable() {
     let (server, _dir, _db) = test_server().await;
 
@@ -1103,7 +1125,8 @@ async fn server_card_and_catalog_are_public_and_cacheable() {
         .to_string();
     let card = common::json(response).await;
     assert_eq!(card["name"], "org.58lab/workbench");
-    assert_eq!(card["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(card["version"], BuildInfo::CURRENT.display_version());
+    assert_eq!(etag, BuildInfo::CURRENT.etag());
     assert_eq!(card["remotes"][0]["url"], "https://workbench.local/mcp");
     assert_eq!(
         card["remotes"][0]["supportedProtocolVersions"],

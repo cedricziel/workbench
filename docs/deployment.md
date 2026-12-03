@@ -9,17 +9,21 @@ push to main
   │
   ├─ CI: fmt, clippy, tests
   ├─ build container image
-  ├─ push code.58lab.org/cedricziel/workbench:latest (+ commit sha)
-  └─ scripts/deploy-truenas.sh → https://hive-mcp.58lab.org/mcp
+  ├─ push code.58lab.org/cedricziel/workbench:<commit-sha> (+ :latest)
+  ├─ read the digest the registry serves for :<commit-sha>
+  └─ scripts/deploy-truenas.sh  (IMAGE=…:<commit-sha>, EXPECTED_DIGEST=<digest>) → https://hive-mcp.58lab.org/mcp
         ├─ initialize → Mcp-Session-Id
         ├─ apps(op="show")            → exists?
+        ├─ apps(op="containers")      → running image, logged as the previous image
         ├─ app_pull_images(redeploy)  → poll jobs(op="show")
 
         │  (or, first install)
         ├─ call_method("app.create", custom_app + structured compose config)
         │        → poll job
         ├─ apps(op="show") until RUNNING
-        └─ optional /api/health check on WORKBENCH_PUBLIC_URL
+        ├─ apps(op="containers") + app.image.query → running image and
+        │  digest must match IMAGE and EXPECTED_DIGEST
+        └─ /api/health on WORKBENCH_PUBLIC_URL → must report EXPECTED_COMMIT
 ```
 
 All deploys use the same script, locally or in CI:
@@ -64,7 +68,8 @@ repository. Add these repository secrets (Settings → Actions → Secrets):
 | `REGISTRY_USER`  | Forgejo username.           |
 | `REGISTRY_TOKEN` | Token with `write:package`. |
 
-The workflow pushes `code.58lab.org/<owner>/<repo>:latest` and `:<commit-sha>`.
+The workflow pushes `code.58lab.org/<owner>/<repo>:<commit-sha>` and `:latest`.
+`:latest` is for humans; the deployed app always references the SHA tag.
 If the package is private, hive must authenticate to pull it: in TrueNAS, add
 the registry under **Apps → Configuration → Registries** with the same
 credentials. Making the package public avoids this.
@@ -107,9 +112,10 @@ Add the secrets:
 | `WORKBENCH_FORGEJO_OWNER` | Organization that owns generated repositories; must exist.                                                                 |
 | `WORKBENCH_FORGEJO_TOKEN` | Organization token with `write:organization` and `write:repository`.                                                       |
 
-The workflow skips the deploy when any of `REGISTRY_USER`, `REGISTRY_TOKEN`,
-`TRUENAS_API_KEY`, or the three Forgejo secrets is missing; workbench needs all
-of them in production. `WORKBENCH_FORGEJO_REPO_PREFIX` is optional and defaults
+The deploy job fails, naming each one, when any of `REGISTRY_USER`,
+`REGISTRY_TOKEN`, `TRUENAS_API_KEY`, the three Forgejo secrets, or
+`WORKBENCH_PUBLIC_URL` is empty, on a push to `main` and on a manual run alike.
+It never skips: a green run means the commit shipped. `WORKBENCH_FORGEJO_REPO_PREFIX` is optional and defaults
 to `workbench-`; set it as a repository variable if you need another prefix.
 
 The token is passed to the container through the generated app configuration
@@ -185,8 +191,10 @@ The app binds host port `30087` by default (`WORKBENCH_PORT` overrides it when
 running the script manually). Change the workflow env or the variable if that
 port is taken on hive.
 
-`WORKBENCH_PUBLIC_URL` is optional; when set, the script polls
-`<url>/api/health` after the app is RUNNING.
+`WORKBENCH_PUBLIC_URL` is required in CI: the script polls `<url>/api/health`
+after the app is RUNNING and requires it to report the deployed commit (see
+[Build identity](#build-identity)). Run by hand without `EXPECTED_COMMIT`, it
+is optional and any HTTP 200 passes.
 
 ## First deploy
 
@@ -211,7 +219,8 @@ served by `workbench mcp` (stdio).
 
 ```sh
 TRUENAS_API_KEY=... \
-IMAGE=code.58lab.org/cedricziel/workbench:latest \
+IMAGE=code.58lab.org/cedricziel/workbench:<commit-sha> \
+EXPECTED_DIGEST=sha256:<digest the registry serves for that tag> \
 WORKBENCH_FORGEJO_HOST=http://192.168.178.6:30142 \
 WORKBENCH_FORGEJO_OWNER=workbench \
 WORKBENCH_FORGEJO_TOKEN=... \
@@ -229,6 +238,51 @@ Useful optional variables: `WORKBENCH_DEPLOY_URL` (default
 `workbench-`), `WORKBENCH_PUBLIC_URL`, and `DEPLOY_TIMEOUT` (default 300s per
 wait phase).
 
+`EXPECTED_DIGEST` (`sha256:<64 hex>`) turns on release verification: after the
+app is `RUNNING` and healthy, the script requires exactly one running
+`workbench` container whose image is exactly `IMAGE`, and a local image on hive
+tagged `IMAGE` whose `repo_digests` contain `<repository>@<EXPECTED_DIGEST>`.
+Anything else, including an image hive does not list, fails the deploy with the
+expected and actual digests and the previous image. CI always sets it; leave it
+unset for a local deploy that does not need the proof. On success the script
+logs `verified <image> running with digest <digest>` and, when
+`GITHUB_STEP_SUMMARY` is set, writes the image, digest, and previous image
+there.
+
+## Releases
+
+Tags are milestones, not deploy gates: pushing `vX.Y.Z` retags the existing image
+and creates a release, and never deploys. See [releasing.md](releasing.md).
+
+## Build identity
+
+The binary is built with the commit and build time (`GIT_SHA` and `BUILD_TIME`
+build arguments, `unknown` for a plain `docker build .` or `cargo build`), and
+`GET /api/health` reports them:
+
+```json
+{"status":"ok","projects":1,"attempts":0,"version":"0.1.0","commit":"<40-hex sha>","built_at":"2026-12-03T19:41:10Z"}
+```
+
+MCP `server_info` and `/mcp/server-card` report `<version>+<sha7>` (for
+example `0.1.0+f08fb41`), and that string is the ETag of the public JSON
+documents, so clients revalidate on every new build. The image carries the OCI
+labels `org.opencontainers.image.revision` (the commit) and
+`org.opencontainers.image.version`; CI checks the revision label before it
+pushes.
+
+`EXPECTED_COMMIT` (40 hex, requires `WORKBENCH_PUBLIC_URL`) makes the script
+poll `<url>/api/health` until it reports that commit, after the digest check.
+The old container answering with another commit keeps the poll going; at
+`DEPLOY_TIMEOUT` the deploy fails with `health check failed: <url> reported
+<what it saw> after <n>s, expected commit <sha>; previous image was <image>`.
+CI sets it to the deployed SHA, which for a rollback is the image's SHA.
+
+After a successful deploy CI writes a commit status with context
+`deploy/hive` on the deployed SHA, so what shipped is queryable:
+`GET <forgejo>/api/v1/repos/<owner>/<repo>/commits/<sha>/statuses`. The live
+answer to "what is running" is `GET <public url>/api/health`.
+
 ## Behavior and limits
 
 - **Persistence:** the compose file runs a `postgres` service with the named
@@ -244,9 +298,11 @@ wait phase).
   layout (`jobs/`, `apps/<uuid>/`, in-memory history) or a SQLite database.
   Point it at a fresh database — or remove the `workbench-db` volume — when
   upgrading from a layout that had one, and keep it fresh on rollback too.
-- **Image updates:** an existing app is updated with `app_pull_images` and
-  `redeploy: true`, so `:latest` is actually pulled. The script polls the
-  returned job and fails if it ends `FAILED` or `ABORTED`.
+- **Image updates:** an existing app is rewritten with the new `IMAGE` (a commit
+  SHA tag in CI), then `app_pull_images` with `redeploy: true` pulls it. The
+  script polls the returned job and fails if it ends `FAILED` or `ABORTED`.
+  Before the rewrite it reads the running `workbench` container's image and
+  logs `previous image: …`.
 - **Compose changes:** `app_pull_images` only pulls images and redeploys. Port,
   environment, or volume changes after the app exists are not applied
   automatically; update the app in the TrueNAS UI or delete it and let CI
@@ -254,10 +310,17 @@ wait phase).
 - **Failure handling:** a failed create or pull job, an `apps` tool error other
   than `ENOENT`, or a `CRASHED` app state aborts the deploy non-zero. `STOPPED`
   is treated as transient while compose recreates containers.
-- **Rollback:** each build is also tagged with its commit SHA, but the app runs
-  `:latest`. Revert the commit and push to roll back; the data directory from
-  the newer version is not compatible with the older job-based model, so start
-  fresh.
+- **Rollback:** every deploy names the commit SHA tag, and the previous image
+  is logged and written to the job summary. To roll back, run the `ci` workflow
+  manually (`workflow_dispatch`) with `image_sha` set to the 40-hex commit SHA
+  of an earlier build. The job skips the build, checks that the tag exists in
+  the registry, takes its digest as `EXPECTED_DIGEST`, and deploys through the
+  same script and verification. There is no automatic rollback. The older
+  binary runs against the current database, so roll back only across
+  non-destructive migrations; otherwise start from a fresh database. An image
+  built before the build identity has no `commit` in `/api/health`, so rolling
+  back to one runs it and then fails the commit check
+  (`reported no commit field`).
 - **Security:** set `WORKBENCH_AUTH=oidc` before exposing the app. Without it
   the HTTP API and MCP are open, and generated apps are served from the same
   surface. Keep `TRUENAS_API_KEY`, `WORKBENCH_FORGEJO_TOKEN`,
@@ -268,9 +331,14 @@ wait phase).
 
 ```sh
 python3 scripts/test_deploy_truenas.py
+python3 scripts/test_registry_digest.py
 ```
 
-This runs the deploy script against a local mock MCP server and asserts the
+CI runs both in the `deploy-scripts` job on every event, pull requests included, and
+the `deploy` job needs it.
+
+The second script runs `registry-digest.sh` against a mock registry. The first runs the deploy script against a local mock MCP server and asserts the
 initialize/session handshake, authorization header, app lookup, image pull and
 job polling for an existing app, the structured `app.create` payload for a
-missing app, tool-error handling, and argument validation.
+missing app, tool-error handling, argument validation, and the digest verification (match,
+mismatch, wrong container image, image absent on hive, `EXPECTED_DIGEST` unset).

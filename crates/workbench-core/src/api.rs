@@ -49,7 +49,7 @@ pub const WAIT_FOR_ATTEMPT: McpOnlyTool = McpOnlyTool {
 pub const OPERATIONS: &[Operation] = &[
     Operation {
         id: "get_health",
-        summary: "Report factory status and live project/attempt counts.",
+        summary: "Report factory status, live project/attempt counts, and the build identity.",
         method: "GET",
         path: "/api/health",
         request: None,
@@ -58,7 +58,7 @@ pub const OPERATIONS: &[Operation] = &[
         mcp: McpTool {
             name: "get_health",
             title: "Get health",
-            description: "Report factory status and live project/attempt counts.",
+            description: "Report factory status, live project/attempt counts, and the build identity (version, commit, build time).",
             read_only: true,
             destructive: false,
             idempotent: true,
@@ -1153,11 +1153,14 @@ fn component_schemas() -> Value {
         },
         "Health": {
             "type": "object",
-            "required": ["status", "projects", "attempts"],
+            "required": ["status", "projects", "attempts", "version", "commit", "built_at"],
             "properties": {
                 "status": { "type": "string", "enum": ["ok"] },
                 "projects": { "type": "integer", "minimum": 0 },
-                "attempts": { "type": "integer", "minimum": 0 }
+                "attempts": { "type": "integer", "minimum": 0 },
+                "version": { "type": "string" },
+                "commit": { "type": "string" },
+                "built_at": { "type": "string" }
             }
         },
         "Project": {
