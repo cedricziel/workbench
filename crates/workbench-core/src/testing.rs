@@ -764,6 +764,28 @@ impl AuthProvider for ScriptedAuthProvider {
     }
 }
 
+/// Deterministic check runner: every check succeeds without a toolchain.
+pub struct FakeCheckRunner;
+
+#[async_trait]
+impl crate::ports::CheckRunner for FakeCheckRunner {
+    async fn run(
+        &self,
+        _dir: &Path,
+        check: crate::domain::CheckKind,
+        _target_dir: &Path,
+    ) -> Result<crate::domain::CheckResult> {
+        Ok(crate::domain::CheckResult {
+            check,
+            exit_code: 0,
+            output: format!("{} ok", check.as_str()),
+            truncated: false,
+            timed_out: false,
+            duration_ms: 1,
+        })
+    }
+}
+
 #[cfg(test)]
 mod chat_model_tests {
     use super::*;

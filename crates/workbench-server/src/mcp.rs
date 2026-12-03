@@ -1056,6 +1056,23 @@ impl Toolset {
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
+            "run_workspace_check" => {
+                if let Err(err) = only_keys(object, &["id", "check"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let check = match object.get("check") {
+                    Some(Value::String(check)) => check.clone(),
+                    _ => return Ok(tool_error("`check` must be a string")),
+                };
+                match self.factory.run_workspace_check(id, &check).await {
+                    Ok(result) => Ok(tool_result(json!(result), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
             other => Err((-32602, format!("unknown tool: {other}"))),
         }
     }

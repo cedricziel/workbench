@@ -860,6 +860,24 @@ pub const OPERATIONS: &[Operation] = &[
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
         },
     },
+    Operation {
+        id: "run_workspace_check",
+        summary: "Run one bounded check in a workspace.",
+        method: "POST",
+        path: "/api/workspaces/{id}/checks",
+        request: Some("RunWorkspaceCheck"),
+        response: "CheckResult",
+        status: 200,
+        mcp: McpTool {
+            name: "run_workspace_check",
+            title: "Run workspace check",
+            description: "Run one of fmt, clippy, or test in the workspace checkout. Returns the exit code and a capped output tail; build output goes outside the checkout.",
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"check":{"type":"string","enum":["fmt","clippy","test"]}},"required":["id","check"],"additionalProperties":false}"#,
+        },
+    },
 ];
 
 fn schema(raw: &str) -> Value {
@@ -1193,6 +1211,20 @@ fn component_schemas() -> Value {
                 "truncated": { "type": "boolean" }
             }
         },
+        "CheckResult": {
+            "type": "object",
+            "required": [
+                "check", "exit_code", "output", "truncated", "timed_out", "duration_ms"
+            ],
+            "properties": {
+                "check": { "type": "string", "enum": ["fmt", "clippy", "test"] },
+                "exit_code": { "type": "integer" },
+                "output": { "type": "string" },
+                "truncated": { "type": "boolean" },
+                "timed_out": { "type": "boolean" },
+                "duration_ms": { "type": "integer", "minimum": 0 }
+            }
+        },
         "LogLine": {
             "type": "object",
             "required": ["at", "message"],
@@ -1430,6 +1462,14 @@ fn component_schemas() -> Value {
             "properties": {
                 "path": { "type": "string" },
                 "content": { "type": "string" }
+            },
+            "additionalProperties": false
+        },
+        "RunWorkspaceCheck": {
+            "type": "object",
+            "required": ["check"],
+            "properties": {
+                "check": { "type": "string", "enum": ["fmt", "clippy", "test"] }
             },
             "additionalProperties": false
         },

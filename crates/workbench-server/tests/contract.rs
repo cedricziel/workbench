@@ -368,6 +368,17 @@ async fn workspace_operations_work_over_http_and_mcp() {
     assert_eq!(
         call(
             &router,
+            Method::POST,
+            &format!("/api/workspaces/{workspace_id}/checks"),
+            Some(json!({ "check": "fmt" })),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
             Method::DELETE,
             &format!("/api/workspaces/{workspace_id}/file?path=src/lib.rs"),
             None,
@@ -414,6 +425,10 @@ async fn workspace_operations_work_over_http_and_mcp() {
             json!({ "id": workspace_id, "path": "src/lib.rs", "content": "pub fn v() {}\n" }),
         ),
         ("get_workspace_diff", json!({ "id": workspace_id })),
+        (
+            "run_workspace_check",
+            json!({ "id": workspace_id, "check": "fmt" }),
+        ),
         (
             "delete_workspace_file",
             json!({ "id": workspace_id, "path": "src/lib.rs" }),

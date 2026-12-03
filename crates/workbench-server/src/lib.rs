@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use workbench_adapters::{
-    write_askpass_script, ForgejoClient, ForgejoRepository, ForgejoWebhook, GitWorkspace,
-    GithubClient, GithubWebhook, LocalDeployer, LocalRepository, OidcProvider, OpenAiChatModel,
-    StaticBuilder, TemplateAgent,
+    write_askpass_script, CargoChecker, ForgejoClient, ForgejoRepository, ForgejoWebhook,
+    GitWorkspace, GithubClient, GithubWebhook, LocalDeployer, LocalRepository, OidcProvider,
+    OpenAiChatModel, StaticBuilder, TemplateAgent, DEFAULT_CHECK_TIMEOUT,
 };
 use workbench_core::{
     AgentRunner, AuthService, BearerAuthenticator, BoardStore, ChatModel, Config,
@@ -144,6 +144,7 @@ impl Server {
             builder,
             deployer,
             Arc::clone(&conversations),
+            Arc::new(CargoChecker::new(DEFAULT_CHECK_TIMEOUT)),
             paths,
         )
         .with_events(event_store, runner);

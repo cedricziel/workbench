@@ -49,20 +49,20 @@ pub use domain::{
     allocate_slug, app_url, default_board_stages, normalize_labels, slugify, AppKind, Artifact,
     Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId, ChatApproval,
     ChatDelta, ChatMessage, ChatPart, ChatRole, ChatStatus, ChatToolCall, ChatToolResult,
-    ChatTranscript, ChatTurn, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceEntry,
-    CodeWorkspaceEntryKind, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
-    CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts, Deployment, GeneratedProject,
-    GenerationRequest, LogLine, Manifest, MessageStatus, NewThreadMessage, Overview, Priority,
-    Project, ProjectId, ProjectOverview, RepoDiff, RepositoryOrigin, Stage, StageCount, StagePatch,
-    Thread, ThreadDetail, ThreadId, ThreadMessage, ToolDefinition, WorkItem, WorkItemDetail,
-    WorkItemId, WorkItemInput, WorkItemPatch, MAX_SLUG_LEN,
+    ChatTranscript, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceDeletion,
+    CodeWorkspaceEntry, CodeWorkspaceEntryKind, CodeWorkspaceFile, CodeWorkspaceId,
+    CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts, Deployment,
+    GeneratedProject, GenerationRequest, LogLine, Manifest, MessageStatus, NewThreadMessage,
+    Overview, Priority, Project, ProjectId, ProjectOverview, RepoDiff, RepositoryOrigin, Stage,
+    StageCount, StagePatch, Thread, ThreadDetail, ThreadId, ThreadMessage, ToolDefinition,
+    WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, MAX_SLUG_LEN,
 };
 pub use error::{Error, Result};
 pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
 pub use ports::{
-    Agent, BoardStore, Builder, ChatModel, Checkout, CheckoutRequest, ConversationStore, Deployer,
-    EventStore, ForgeClient, Repository, Store, Workspace,
+    Agent, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
+    ConversationStore, Deployer, EventStore, ForgeClient, Repository, Store, Workspace,
 };
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
 pub use runner::{AgentRunner, RunInput};
