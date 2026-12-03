@@ -1,41 +1,44 @@
 # Tasks
 
-## 1. Skill catalog (workbench-core)
+## 1. Skill catalog (workbench-core) — PR 1
 
-- [ ] 1.1 Add `Skill.builtin` and `Skill.files`; render `SKILL.md` text for
-      any skill
-- [ ] 1.2 Embed `crates/workbench-core/skills/` with `include_dir`; build
-      built-ins with digests; generate `workbench-factory/references/tools.md`
-      from the registry
-- [ ] 1.3 Merge built-ins in `Factory::list_skills`/`get_skill`; reject
-      create/update/delete of built-in names with `409`; work without an event
-      store
-- [ ] 1.4 Add the `read_skill_file` operation with path validation
-- [ ] 1.5 Consistency tests: mentioned tools exist, links resolve, SEP-2640
-      validation passes, router body at most 8 KiB
+- [ ] 1.1 Reject `--` in skill names
+- [ ] 1.2 `Skill.builtin`, `Skill.files`, optional timestamps; deterministic
+      `SKILL.md` rendering with a double-quoted description
+- [ ] 1.3 Embed `crates/workbench-core/skills/` with `include_dir`; build
+      built-ins with digests; generate `tools.md`, `agent-tools.md`, and
+      `placeholders.md`
+- [ ] 1.4 Merge built-ins in `Factory::list_skills`/`get_skill`; `409` for
+      built-in names before the store; `400` for built-in skills on agents;
+      built-ins without an event store
+- [ ] 1.5 `read_skill_file` operation (registry, read-only) and
+      `GET /api/skills/{name}/file?path=`
+- [ ] 1.6 Shared guidance renderer; console operator uses it
+- [ ] 1.7 Placeholder content for all six skills (frontmatter plus a short
+      body), so the catalog and tests are real
 
-## 2. Skill content
+## 2. Skill content — PR 2
 
-- [ ] 2.1 `workbench-factory` (router, `references/concepts.md`)
-- [ ] 2.2 `shipping-attempts` (+ `app-contract.md`, `writing-prompts.md`,
-      `scripts/check-deployment.sh`)
+- [ ] 2.1 `workbench-factory` body and `references/concepts.md`
+- [ ] 2.2 `shipping-attempts` (+ `app-contract.md`, `writing-prompts.md`)
 - [ ] 2.3 `working-the-board` (+ `stage-routing.md`)
 - [ ] 2.4 `changing-code` (+ `workspace-limits.md`, `publish-checklist.md`)
 - [ ] 2.5 `diagnosing-failures` (+ `failure-catalog.md`)
-- [ ] 2.6 `event-agents` (+ `placeholders.md`, `agent-tools.md`,
-      `scripts/send-test-webhook.sh`)
+- [ ] 2.6 `event-agents` body
+- [ ] 2.7 Content tests: tool mentions, links, 8 KiB guidance cap
 
-## 3. Surfaces (workbench-server)
+## 3. MCP surface (workbench-server) — PR 3
 
-- [ ] 3.1 HTTP route `GET /api/skills/{name}/files/{*path}`
-- [ ] 3.2 MCP: declare the Skills extension with directory reads; implement
+- [ ] 3.1 Declare the Skills extension with directory reads; implement
       `skills/list`, `skills/get`, `resources/directory/read`, and `skill://`
-      reads; remove `workbench://skills`
-- [ ] 3.3 Point `instructions` and the workflow prompts at the skills
-- [ ] 3.4 Console operator prompt: router body plus skill index
-- [ ] 3.5 Integration tests for HTTP, MCP, and the operator prompt
+      reads with caching hints
+- [ ] 3.2 Remove `workbench://skills` resources
+- [ ] 3.3 `instructions` = shared guidance; workflow prompts name their skill
+- [ ] 3.4 Integration tests, including rmcp `Skill::validate` on every
+      built-in and a digest round-trip
 
-## 4. Docs
+## 4. Docs — PR 3
 
-- [ ] 4.1 `docs/mcp-protocol-assessment.md` (P9 implemented), README MCP section
+- [ ] 4.1 `docs/architecture.md`, `docs/mcp-protocol-assessment.md` (P9),
+      README MCP section
 - [ ] 4.2 Verify skill: `skills/list` and a digest check

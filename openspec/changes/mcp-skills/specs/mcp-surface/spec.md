@@ -4,14 +4,15 @@
 
 The server SHALL declare the `io.modelcontextprotocol/skills` extension with
 directory reads. `skills/list` SHALL return every skill from the factory
-catalog, built-in skills first, each at `skill://<name>/SKILL.md` with
-frontmatter `name` and `description` and a manifest of every file: its
+catalog in catalog order, each at `skill://<name>/SKILL.md` with frontmatter
+`name` and `description` and a manifest of every file: its
 `skill://<name>/<path>` URI, `sha256:` digest, and size in bytes. `skills/get`
 SHALL return the same entry for one skill URI and error `-32602` for an
-unknown skill. `resources/read` of a skill file URI SHALL return the same bytes
-as `read_skill_file`, with its media type. `resources/directory/read` SHALL
-list the direct children of `skill://<name>/` and its subdirectories, marking
-directories `inode/directory`. Skill reads SHALL be cache-scoped `private`.
+unknown skill. `resources/read` of a skill file URI SHALL return the same text
+and media type as `read_skill_file`. `resources/directory/read` SHALL list the
+direct children of `skill://<name>/` and its subdirectories, marking
+directories `inode/directory`. `skills/list`, `skills/get`, and skill reads
+SHALL carry `ttlMs` and cache scope `private`.
 
 #### Scenario: List skills
 
@@ -35,19 +36,65 @@ directories `inode/directory`. Skill reads SHALL be cache-scoped `private`.
 - **WHEN** a client calls `skills/get` for `skill://missing/SKILL.md`
 - **THEN** the response is error `-32602`
 
-### Requirement: Instructions point to the factory skill
+### Requirement: Instructions carry the factory guidance
 
-The `server/discover` instructions SHALL tell the client to read
-`skill://workbench-factory/SKILL.md`, or call `get_skill` with
-`workbench-factory`, before starting work. Each workflow prompt SHALL name the
-built-in skill for its workflow.
+The `server/discover` instructions SHALL be the shared factory guidance, the
+same text the console operator receives, so they name `create_project`,
+`submit_attempt`, `wait_for_attempt`, and `skill://workbench-factory/SKILL.md`.
+Each workflow prompt SHALL name the built-in skill for its workflow.
 
 #### Scenario: Discover the guidance
 
 - **WHEN** a client calls `server/discover`
-- **THEN** the instructions mention `skill://workbench-factory/SKILL.md`
+- **THEN** the instructions equal the console operator's guidance text
 
 ## MODIFIED Requirements
+
+### Requirement: Project-first tool inventory
+
+The MCP `tools/list` response SHALL expose exactly these tools:
+`get_health`, `create_project`, `list_projects`, `get_project`,
+`update_project`, `delete_project`, `submit_attempt`, `list_attempts`,
+`get_attempt`, `list_deliveries`, `get_delivery`, `list_agents`, `create_agent`,
+`get_agent`, `update_agent`, `delete_agent`, `list_skills`, `create_skill`,
+`get_skill`, `read_skill_file`, `update_skill`, `delete_skill`,
+`list_triggers`, `create_trigger`, `get_trigger`, `update_trigger`,
+`delete_trigger`, `list_runs`, `get_run`, `wait_for_attempt`, `get_overview`,
+`get_board`, `create_stage`, `update_stage`, `delete_stage`,
+`create_work_item`, `get_work_item`, `update_work_item`, `move_work_item`,
+`delete_work_item`, and `start_work_item`.
+No job-shaped or legacy tool names SHALL be advertised. The inventory SHALL be
+generated from the shared operation registry, with `wait_for_attempt` as the
+only tool that has no HTTP counterpart. The same inventory SHALL be returned
+over every transport, in a deterministic order that does not change while the
+registry is unchanged.
+
+#### Scenario: Tool list is project-first
+
+- **WHEN** an MCP client calls `tools/list`
+- **THEN** the returned tool names are `get_health`, `create_project`,
+  `list_projects`, `get_project`, `update_project`, `delete_project`,
+  `submit_attempt`, `list_attempts`, `get_attempt`, `list_deliveries`,
+  `get_delivery`, `list_agents`, `create_agent`, `get_agent`, `update_agent`,
+  `delete_agent`, `list_skills`, `create_skill`, `get_skill`,
+  `read_skill_file`, `update_skill`, `delete_skill`, `list_triggers`,
+  `create_trigger`, `get_trigger`, `update_trigger`, `delete_trigger`,
+  `list_runs`, `get_run`, `wait_for_attempt`, `get_overview`, `get_board`,
+  `create_stage`, `update_stage`, `delete_stage`, `create_work_item`,
+  `get_work_item`, `update_work_item`, `move_work_item`, `delete_work_item`,
+  and `start_work_item`
+- **AND** the order is stable across calls
+
+#### Scenario: Removed tools are not callable
+
+- **WHEN** an MCP client calls a tool name outside that set
+- **THEN** the response is a JSON-RPC error with code `-32602`
+
+#### Scenario: Inventory matches across transports
+
+- **WHEN** a client lists tools once over stdio and once over HTTP
+- **THEN** both responses contain the same tool names, descriptions, titles,
+  input schemas, output schemas, and annotations
 
 ### Requirement: Agent, skill, trigger, and run tools
 
