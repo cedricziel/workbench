@@ -1007,3 +1007,69 @@ async fn submit_attempt_becomes_a_pollable_task() {
     assert_eq!(task["result"]["structuredContent"]["stage"], "deployed");
     assert_eq!(task["taskId"], task_id);
 }
+
+#[tokio::test]
+async fn server_card_and_catalog_are_public_and_cacheable() {
+    let (server, _dir, _db) = test_server().await;
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/mcp/server-card")
+        .header(header::HOST, "workbench.local")
+        .header("x-forwarded-proto", "https")
+        .body(Body::empty())
+        .unwrap();
+    let response = server.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/mcp-server-card+json"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .unwrap(),
+        "*"
+    );
+    let etag = response
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let card = common::json(response).await;
+    assert_eq!(card["name"], "org.58lab/workbench");
+    assert_eq!(card["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(card["remotes"][0]["url"], "https://workbench.local/mcp");
+    assert_eq!(
+        card["remotes"][0]["supportedProtocolVersions"],
+        json!(["2026-07-28"])
+    );
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/mcp/server-card")
+        .header(header::HOST, "workbench.local")
+        .header(header::IF_NONE_MATCH, etag)
+        .body(Body::empty())
+        .unwrap();
+    let response = server.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/.well-known/ai-catalog.json")
+        .header(header::HOST, "workbench.local")
+        .body(Body::empty())
+        .unwrap();
+    let response = server.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let catalog = common::json(response).await;
+    assert_eq!(catalog["specVersion"], "1.0");
+    assert_eq!(
+        catalog["entries"][0]["url"],
+        "https://workbench.local/mcp/server-card"
+    );
+}

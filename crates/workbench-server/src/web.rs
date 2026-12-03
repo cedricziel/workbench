@@ -55,6 +55,8 @@ pub fn router(state: AppState) -> Router {
             "/mcp",
             crate::mcp::http_service(Arc::clone(&state.factory), state.tasks.clone()),
         )
+        .route("/mcp/server-card", get(server_card))
+        .route("/.well-known/ai-catalog.json", get(ai_catalog))
         .route("/openapi.json", get(openapi))
         .route("/auth/login", get(auth::login))
         .route("/auth/callback", get(auth::callback))
@@ -156,6 +158,79 @@ async fn ui_asset(AxumPath(path): AxumPath<String>) -> Response {
     Response::builder()
         .header(header::CONTENT_TYPE, content_type(Path::new(&path)))
         .body(Body::from(file.contents()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Public, cacheable identity and connection metadata for this server.
+async fn server_card(headers: HeaderMap) -> Response {
+    let Some(base) = public_base(&headers) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let card = json!({
+        "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+        "name": "org.58lab/workbench",
+        "title": "Workbench",
+        "description": "A software factory: projects, build attempts, boards, and deployments.",
+        "version": env!("CARGO_PKG_VERSION"),
+        "repository": {
+            "url": "https://code.58lab.org/cedricziel/workbench",
+            "source": "forgejo"
+        },
+        "remotes": [{
+            "type": "streamable-http",
+            "url": format!("{base}/mcp"),
+            "supportedProtocolVersions": ["2026-07-28"]
+        }]
+    });
+    public_json(&headers, "application/mcp-server-card+json", card)
+}
+
+/// AI Catalog pointing at this server's card for domain-level discovery.
+async fn ai_catalog(headers: HeaderMap) -> Response {
+    let Some(base) = public_base(&headers) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let catalog = json!({
+        "specVersion": "1.0",
+        "entries": [{
+            "identifier": "urn:air:58lab.org:mcp:workbench",
+            "type": "application/mcp-server-card+json",
+            "url": format!("{base}/mcp/server-card")
+        }]
+    });
+    public_json(&headers, "application/ai-catalog+json", catalog)
+}
+
+/// The request's origin, preferring the proxy's forwarded scheme.
+fn public_base(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("https");
+    Some(format!("{scheme}://{host}"))
+}
+
+fn public_json(headers: &HeaderMap, content_type: &str, body: Value) -> Response {
+    let etag = format!("\"{}\"", env!("CARGO_PKG_VERSION"));
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        == Some(etag.as_str())
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &etag)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    let body = serde_json::to_vec(&body).unwrap_or_default();
+    Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .header(header::ETAG, etag)
+        .body(Body::from(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 

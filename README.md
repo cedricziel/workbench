@@ -92,6 +92,8 @@ or a slug. Renaming changes only the display name; deleting is a soft delete
 that hides the project and its app URL while keeping its records, repository,
 and deployments.
 
+`GET /mcp/server-card` publishes a Server Card (and `/.well-known/ai-catalog.json` an AI Catalog entry) so clients can discover the endpoint, protocol version, and repository before connecting.
+
 When a client declares the `io.modelcontextprotocol/tasks` extension, `submit_attempt` and `start_work_item` return a task handle instead of blocking; poll it with `tasks/get` and cancel with `tasks/cancel`. `wait_for_attempt` stays for clients without the extension.
 
 Four prompts encode the factory's workflows: `ship_feature`, `fix_failed_attempt`, `triage_board`, and `review_deployment`.
