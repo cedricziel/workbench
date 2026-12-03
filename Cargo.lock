@@ -4251,6 +4251,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "hmac 0.13.0",
+ "include_dir",
  "serde",
  "serde_json",
  "sha2 0.11.3",

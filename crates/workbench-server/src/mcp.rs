@@ -1958,9 +1958,9 @@ fn tool_error(message: impl Into<String>) -> Value {
 fn tools() -> Value {
     let mut inventory = api::mcp_tools();
     let wait = json!({
-        "name": "wait_for_attempt",
-        "title": "Wait for attempt",
-        "description": "Wait for an attempt to finish. Returns its latest state when it reaches a terminal stage or the timeout elapses; a timeout is not an error.",
+        "name": api::WAIT_FOR_ATTEMPT.name,
+        "title": api::WAIT_FOR_ATTEMPT.title,
+        "description": api::WAIT_FOR_ATTEMPT.description,
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,

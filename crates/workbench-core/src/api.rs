@@ -31,6 +31,21 @@ pub struct Operation {
     pub mcp: McpTool,
 }
 
+/// An MCP tool with no HTTP operation behind it.
+pub struct McpOnlyTool {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+}
+
+/// Long-polls an attempt; the server implements it because HTTP clients poll
+/// `get_attempt` instead.
+pub const WAIT_FOR_ATTEMPT: McpOnlyTool = McpOnlyTool {
+    name: "wait_for_attempt",
+    title: "Wait for attempt",
+    description: "Wait for an attempt to finish. Returns its latest state when it reaches a terminal stage or the timeout elapses; a timeout is not an error.",
+};
+
 pub const OPERATIONS: &[Operation] = &[
     Operation {
         id: "get_health",
