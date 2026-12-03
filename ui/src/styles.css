@@ -92,6 +92,14 @@ header {
   border-color: var(--accent);
 }
 
+.offline-banner {
+  padding: 0.45rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--warning);
+  font-size: 0.82rem;
+}
+
 .layout {
   flex: 1;
   min-height: 0;

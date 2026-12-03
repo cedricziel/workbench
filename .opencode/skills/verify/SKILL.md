@@ -180,6 +180,10 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
 curl -fsS "http://127.0.0.1:$PORT/mcp/server-card" \
   | python3 -c 'import json,sys; card=json.load(sys.stdin); assert card["remotes"][0]["supportedProtocolVersions"] == ["2026-07-28"], card'
 
+DELETED=$(curl -sS -X DELETE "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID")
+printf '%s' "$DELETED" | python3 -c 'import json,sys; assert json.load(sys.stdin)["deleted_at"]'
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
+
 if [ -n "${WORKBENCH_MODEL_API_KEY:-}" ]; then
   CHAT_THREAD=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/threads" \
     -H 'content-type: application/json' -d '{"title":"Chat smoke"}')
@@ -216,9 +220,19 @@ this exercises the middleware, bearer authenticator, and public routes.
 set -euo pipefail
 PORT=18788
 DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-auth.XXXXXX")
+DB=workbench-auth-$$
+docker run -d --name "$DB" -p 127.0.0.1::5432 \
+  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench \
+  -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
+DB_PORT=$(docker port "$DB" 5432/tcp | head -1 | sed 's/.*://')
+for _ in $(seq 1 60); do
+  docker exec "$DB" pg_isready -U workbench -d workbench >/dev/null 2>&1 && break
+  sleep 0.5
+done
 cargo build -p workbench-server
 WORKBENCH_ADDR=127.0.0.1:$PORT \
 WORKBENCH_DATA_DIR="$DATA" \
+WORKBENCH_DATABASE_URL="postgres://workbench:workbench@127.0.0.1:$DB_PORT/workbench" \
 WORKBENCH_AUTH=oidc \
 WORKBENCH_AUTH_ISSUER=http://127.0.0.1:1/oauth2/openid/workbench \
 WORKBENCH_AUTH_CLIENT_ID=workbench \
@@ -228,8 +242,8 @@ WORKBENCH_AUTH_COOKIE_SECURE=false \
 WORKBENCH_AUTH_API_TOKENS=ci=smoke-token \
   ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
 PID=$!
-trap 'kill $PID 2>/dev/null || true; rm -rf "$DATA"' EXIT
-sleep 0.7
+trap 'kill $PID 2>/dev/null || true; docker rm -f "$DB" >/dev/null 2>&1 || true; rm -rf "$DATA"' EXIT
+for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break; sleep 0.1; done
 
 # Public health, protected API, protected console.
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/health")" = "200" ]
@@ -249,6 +263,18 @@ curl -fsS -H 'authorization: Bearer smoke-token' \
   | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 49'
 curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/auth/me" \
   | python3 -c 'import json,sys; me=json.load(sys.stdin); assert me["authenticated"] and me["username"] == "ci"'
+
+# PWA install files are public and revalidate; hashed assets stay protected
+# and are immutable once authenticated. Needs the UI build from step 1.
+for path in /manifest.webmanifest /sw.js /icons/icon-192.png; do
+  curl -fsS -D - -o /dev/null "http://127.0.0.1:$PORT$path" \
+    | grep -qi '^cache-control: no-cache'
+done
+grep -q 'PREFIX + "[0-9a-f]\{16\}"' crates/workbench-server/static/sw.js
+ASSET=$(grep -o '/assets/index-[^"]*\.js' crates/workbench-server/static/index.html | head -1)
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT$ASSET")" = "302" ]
+curl -fsS -H 'authorization: Bearer smoke-token' -D - -o /dev/null "http://127.0.0.1:$PORT$ASSET" \
+  | grep -qi '^cache-control: private, max-age=31536000, immutable'
 ```
 
 ## 4. MCP smoke test
@@ -524,6 +550,11 @@ PY
 - UI SSE parser, project API client, and build (`pnpm test`, `pnpm build`).
 - UI production bundle boots and renders the console (`pnpm test:e2e`, which
   builds and serves the bundle with `vite preview`).
+- PWA: manifest, icons and a build-stamped `sw.js` in the build output; the
+  worker's precache, cache replacement, offline shell and pass-through rules
+  (`pnpm test`); the production bundle registering the worker and reloading
+  offline into the cached shell with the offline banner (`pnpm test:e2e`);
+  public install files and cache headers (step 3).
 - UI sidebar: create, select, rename, and delete projects. Open `/` against the
   smoke-test server and confirm the sidebar updates without a reload. When a
   browser is unavailable, the project API calls above cover the same paths.

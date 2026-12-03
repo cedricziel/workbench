@@ -31,6 +31,10 @@ use workbench_core::{
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 static UI_ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
+/// Stable-named files must revalidate so a deploy is picked up immediately.
+const REVALIDATE: &str = "no-cache";
+/// Vite content-hashes everything under `assets/`; `private` because it sits behind auth.
+const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 const MAX_WEBHOOK_BODY: usize = 1024 * 1024;
 
 #[derive(Clone)]
@@ -53,6 +57,9 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{slug}/board", get(index))
         .route("/projects/{slug}/chat", get(index))
         .route("/assets/{*path}", get(ui_asset))
+        .route("/manifest.webmanifest", get(web_manifest))
+        .route("/sw.js", get(service_worker))
+        .route("/icons/{*path}", get(ui_icon))
         .route_service(
             "/mcp",
             crate::mcp::http_service(Arc::clone(&state.factory), state.tasks.clone()),
@@ -163,18 +170,34 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn index() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, REVALIDATE)], Html(INDEX_HTML))
 }
 
-/// Vite emits hashed files under `assets/`; they are embedded at compile time.
 async fn ui_asset(AxumPath(path): AxumPath<String>) -> Response {
-    let path = format!("assets/{}", path.trim_start_matches('/'));
-    let Some(file) = UI_ASSETS.get_file(&path) else {
+    embedded_file(&UI_ASSETS, &format!("assets/{path}"), IMMUTABLE)
+}
+
+async fn ui_icon(AxumPath(path): AxumPath<String>) -> Response {
+    embedded_file(&UI_ASSETS, &format!("icons/{path}"), REVALIDATE)
+}
+
+async fn web_manifest() -> Response {
+    embedded_file(&UI_ASSETS, "manifest.webmanifest", REVALIDATE)
+}
+
+async fn service_worker() -> Response {
+    embedded_file(&UI_ASSETS, "sw.js", REVALIDATE)
+}
+
+/// Serves a file from the embedded UI build; the cache policy applies only to hits.
+fn embedded_file(dir: &Dir<'static>, path: &str, cache_control: &'static str) -> Response {
+    let Some(file) = dir.get_file(path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     Response::builder()
-        .header(header::CONTENT_TYPE, content_type(Path::new(&path)))
+        .header(header::CONTENT_TYPE, content_type(Path::new(path)))
+        .header(header::CACHE_CONTROL, cache_control)
         .body(Body::from(file.contents()))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -1750,6 +1773,7 @@ fn content_type(path: &Path) -> &'static str {
         Some("css") => "text/css; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
         Some("json") => "application/json",
+        Some("webmanifest") => "application/manifest+json",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
@@ -1825,8 +1849,45 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use include_dir::{DirEntry, File};
     use tokio::sync::broadcast;
     use workbench_core::Event;
+
+    static FIXTURE: Dir<'static> = Dir::new(
+        "",
+        &[
+            DirEntry::File(File::new("manifest.webmanifest", b"{}")),
+            DirEntry::File(File::new("assets/index-abc.js", b"1")),
+        ],
+    );
+
+    fn cache_control(response: &Response) -> Option<&str> {
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+    }
+
+    #[test]
+    fn embedded_files_carry_their_type_and_cache_policy() {
+        let manifest = embedded_file(&FIXTURE, "manifest.webmanifest", REVALIDATE);
+        assert_eq!(manifest.status(), StatusCode::OK);
+        assert_eq!(
+            manifest.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/manifest+json"
+        );
+        assert_eq!(cache_control(&manifest), Some("no-cache"));
+
+        let asset = embedded_file(&FIXTURE, "assets/index-abc.js", IMMUTABLE);
+        assert_eq!(
+            cache_control(&asset),
+            Some("private, max-age=31536000, immutable")
+        );
+
+        let missing = embedded_file(&FIXTURE, "assets/missing.js", IMMUTABLE);
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(cache_control(&missing), None);
+    }
 
     fn deployment_event(seq: u64) -> PublishedEvent {
         PublishedEvent {

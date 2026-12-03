@@ -4,6 +4,7 @@ import { BoardPage } from "./BoardPage";
 import { ChatPage } from "./ChatPage";
 import { OverviewPage } from "./OverviewPage";
 import { ProjectSidebar } from "./ProjectSidebar";
+import { OfflineBanner } from "./pwa";
 import { useLiveProjects } from "./live";
 import {
   createProject,
@@ -248,6 +249,7 @@ export default function App() {
             )}
           </span>
         </header>
+        <OfflineBanner />
 
         <div className="layout">
           <nav className="rail" aria-label="Destinations">

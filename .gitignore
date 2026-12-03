@@ -7,5 +7,8 @@ __pycache__/
 /ui/dist
 /crates/workbench-server/static/assets
 /crates/workbench-server/static/index.html
+/crates/workbench-server/static/icons
+/crates/workbench-server/static/manifest.webmanifest
+/crates/workbench-server/static/sw.js
 /ui/test-results
 /ui/playwright-report
