@@ -113,6 +113,16 @@ impl ChatService {
             status: ChatStatus::Running,
         };
         let resumed_len = transcript.content.len();
+        // Stored before any work, and again after each tool result, so a
+        // server that dies mid-run leaves an incomplete reply, never a lost
+        // turn or an unrecorded write.
+        self.persist_turn(
+            request.thread_id,
+            &prior_messages,
+            Some(&transcript),
+            MessageStatus::Incomplete,
+        )
+        .await?;
 
         // Every exit persists the turn: a disconnect keeps the partial reply
         // as `incomplete` instead of dropping the conversation.
@@ -193,6 +203,13 @@ impl ChatService {
                     *rendered_error = is_error;
                 }
                 settled.push(call_id);
+                self.persist_turn(
+                    request.thread_id,
+                    &prior_messages,
+                    Some(&transcript),
+                    MessageStatus::Incomplete,
+                )
+                .await?;
                 if frames
                     .send(ChatFrame::Content(continuation(
                         &transcript,
