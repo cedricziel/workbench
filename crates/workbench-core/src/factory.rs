@@ -2147,6 +2147,7 @@ mod tests {
             loop {
                 let detail = h.factory.work_item(project.id, item.id).await.unwrap();
                 if detail.attempts.len() >= 4
+                    && detail.item.retry_count == 3
                     && detail
                         .attempts
                         .iter()
