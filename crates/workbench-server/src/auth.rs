@@ -181,19 +181,23 @@ fn credentials(headers: &HeaderMap) -> RequestCredentials {
     }
 }
 
+/// Install metadata is public: browsers fetch the manifest without cookies.
 fn is_public(path: &str) -> bool {
-    matches!(
-        path,
-        "/api/health"
-            | "/auth/login"
-            | "/auth/callback"
-            | "/auth/logout"
-            | "/webhooks/forgejo"
-            | "/webhooks/github"
-            | "/mcp/server-card"
-            | "/.well-known/ai-catalog.json"
-            | "/.well-known/oauth-protected-resource"
-    )
+    path.starts_with("/icons/")
+        || matches!(
+            path,
+            "/api/health"
+                | "/auth/login"
+                | "/auth/callback"
+                | "/auth/logout"
+                | "/webhooks/forgejo"
+                | "/webhooks/github"
+                | "/mcp/server-card"
+                | "/.well-known/ai-catalog.json"
+                | "/.well-known/oauth-protected-resource"
+                | "/manifest.webmanifest"
+                | "/sw.js"
+        )
 }
 
 fn wants_json(path: &str) -> bool {
@@ -277,6 +281,9 @@ mod tests {
             "/auth/logout",
             "/webhooks/forgejo",
             "/webhooks/github",
+            "/manifest.webmanifest",
+            "/sw.js",
+            "/icons/icon-192.png",
         ] {
             assert!(is_public(path), "{path}");
         }
@@ -287,6 +294,8 @@ mod tests {
             "/apps/projects/x/",
             "/auth/me",
             "/webhooks/gitlab",
+            "/assets/index.js",
+            "/icons",
         ] {
             assert!(!is_public(path), "{path}");
         }

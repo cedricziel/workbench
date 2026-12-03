@@ -183,6 +183,18 @@ async fn unauthenticated_surfaces_are_challenged() {
     let health = get(router, "/api/health", &[]).await;
     assert_eq!(health.status(), StatusCode::OK);
 
+    // The UI may not be built here, so a public file can be 200 or 404.
+    for path in ["/manifest.webmanifest", "/sw.js", "/icons/icon-192.png"] {
+        let response = get(router, path, &[]).await;
+        assert!(
+            matches!(response.status(), StatusCode::OK | StatusCode::NOT_FOUND),
+            "{path}: {}",
+            response.status()
+        );
+    }
+    let asset = get(router, "/assets/index.js", &[]).await;
+    assert_eq!(asset.status(), StatusCode::FOUND);
+
     let login = get(router, "/auth/login", &[]).await;
     assert_eq!(login.status(), StatusCode::FOUND);
     assert!(location(&login).starts_with("https://idp.example.test/authorize"));
