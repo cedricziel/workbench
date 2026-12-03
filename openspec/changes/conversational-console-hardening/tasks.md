@@ -19,7 +19,7 @@
 - [x] 5.6 Add live-region and label semantics (`role="log"`, `aria-live`, `aria-busy`, labeled controls); verify a snapshot exposes the log and labels.
 - [x] 5.7 Set `unstable_insertNewlineOnTouchEnter` and an explicit Send button on touch; verify Enter inserts a newline on a coarse pointer.
 - [x] 5.8 Move the CSS to light/dark palettes and ensure status is not color-only; verify both schemes render readable cards and badges.
-- [ ] 5.9 Add a project-scope context with `refreshProjects`/`selectProject`/`selectThread`; verify a project created in an unscoped thread is selected, and switching projects reloads the per-project thread list without reassigning the active thread.
+- [x] 5.9 Add a project-scope context with `refreshProjects`/`selectProject`/`selectThread`; verify a project created in an unscoped thread is selected, and switching projects reloads the per-project thread list without reassigning the active thread.
 - [x] 5.10 Split the Markdown and tool renderers with lazy imports or Vite manual chunks; verify the initial chunk warning is gone and the console still renders.
 
 ## 6. Reasoning
