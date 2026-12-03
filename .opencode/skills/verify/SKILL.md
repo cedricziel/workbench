@@ -139,6 +139,8 @@ curl -fsS "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/diff" \
 curl -fsS -X POST "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/checks" \
   -H 'content-type: application/json' -d '{"check":"fmt"}' \
   | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["check"] == "fmt" and not r["timed_out"], r'
+# Publishing needs a configured forge; the integration contract test covers it
+# with a fake adapter. Do not publish against the local adapter.
 curl -fsS -X DELETE "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID" \
   | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "closed"'
 
@@ -156,7 +158,7 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'mcp-protocol-version: 2026-07-28' \
   -H 'mcp-method: tools/list' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
-  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 48, names; print(names)'
+  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 49, names; print(names)'
 
 curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'content-type: application/json' \
@@ -202,7 +204,7 @@ fi
 `/api/health` must report `status: ok` with one project and one attempt.
 `GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
 built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
-`POST /mcp` must answer `server/discover`, expose the same forty-eight tools, and read a project resource, and `/api/chat` must stream `[DONE]`
+`POST /mcp` must answer `server/discover`, expose the same forty-nine tools, and read a project resource, and `/api/chat` must stream `[DONE]`
 with a model configured or return `503` without one.
 
 ## 3. Auth smoke test
@@ -244,7 +246,7 @@ curl -fsS -H 'authorization: Bearer smoke-token' \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -H 'mcp-protocol-version: 2026-07-28' -H 'mcp-method: tools/list' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
-  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 48'
+  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 49'
 curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/auth/me" \
   | python3 -c 'import json,sys; me=json.load(sys.stdin); assert me["authenticated"] and me["username"] == "ci"'
 ```

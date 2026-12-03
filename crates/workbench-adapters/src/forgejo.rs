@@ -200,6 +200,16 @@ impl Repository for ForgejoRepository {
         crate::git::diff(&self.git, dir).await
     }
 
+    async fn publish_branch(
+        &self,
+        _project: &Project,
+        dir: &std::path::Path,
+        branch: &str,
+        message: &str,
+    ) -> Result<()> {
+        crate::git::publish_branch(&self.git, dir, branch, message).await
+    }
+
     async fn commit_and_push(
         &self,
         _project: &Project,
@@ -216,7 +226,7 @@ impl Repository for ForgejoRepository {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -224,20 +234,20 @@ mod tests {
     use tokio::sync::Mutex;
 
     #[derive(Debug, Clone)]
-    struct Recorded {
-        method: String,
-        path: String,
-        authorization: Option<String>,
-        body: String,
+    pub(crate) struct Recorded {
+        pub(crate) method: String,
+        pub(crate) path: String,
+        pub(crate) authorization: Option<String>,
+        pub(crate) body: String,
     }
 
-    struct MockForgejo {
-        host: String,
+    pub(crate) struct MockForgejo {
+        pub(crate) host: String,
         requests: Arc<Mutex<Vec<Recorded>>>,
     }
 
     impl MockForgejo {
-        async fn start(responses: Vec<(u16, String)>) -> Self {
+        pub(crate) async fn start(responses: Vec<(u16, String)>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -274,7 +284,7 @@ mod tests {
             }
         }
 
-        async fn requests(&self) -> Vec<Recorded> {
+        pub(crate) async fn requests(&self) -> Vec<Recorded> {
             self.requests.lock().await.clone()
         }
     }

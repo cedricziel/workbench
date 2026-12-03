@@ -7,7 +7,7 @@ use crate::auth::{
 use crate::domain::{
     AppKind, Artifact, Attempt, AttemptId, ChatDelta, ChatMessage, ChatToolCall, ChatTurn,
     CodeWorkspace, CodeWorkspaceId, Counts, Deployment, GeneratedProject, GenerationRequest,
-    Manifest, Project, ProjectId, RepoDiff, ThreadId, ToolDefinition,
+    Manifest, NewPullRequest, Project, ProjectId, PullRequest, RepoDiff, ThreadId, ToolDefinition,
 };
 use crate::ports::{Agent, Builder, ChatModel, Deployer, Repository, Store};
 use crate::{Error, Result};
@@ -26,6 +26,8 @@ struct RepositoryState {
     attached: Vec<String>,
     checkouts: Vec<(String, PathBuf)>,
     commits: Vec<(AttemptId, String)>,
+    published: Vec<(String, String)>,
+    diff: RepoDiff,
     fail_provision: bool,
     fail_checkout: bool,
     fail_push: bool,
@@ -74,6 +76,31 @@ impl FakeRepository {
 
     pub fn attached(&self) -> Vec<String> {
         self.state().attached.clone()
+    }
+
+    pub fn set_changes(&self, changed: bool) {
+        let mut state = self.state();
+        state.diff = RepoDiff {
+            status: if changed {
+                vec![" M src/main.rs".to_string()]
+            } else {
+                Vec::new()
+            },
+            diff: if changed {
+                "diff --git a/src/main.rs b/src/main.rs\n".to_string()
+            } else {
+                String::new()
+            },
+            truncated: false,
+        };
+    }
+
+    pub fn published_branches(&self) -> Vec<String> {
+        self.state()
+            .published
+            .iter()
+            .map(|(branch, _)| branch.clone())
+            .collect()
     }
 
     pub fn commits(&self) -> usize {
@@ -125,11 +152,20 @@ impl Repository for FakeRepository {
     }
 
     async fn diff(&self, _dir: &Path) -> Result<RepoDiff> {
-        Ok(RepoDiff {
-            status: Vec::new(),
-            diff: String::new(),
-            truncated: false,
-        })
+        Ok(self.state().diff.clone())
+    }
+
+    async fn publish_branch(
+        &self,
+        _project: &Project,
+        _dir: &Path,
+        branch: &str,
+        message: &str,
+    ) -> Result<()> {
+        self.state()
+            .published
+            .push((branch.to_string(), message.to_string()));
+        Ok(())
     }
 
     async fn commit_and_push(
@@ -783,6 +819,59 @@ impl crate::ports::CheckRunner for FakeCheckRunner {
             timed_out: false,
             duration_ms: 1,
         })
+    }
+}
+
+/// Records pull requests and returns one stable URL.
+pub struct FakePullRequests {
+    state: Mutex<Vec<NewPullRequest>>,
+}
+
+impl FakePullRequests {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn requests(&self) -> Vec<NewPullRequest> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+}
+
+impl Default for FakePullRequests {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl crate::ports::PullRequests for FakePullRequests {
+    fn supports(&self) -> bool {
+        true
+    }
+
+    async fn open(&self, _project: &Project, request: NewPullRequest) -> Result<PullRequest> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(request);
+        Ok(PullRequest {
+            number: 1,
+            url: "https://forge.test/cedricziel/workbench/pulls/1".to_string(),
+        })
+    }
+
+    async fn find(&self, _project: &Project, _branch: &str) -> Result<Option<PullRequest>> {
+        Ok(Some(PullRequest {
+            number: 1,
+            url: "https://forge.test/cedricziel/workbench/pulls/1".to_string(),
+        }))
     }
 }
 

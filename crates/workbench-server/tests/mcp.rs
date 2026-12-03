@@ -91,6 +91,7 @@ async fn tool_inventory_is_project_first() {
             "delete_workspace_file",
             "get_workspace_diff",
             "run_workspace_check",
+            "publish_workspace",
             "wait_for_attempt",
         ]
     );
@@ -131,6 +132,7 @@ async fn tool_inventory_is_project_first() {
     assert_eq!(required("delete_workspace_file"), json!(["id", "path"]));
     assert_eq!(required("get_workspace_diff"), json!(["id"]));
     assert_eq!(required("run_workspace_check"), json!(["id", "check"]));
+    assert_eq!(required("publish_workspace"), json!(["id", "title"]));
 }
 
 #[tokio::test]

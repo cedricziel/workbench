@@ -760,7 +760,7 @@ pub struct CodeWorkspaceDeletion {
 }
 
 /// Difference between a workspace checkout and its base commit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoDiff {
     pub status: Vec<String>,
     pub diff: String,
@@ -805,6 +805,29 @@ pub struct CheckResult {
     pub truncated: bool,
     pub timed_out: bool,
     pub duration_ms: u64,
+}
+
+/// A pull request to open for a workspace branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPullRequest {
+    pub branch: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// Reference to an opened pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequest {
+    pub number: u64,
+    pub url: String,
+}
+
+/// What a publish returned and stored on the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedWorkspace {
+    pub branch: String,
+    pub pull_request_url: String,
 }
 
 /// Lowercase, hyphen-separated ASCII. Falls back to nothing rather than

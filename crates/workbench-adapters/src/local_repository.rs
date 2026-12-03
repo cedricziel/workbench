@@ -96,6 +96,16 @@ impl Repository for LocalRepository {
         crate::git::diff(&self.git, dir).await
     }
 
+    async fn publish_branch(
+        &self,
+        _project: &Project,
+        dir: &Path,
+        branch: &str,
+        message: &str,
+    ) -> Result<()> {
+        crate::git::publish_branch(&self.git, dir, branch, message).await
+    }
+
     async fn commit_and_push(
         &self,
         _project: &Project,
@@ -192,6 +202,49 @@ mod tests {
 
         let err = repository.provision("coffee-shop").await.unwrap_err();
         assert!(matches!(err, Error::Repository(_)));
+    }
+
+    #[tokio::test]
+    async fn publish_branch_pushes_a_branch_and_leaves_main_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repository, worktrees, _, _) = layout(dir.path());
+        let (project, bare) = project(&repository, "notes").await;
+        let attempt = AttemptId::new_v4();
+        let worktree = worktrees.join(attempt.to_string());
+
+        repository.checkout(&project, &worktree).await.unwrap();
+        tokio::fs::write(worktree.join("index.html"), "<h1>one</h1>")
+            .await
+            .unwrap();
+        repository
+            .commit_and_push(&project, attempt, &worktree, "add a page")
+            .await
+            .unwrap();
+        let main_head = git(&bare, &["rev-parse", "main"]);
+
+        tokio::fs::write(worktree.join("index.html"), "<h1>two</h1>")
+            .await
+            .unwrap();
+        repository
+            .publish_branch(&project, &worktree, "workbench/ws-test", "change the page")
+            .await
+            .unwrap();
+
+        assert_eq!(git(&bare, &["rev-parse", "main"]), main_head);
+        assert_eq!(
+            git(&bare, &["log", "workbench/ws-test", "-1", "--format=%s"]),
+            "change the page"
+        );
+        assert_eq!(
+            git(&bare, &["show", "workbench/ws-test:index.html"]),
+            "<h1>two</h1>"
+        );
+
+        let err = repository
+            .publish_branch(&project, &worktree, "main", "nope")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
     }
 
     #[tokio::test]

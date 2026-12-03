@@ -1073,6 +1073,28 @@ impl Toolset {
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
+            "publish_workspace" => {
+                if let Err(err) = only_keys(object, &["id", "title", "body"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let title = match object.get("title") {
+                    Some(Value::String(title)) => title.clone(),
+                    _ => return Ok(tool_error("`title` must be a string")),
+                };
+                let body = match object.get("body") {
+                    None => String::new(),
+                    Some(Value::String(body)) => body.clone(),
+                    Some(_) => return Ok(tool_error("`body` must be a string")),
+                };
+                match self.factory.publish_workspace(id, &title, &body).await {
+                    Ok(result) => Ok(tool_result(json!(result), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
             other => Err((-32602, format!("unknown tool: {other}"))),
         }
     }
