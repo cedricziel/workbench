@@ -2,15 +2,16 @@
 
 ### Requirement: Skills extension
 
-The server SHALL declare the `io.modelcontextprotocol/skills` extension without
+The server SHALL declare the `io.modelcontextprotocol/skills` extension with
 directory reads. `skills/list` SHALL return every skill from the factory
 catalog, built-in skills first, each at `skill://<name>/SKILL.md` with
-frontmatter `name` and `description` and a manifest of one resource: the
-`SKILL.md` URI, its `sha256:` digest, and its size in bytes. `skills/get` SHALL
-return the same entry for one skill URI and error `-32602` for an unknown
-skill. `resources/read` of a skill URI SHALL return `text/markdown` whose bytes
-match the manifest: YAML frontmatter with `name` and `description`, a blank
-line, then the body. Skill reads SHALL be cache-scoped `private`.
+frontmatter `name` and `description` and a manifest of every file: its
+`skill://<name>/<path>` URI, `sha256:` digest, and size in bytes. `skills/get`
+SHALL return the same entry for one skill URI and error `-32602` for an
+unknown skill. `resources/read` of a skill file URI SHALL return the same bytes
+as `read_skill_file`, with its media type. `resources/directory/read` SHALL
+list the direct children of `skill://<name>/` and its subdirectories, marking
+directories `inode/directory`. Skill reads SHALL be cache-scoped `private`.
 
 #### Scenario: List skills
 
@@ -18,11 +19,16 @@ line, then the body. Skill reads SHALL be cache-scoped `private`.
 - **THEN** the first skill is `skill://workbench-factory/SKILL.md`
 - **AND** stored skills follow with their own URIs
 
-#### Scenario: Read a skill and verify it
+#### Scenario: Read a skill file and verify it
 
-- **WHEN** a client calls `skills/get` for a stored skill and reads its URI
-- **THEN** the text starts with frontmatter naming the skill
-- **AND** its size and digest match the manifest entry
+- **WHEN** a client calls `skills/get` for `shipping-attempts` and reads each
+  manifest URI
+- **THEN** each file's size and digest match the manifest entry
+
+#### Scenario: Browse a skill directory
+
+- **WHEN** a client reads the directory `skill://shipping-attempts/`
+- **THEN** the children include `SKILL.md` and the directory `references/`
 
 #### Scenario: Unknown skill
 
@@ -33,7 +39,8 @@ line, then the body. Skill reads SHALL be cache-scoped `private`.
 
 The `server/discover` instructions SHALL tell the client to read
 `skill://workbench-factory/SKILL.md`, or call `get_skill` with
-`workbench-factory`, before starting work.
+`workbench-factory`, before starting work. Each workflow prompt SHALL name the
+built-in skill for its workflow.
 
 #### Scenario: Discover the guidance
 
@@ -41,6 +48,36 @@ The `server/discover` instructions SHALL tell the client to read
 - **THEN** the instructions mention `skill://workbench-factory/SKILL.md`
 
 ## MODIFIED Requirements
+
+### Requirement: Agent, skill, trigger, and run tools
+
+The MCP surface SHALL expose the event-agent management operations from the
+shared registry: `list_deliveries`, `get_delivery`, `list_agents`,
+`create_agent`, `get_agent`, `update_agent`, `delete_agent`, `list_skills`,
+`create_skill`, `get_skill`, `read_skill_file`, `update_skill`,
+`delete_skill`, `list_triggers`, `create_trigger`, `get_trigger`,
+`update_trigger`, `delete_trigger`, `list_runs`, and `get_run`. Each SHALL
+accept the same arguments as its HTTP operation and return the same JSON.
+Referenced agents, skills, and triggers SHALL NOT be deleted while another
+definition references them.
+
+#### Scenario: Manage agent definitions over MCP
+
+- **WHEN** a client creates an agent, reads it, updates it, and deletes it
+- **THEN** each result is not an error and carries the definition JSON
+- **AND** deleting a referenced agent returns a tool error
+
+#### Scenario: Read deliveries and runs over MCP
+
+- **WHEN** a client calls `list_deliveries`, `get_delivery`, `list_runs`, or
+  `get_run` for an existing record
+- **THEN** the result is the same JSON as the HTTP endpoint
+
+#### Scenario: Read a skill file over MCP
+
+- **WHEN** a client calls `read_skill_file` for `workbench-factory` and
+  `references/tools.md`
+- **THEN** the result is the same JSON as the HTTP endpoint
 
 ### Requirement: Factory resources
 
