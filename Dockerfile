@@ -30,6 +30,7 @@ FROM rust:slim-bookworm AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/* \
+    && rustup component add rustfmt clippy \
     && useradd --system --uid 10001 --create-home workbench \
     && mkdir -p /data \
     && chown -R workbench:workbench /data /usr/local/cargo /usr/local/rustup
