@@ -474,24 +474,27 @@ Agent, skill, and trigger management (`list`, `create`, `get`, `update`,
 `list_runs`, `get_run`) are generated from the same registry. Webhook ingress
 has no MCP tool.
 
-Successful results carry the JSON as text content and as `structuredContent`
-(objects as-is, arrays wrapped as `{"items": [...]}`). Each tool advertises
-`readOnlyHint` and no destructive or open-world behavior. Argument problems
-return a tool result with `isError: true`; an unknown tool name is a JSON-RPC
-error `-32602`.
+Successful results carry the JSON as text content and the exact value as
+`structuredContent`; arrays stay arrays. Every result includes
+`resultType: "complete"`. Each tool advertises a `title`, `readOnlyHint`, a
+correct `destructiveHint` (true for every delete), an `idempotentHint`, and a
+self-contained `outputSchema`. Argument problems return a tool result with
+`isError: true`; an unknown tool name is a JSON-RPC error `-32602`.
 
-The same toolset is served over two transports:
+The same toolset is served over two transports by the official `rmcp` SDK:
 
 - **stdio**, line-delimited JSON-RPC 2.0, for local MCP clients. Logs go to
   stderr so stdout stays protocol-clean.
 - **Streamable HTTP** at `POST /mcp`, stateless: no `Mcp-Session-Id`, no
-  server-initiated stream. Requests return `application/json`; notifications
-  return `202`; `GET`/`DELETE` return `405`. A present `Origin` must match the
-  request host or the server returns `403`.
+  server-initiated stream. Every request carries `MCP-Protocol-Version`,
+  `Mcp-Method`, and (for tool calls) `Mcp-Name`; requests return
+  `application/json`; notifications return `202`; `GET`/`DELETE` return `405`.
+  A present `Origin` must match the request host or the server returns `403`.
 
 The chat orchestrator calls this same toolset, so a capability added for
-external agents is immediately available in the console. The server reports
-protocol version `2024-11-05`; notifications are not answered.
+external agents is immediately available in the console. The server supports
+protocol revision `2026-07-28` only; `server/discover` reports it and legacy
+`initialize` handshakes are refused.
 
 Example MCP client config (stdio):
 

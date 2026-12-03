@@ -1,7 +1,14 @@
+use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::service::RequestContext;
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use rmcp::transport::streamable_http_server::tower::{
+    StreamableHttpServerConfig, StreamableHttpService,
+};
+use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use uuid::Uuid;
 use workbench_core::{
     api, AgentDefinition, AgentPatch, Attempt, Factory, Forge, Priority, Skill, SkillPatch,
@@ -946,93 +953,124 @@ impl Toolset {
         }
     }
 
-    pub async fn handle_message(&self, message: Value) -> Option<Value> {
-        // Notifications carry no id and must not be answered.
-        let id = message.get("id").cloned()?;
-        let method = message
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-
-        let result = match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "workbench",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "instructions": "Call create_project (or find an existing project with list_projects or get_project by id or slug), then submit_attempt, then wait_for_attempt until the attempt is terminal, and report the deployment URL. Rename with update_project and retire a project with delete_project."
-            })),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(self.tools()),
-            "tools/call" => {
-                let params = message.get("params").cloned().unwrap_or(Value::Null);
-                let name = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or((-32602, "missing tool name".to_string()));
-                match name {
-                    Ok(name) => {
-                        let args = params
-                            .get("arguments")
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
-                        self.call(name, args).await
-                    }
-                    Err(err) => Err(err),
-                }
-            }
-            _ => Err((-32601, format!("method not found: {method}"))),
-        };
-
-        Some(match result {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err((code, message)) => error_response(id, code, &message),
-        })
+    /// The registry catalog parsed into MCP tool models, including the
+    /// MCP-only `wait_for_attempt` helper.
+    pub fn wire_tools(&self) -> Vec<rmcp::model::Tool> {
+        self.tools()
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .map(|tool| {
+                        serde_json::from_value(tool.clone())
+                            .expect("registry tool is a valid MCP tool")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
-    pub async fn handle_line(&self, line: &str) -> Option<Value> {
-        match serde_json::from_str::<Value>(line) {
-            Ok(message) => self.handle_message(message).await,
-            Err(_) => Some(error_response(
-                Value::Null,
-                -32700,
-                "parse error: expected a JSON-RPC message",
+    fn tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.wire_tools().into_iter().find(|tool| tool.name == name)
+    }
+}
+
+const INSTRUCTIONS: &str = "Call create_project (or find an existing project with list_projects or get_project by id or slug), then submit_attempt, then wait_for_attempt until the attempt is terminal, and report the deployment URL. Rename with update_project and retire a project with delete_project.";
+
+/// The MCP server. One handler is shared by the stdio and Streamable HTTP
+/// transports; all state lives in the [`Factory`], never in the handler.
+#[derive(Clone)]
+pub struct WorkbenchHandler {
+    toolset: Toolset,
+}
+
+impl WorkbenchHandler {
+    pub fn new(factory: Arc<Factory>) -> Self {
+        Self {
+            toolset: Toolset::new(factory),
+        }
+    }
+}
+
+impl ServerHandler for WorkbenchHandler {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        let mut info = rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        );
+        info.protocol_version = rmcp::model::ProtocolVersion::V_2026_07_28;
+        info.server_info = rmcp::model::Implementation::new("workbench", env!("CARGO_PKG_VERSION"));
+        info.instructions = Some(INSTRUCTIONS.to_string());
+        info
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [rmcp::model::ProtocolVersion]> {
+        Cow::Borrowed(&[rmcp::model::ProtocolVersion::V_2026_07_28])
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::ListToolsResult, ErrorData> {
+        Ok(
+            rmcp::model::ListToolsResult::with_all_items(self.toolset.wire_tools())
+                .with_ttl_ms(300_000)
+                .with_cache_scope(rmcp::model::CacheScope::Public),
+        )
+    }
+
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.toolset.tool(name)
+    }
+
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::CallToolResponse, ErrorData> {
+        let arguments = request
+            .arguments
+            .map(Value::Object)
+            .unwrap_or_else(|| json!({}));
+        match self.toolset.call(&request.name, arguments).await {
+            Ok(value) => Ok(call_tool_result(value).into()),
+            Err((code, message)) => Err(ErrorData::new(
+                rmcp::model::ErrorCode(code as i32),
+                message,
+                None,
             )),
         }
     }
 }
 
 /// MCP stdio transport: one JSON-RPC message per line, responses on stdout,
-/// logs on stderr. Any MCP client can drive the factory through these tools.
+/// logs on stderr. The protocol lifecycle and framing belong to rmcp.
 pub async fn serve_stdio(factory: Arc<Factory>) -> anyhow::Result<()> {
-    let toolset = Toolset::new(factory);
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut out = BufWriter::new(tokio::io::stdout());
-
-    while let Some(line) = lines.next_line().await? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(response) = toolset.handle_line(&line).await {
-            let mut bytes = serde_json::to_vec(&response)?;
-            bytes.push(b'\n');
-            out.write_all(&bytes).await?;
-            out.flush().await?;
-        }
-    }
+    let service = rmcp::service::serve_directly::<RoleServer, _, _, _, _>(
+        WorkbenchHandler::new(factory),
+        rmcp::transport::stdio(),
+        None,
+    );
+    service.waiting().await?;
     Ok(())
 }
 
-pub async fn handle_line(factory: &Arc<Factory>, line: &str) -> Option<Value> {
-    Toolset::new(Arc::clone(factory)).handle_line(line).await
-}
-
-pub async fn handle_message(factory: &Arc<Factory>, message: Value) -> Option<Value> {
-    Toolset::new(Arc::clone(factory))
-        .handle_message(message)
-        .await
+/// Streamable HTTP service for `/mcp`: stateless, JSON responses, no session.
+pub fn http_service(
+    factory: Arc<Factory>,
+) -> StreamableHttpService<WorkbenchHandler, NeverSessionManager> {
+    StreamableHttpService::new(
+        move || Ok(WorkbenchHandler::new(Arc::clone(&factory))),
+        Arc::new(NeverSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_stateless_protocol_metadata_required(true)
+            .disable_allowed_hosts(),
+    )
 }
 
 fn required_string(object: &Map<String, Value>, key: &str) -> std::result::Result<String, Value> {
@@ -1232,9 +1270,35 @@ fn labels_arg(object: &Map<String, Value>) -> std::result::Result<Vec<String>, V
     }
 }
 
-/// Successful results carry the JSON as text (for clients that only read
-/// text) and as `structuredContent` (for typed clients). MCP requires
-/// `structuredContent` to be an object, so array results are wrapped.
+/// Converts the internal tool envelope into an rmcp result. Success keeps the
+/// value exactly as produced; array values are valid structured content.
+fn call_tool_result(value: Value) -> CallToolResult {
+    let is_error = value
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = value
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|content| content.first())
+        .and_then(|block| block.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if is_error {
+        return CallToolResult::error(vec![ContentBlock::text(text)]);
+    }
+    let structured = value
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut result = CallToolResult::structured(structured);
+    result.content = vec![ContentBlock::text(text)];
+    result
+}
+
+/// The internal envelope keeps one JSON rendering for the console and the
+/// structured value for protocol clients.
 fn tool_result(value: Value, is_error: bool) -> Value {
     let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
     if is_error {
@@ -1243,13 +1307,9 @@ fn tool_result(value: Value, is_error: bool) -> Value {
             "isError": true,
         });
     }
-    let structured = match value {
-        Value::Object(_) => value,
-        other => json!({ "items": other }),
-    };
     json!({
         "content": [{ "type": "text", "text": text }],
-        "structuredContent": structured,
+        "structuredContent": value,
         "isError": false,
     })
 }
@@ -1258,28 +1318,18 @@ fn tool_error(message: impl Into<String>) -> Value {
     tool_result(json!({ "error": message.into() }), true)
 }
 
-fn error_response(id: Value, code: i64, message: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": { "code": code, "message": message },
-    })
-}
-
-fn annotations(read_only: bool) -> Value {
-    json!({
-        "readOnlyHint": read_only,
-        "destructiveHint": false,
-        "openWorldHint": false,
-    })
-}
-
 fn tools() -> Value {
     let mut inventory = api::mcp_tools();
     let wait = json!({
         "name": "wait_for_attempt",
+        "title": "Wait for attempt",
         "description": "Wait for an attempt to finish. Returns its latest state when it reaches a terminal stage or the timeout elapses; a timeout is not an error.",
-        "annotations": annotations(true),
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1288,7 +1338,8 @@ fn tools() -> Value {
             },
             "required": ["id"],
             "additionalProperties": false
-        }
+        },
+        "outputSchema": api::inline_schema("Attempt")
     });
     if let Some(list) = inventory.get_mut("tools").and_then(Value::as_array_mut) {
         list.push(wait);

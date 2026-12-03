@@ -5,7 +5,7 @@ use common::*;
 use serde_json::{json, Value};
 use workbench_core::webhook::{Forge, RepoRef, WebhookEvent, WebhookEventKind};
 use workbench_core::{Delivery, Run};
-use workbench_server::mcp::handle_message;
+use workbench_server::mcp::Toolset;
 
 fn agent_body() -> Value {
     json!({
@@ -39,24 +39,11 @@ fn trigger_body() -> Value {
     })
 }
 
-async fn rpc(server: &workbench_server::Server, message: Value) -> Value {
-    handle_message(&server.factory, message)
-        .await
-        .expect("request should be answered")
-}
-
 async fn tool(server: &workbench_server::Server, name: &str, arguments: Value) -> Value {
-    rpc(
-        server,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": name, "arguments": arguments }
-        }),
-    )
-    .await["result"]
-        .clone()
+    Toolset::new(server.factory.clone())
+        .call(name, arguments)
+        .await
+        .expect("tool should be dispatched")
 }
 
 #[tokio::test]

@@ -128,8 +128,12 @@ DELETED=$(curl -sS -X DELETE "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID")
 printf '%s' "$DELETED" | python3 -c 'import json,sys; assert json.load(sys.stdin)["deleted_at"]'
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
 
-curl -sS -X POST "http://127.0.0.1:$PORT/mcp" -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -H 'mcp-protocol-version: 2026-07-28' \
+  -H 'mcp-method: tools/list' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
   | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 40, names; print(names)'
 
 if [ -n "${WORKBENCH_MODEL_API_KEY:-}" ]; then
@@ -150,7 +154,7 @@ fi
 `/api/health` must report `status: ok` with one project and one attempt.
 `GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
 built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
-`POST /mcp` must expose the same forty tools, and `/api/chat` must stream `[DONE]`
+`POST /mcp` must answer `server/discover` and expose the same forty tools, and `/api/chat` must stream `[DONE]`
 with a model configured or return `503` without one.
 
 ## 3. Auth smoke test
@@ -185,8 +189,10 @@ sleep 0.7
 # Bearer token works for the API, MCP, and identity endpoint.
 curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/api/projects"
 curl -fsS -H 'authorization: Bearer smoke-token' \
-  -X POST "http://127.0.0.1:$PORT/mcp" -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  -X POST "http://127.0.0.1:$PORT/mcp" \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -H 'mcp-protocol-version: 2026-07-28' -H 'mcp-method: tools/list' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
   | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 40'
 curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/auth/me" \
   | python3 -c 'import json,sys; me=json.load(sys.stdin); assert me["authenticated"] and me["username"] == "ci"'
@@ -215,11 +221,20 @@ process = subprocess.Popen(
 next_id = 0
 
 
+META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientInfo": {"name": "verify", "version": "0"},
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
+
+
 def call(method, params=None):
     global next_id
     next_id += 1
+    params = dict(params or {})
+    params.setdefault("_meta", META)
     process.stdin.write(
-        json.dumps({"jsonrpc": "2.0", "id": next_id, "method": method, "params": params or {}}) + "\n"
+        json.dumps({"jsonrpc": "2.0", "id": next_id, "method": method, "params": params}) + "\n"
     )
     process.stdin.flush()
     return json.loads(process.stdout.readline())
@@ -231,7 +246,9 @@ def tool(name, arguments):
     return json.loads(result["content"][0]["text"])
 
 
-assert call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "verify"}})["result"]["serverInfo"]["name"] == "workbench"
+discover = call("server/discover")["result"]
+assert discover["supportedVersions"] == ["2026-07-28"], discover
+assert discover["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "workbench"
 names = sorted(item["name"] for item in call("tools/list")["result"]["tools"])
 assert names == sorted(["get_health", "create_project", "list_projects", "get_project", "update_project", "delete_project", "submit_attempt", "list_attempts", "get_attempt", "get_overview", "get_board", "create_stage", "update_stage", "delete_stage", "create_work_item", "get_work_item", "update_work_item", "move_work_item", "delete_work_item", "start_work_item", "list_deliveries", "get_delivery", "list_agents", "create_agent", "get_agent", "update_agent", "delete_agent", "list_skills", "create_skill", "get_skill", "update_skill", "delete_skill", "list_triggers", "create_trigger", "get_trigger", "update_trigger", "delete_trigger", "list_runs", "get_run", "wait_for_attempt"]), names
 
@@ -261,7 +278,7 @@ PY
 rm -rf "$MCP_DATA"
 ```
 
-Expect all ten tools, a project with a repository URL and slug URL, a rename
+Expect discovery to report `2026-07-28`, forty tools, a project with a repository URL and slug URL, a rename
 that keeps the slug, a health snapshot, a queued attempt that
 `wait_for_attempt` can settle, and a delete that empties the list. MCP stdout
 must contain only JSON-RPC lines; the driver reads one line per request.

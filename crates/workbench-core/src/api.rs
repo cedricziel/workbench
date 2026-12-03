@@ -7,8 +7,12 @@ use serde_json::{json, Map, Value};
 /// One MCP tool advertised for an operation.
 pub struct McpTool {
     pub name: &'static str,
+    /// Short human-readable label shown by MCP clients.
+    pub title: &'static str,
     pub description: &'static str,
     pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
     /// JSON Schema object literal; parsed when a surface asks for the tool.
     pub input_schema: &'static str,
 }
@@ -38,8 +42,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "get_health",
+            title: "Get health",
             description: "Report factory status and live project/attempt counts.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         },
     },
@@ -53,8 +60,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 201,
         mcp: McpTool {
             name: "create_project",
+            title: "Create project",
             description: "Create a project with a git repository and a stable app URL. Returns the project JSON.",
             read_only: false,
+            destructive: false,
+            idempotent: false,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Optional display name; the slug is derived from it."}},"additionalProperties":false}"#,
         },
     },
@@ -68,8 +78,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "list_projects",
+            title: "List projects",
             description: "List all live projects, newest first.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         },
     },
@@ -83,8 +96,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "get_project",
+            title: "Get project",
             description: "Fetch one live project by UUID or slug.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."},"slug":{"type":"string","description":"Project slug, e.g. coffee-shop."}},"oneOf":[{"required":["id"]},{"required":["slug"]}],"additionalProperties":false}"#,
         },
     },
@@ -98,8 +114,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "update_project",
+            title: "Update project",
             description: "Rename a live project. The slug and deployment URL do not change.",
             read_only: false,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."},"name":{"type":"string","description":"New display name."}},"required":["id","name"],"additionalProperties":false}"#,
         },
     },
@@ -113,8 +132,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "delete_project",
+            title: "Delete project",
             description: "Soft-delete a project. It disappears from reads and its app URL stops serving; records, repository, and deployments remain on disk.",
             read_only: false,
+            destructive: true,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."}},"required":["id"],"additionalProperties":false}"#,
         },
     },
@@ -128,8 +150,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 201,
         mcp: McpTool {
             name: "submit_attempt",
+            title: "Submit attempt",
             description: "Start a build attempt on a project. Returns the queued attempt; wait for it with wait_for_attempt.",
             read_only: false,
+            destructive: false,
+            idempotent: false,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string","description":"Project UUID to build."},"prompt":{"type":"string","description":"What to build."}},"required":["project_id","prompt"],"additionalProperties":false}"#,
         },
     },
@@ -143,8 +168,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "list_attempts",
+            title: "List attempts",
             description: "List a project's attempts, newest first.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."}},"required":["id"],"additionalProperties":false}"#,
         },
     },
@@ -158,8 +186,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "get_attempt",
+            title: "Get attempt",
             description: "Fetch one attempt, including stage, logs, error, and deployment.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Attempt UUID returned by submit_attempt."}},"required":["id"],"additionalProperties":false}"#,
         },
     },
@@ -173,8 +204,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "get_overview",
+            title: "Get overview",
             description: "Summarize every live project's board: stage counts, running cards, and cards that need attention.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         },
     },
@@ -188,8 +222,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "get_board",
+            title: "Get board",
             description: "Read a project's board: ordered stages, ordered items, and each item's latest attempt.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."}},"required":["id"],"additionalProperties":false}"#,
         },
     },
@@ -203,8 +240,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 201,
         mcp: McpTool {
             name: "create_stage",
+            title: "Create stage",
             description: "Add a board stage. Position defaults to the end; a success target must stay inside the project and must not close a cycle.",
             read_only: false,
+            destructive: false,
+            idempotent: false,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string","description":"Project UUID."},"name":{"type":"string","description":"Stage name."},"auto_start":{"type":"boolean","description":"Start work when an item enters this stage."},"on_success_stage_id":{"type":["string","null"],"description":"Stage to move successful items to."},"max_retries":{"type":"integer","minimum":0,"description":"Automatic retry budget; defaults to 3."},"position":{"type":"integer","minimum":0,"description":"Insert index; defaults to the end."}},"required":["project_id","name"],"additionalProperties":false}"#,
         },
     },
@@ -218,8 +258,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "update_stage",
+            title: "Update stage",
             description: "Update a board stage's name, position, auto-start flag, success target, or retry budget. A success target that closes a cycle is refused.",
             read_only: false,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"stage_id":{"type":"string"},"name":{"type":"string"},"position":{"type":"integer","minimum":0},"auto_start":{"type":"boolean"},"on_success_stage_id":{"type":["string","null"]},"max_retries":{"type":"integer","minimum":0}},"required":["project_id","stage_id"],"additionalProperties":false}"#,
         },
     },
@@ -233,8 +276,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "delete_stage",
+            title: "Delete stage",
             description: "Delete a board stage. It must be empty and must not be the project's last stage.",
             read_only: false,
+            destructive: true,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"stage_id":{"type":"string"}},"required":["project_id","stage_id"],"additionalProperties":false}"#,
         },
     },
@@ -248,8 +294,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 201,
         mcp: McpTool {
             name: "create_work_item",
+            title: "Create work item",
             description: "Create a board card. Creating it in an auto-start stage queues an attempt.",
             read_only: false,
+            destructive: false,
+            idempotent: false,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"board_stage_id":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string","enum":["low","normal","high","urgent"]},"labels":{"type":"array","items":{"type":"string"}},"assignee":{"type":["string","null"]},"position":{"type":"integer","minimum":0}},"required":["project_id","board_stage_id","title"],"additionalProperties":false}"#,
         },
     },
@@ -263,8 +312,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "get_work_item",
+            title: "Get work item",
             description: "Read a board card and all of its linked attempts, newest first.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"}},"required":["project_id","item_id"],"additionalProperties":false}"#,
         },
     },
@@ -278,8 +330,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "update_work_item",
+            title: "Update work item",
             description: "Edit a board card's title, description, priority, labels, or assignee. Moving it is a separate operation.",
             read_only: false,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string","enum":["low","normal","high","urgent"]},"labels":{"type":"array","items":{"type":"string"}},"assignee":{"type":["string","null"]}},"required":["project_id","item_id"],"additionalProperties":false}"#,
         },
     },
@@ -293,8 +348,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "move_work_item",
+            title: "Move work item",
             description: "Move a board card. Entering an auto-start stage queues an attempt; the manual move resets the retry budget.",
             read_only: false,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"},"board_stage_id":{"type":"string"},"position":{"type":"integer","minimum":0}},"required":["project_id","item_id","board_stage_id"],"additionalProperties":false}"#,
         },
     },
@@ -308,8 +366,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "delete_work_item",
+            title: "Delete work item",
             description: "Delete a board card. It must have no queued or running attempt.",
             read_only: false,
+            destructive: true,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"}},"required":["project_id","item_id"],"additionalProperties":false}"#,
         },
     },
@@ -323,8 +384,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 201,
         mcp: McpTool {
             name: "start_work_item",
+            title: "Start work item",
             description: "Start a linked attempt from a board card. Uses the description, or the title when the description is empty.",
             read_only: false,
+            destructive: false,
+            idempotent: false,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"}},"required":["project_id","item_id"],"additionalProperties":false}"#,
         },
     },
@@ -338,8 +402,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "list_deliveries",
+            title: "List deliveries",
             description: "List webhook deliveries, newest first.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         },
     },
@@ -353,8 +420,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "get_delivery",
+            title: "Get delivery",
             description: "Fetch one webhook delivery, including its status, reason, and run id.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Delivery UUID."}},"required":["id"],"additionalProperties":false}"#,
         },
     },
@@ -368,8 +438,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "list_agents",
+            title: "List agents",
             description: "List agent definitions, newest first.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         },
     },
@@ -383,8 +456,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 201,
         mcp: McpTool {
             name: "create_agent",
+            title: "Create agent",
             description: "Create an agent definition with a system prompt, tools, and skills.",
             read_only: false,
+            destructive: false,
+            idempotent: false,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"system_prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"skills":{"type":"array","items":{"type":"string"}},"max_turns":{"type":"integer","minimum":1,"maximum":16}},"required":["name","description","system_prompt","tools","skills"],"additionalProperties":false}"#,
         },
     },
@@ -398,8 +474,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "get_agent",
+            title: "Get agent",
             description: "Fetch one agent definition by name.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
         },
     },
@@ -413,8 +492,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "update_agent",
+            title: "Update agent",
             description: "Update an agent's prompt, tools, skills, or turn budget.",
             read_only: false,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"system_prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"skills":{"type":"array","items":{"type":"string"}},"max_turns":{"type":"integer","minimum":1,"maximum":16}},"required":["name"],"additionalProperties":false}"#,
         },
     },
@@ -428,8 +510,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "delete_agent",
+            title: "Delete agent",
             description: "Delete an agent that no trigger references.",
             read_only: false,
+            destructive: true,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
         },
     },
@@ -443,8 +528,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "list_skills",
+            title: "List skills",
             description: "List skills, newest first.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         },
     },
@@ -458,8 +546,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 201,
         mcp: McpTool {
             name: "create_skill",
+            title: "Create skill",
             description: "Create a skill with a description and Markdown body.",
             read_only: false,
+            destructive: false,
+            idempotent: false,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"}},"required":["name","description","body"],"additionalProperties":false}"#,
         },
     },
@@ -473,8 +564,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "get_skill",
+            title: "Get skill",
             description: "Fetch one skill by name.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
         },
     },
@@ -488,8 +582,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "update_skill",
+            title: "Update skill",
             description: "Update a skill's description or body.",
             read_only: false,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
         },
     },
@@ -503,8 +600,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "delete_skill",
+            title: "Delete skill",
             description: "Delete a skill that no agent references.",
             read_only: false,
+            destructive: true,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
         },
     },
@@ -518,8 +618,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "list_triggers",
+            title: "List triggers",
             description: "List triggers in matching order.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         },
     },
@@ -533,8 +636,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 201,
         mcp: McpTool {
             name: "create_trigger",
+            title: "Create trigger",
             description: "Map a provider event and action to an agent and prompt template.",
             read_only: false,
+            destructive: false,
+            idempotent: false,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"agent":{"type":"string"},"provider":{"type":"string","enum":["forgejo","github"]},"event":{"type":"string","enum":["pull_request","issue","issue_comment","pull_request_comment","push"]},"actions":{"type":"array","items":{"type":"string"}},"repositories":{"type":"array","items":{"type":"string"}},"prompt":{"type":"string"},"enabled":{"type":"boolean"}},"required":["name","agent","provider","event","prompt"],"additionalProperties":false}"#,
         },
     },
@@ -548,8 +654,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "get_trigger",
+            title: "Get trigger",
             description: "Fetch one trigger by UUID.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
         },
     },
@@ -563,8 +672,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "update_trigger",
+            title: "Update trigger",
             description: "Update a trigger's event, agent, actions, repositories, prompt, or flag.",
             read_only: false,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"agent":{"type":"string"},"provider":{"type":"string","enum":["forgejo","github"]},"event":{"type":"string","enum":["pull_request","issue","issue_comment","pull_request_comment","push"]},"actions":{"type":"array","items":{"type":"string"}},"repositories":{"type":"array","items":{"type":"string"}},"prompt":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id"],"additionalProperties":false}"#,
         },
     },
@@ -578,8 +690,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "delete_trigger",
+            title: "Delete trigger",
             description: "Delete one trigger by UUID.",
             read_only: false,
+            destructive: true,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
         },
     },
@@ -593,8 +708,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "list_runs",
+            title: "List runs",
             description: "List runs, newest first.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         },
     },
@@ -608,8 +726,11 @@ pub const OPERATIONS: &[Operation] = &[
         status: 200,
         mcp: McpTool {
             name: "get_run",
+            title: "Get run",
             description: "Fetch one run with its status, logs, and output.",
             read_only: true,
+            destructive: false,
+            idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
         },
     },
@@ -731,24 +852,99 @@ pub fn openapi() -> Value {
 }
 
 /// MCP `tools/list` payload derived from [`OPERATIONS`]. The MCP-only
-/// `wait_for_attempt` helper is appended by the server.
+/// `wait_for_attempt` helper is appended by the server. Every tool carries a
+/// self-contained output schema and the catalog carries caching hints.
 pub fn mcp_tools() -> Value {
     let tools: Vec<Value> = OPERATIONS
         .iter()
         .map(|operation| {
             json!({
                 "name": operation.mcp.name,
+                "title": operation.mcp.title,
                 "description": operation.mcp.description,
                 "annotations": {
                     "readOnlyHint": operation.mcp.read_only,
-                    "destructiveHint": false,
+                    "destructiveHint": operation.mcp.destructive,
+                    "idempotentHint": operation.mcp.idempotent,
                     "openWorldHint": false,
                 },
                 "inputSchema": schema(operation.mcp.input_schema),
+                "outputSchema": inline_schema(operation.response),
             })
         })
         .collect();
-    json!({ "tools": tools })
+    json!({ "tools": tools, "ttlMs": 300_000, "cacheScope": "public" })
+}
+
+/// One component schema by name, without the surrounding document.
+pub fn component_schema(name: &str) -> Option<Value> {
+    component_schemas().get(name).cloned()
+}
+
+/// A response schema with every `#/components/schemas/*` reference rewritten to
+/// a local `$defs` entry, so it is valid as a tool `outputSchema`.
+pub fn inline_schema(name: &str) -> Value {
+    let schemas = component_schemas();
+    let schemas = schemas
+        .as_object()
+        .expect("component schemas are a JSON object");
+    let root = schemas
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| json!({ "type": "object" }));
+    let mut defs = Map::new();
+    let mut stack = Vec::new();
+    let mut inlined = inline_refs(root, schemas, &mut defs, &mut stack)
+        .expect("registry response schemas are acyclic");
+    if !defs.is_empty() {
+        if let Value::Object(object) = &mut inlined {
+            object.insert("$defs".into(), Value::Object(defs));
+        }
+    }
+    inlined
+}
+
+fn inline_refs(
+    value: Value,
+    schemas: &Map<String, Value>,
+    defs: &mut Map<String, Value>,
+    stack: &mut Vec<String>,
+) -> std::result::Result<Value, String> {
+    match value {
+        Value::Object(mut object) => {
+            if let Some(Value::String(reference)) = object.get("$ref").cloned() {
+                if let Some(name) = reference.strip_prefix("#/components/schemas/") {
+                    let name = name.to_string();
+                    if stack.contains(&name) {
+                        return Err(format!("cyclic schema reference: {name}"));
+                    }
+                    if !defs.contains_key(&name) {
+                        let target = schemas
+                            .get(&name)
+                            .cloned()
+                            .ok_or_else(|| format!("missing component schema: {name}"))?;
+                        stack.push(name.clone());
+                        let resolved = inline_refs(target, schemas, defs, stack)?;
+                        stack.pop();
+                        defs.insert(name.clone(), resolved);
+                    }
+                    object.insert("$ref".into(), Value::String(format!("#/$defs/{name}")));
+                } else if !reference.starts_with('#') {
+                    return Err(format!("external $ref is not allowed: {reference}"));
+                }
+            }
+            for value in object.values_mut() {
+                *value = inline_refs(std::mem::take(value), schemas, defs, stack)?;
+            }
+            Ok(Value::Object(object))
+        }
+        Value::Array(items) => items
+            .into_iter()
+            .map(|item| inline_refs(item, schemas, defs, stack))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map(Value::Array),
+        other => Ok(other),
+    }
 }
 
 fn component_schemas() -> Value {
@@ -1448,16 +1644,82 @@ mod tests {
     #[test]
     fn mcp_tools_match_the_registry() {
         let tools = mcp_tools();
+        assert_eq!(tools["ttlMs"], 300_000);
+        assert_eq!(tools["cacheScope"], "public");
         let tools = tools["tools"].as_array().unwrap();
         assert_eq!(tools.len(), OPERATIONS.len());
         for (tool, operation) in tools.iter().zip(OPERATIONS) {
             assert_eq!(tool["name"], operation.mcp.name);
+            assert_eq!(tool["title"], operation.mcp.title);
             assert_eq!(tool["description"], operation.mcp.description);
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
             assert_eq!(tool["annotations"]["readOnlyHint"], operation.mcp.read_only);
-            assert_eq!(tool["annotations"]["destructiveHint"], false);
+            assert_eq!(
+                tool["annotations"]["destructiveHint"],
+                operation.mcp.destructive
+            );
+            assert_eq!(
+                tool["annotations"]["idempotentHint"],
+                operation.mcp.idempotent
+            );
             assert_eq!(tool["annotations"]["openWorldHint"], false);
+            assert!(tool["outputSchema"].is_object() || tool["outputSchema"].is_array());
+            assert_no_component_refs(&tool["outputSchema"]);
+        }
+    }
+
+    #[test]
+    fn inline_schema_moves_references_into_defs() {
+        let attempt = inline_schema("Attempt");
+        assert_eq!(
+            attempt["properties"]["logs"]["items"]["$ref"],
+            "#/$defs/LogLine"
+        );
+        assert!(attempt["$defs"]["LogLine"].is_object());
+        assert_no_component_refs(&attempt);
+
+        let projects = inline_schema("ProjectList");
+        assert_eq!(projects["type"], "array");
+        assert_eq!(projects["items"]["$ref"], "#/$defs/Project");
+        assert!(projects["$defs"]["Project"].is_object());
+        assert_no_component_refs(&projects);
+    }
+
+    #[test]
+    fn inline_refs_rejects_a_cycle() {
+        let mut schemas = Map::new();
+        schemas.insert("A".to_string(), json!({ "$ref": "#/components/schemas/B" }));
+        schemas.insert("B".to_string(), json!({ "$ref": "#/components/schemas/A" }));
+        let err = inline_refs(
+            json!({ "$ref": "#/components/schemas/A" }),
+            &schemas,
+            &mut Map::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("cyclic"), "{err}");
+    }
+
+    fn assert_no_component_refs(value: &Value) {
+        match value {
+            Value::Object(object) => {
+                if let Some(Value::String(reference)) = object.get("$ref") {
+                    assert!(
+                        !reference.starts_with("#/components/"),
+                        "unresolved reference {reference}"
+                    );
+                }
+                for value in object.values() {
+                    assert_no_component_refs(value);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    assert_no_component_refs(item);
+                }
+            }
+            _ => {}
         }
     }
 }

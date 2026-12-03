@@ -82,22 +82,27 @@ Run `workbench mcp` as an MCP stdio server. Example client entry:
 }
 ```
 
-Tools: `get_health`, `create_project`, `list_projects`, `get_project`,
-`update_project`, `delete_project`, `submit_attempt`, `list_attempts`,
-`get_attempt`, `wait_for_attempt`. `submit_attempt` requires a `project_id` and
-a non-empty `prompt`. `get_project` accepts a UUID or a slug. Renaming changes
-only the display name; deleting is a soft delete that hides the project and its
-app URL while keeping its records, repository, and deployments.
+The server speaks MCP revision `2026-07-28` only. Call `server/discover` first;
+every request then carries its protocol version and client capabilities in
+`params._meta`. Tools are generated from the operation registry:
+`get_health`, project CRUD, attempts, the board, agent/skill/trigger management,
+delivery and run reads, and the `wait_for_attempt` helper. `submit_attempt`
+requires a `project_id` and a non-empty `prompt`. `get_project` accepts a UUID
+or a slug. Renaming changes only the display name; deleting is a soft delete
+that hides the project and its app URL while keeping its records, repository,
+and deployments.
 
 The HTTP API is described by OpenAPI 3.1 at `GET /openapi.json`. The MCP tool
 inventory and that document are generated from one operation registry in
 `workbench-core::api`, so a new project or attempt operation is published to
-both surfaces.
+both surfaces. Each tool carries a title, safety annotations, a self-contained
+`outputSchema`, and the exact value in `structuredContent` (arrays stay arrays).
 
 The same toolset is served over Streamable HTTP at `POST /mcp`, so remote agents
 can use `http://<host>:8787/mcp` instead of spawning the binary. The endpoint is
-stateless. When authentication is enabled it accepts the browser session or a
-bearer token; without auth it is open like the rest of the local surfaces.
+stateless and requires `MCP-Protocol-Version`, `Mcp-Method`, and, for tool
+calls, `Mcp-Name`. When authentication is enabled it accepts the browser session
+or a bearer token; without auth it is open like the rest of the local surfaces.
 
 ## Console
 
