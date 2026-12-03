@@ -68,18 +68,18 @@ surface cannot skip stages.
 
 ## Domain model
 
-| Type                | Meaning                                                                                       |
-| ------------------- | --------------------------------------------------------------------------------------------- |
-| `Project`           | Stable UUID, unique slug, repository URL, deployment URL, timestamps, and soft-delete marker. |
-| `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment, optional work item.   |
-| `BoardStage`        | Ordered project column: name, position, auto-start, success target, retry budget.             |
-| `WorkItem`          | Durable board card: title, description, priority, labels, assignee, stage, retry count.       |
-| `Board`             | Ordered stages with their ordered items and each item's latest linked attempt.                |
-| `GenerationRequest` | `prompt` plus the project `name` passed to the agent.                                         |
-| `Manifest`          | Standard app contract written by the agent (`app.json`).                                      |
-| `GeneratedProject`  | Agent output: directory + manifest.                                                           |
-| `Artifact`          | Build output: immutable directory + manifest.                                                 |
-| `Deployment`        | URL, adapter-specific target, adapter name.                                                   |
+| Type                | Meaning                                                                                                  |
+| ------------------- | -------------------------------------------------------------------------------------------------------- |
+| `Project`           | Stable UUID, unique slug, repository URL and origin, deployment URL, timestamps, and soft-delete marker. |
+| `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment, optional work item.              |
+| `BoardStage`        | Ordered project column: name, position, auto-start, success target, retry budget.                        |
+| `WorkItem`          | Durable board card: title, description, priority, labels, assignee, stage, retry count.                  |
+| `Board`             | Ordered stages with their ordered items and each item's latest linked attempt.                           |
+| `GenerationRequest` | `prompt` plus the project `name` passed to the agent.                                                    |
+| `Manifest`          | Standard app contract written by the agent (`app.json`).                                                 |
+| `GeneratedProject`  | Agent output: directory + manifest.                                                                      |
+| `Artifact`          | Build output: immutable directory + manifest.                                                            |
+| `Deployment`        | URL, adapter-specific target, adapter name.                                                              |
 
 A project's `url` is assigned at creation as `/apps/projects/<slug>/` and never
 changes. Slugs are lowercase ASCII, hyphen-separated, at most 48 characters;
@@ -133,6 +133,7 @@ pub trait Store: Send + Sync {
 pub trait Repository: Send + Sync {
     fn name(&self) -> &'static str;
     async fn provision(&self, slug: &str) -> Result<String>; // clone URL
+    fn validate_attached(&self, url: &str) -> Result<String>; // existing repo URL
     async fn checkout(&self, project: &Project, dir: &Path) -> Result<()>;
     async fn commit_and_push(&self, project: &Project, attempt: AttemptId, dir: &Path, summary: &str) -> Result<()>;
     async fn remove(&self, slug: &str) -> Result<()>; // rollback after a failed insert
@@ -298,7 +299,7 @@ and write every project. That remains on the roadmap.
 | POST   | `/api/chat`                                                        | `{ messages, project_id? }` → SSE stream.            |
 | GET    | `/api/events`                                                      | Factory changes as an SSE stream.                    |
 | GET    | `/openapi.json`                                                    | OpenAPI 3.1 document for the API.                    |
-| POST   | `/api/projects`                                                    | `{ "name"? }` → `201` project.                       |
+| POST   | `/api/projects`                                                    | `{ "name"?, "repository_url"? }` → `201` project.    |
 | GET    | `/api/projects`                                                    | Live projects, newest first.                         |
 | GET    | `/api/projects/:id`                                                | One live project.                                    |
 | PATCH  | `/api/projects/:id`                                                | `{ "name" }` → renamed project.                      |
@@ -448,7 +449,7 @@ Tools (generated from the operation registry, plus `wait_for_attempt`):
 | Tool               | Arguments                                              | Result                                                                |
 | ------------------ | ------------------------------------------------------ | --------------------------------------------------------------------- |
 | `get_health`       | —                                                      | `status` plus live project and attempt counts.                        |
-| `create_project`   | `name?`                                                | Project JSON.                                                         |
+| `create_project`   | `name?`, `repository_url?`                             | Project JSON.                                                         |
 | `list_projects`    | —                                                      | Live project array, newest first.                                     |
 | `get_project`      | `id` or `slug`                                         | Project JSON.                                                         |
 | `update_project`   | `id`, `name`                                           | Renamed project JSON; slug and URL unchanged.                         |

@@ -35,6 +35,68 @@ async fn ui_serves_the_shell_and_rejects_unknown_assets() {
 }
 
 #[tokio::test]
+async fn projects_can_attach_an_existing_repository() {
+    let (server, dir, _db) = common::test_server().await;
+    let router = server.router();
+    let bare = dir.path().join("attached.git");
+    let status = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().expect("utf-8 path")])
+        .status()
+        .expect("git init");
+    assert!(status.success());
+
+    let created = call(
+        &router,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Workbench",
+            "repository_url": bare.to_str().unwrap(),
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = json(created).await;
+    assert_eq!(created["slug"], "workbench");
+    assert_eq!(created["repository_origin"], "attached");
+    assert!(
+        created["repository_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("file://"),
+        "{}",
+        created["repository_url"]
+    );
+
+    let duplicate = call(
+        &router,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Again",
+            "repository_url": bare.to_str().unwrap(),
+        })),
+    )
+    .await;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+
+    let invalid = call(
+        &router,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Bad",
+            "repository_url": "relative/repo.git",
+        })),
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let managed = create_project(&router, Some("Coffee Shop")).await;
+    assert_eq!(managed["repository_origin"], "managed");
+}
+
+#[tokio::test]
 async fn route_status_matrix() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();

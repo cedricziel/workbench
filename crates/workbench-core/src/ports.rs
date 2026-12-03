@@ -69,6 +69,9 @@ pub trait Repository: Send + Sync {
     fn name(&self) -> &'static str;
     /// Creates the repository and returns the clone URL stored on the project.
     async fn provision(&self, slug: &str) -> Result<String>;
+    /// Validates and normalizes a URL for a project that attaches an existing
+    /// repository instead of provisioning one.
+    fn validate_attached(&self, url: &str) -> Result<String>;
     /// Clones the project repository into a fresh directory.
     async fn checkout(&self, project: &Project, dir: &Path) -> Result<()>;
     /// Commits the working tree once and pushes it to `main`.
@@ -90,6 +93,9 @@ pub trait Store: Send + Sync {
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()>;
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>>;
     async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>>;
+    /// Looks up a project by repository URL, including soft-deleted rows, so a
+    /// repository cannot be attached twice.
+    async fn get_project_by_repository_url(&self, repository_url: &str) -> Result<Option<Project>>;
     async fn list_projects(&self) -> Result<Vec<Project>>;
     /// Updates a live project's name and `updated_at`. Slug, repository URL,
     /// deployment URL, and the deletion marker are immutable here. Returns

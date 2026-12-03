@@ -23,6 +23,33 @@ pub fn now() -> DateTime<Utc> {
 pub const MAX_SLUG_LEN: usize = 48;
 pub const DEFAULT_SLUG: &str = "project";
 
+/// How a project obtained its repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepositoryOrigin {
+    /// Workbench created the repository when the project was created.
+    Managed,
+    /// The project points at a repository that already existed.
+    Attached,
+}
+
+impl RepositoryOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RepositoryOrigin::Managed => "managed",
+            RepositoryOrigin::Attached => "attached",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "managed" => RepositoryOrigin::Managed,
+            "attached" => RepositoryOrigin::Attached,
+            _ => return None,
+        })
+    }
+}
+
 /// A named app that owns one git repository and one stable deployment URL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
@@ -30,6 +57,7 @@ pub struct Project {
     pub slug: String,
     pub name: String,
     pub repository_url: String,
+    pub repository_origin: RepositoryOrigin,
     pub url: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -44,6 +72,24 @@ impl Project {
         name: impl Into<String>,
         repository_url: impl Into<String>,
     ) -> Self {
+        Self::with_origin(slug, name, repository_url, RepositoryOrigin::Managed)
+    }
+
+    /// A project bound to an existing repository that workbench did not create.
+    pub fn attached(
+        slug: impl Into<String>,
+        name: impl Into<String>,
+        repository_url: impl Into<String>,
+    ) -> Self {
+        Self::with_origin(slug, name, repository_url, RepositoryOrigin::Attached)
+    }
+
+    pub fn with_origin(
+        slug: impl Into<String>,
+        name: impl Into<String>,
+        repository_url: impl Into<String>,
+        repository_origin: RepositoryOrigin,
+    ) -> Self {
         let slug = slug.into();
         let now = now();
         Self {
@@ -52,6 +98,7 @@ impl Project {
             slug,
             name: name.into(),
             repository_url: repository_url.into(),
+            repository_origin,
             created_at: now,
             updated_at: now,
             deleted_at: None,
@@ -706,8 +753,17 @@ mod tests {
         let project = Project::new("coffee-shop", "Coffee Shop", "file:///repos/coffee-shop");
         assert_eq!(project.slug, "coffee-shop");
         assert_eq!(project.url, "/apps/projects/coffee-shop/");
+        assert_eq!(project.repository_origin, RepositoryOrigin::Managed);
         assert_eq!(project.created_at, project.updated_at);
         assert!(project.deleted_at.is_none());
+    }
+
+    #[test]
+    fn attached_project_records_its_origin() {
+        let project = Project::attached("workbench", "Workbench", "file:///repos/workbench.git");
+        assert_eq!(project.repository_origin, RepositoryOrigin::Attached);
+        let value = serde_json::to_value(&project).unwrap();
+        assert_eq!(value["repository_origin"], "attached");
     }
 
     #[test]
@@ -716,6 +772,7 @@ mod tests {
         let value = serde_json::to_value(&project).unwrap();
         assert!(value.get("deleted_at").is_some());
         assert!(value["deleted_at"].is_null());
+        assert_eq!(value["repository_origin"], "managed");
     }
 
     #[test]

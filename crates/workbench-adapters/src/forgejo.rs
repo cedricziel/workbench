@@ -160,6 +160,34 @@ impl Repository for ForgejoRepository {
         Ok(self.clone_url(slug))
     }
 
+    fn validate_attached(&self, url: &str) -> Result<String> {
+        let base = reqwest::Url::parse(&self.host)
+            .map_err(|err| Error::Config(format!("invalid forgejo host: {err}")))?;
+        let candidate = reqwest::Url::parse(url).map_err(|err| {
+            Error::InvalidRequest(format!("attached repository URL is invalid: {err}"))
+        })?;
+        let same_origin = candidate.scheme() == base.scheme()
+            && candidate.host_str() == base.host_str()
+            && candidate.port_or_known_default() == base.port_or_known_default();
+        if !same_origin {
+            return Err(Error::InvalidRequest(format!(
+                "attached repository must be on the configured forge host {}",
+                self.host
+            )));
+        }
+        if !candidate.username().is_empty() || candidate.password().is_some() {
+            return Err(Error::InvalidRequest(
+                "attached repository URL must not contain credentials".into(),
+            ));
+        }
+        if candidate.path().trim_matches('/').is_empty() {
+            return Err(Error::InvalidRequest(
+                "attached repository URL must name a repository".into(),
+            ));
+        }
+        Ok(candidate.to_string())
+    }
+
     async fn checkout(&self, project: &Project, dir: &std::path::Path) -> Result<()> {
         clone_into(&self.git, &project.repository_url, dir).await
     }
@@ -301,6 +329,33 @@ mod tests {
         let config = ForgejoConfig::new(host, "acme", "workbench-", "secret-token");
         let repository = ForgejoRepository::new(&config, askpass).unwrap();
         (dir, repository)
+    }
+
+    #[tokio::test]
+    async fn validate_attached_requires_the_configured_host() {
+        let mock = MockForgejo::start(vec![]).await;
+        let (_dir, repository) = repository(&mock.host);
+
+        let url = format!("{}/acme/existing.git", mock.host);
+        assert_eq!(repository.validate_attached(&url).unwrap(), url);
+        assert!(repository
+            .validate_attached("http://elsewhere.example/acme/existing.git")
+            .is_err());
+        assert!(repository
+            .validate_attached(&format!(
+                "{}/acme/existing.git",
+                mock.host.replace("http://", "https://")
+            ))
+            .is_err());
+        assert!(repository
+            .validate_attached(&format!(
+                "{}/acme/existing.git",
+                mock.host.replacen("http://", "http://user:pass@", 1)
+            ))
+            .is_err());
+        assert!(repository
+            .validate_attached(&format!("{}/", mock.host))
+            .is_err());
     }
 
     #[tokio::test]

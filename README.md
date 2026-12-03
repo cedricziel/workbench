@@ -66,6 +66,13 @@ and URLs. Rename with `PATCH /api/projects/<id>`; delete with
 Without `WORKBENCH_FORGEJO_HOST`, repositories are bare git repositories under
 `$WORKBENCH_DATA_DIR/repos/`, so development and tests need no credentials.
 
+A project can also attach a repository that already exists instead of
+provisioning one: `POST /api/projects` with `repository_url`. The active adapter
+validates the URL — the configured forge host, or an absolute local path when no
+forge is configured — and the project records `repository_origin: "attached"`.
+Attaching never creates or deletes the repository, and deleting the project
+leaves the repository in place.
+
 ### MCP
 
 Run `workbench mcp` as an MCP stdio server. Example client entry:

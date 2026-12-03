@@ -5,8 +5,8 @@ use crate::agents::{
 use crate::config::Paths;
 use crate::domain::{
     allocate_slug, default_board_stages, normalize_labels, Attempt, AttemptId, Board, BoardStage,
-    BoardStageId, Counts, GenerationRequest, Project, ProjectId, Stage, StagePatch, WorkItem,
-    WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
+    BoardStageId, Counts, GenerationRequest, Project, ProjectId, RepositoryOrigin, Stage,
+    StagePatch, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
 };
 use crate::event::{Event, PublishedEvent};
 use crate::ports::{Agent, BoardStore, Builder, Deployer, EventStore, Repository, Store};
@@ -162,6 +162,24 @@ impl Factory {
     /// records the project. Creation is serialized so two projects cannot race
     /// for the same slug; a failed insert deletes the provisioned repository.
     pub async fn create_project(&self, name: Option<&str>) -> Result<Project> {
+        self.create_project_inner(name, None).await
+    }
+
+    /// Creates a project bound to an existing repository. The active adapter
+    /// validates the URL and no repository is provisioned or deleted.
+    pub async fn create_project_from_repository(
+        &self,
+        name: Option<&str>,
+        repository_url: &str,
+    ) -> Result<Project> {
+        self.create_project_inner(name, Some(repository_url)).await
+    }
+
+    async fn create_project_inner(
+        &self,
+        name: Option<&str>,
+        attached_repository: Option<&str>,
+    ) -> Result<Project> {
         let _guard = self.creation.lock().await;
         let taken: HashSet<String> = self
             .store
@@ -172,22 +190,49 @@ impl Factory {
             .collect();
         let slug = allocate_slug(name, &taken);
 
-        let repository_url = self.repository.provision(&slug).await?;
+        let managed = attached_repository.is_none();
+        let (repository_url, repository_origin) = match attached_repository {
+            Some(raw) => {
+                let url = self.repository.validate_attached(raw)?;
+                if self
+                    .store
+                    .get_project_by_repository_url(&url)
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::Conflict(format!(
+                        "repository is already attached to a project: {url}"
+                    )));
+                }
+                (url, RepositoryOrigin::Attached)
+            }
+            None => (
+                self.repository.provision(&slug).await?,
+                RepositoryOrigin::Managed,
+            ),
+        };
         let display_name = name
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| slug.clone());
-        let project = Project::new(slug.clone(), display_name, repository_url);
+        let project = Project::with_origin(
+            slug.clone(),
+            display_name,
+            repository_url,
+            repository_origin,
+        );
         let stages = default_board_stages(project.id);
 
         if let Err(err) = self.store.insert_project(project.clone(), stages).await {
-            if let Err(rollback) = self.repository.remove(&slug).await {
-                tracing::error!(
-                    slug = %slug,
-                    error = %rollback,
-                    "repository rollback after failed project insert failed"
-                );
+            if managed {
+                if let Err(rollback) = self.repository.remove(&slug).await {
+                    tracing::error!(
+                        slug = %slug,
+                        error = %rollback,
+                        "repository rollback after failed project insert failed"
+                    );
+                }
             }
             return Err(err);
         }
@@ -1422,9 +1467,78 @@ mod tests {
         assert_eq!(project.slug, "coffee-shop");
         assert_eq!(project.name, "Coffee Shop");
         assert_eq!(project.url, "/apps/projects/coffee-shop/");
+        assert_eq!(project.repository_origin, RepositoryOrigin::Managed);
         assert_eq!(h.repository.provisioned(), vec!["coffee-shop".to_string()]);
         assert!(h.repository.provisioned_url().starts_with("file://"));
         assert_eq!(h.factory.list_projects().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn attaching_a_repository_skips_provisioning() {
+        let h = harness().await;
+        let project = h
+            .factory
+            .create_project_from_repository(Some("Workbench"), "file:///repos/workbench.git")
+            .await
+            .unwrap();
+
+        assert_eq!(project.slug, "workbench");
+        assert_eq!(project.repository_origin, RepositoryOrigin::Attached);
+        assert_eq!(project.repository_url, "file:///repos/workbench.git");
+        assert!(h.repository.provisioned().is_empty());
+        assert_eq!(
+            h.repository.attached(),
+            vec!["file:///repos/workbench.git".to_string()]
+        );
+        assert!(h.repository.removed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn attaching_the_same_repository_twice_conflicts() {
+        let h = harness().await;
+        h.factory
+            .create_project_from_repository(Some("Workbench"), "file:///repos/workbench.git")
+            .await
+            .unwrap();
+
+        let err = h
+            .factory
+            .create_project_from_repository(Some("Again"), "file:///repos/workbench.git")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+        assert_eq!(h.factory.list_projects().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_attachment_creates_no_project() {
+        let h = harness().await;
+        let err = h
+            .factory
+            .create_project_from_repository(Some("Workbench"), "https://example.com/repo.git")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
+        assert!(h.factory.list_projects().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_insert_does_not_delete_an_attached_repository() {
+        let h = harness_with_store(|store| {
+            Arc::new(InsertFailingStore {
+                inner: store,
+                message: "insert rejected".into(),
+            })
+        })
+        .await;
+
+        let err = h
+            .factory
+            .create_project_from_repository(Some("Workbench"), "file:///repos/workbench.git")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Store(_)), "{err:?}");
+        assert!(h.repository.removed().is_empty());
     }
 
     #[tokio::test]
@@ -2033,6 +2147,7 @@ mod tests {
             loop {
                 let detail = h.factory.work_item(project.id, item.id).await.unwrap();
                 if detail.attempts.len() >= 4
+                    && detail.item.retry_count == 3
                     && detail
                         .attempts
                         .iter()
