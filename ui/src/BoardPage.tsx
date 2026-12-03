@@ -25,6 +25,7 @@ import {
   type Priority,
   type WorkItemDetail,
 } from "./board";
+import { AttemptList } from "./AttemptViews";
 import { useLiveProjects } from "./live";
 import { useShell } from "./shell";
 
@@ -217,6 +218,7 @@ export function BoardPage() {
       {selected ? (
         <CardPanel
           projectId={projectId}
+          slug={project?.slug ?? projectId}
           itemId={selected}
           stages={filtered?.stages ?? board?.stages ?? []}
           subscribe={subscribe}
@@ -573,6 +575,7 @@ function NewStage({
 
 function CardPanel({
   projectId,
+  slug,
   itemId,
   stages,
   subscribe,
@@ -580,6 +583,7 @@ function CardPanel({
   onChanged,
 }: {
   projectId: string;
+  slug: string;
   itemId: string;
   stages: BoardStageColumn[];
   subscribe: ReturnType<typeof useLiveProjects>["subscribe"];
@@ -838,41 +842,12 @@ function CardPanel({
           {detail.attempts.length === 0 ? (
             <p className="muted">No attempts yet.</p>
           ) : (
-            <ul className="attempt-list">
-              {detail.attempts.map((attempt) => (
-                <li key={attempt.id}>
-                  <span className={`stage-badge ${attempt.stage}`}>
-                    {attempt.stage}
-                  </span>
-                  <span className="muted">
-                    {new Date(attempt.created_at ?? "").toLocaleString()}
-                  </span>
-                  {attempt.error ? (
-                    <p className="failure">{attempt.error}</p>
-                  ) : null}
-                  <details>
-                    <summary>logs ({attempt.logs.length})</summary>
-                    <pre>
-                      {attempt.logs
-                        .map(
-                          (line) =>
-                            `${new Date(line.at).toLocaleTimeString()}  ${line.message}`,
-                        )
-                        .join("\n")}
-                    </pre>
-                  </details>
-                  {attempt.deployment ? (
-                    <a
-                      href={attempt.deployment.url}
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      open deployment
-                    </a>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
+            <AttemptList
+              attempts={detail.attempts}
+              detailHref={(attempt) =>
+                `/projects/${slug}/attempts/${attempt.id}`
+              }
+            />
           )}
         </>
       )}
