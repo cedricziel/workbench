@@ -252,7 +252,14 @@ credential. A session cookie or bearer token does not substitute for it.
 | `WORKBENCH_AUTH_SESSION_TTL`              | `28800`                       | Session lifetime in seconds.                                                                                    |
 | `WORKBENCH_AUTH_COOKIE_SECURE`            | `true`                        | Set `false` only for plain-HTTP development; production must keep `Secure`.                                     |
 | `WORKBENCH_AUTH_API_TOKENS`               | unset                         | Optional `name=token` pairs, comma-separated, for API and MCP clients.                                          |
-| `RUST_LOG`                                | `info`                        | Log filter (logs go to stderr).                                                                                 |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`             | unset                         | OTLP/HTTP base URL. Setting it turns telemetry on; `/v1/traces`, `/v1/logs`, `/v1/metrics` are appended.        |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`             | `http/protobuf`               | `http/protobuf` or `http/json`. `grpc` and anything else fail startup.                                          |
+| `OTEL_EXPORTER_OTLP_HEADERS`              | unset                         | `key=value` pairs, comma-separated, percent-decoded, e.g. `authorization=Bearer%20token`.                       |
+| `OTEL_{TRACES,LOGS,METRICS}_EXPORTER`     | `otlp`                        | `otlp` or `none`, per signal. Any other value fails startup.                                                    |
+| `OTEL_SDK_DISABLED`                       | `false`                       | `true` turns every signal off even when an endpoint is set.                                                     |
+| `OTEL_SERVICE_NAME`                       | `workbench`                   | `service.name`; falls back to `service.name` in `OTEL_RESOURCE_ATTRIBUTES`.                                     |
+| `OTEL_RESOURCE_ATTRIBUTES`                | unset                         | Extra resource attributes as `key=value` pairs. `service.version` is the crate version.                         |
+| `RUST_LOG`                                | `info`                        | Log filter for stderr and exported logs and spans.                                                              |
 
 The three `WORKBENCH_MODEL_*` credentials must be set together or not at all. With
 no model configured, the console still loads but `POST /api/chat` returns `503`.
@@ -277,6 +284,27 @@ rather than silently falling back to local repositories. Repositories are
 created as `https://<host>/<organization>/<prefix><slug>`, so generated projects
 are segregated from personal namespaces and the organization must exist before
 the first project is created.
+
+## Telemetry
+
+Telemetry is off until you set an OTLP endpoint. Workbench then exports
+traces, logs, and metrics over OTLP/HTTP:
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com:4318
+export OTEL_EXPORTER_OTLP_HEADERS='authorization=Bearer%20token'
+export OTEL_SERVICE_NAME=workbench
+```
+
+To send one signal elsewhere, set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`.
+A signal endpoint is used as given, with no path appended. Each signal also
+accepts its own `_PROTOCOL` and `_HEADERS` variable, and the signal-specific
+headers replace the generic ones. Other `OTEL_*` variables, such as timeouts,
+compression, `OTEL_TRACES_SAMPLER`, and batch or metric export intervals, apply
+as the Rust OpenTelemetry SDK reads them. Workbench flushes on a normal exit; a
+kill can lose up to one batch interval of data. See
+[Telemetry](docs/architecture.md#telemetry) for the spans and metrics.
 
 ## Deployment
 

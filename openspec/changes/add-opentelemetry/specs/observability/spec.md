@@ -141,8 +141,8 @@ The server SHALL accept `POST /otlp/v1/traces` and `POST /otlp/v1/logs` and
 forward the request body and `Content-Type` unchanged to that signal's OTLP
 endpoint: the signal-specific endpoint as configured, otherwise
 `OTEL_EXPORTER_OTLP_ENDPOINT` with `/v1/traces` or `/v1/logs` appended. It SHALL
-add the headers from `OTEL_EXPORTER_OTLP_HEADERS` and the signal-specific
-headers variable, and SHALL NOT forward the client's cookies or
+add the signal-specific headers variable, or `OTEL_EXPORTER_OTLP_HEADERS`
+when it is unset, and SHALL NOT forward the client's cookies or
 `Authorization` header. It SHALL return the upstream status and body, or `502`
 when the upstream cannot be reached or times out. A body over 1 MiB SHALL return
 `413`; a content type other than `application/json` or

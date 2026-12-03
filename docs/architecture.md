@@ -612,6 +612,57 @@ Worktrees, builds, and deployments are siblings, never inside a worktree, so
   line; a crash between recording `deployed` and switching the pointer is
   repaired at startup.
 
+## Telemetry
+
+`workbench_server::telemetry` exports traces, logs, and metrics over OTLP/HTTP.
+`main` calls `telemetry::init` before anything else and `Telemetry::shutdown`
+after the command returns, which flushes the providers.
+
+**Enablement.** `TelemetryConfig::from_env` reads the standard `OTEL_*`
+variables (listed in the README). A signal is active when it has an endpoint,
+`OTEL_SDK_DISABLED` is not `true`, and its `OTEL_<SIGNAL>_EXPORTER` is not
+`none`. A base `OTEL_EXPORTER_OTLP_ENDPOINT` gets `/v1/traces`, `/v1/logs`, or
+`/v1/metrics` appended; a per-signal endpoint is used as given. The protocol is
+`http/protobuf` or `http/json`. `grpc`, an unknown protocol, or an unknown
+exporter value fails startup. With no active signal, `init` still installs the
+stderr subscriber.
+
+**Subscriber layers.** `init` builds one `tracing` registry:
+
+- a `fmt` layer on stderr, filtered by `RUST_LOG` (default `info`). Stdout
+  belongs to the MCP stdio transport.
+- when traces are active, a `tracing-opentelemetry` layer: every `tracing` span
+  becomes an OTel span.
+- when logs are active, an OpenTelemetry log bridge: every `tracing` event
+  becomes a log record correlated with the current span.
+
+The two exporting layers use the same `RUST_LOG` filter and also switch off the
+`opentelemetry`, `hyper`, `h2`, `reqwest`, and `tower` targets, so the
+exporter's own HTTP traffic is never exported. `init` also installs the W3C
+trace-context propagator and the global tracer and meter providers.
+
+**HTTP.** `instrument_request` is the outermost layer on the router, outside
+`auth::require_auth`, so requests that auth rejects are still traced. It opens
+a server span named `<METHOD> <route template>` (the method alone when no route
+matched) and continues an incoming `traceparent`. Attributes are
+`http.request.method`, `http.route`, `url.path` (no query string), and
+`http.response.status_code`. A `5xx` response sets the span status to error.
+Paths under `/otlp/` are skipped.
+
+**Pipeline.** `Factory::run_attempt` runs inside an `attempt` span with
+`workbench.attempt.id` and `workbench.project.id`; a failed attempt sets the
+span status to error. `execute` opens child spans `generating`, `building`,
+and `deploying`, one per stage.
+
+**Metrics.**
+
+| Name                           | Unit | Attributes                                                       |
+| ------------------------------ | ---- | ---------------------------------------------------------------- |
+| `http.server.request.duration` | `s`  | `http.request.method`, `http.route`, `http.response.status_code` |
+| `workbench.attempt.duration`   | `s`  | `workbench.attempt.outcome` (`deployed` or `failed`)             |
+
+Both are histograms. `http.route` is omitted when no route matched.
+
 ## Deploying workbench itself
 
 Workbench is a container image built from the repository `Dockerfile`, served
