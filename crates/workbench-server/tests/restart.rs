@@ -2,9 +2,9 @@ mod common;
 
 use axum::http::Method;
 use common::*;
-use serde_json::json;
 use workbench_core::test_support::TestDatabase;
-use workbench_core::{Attempt, Config, Project, Stage};
+use workbench_core::{Attempt, Config, Counts, Project, Stage};
+use workbench_server::build_info::BuildInfo;
 use workbench_server::Server;
 
 #[tokio::test]
@@ -94,7 +94,10 @@ async fn restart_preserves_projects_attempts_and_the_served_page() {
     let health = json(call(&router, Method::GET, "/api/health", None).await).await;
     assert_eq!(
         health,
-        json!({ "status": "ok", "projects": 1, "attempts": 2 })
+        BuildInfo::CURRENT.health(Counts {
+            projects: 1,
+            attempts: 2
+        })
     );
 
     let next = submit_attempt(&router, &project_id, "an attempt after the restart").await;
