@@ -518,6 +518,8 @@ PY
 - Chat endpoint validation, SSE frames, tool execution, turn bound, and
   cancellation (unit tests).
 - UI SSE parser, project API client, and build (`pnpm test`, `pnpm build`).
+- UI production bundle boots and renders the console (`pnpm test:e2e`, which
+  builds and serves the bundle with `vite preview`).
 - UI sidebar: create, select, rename, and delete projects. Open `/` against the
   smoke-test server and confirm the sidebar updates without a reload. When a
   browser is unavailable, the project API calls above cover the same paths.
