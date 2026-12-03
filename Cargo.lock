@@ -4467,6 +4467,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "hmac 0.13.0",
+ "include_dir",
  "opentelemetry",
  "opentelemetry_sdk",
  "serde",

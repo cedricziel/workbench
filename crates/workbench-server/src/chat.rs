@@ -551,15 +551,7 @@ impl ChatService {
 }
 
 fn system_prompt(project: Option<&Project>) -> String {
-    let mut prompt = String::from(
-        "You are the workbench operator, a software factory. You create projects, \
-         submit build attempts, and report deployments by calling tools. Always use \
-         the tools for state changes; never claim a deployment without a tool result. \
-         Workflow: resolve or create the project first, submit one attempt per \
-         requested change with submit_attempt, then call wait_for_attempt until the \
-         attempt is deployed or failed, and report the deployment URL or the error. \
-         Do not invent ids. Prefer listing or reading before creating something new.",
-    );
+    let mut prompt = workbench_core::skills::guidance();
     match project {
         Some(project) => prompt.push_str(&format!(
             "\n\nThe selected project is {} ({}). Submit attempts to this project \
@@ -722,4 +714,28 @@ fn tool_payload(result: &Value) -> Value {
         .get("structuredContent")
         .cloned()
         .unwrap_or_else(|| result.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_prompt_carries_the_factory_guidance() {
+        let prompt = system_prompt(None);
+        assert!(prompt.contains("`wait_for_attempt`"), "{prompt}");
+        assert!(
+            prompt.contains("- changing-code: Change real code"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("No project is selected"));
+    }
+
+    #[test]
+    fn the_prompt_names_the_selected_project() {
+        let project = Project::new("coffee-shop", "Coffee Shop", "file:///repo.git");
+        let prompt = system_prompt(Some(&project));
+        assert!(prompt.contains(&format!("coffee-shop ({})", project.id)));
+        assert!(prompt.contains("- changing-code:"));
+    }
 }

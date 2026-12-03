@@ -435,13 +435,13 @@ fn agent_from_row(row: &PgRow) -> Result<AgentDefinition> {
 }
 
 fn skill_from_row(row: &PgRow) -> Result<Skill> {
-    Ok(Skill {
-        name: row.try_get("name").map_err(db_err)?,
-        description: row.try_get("description").map_err(db_err)?,
-        body: row.try_get("body").map_err(db_err)?,
-        created_at: row.try_get("created_at").map_err(db_err)?,
-        updated_at: row.try_get("updated_at").map_err(db_err)?,
-    })
+    Ok(Skill::stored(
+        row.try_get::<String, _>("name").map_err(db_err)?,
+        row.try_get::<String, _>("description").map_err(db_err)?,
+        row.try_get::<String, _>("body").map_err(db_err)?,
+        row.try_get("created_at").map_err(db_err)?,
+        row.try_get("updated_at").map_err(db_err)?,
+    ))
 }
 
 fn trigger_from_row(row: &PgRow) -> Result<Trigger> {

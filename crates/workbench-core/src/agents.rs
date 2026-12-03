@@ -1,6 +1,7 @@
 //! Event-driven agent definitions, skills, triggers, and runs.
 
 use crate::domain::LogLine;
+use crate::skills::{self, SKILL_FILE};
 use crate::webhook::{Forge, WebhookEvent, WebhookEventKind};
 use crate::{Error, Result};
 use chrono::{DateTime, Utc};
@@ -106,13 +107,28 @@ impl AgentDefinition {
     }
 }
 
+/// One file in a skill's manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillFile {
+    /// Path relative to the skill directory.
+    pub path: String,
+    pub size: usize,
+    /// `sha256:` followed by 64 lowercase hex digits.
+    pub digest: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Skill {
     pub name: String,
     pub description: String,
     pub body: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    /// Built-in skills ship with the factory and are never stored.
+    pub builtin: bool,
+    pub files: Vec<SkillFile>,
+    /// `None` for built-in skills.
+    pub created_at: Option<DateTime<Utc>>,
+    /// `None` for built-in skills.
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 impl Skill {
@@ -122,13 +138,37 @@ impl Skill {
         body: impl Into<String>,
     ) -> Self {
         let now = Utc::now();
-        Self {
+        Self::stored(name, description, body, now, now)
+    }
+
+    /// A user-defined skill, as read back from the event store.
+    pub fn stored(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        body: impl Into<String>,
+        created_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+    ) -> Self {
+        let mut skill = Self {
             name: name.into(),
             description: description.into(),
             body: body.into(),
-            created_at: now,
-            updated_at: now,
-        }
+            builtin: false,
+            files: Vec::new(),
+            created_at: Some(created_at),
+            updated_at: Some(updated_at),
+        };
+        skill.refresh_files();
+        skill
+    }
+
+    fn refresh_files(&mut self) {
+        self.files = vec![skills::file_entry(SKILL_FILE, &self.skill_md())];
+    }
+
+    /// The skill's `SKILL.md`, byte-for-byte what `read_skill_file` returns.
+    pub fn skill_md(&self) -> String {
+        skills::render_skill_md(&self.name, &self.description, &self.body)
     }
 }
 
@@ -146,7 +186,8 @@ impl Skill {
         if let Some(value) = patch.body {
             self.body = value;
         }
-        self.updated_at = Utc::now();
+        self.refresh_files();
+        self.updated_at = Some(Utc::now());
     }
 }
 
@@ -397,6 +438,11 @@ pub fn validate_agent(agent: &AgentDefinition) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for skill in &agent.skills {
         validate_name(skill)?;
+        if skills::is_builtin(skill) {
+            return Err(Error::InvalidRequest(format!(
+                "skill `{skill}` is built in; agents use stored skills only"
+            )));
+        }
         if !seen.insert(skill) {
             return Err(Error::InvalidRequest(format!("duplicate skill `{skill}`")));
         }
@@ -411,6 +457,11 @@ pub fn validate_agent(agent: &AgentDefinition) -> Result<()> {
 
 pub fn validate_skill(skill: &Skill) -> Result<()> {
     validate_name(&skill.name)?;
+    if skill.name.contains("--") {
+        return Err(Error::InvalidRequest(
+            "skill names must not contain consecutive hyphens".to_string(),
+        ));
+    }
     validate_description(&skill.description)?;
     if skill.body.trim().is_empty() {
         return Err(Error::InvalidRequest("body must not be empty".to_string()));
@@ -671,6 +722,40 @@ mod tests {
         for bad in ["", "-lead", "trail-", "Upper", "with space", "under_score"] {
             assert!(validate_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn skill_names_reject_consecutive_hyphens() {
+        validate_skill(&Skill::new("two-words", "Two words", "Body.")).unwrap();
+        let err = validate_skill(&Skill::new("two--words", "Two words", "Body.")).unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err}");
+        validate_name("two--words").unwrap();
+    }
+
+    #[test]
+    fn stored_skills_list_their_rendered_skill_md() {
+        let mut skill = Skill::new("demo", "Use: when \"quoted\"\nmultiline", "Body.");
+        assert!(!skill.builtin);
+        assert!(skill.created_at.is_some() && skill.updated_at.is_some());
+        let rendered = skill.skill_md();
+        assert_eq!(
+            skill.files,
+            vec![SkillFile {
+                path: "SKILL.md".to_string(),
+                size: rendered.len(),
+                digest: skills::digest(rendered.as_bytes()),
+            }]
+        );
+        assert!(skill.files[0].digest.starts_with("sha256:"));
+        assert_eq!(skill.files[0].digest.len(), "sha256:".len() + 64);
+
+        let before = skill.files[0].digest.clone();
+        skill.apply(SkillPatch {
+            description: None,
+            body: Some("Changed.".to_string()),
+        });
+        assert_ne!(skill.files[0].digest, before);
+        assert_eq!(skill.files[0].size, skill.skill_md().len());
     }
 
     #[test]

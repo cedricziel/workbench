@@ -17,12 +17,14 @@ use crate::ports::{
     Repository, Store,
 };
 use crate::runner::{AgentRunner, RunInput};
+use crate::skills::{self, SkillFileContent};
 use crate::webhook::{Delivery, DeliveryStatus, WebhookEvent, WebhookReceipt};
 use crate::workspaces;
 use crate::{Error, Result};
 use opentelemetry::metrics::{Histogram, Meter};
 use opentelemetry::KeyValue;
 use std::collections::{HashMap, HashSet};
+use std::path::Component;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -130,6 +132,15 @@ impl Factory {
     pub fn event_store_handle(&self) -> Option<Arc<dyn EventStore>> {
         self.event_store.clone()
     }
+}
+
+fn ensure_not_builtin(name: &str) -> Result<()> {
+    if skills::is_builtin(name) {
+        return Err(Error::Conflict(format!(
+            "skill `{name}` is built in and read-only"
+        )));
+    }
+    Ok(())
 }
 
 fn attempt_duration(meter: &Meter) -> Histogram<f64> {
@@ -889,6 +900,7 @@ impl Factory {
 
     pub async fn create_skill(&self, skill: Skill) -> Result<Skill> {
         validate_skill(&skill)?;
+        ensure_not_builtin(&skill.name)?;
         let store = self.event_store()?;
         if store.get_skill(&skill.name).await?.is_some() {
             return Err(Error::Conflict(format!(
@@ -900,18 +912,57 @@ impl Factory {
         Ok(skill)
     }
 
-    pub async fn get_skill(&self, name: &str) -> Result<Skill> {
-        self.event_store()?
-            .get_skill(name)
-            .await?
-            .ok_or_else(|| Error::SkillNotFound(name.to_string()))
+    /// Built-in skills first, then stored skills newest first. Built-ins need
+    /// no event store.
+    pub async fn list_skills(&self) -> Result<Vec<Skill>> {
+        let mut skills = skills::builtin_skills();
+        if let Some(store) = &self.event_store {
+            skills.extend(store.list_skills().await?);
+        }
+        Ok(skills)
     }
 
-    pub async fn list_skills(&self) -> Result<Vec<Skill>> {
-        self.event_store()?.list_skills().await
+    pub async fn get_skill(&self, name: &str) -> Result<Skill> {
+        if let Some(skill) = skills::builtin_skill(name) {
+            return Ok(skill);
+        }
+        match &self.event_store {
+            Some(store) => store.get_skill(name).await?,
+            None => None,
+        }
+        .ok_or_else(|| Error::SkillNotFound(name.to_string()))
+    }
+
+    /// Reads one file of a skill. Paths follow the workspace rules: relative,
+    /// without `..`. A stored skill has only `SKILL.md`.
+    pub async fn read_skill_file(&self, name: &str, path: &str) -> Result<SkillFileContent> {
+        let path = workspaces::relative(path)?
+            .components()
+            .filter_map(|part| match part {
+                Component::Normal(part) => part.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let text = if skills::is_builtin(name) {
+            skills::builtin_file(name, &path)
+        } else {
+            let skill = self.get_skill(name).await?;
+            (path == skills::SKILL_FILE).then(|| skill.skill_md())
+        };
+        let text = text.ok_or_else(|| Error::SkillFileNotFound {
+            skill: name.to_string(),
+            path: path.clone(),
+        })?;
+        Ok(SkillFileContent {
+            media_type: skills::media_type(&path),
+            path,
+            text,
+        })
     }
 
     pub async fn update_skill(&self, name: &str, patch: SkillPatch) -> Result<Skill> {
+        ensure_not_builtin(name)?;
         let store = self.event_store()?;
         let mut skill = store
             .get_skill(name)
@@ -926,6 +977,7 @@ impl Factory {
     }
 
     pub async fn delete_skill(&self, name: &str) -> Result<Skill> {
+        ensure_not_builtin(name)?;
         let store = self.event_store()?;
         let skill = store
             .get_skill(name)
@@ -1819,6 +1871,106 @@ mod tests {
         })
         .await
         .expect("workers did not retire");
+    }
+
+    #[tokio::test]
+    async fn built_in_skills_need_no_event_store() {
+        let h = harness().await;
+        let skills = h.factory.list_skills().await.unwrap();
+        assert_eq!(skills.len(), 6);
+        assert_eq!(skills[0].name, "workbench-factory");
+        assert!(skills.iter().all(|skill| skill.builtin));
+
+        let skill = h.factory.get_skill("changing-code").await.unwrap();
+        assert!(skill.builtin);
+        assert!(matches!(
+            h.factory.get_skill("rust").await,
+            Err(Error::SkillNotFound(name)) if name == "rust"
+        ));
+    }
+
+    #[tokio::test]
+    async fn built_in_skills_are_read_only() {
+        let h = harness().await;
+        let created = h
+            .factory
+            .create_skill(Skill::new("shipping-attempts", "Mine", "Body."))
+            .await;
+        assert!(matches!(created, Err(Error::Conflict(_))), "{created:?}");
+        let updated = h
+            .factory
+            .update_skill(
+                "shipping-attempts",
+                SkillPatch {
+                    description: Some("Mine".to_string()),
+                    body: None,
+                },
+            )
+            .await;
+        assert!(matches!(updated, Err(Error::Conflict(_))), "{updated:?}");
+        let deleted = h.factory.delete_skill("shipping-attempts").await;
+        assert!(matches!(deleted, Err(Error::Conflict(_))), "{deleted:?}");
+    }
+
+    #[tokio::test]
+    async fn built_in_skill_files_are_readable_without_an_event_store() {
+        let h = harness().await;
+        let entry = h
+            .factory
+            .read_skill_file("changing-code", "./SKILL.md")
+            .await
+            .unwrap();
+        assert_eq!(entry.path, "SKILL.md");
+        assert_eq!(entry.media_type, "text/markdown");
+        assert!(entry.text.starts_with("---\nname: changing-code\n"));
+
+        let tools = h
+            .factory
+            .read_skill_file("workbench-factory", "references/tools.md")
+            .await
+            .unwrap();
+        assert!(tools.text.contains("`create_project`"));
+        assert!(tools.text.contains("`read_skill_file`"));
+    }
+
+    #[tokio::test]
+    async fn skill_file_paths_are_validated_and_looked_up() {
+        let h = harness().await;
+        for path in ["../workbench-factory/SKILL.md", "/etc/passwd"] {
+            let err = h.factory.read_skill_file("changing-code", path).await;
+            assert!(
+                matches!(err, Err(Error::InvalidRequest(_))),
+                "{path}: {err:?}"
+            );
+        }
+        let err = h
+            .factory
+            .read_skill_file("changing-code", "missing.md")
+            .await;
+        assert!(
+            matches!(err, Err(Error::SkillFileNotFound { .. })),
+            "{err:?}"
+        );
+        let err = h.factory.read_skill_file("rust", "SKILL.md").await;
+        assert!(matches!(err, Err(Error::SkillNotFound(_))), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn agents_cannot_use_built_in_skills() {
+        let h = harness().await;
+        let agent = AgentDefinition::new(
+            "reviewer",
+            "Reviews",
+            "Review the change.",
+            vec!["read_file".to_string()],
+            vec!["changing-code".to_string()],
+            None,
+        );
+        let created = h.factory.create_agent(agent).await;
+        assert!(
+            matches!(created, Err(Error::InvalidRequest(_))),
+            "{created:?}"
+        );
     }
 
     #[tokio::test]

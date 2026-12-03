@@ -71,7 +71,10 @@ async fn skills_agents_and_triggers_round_trip() {
     let listed = json(call(&router, Method::GET, "/api/agents", None).await).await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
     let listed = json(call(&router, Method::GET, "/api/skills", None).await).await;
-    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 7);
+    assert_eq!(listed[6]["name"], "rust");
+    assert_eq!(listed[6]["builtin"], false);
     let listed = json(call(&router, Method::GET, "/api/triggers", None).await).await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
 
@@ -100,6 +103,179 @@ async fn skills_agents_and_triggers_round_trip() {
     let disabled = json(disabled).await;
     assert_eq!(disabled["enabled"], false);
     assert_eq!(disabled["actions"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn built_in_skills_lead_the_list_and_are_read_only() {
+    let (server, _dir, _db) = test_server().await;
+    let router = server.router();
+    call(&router, Method::POST, "/api/skills", Some(skill_body())).await;
+
+    let listed = json(call(&router, Method::GET, "/api/skills", None).await).await;
+    let names: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| skill["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names[0], "workbench-factory");
+    assert_eq!(names.last(), Some(&"rust"));
+    assert_eq!(listed[0]["builtin"], true);
+    assert!(listed[0]["created_at"].is_null());
+    assert_eq!(listed[0]["files"][0]["path"], "SKILL.md");
+    let digest = listed[0]["files"][0]["digest"].as_str().unwrap();
+    assert!(
+        digest.starts_with("sha256:") && digest.len() == 71,
+        "{digest}"
+    );
+    assert_eq!(listed[6]["files"].as_array().unwrap().len(), 1);
+
+    let fetched = call(&router, Method::GET, "/api/skills/shipping-attempts", None).await;
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(json(fetched).await["builtin"], true);
+
+    let created = call(
+        &router,
+        Method::POST,
+        "/api/skills",
+        Some(json!({ "name": "shipping-attempts", "description": "Mine", "body": "Mine." })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CONFLICT);
+    let updated = call(
+        &router,
+        Method::PATCH,
+        "/api/skills/shipping-attempts",
+        Some(json!({ "body": "Changed." })),
+    )
+    .await;
+    assert_eq!(updated.status(), StatusCode::CONFLICT);
+    let deleted = call(
+        &router,
+        Method::DELETE,
+        "/api/skills/shipping-attempts",
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::CONFLICT);
+
+    let mut agent = agent_body();
+    agent["skills"] = json!(["changing-code"]);
+    let rejected = call(&router, Method::POST, "/api/agents", Some(agent)).await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    let hyphens = call(
+        &router,
+        Method::POST,
+        "/api/skills",
+        Some(json!({ "name": "two--words", "description": "Two", "body": "Body." })),
+    )
+    .await;
+    assert_eq!(hyphens.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn skill_files_are_readable_over_http_and_mcp() {
+    let (server, _dir, _db) = test_server().await;
+    let router = server.router();
+
+    let response = call(
+        &router,
+        Method::GET,
+        "/api/skills/workbench-factory/file?path=references/tools.md",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let over_http = json(response).await;
+    assert_eq!(over_http["path"], "references/tools.md");
+    assert_eq!(over_http["media_type"], "text/markdown");
+    assert!(over_http["text"]
+        .as_str()
+        .unwrap()
+        .contains("`wait_for_attempt`"));
+
+    let over_mcp = tool(
+        &server,
+        "read_skill_file",
+        json!({ "name": "workbench-factory", "path": "references/tools.md" }),
+    )
+    .await;
+    assert_eq!(over_mcp["isError"], false, "{over_mcp}");
+    assert_eq!(over_mcp["structuredContent"], over_http);
+
+    for (uri, status) in [
+        (
+            "/api/skills/changing-code/file?path=../workbench-factory/SKILL.md",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/skills/changing-code/file?path=/etc/passwd",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/api/skills/changing-code/file", StatusCode::BAD_REQUEST),
+        (
+            "/api/skills/changing-code/file?path=missing.md",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/skills/missing/file?path=SKILL.md",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let response = call(&router, Method::GET, uri, None).await;
+        assert_eq!(response.status(), status, "{uri}");
+    }
+
+    let traversal = tool(
+        &server,
+        "read_skill_file",
+        json!({ "name": "changing-code", "path": "../workbench-factory/SKILL.md" }),
+    )
+    .await;
+    assert_eq!(traversal["isError"], true);
+}
+
+#[tokio::test]
+async fn stored_skill_files_render_deterministically() {
+    let (server, _dir, _db) = test_server().await;
+    let router = server.router();
+    let created = call(
+        &router,
+        Method::POST,
+        "/api/skills",
+        Some(json!({
+            "name": "tricky",
+            "description": "Use: when \"quoted\"\nover two lines",
+            "body": "Body text.\n"
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = json(created).await;
+
+    let uri = "/api/skills/tricky/file?path=SKILL.md";
+    let first = json(call(&router, Method::GET, uri, None).await).await;
+    let second = json(call(&router, Method::GET, uri, None).await).await;
+    assert_eq!(first, second);
+    assert_eq!(
+        first["text"],
+        "---\nname: tricky\ndescription: \"Use: when \\\"quoted\\\"\\nover two lines\"\n---\n\nBody text.\n"
+    );
+    assert_eq!(first["media_type"], "text/markdown");
+    assert_eq!(
+        created["files"][0]["size"],
+        first["text"].as_str().unwrap().len()
+    );
+
+    let only = call(
+        &router,
+        Method::GET,
+        "/api/skills/tricky/file?path=references/tools.md",
+        None,
+    )
+    .await;
+    assert_eq!(only.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

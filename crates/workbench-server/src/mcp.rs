@@ -371,6 +371,23 @@ impl Toolset {
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
+            "read_skill_file" => {
+                if let Err(err) = only_keys(object, &["name", "path"]) {
+                    return Ok(err);
+                }
+                let name = match required_string(object, "name") {
+                    Ok(name) => name,
+                    Err(err) => return Ok(err),
+                };
+                let path = match required_string(object, "path") {
+                    Ok(path) => path,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.read_skill_file(&name, &path).await {
+                    Ok(file) => Ok(tool_result(json!(file), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
             "update_skill" => {
                 if let Err(err) = only_keys(object, &["name", "description", "body"]) {
                     return Ok(err);
@@ -1958,9 +1975,9 @@ fn tool_error(message: impl Into<String>) -> Value {
 fn tools() -> Value {
     let mut inventory = api::mcp_tools();
     let wait = json!({
-        "name": "wait_for_attempt",
-        "title": "Wait for attempt",
-        "description": "Wait for an attempt to finish. Returns its latest state when it reaches a terminal stage or the timeout elapses; a timeout is not an error.",
+        "name": api::WAIT_FOR_ATTEMPT.name,
+        "title": api::WAIT_FOR_ATTEMPT.title,
+        "description": api::WAIT_FOR_ATTEMPT.description,
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,

@@ -74,6 +74,7 @@ async fn tool_inventory_is_project_first() {
             "list_skills",
             "create_skill",
             "get_skill",
+            "read_skill_file",
             "update_skill",
             "delete_skill",
             "list_triggers",
@@ -123,6 +124,7 @@ async fn tool_inventory_is_project_first() {
     assert!(required("list_projects").is_null());
     assert!(required("get_project").is_null());
     assert!(required("get_health").is_null());
+    assert_eq!(required("read_skill_file"), json!(["name", "path"]));
     assert_eq!(required("open_workspace"), json!(["thread_id"]));
     assert_eq!(required("read_workspace_file"), json!(["id", "path"]));
     assert_eq!(

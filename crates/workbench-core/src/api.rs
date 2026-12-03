@@ -31,6 +31,21 @@ pub struct Operation {
     pub mcp: McpTool,
 }
 
+/// An MCP tool with no HTTP operation behind it.
+pub struct McpOnlyTool {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+}
+
+/// Long-polls an attempt; the server implements it because HTTP clients poll
+/// `get_attempt` instead.
+pub const WAIT_FOR_ATTEMPT: McpOnlyTool = McpOnlyTool {
+    name: "wait_for_attempt",
+    title: "Wait for attempt",
+    description: "Wait for an attempt to finish. Returns its latest state when it reaches a terminal stage or the timeout elapses; a timeout is not an error.",
+};
+
 pub const OPERATIONS: &[Operation] = &[
     Operation {
         id: "get_health",
@@ -570,6 +585,24 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "read_skill_file",
+        summary: "Read one file of a skill.",
+        method: "GET",
+        path: "/api/skills/{name}/file",
+        request: None,
+        response: "SkillFileContent",
+        status: 200,
+        mcp: McpTool {
+            name: "read_skill_file",
+            title: "Read skill file",
+            description: "Read one file of a skill by its path relative to the skill directory, such as SKILL.md or references/tools.md. Absolute paths and `..` are refused.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string","description":"Relative file path, e.g. SKILL.md."}},"required":["name","path"],"additionalProperties":false}"#,
         },
     },
     Operation {
@@ -1676,15 +1709,37 @@ fn component_schemas() -> Value {
             },
             "additionalProperties": false
         },
+        "SkillFile": {
+            "type": "object",
+            "required": ["path", "size", "digest"],
+            "properties": {
+                "path": { "type": "string" },
+                "size": { "type": "integer", "minimum": 0 },
+                "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+            }
+        },
         "Skill": {
             "type": "object",
-            "required": ["name", "description", "body", "created_at", "updated_at"],
+            "required": [
+                "name", "description", "body", "builtin", "files", "created_at", "updated_at"
+            ],
             "properties": {
                 "name": { "type": "string" },
                 "description": { "type": "string" },
                 "body": { "type": "string" },
-                "created_at": { "type": "string", "format": "date-time" },
-                "updated_at": { "type": "string", "format": "date-time" }
+                "builtin": { "type": "boolean" },
+                "files": { "type": "array", "items": response_schema("SkillFile") },
+                "created_at": { "type": ["string", "null"], "format": "date-time" },
+                "updated_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        },
+        "SkillFileContent": {
+            "type": "object",
+            "required": ["path", "media_type", "text"],
+            "properties": {
+                "path": { "type": "string" },
+                "media_type": { "type": "string", "enum": ["text/markdown", "text/plain"] },
+                "text": { "type": "string" }
             }
         },
         "SkillList": {
