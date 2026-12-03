@@ -120,6 +120,25 @@ for _ in $(seq 1 100); do
 done
 [ "$STAGE" = "deployed" ]
 
+THREAD=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/threads" \
+  -H 'content-type: application/json' \
+  -d "{\"title\":\"Workspace smoke\",\"project_id\":\"$PROJECT_ID\"}")
+THREAD_ID=$(printf '%s' "$THREAD" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+WORKSPACE=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/workspaces" \
+  -H 'content-type: application/json' -d "{\"thread_id\":\"$THREAD_ID\"}")
+WORKSPACE_ID=$(printf '%s' "$WORKSPACE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -fsS "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/files" \
+  | python3 -c 'import json,sys; names=[e["path"] for e in json.load(sys.stdin)["entries"]]; assert "README.md" in names, names'
+curl -fsS -X PUT "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/file" \
+  -H 'content-type: application/json' \
+  -d '{"path":"src/smoke.txt","content":"workspace smoke\n"}' >/dev/null
+curl -fsS "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/file?path=src/smoke.txt" \
+  | python3 -c 'import json,sys; assert json.load(sys.stdin)["content"] == "workspace smoke\n"'
+curl -fsS "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/diff" \
+  | python3 -c 'import json,sys; assert any("smoke.txt" in line for line in json.load(sys.stdin)["status"])'
+curl -fsS -X DELETE "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID" \
+  | python3 -c 'import json,sys; assert json.load(sys.stdin)["status"] == "closed"'
+
 curl -fsS "http://127.0.0.1:$PORT/apps/projects/$SLUG/" | grep -q "smoke test page"
 curl -fsS "http://127.0.0.1:$PORT/api/health"
 curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'id="root"'
@@ -134,7 +153,7 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'mcp-protocol-version: 2026-07-28' \
   -H 'mcp-method: tools/list' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
-  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 40, names; print(names)'
+  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 47, names; print(names)'
 
 curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'content-type: application/json' \
@@ -157,16 +176,22 @@ curl -fsS "http://127.0.0.1:$PORT/mcp/server-card" \
   | python3 -c 'import json,sys; card=json.load(sys.stdin); assert card["remotes"][0]["supportedProtocolVersions"] == ["2026-07-28"], card'
 
 if [ -n "${WORKBENCH_MODEL_API_KEY:-}" ]; then
+  CHAT_THREAD=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/threads" \
+    -H 'content-type: application/json' -d '{"title":"Chat smoke"}')
+  CHAT_THREAD_ID=$(printf '%s' "$CHAT_THREAD" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
   curl -sS -N --max-time 120 "http://127.0.0.1:$PORT/api/chat" \
     -H 'content-type: application/json' \
-    -d '{"messages":[{"role":"user","content":[{"type":"text","text":"Say hello in one short sentence."}]}]}' \
+    -d "{\"thread_id\":\"$CHAT_THREAD_ID\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Say hello in one short sentence.\"}]}]}" \
     >"$DATA/chat.sse"
   grep -q 'data: \[DONE\]' "$DATA/chat.sse"
   grep -q '"content"' "$DATA/chat.sse"
 else
+  CHAT_THREAD=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/threads" \
+    -H 'content-type: application/json' -d '{"title":"Chat smoke"}')
+  CHAT_THREAD_ID=$(printf '%s' "$CHAT_THREAD" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
   STATUS=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/api/chat" \
     -H 'content-type: application/json' \
-    -d '{"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}')
+    -d "{\"thread_id\":\"$CHAT_THREAD_ID\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}]}")
   [ "$STATUS" = "503" ]
 fi
 ```
@@ -174,7 +199,7 @@ fi
 `/api/health` must report `status: ok` with one project and one attempt.
 `GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
 built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
-`POST /mcp` must answer `server/discover`, expose the same forty tools, and read a project resource, and `/api/chat` must stream `[DONE]`
+`POST /mcp` must answer `server/discover`, expose the same forty-seven tools, and read a project resource, and `/api/chat` must stream `[DONE]`
 with a model configured or return `503` without one.
 
 ## 3. Auth smoke test
@@ -216,7 +241,7 @@ curl -fsS -H 'authorization: Bearer smoke-token' \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -H 'mcp-protocol-version: 2026-07-28' -H 'mcp-method: tools/list' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
-  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 40'
+  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 47'
 curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/auth/me" \
   | python3 -c 'import json,sys; me=json.load(sys.stdin); assert me["authenticated"] and me["username"] == "ci"'
 ```

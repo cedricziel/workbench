@@ -75,6 +75,7 @@ surface cannot skip stages.
 | `BoardStage`        | Ordered project column: name, position, auto-start, success target, retry budget.                        |
 | `WorkItem`          | Durable board card: title, description, priority, labels, assignee, stage, retry count.                  |
 | `Board`             | Ordered stages with their ordered items and each item's latest linked attempt.                           |
+| `CodeWorkspace`     | Thread-scoped checkout of a project repository: base commit, branch, pull-request URL, open/closed.      |
 | `GenerationRequest` | `prompt` plus the project `name` passed to the agent.                                                    |
 | `Manifest`          | Standard app contract written by the agent (`app.json`).                                                 |
 | `GeneratedProject`  | Agent output: directory + manifest.                                                                      |
@@ -101,6 +102,29 @@ attempt. On success the card moves to the success target when it is still in the
 starting stage, and the target may start another run; on failure the card retries
 in place while the budget lasts, then stays marked failed. A manual move during
 a run wins over both routing and retry. Manual starts and moves reset the budget.
+
+### Code workspaces
+
+A conversation thread can open one **code workspace**: a checkout of its
+project's repository under `$DATA/worktrees/ws-<workspace-id>/`, recorded in
+the `workspaces` table. Opening is idempotent while the workspace is open; a
+missing checkout is recreated from the repository on the next operation. The
+thread must be scoped to a live project.
+
+Workspace operations are registry operations, so they exist over HTTP and MCP:
+
+- list files, read a UTF-8 text file, write a text file, delete a file or empty
+  directory, and show the diff against the base commit;
+- every path is relative to the checkout; absolute paths, `..`, `.git`, and
+  symlinks that escape the checkout are rejected;
+- reads cap at 256 KiB, writes at 1 MiB, diffs at 64 KiB, and listings at 1,000
+  entries with a depth bound of eight.
+
+Workspaces are not attempts: they never enter the queue, never write attempt
+rows, and never change a deployment. They are the interactive path for changing
+real code; publishing a branch and opening a pull request come next.
+`CARGO_TARGET_DIR` and other check output live under `$DATA/checks/`, outside
+the checkout, so build output cannot be committed.
 
 ### App contract
 
@@ -135,6 +159,8 @@ pub trait Repository: Send + Sync {
     async fn provision(&self, slug: &str) -> Result<String>; // clone URL
     fn validate_attached(&self, url: &str) -> Result<String>; // existing repo URL
     async fn checkout(&self, project: &Project, dir: &Path) -> Result<()>;
+    async fn head(&self, dir: &Path) -> Result<String>;
+    async fn diff(&self, dir: &Path) -> Result<RepoDiff>;
     async fn commit_and_push(&self, project: &Project, attempt: AttemptId, dir: &Path, summary: &str) -> Result<()>;
     async fn remove(&self, slug: &str) -> Result<()>; // rollback after a failed insert
 }
@@ -326,6 +352,13 @@ and write every project. That remains on the roadmap.
 | POST   | `/api/projects/:id/work-items/:item_id/move`                       | Move to a stage and position.                        |
 | DELETE | `/api/projects/:id/work-items/:item_id`                            | Delete a card with no active attempt.                |
 | POST   | `/api/projects/:id/work-items/:item_id/start`                      | Start a linked attempt.                              |
+| POST   | `/api/workspaces`                                                  | `{ thread_id }` → `201` open workspace.              |
+| DELETE | `/api/workspaces/:id`                                              | Close a workspace and remove its checkout.           |
+| GET    | `/api/workspaces/:id/files?path=`                                  | List files under a relative path.                    |
+| GET    | `/api/workspaces/:id/file?path=`                                   | Read one UTF-8 text file.                            |
+| PUT    | `/api/workspaces/:id/file`                                         | `{ path, content }` → write a text file.             |
+| DELETE | `/api/workspaces/:id/file?path=`                                   | Delete a file or empty directory.                    |
+| GET    | `/api/workspaces/:id/diff`                                         | Status and capped diff against the base commit.      |
 | GET    | `/projects/:slug`, `/projects/:slug/board`, `/projects/:slug/chat` | Console routes served by the SPA shell.              |
 | GET    | `/apps/projects/:slug`                                             | `308` to the trailing-slash URL.                     |
 | GET    | `/apps/projects/:slug/`, `/apps/projects/:slug/{*path}`            | Serve the current deployment, or `404`.              |
@@ -446,29 +479,36 @@ agents.
 
 Tools (generated from the operation registry, plus `wait_for_attempt`):
 
-| Tool               | Arguments                                              | Result                                                                |
-| ------------------ | ------------------------------------------------------ | --------------------------------------------------------------------- |
-| `get_health`       | —                                                      | `status` plus live project and attempt counts.                        |
-| `create_project`   | `name?`, `repository_url?`                             | Project JSON.                                                         |
-| `list_projects`    | —                                                      | Live project array, newest first.                                     |
-| `get_project`      | `id` or `slug`                                         | Project JSON.                                                         |
-| `update_project`   | `id`, `name`                                           | Renamed project JSON; slug and URL unchanged.                         |
-| `delete_project`   | `id`                                                   | Soft-deleted project JSON with `deleted_at`.                          |
-| `submit_attempt`   | `project_id`, `prompt`                                 | Queued attempt JSON.                                                  |
-| `list_attempts`    | `id` (project)                                         | Attempt array, newest first.                                          |
-| `get_attempt`      | `id` (attempt)                                         | Attempt JSON with stage/logs.                                         |
-| `wait_for_attempt` | `id`, `timeout_ms?`                                    | Attempt when terminal or the timeout elapses (default 60s, max 300s). |
-| `get_overview`     | —                                                      | Live project summaries with stage counts and attention.               |
-| `get_board`        | `id` (project)                                         | Ordered stages, items, and latest attempts.                           |
-| `create_stage`     | `project_id`, `name`, policy fields                    | Stage JSON.                                                           |
-| `update_stage`     | `project_id`, `stage_id`, fields                       | Updated stage JSON; cycles refused.                                   |
-| `delete_stage`     | `project_id`, `stage_id`                               | `{ "deleted": true }`; empty stages only.                             |
-| `create_work_item` | `project_id`, `board_stage_id`, `title`, fields        | Card JSON.                                                            |
-| `get_work_item`    | `project_id`, `item_id`                                | Card plus attempt history.                                            |
-| `update_work_item` | `project_id`, `item_id`, fields                        | Updated card JSON.                                                    |
-| `move_work_item`   | `project_id`, `item_id`, `board_stage_id`, `position?` | Moved card JSON.                                                      |
-| `delete_work_item` | `project_id`, `item_id`                                | `{ "deleted": true }`; no active attempt.                             |
-| `start_work_item`  | `project_id`, `item_id`                                | Queued linked attempt JSON.                                           |
+| Tool                    | Arguments                                              | Result                                                                |
+| ----------------------- | ------------------------------------------------------ | --------------------------------------------------------------------- |
+| `get_health`            | —                                                      | `status` plus live project and attempt counts.                        |
+| `create_project`        | `name?`, `repository_url?`                             | Project JSON.                                                         |
+| `list_projects`         | —                                                      | Live project array, newest first.                                     |
+| `get_project`           | `id` or `slug`                                         | Project JSON.                                                         |
+| `update_project`        | `id`, `name`                                           | Renamed project JSON; slug and URL unchanged.                         |
+| `delete_project`        | `id`                                                   | Soft-deleted project JSON with `deleted_at`.                          |
+| `submit_attempt`        | `project_id`, `prompt`                                 | Queued attempt JSON.                                                  |
+| `list_attempts`         | `id` (project)                                         | Attempt array, newest first.                                          |
+| `get_attempt`           | `id` (attempt)                                         | Attempt JSON with stage/logs.                                         |
+| `wait_for_attempt`      | `id`, `timeout_ms?`                                    | Attempt when terminal or the timeout elapses (default 60s, max 300s). |
+| `get_overview`          | —                                                      | Live project summaries with stage counts and attention.               |
+| `get_board`             | `id` (project)                                         | Ordered stages, items, and latest attempts.                           |
+| `create_stage`          | `project_id`, `name`, policy fields                    | Stage JSON.                                                           |
+| `update_stage`          | `project_id`, `stage_id`, fields                       | Updated stage JSON; cycles refused.                                   |
+| `delete_stage`          | `project_id`, `stage_id`                               | `{ "deleted": true }`; empty stages only.                             |
+| `create_work_item`      | `project_id`, `board_stage_id`, `title`, fields        | Card JSON.                                                            |
+| `get_work_item`         | `project_id`, `item_id`                                | Card plus attempt history.                                            |
+| `update_work_item`      | `project_id`, `item_id`, fields                        | Updated card JSON.                                                    |
+| `move_work_item`        | `project_id`, `item_id`, `board_stage_id`, `position?` | Moved card JSON.                                                      |
+| `delete_work_item`      | `project_id`, `item_id`                                | `{ "deleted": true }`; no active attempt.                             |
+| `start_work_item`       | `project_id`, `item_id`                                | Queued linked attempt JSON.                                           |
+| `open_workspace`        | `thread_id`                                            | Open workspace JSON; idempotent while open.                           |
+| `close_workspace`       | `id`                                                   | Closed workspace JSON; checkout removed.                              |
+| `list_workspace_files`  | `id`, `path?`                                          | Relative entries, capped and sorted.                                  |
+| `read_workspace_file`   | `id`, `path`                                           | `{ path, content }` for a UTF-8 text file.                            |
+| `write_workspace_file`  | `id`, `path`, `content`                                | `{ path, bytes }`.                                                    |
+| `delete_workspace_file` | `id`, `path`                                           | `{ deleted: true }`.                                                  |
+| `get_workspace_diff`    | `id`                                                   | `{ status, diff, truncated }`.                                        |
 
 Agent, skill, and trigger management (`list`, `create`, `get`, `update`,
 `delete`) and delivery/run reads (`list_deliveries`, `get_delivery`,
@@ -533,6 +573,8 @@ $WORKBENCH_DATA_DIR/                 file artifacts only; rows live in Postgres
   git-askpass.sh                   mode 0700, no secret
   repos/<slug>.git/                local bare repositories (default adapter)
   worktrees/<attempt-id>/          one fresh clone per attempt
+  worktrees/ws-<workspace-id>/     one editable checkout per thread
+  checks/<workspace-id>/target/    cargo output; never inside a checkout
   builds/<attempt-id>/             builder artifact
   deployments/<project-id>/<attempt-id>/   immutable staged version
   deployments/<project-id>/current         pointer file with an attempt id

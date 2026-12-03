@@ -734,6 +734,132 @@ pub const OPERATIONS: &[Operation] = &[
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
         },
     },
+    Operation {
+        id: "open_workspace",
+        summary: "Open the editable checkout for a thread's project.",
+        method: "POST",
+        path: "/api/workspaces",
+        request: Some("OpenWorkspace"),
+        response: "CodeWorkspace",
+        status: 201,
+        mcp: McpTool {
+            name: "open_workspace",
+            title: "Open workspace",
+            description: "Open an editable checkout of the thread's project repository. Idempotent while the workspace is open. Use the returned id with the other workspace tools.",
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"thread_id":{"type":"string","description":"Conversation thread UUID."}},"required":["thread_id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "close_workspace",
+        summary: "Close a workspace and remove its checkout.",
+        method: "DELETE",
+        path: "/api/workspaces/{id}",
+        request: None,
+        response: "CodeWorkspace",
+        status: 200,
+        mcp: McpTool {
+            name: "close_workspace",
+            title: "Close workspace",
+            description: "Close a workspace and remove its checkout. Closing an already closed workspace succeeds.",
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"CodeWorkspace UUID."}},"required":["id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "list_workspace_files",
+        summary: "List files in a workspace checkout.",
+        method: "GET",
+        path: "/api/workspaces/{id}/files",
+        request: None,
+        response: "CodeWorkspaceListing",
+        status: 200,
+        mcp: McpTool {
+            name: "list_workspace_files",
+            title: "List workspace files",
+            description: "List files and directories under a path in the workspace checkout. The path is relative to the checkout root and defaults to the root.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string","description":"Relative directory path; defaults to the root."}},"required":["id"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "read_workspace_file",
+        summary: "Read a UTF-8 text file from a workspace.",
+        method: "GET",
+        path: "/api/workspaces/{id}/file",
+        request: None,
+        response: "CodeWorkspaceFile",
+        status: 200,
+        mcp: McpTool {
+            name: "read_workspace_file",
+            title: "Read workspace file",
+            description: "Read a text file from the workspace checkout. Binary, oversized, and out-of-checkout paths are refused.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string","description":"Relative file path."}},"required":["id","path"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "write_workspace_file",
+        summary: "Write a text file into a workspace.",
+        method: "PUT",
+        path: "/api/workspaces/{id}/file",
+        request: Some("WriteWorkspaceFile"),
+        response: "CodeWorkspaceWriteResult",
+        status: 200,
+        mcp: McpTool {
+            name: "write_workspace_file",
+            title: "Write workspace file",
+            description: "Write a text file into the workspace checkout, creating parent directories. Refuses paths outside the checkout, .git, symlinks, and oversized content.",
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"}},"required":["id","path","content"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "delete_workspace_file",
+        summary: "Delete a file or empty directory from a workspace.",
+        method: "DELETE",
+        path: "/api/workspaces/{id}/file",
+        request: None,
+        response: "CodeWorkspaceDeletion",
+        status: 200,
+        mcp: McpTool {
+            name: "delete_workspace_file",
+            title: "Delete workspace file",
+            description: "Delete a file or empty directory from the workspace checkout.",
+            read_only: false,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"required":["id","path"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
+        id: "get_workspace_diff",
+        summary: "Show the workspace changes against its base commit.",
+        method: "GET",
+        path: "/api/workspaces/{id}/diff",
+        request: None,
+        response: "RepoDiff",
+        status: 200,
+        mcp: McpTool {
+            name: "get_workspace_diff",
+            title: "Workspace diff",
+            description: "Show modified and untracked paths and a capped unified diff for the workspace checkout. Does not commit or discard anything.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
+        },
+    },
 ];
 
 fn schema(raw: &str) -> Value {
@@ -993,6 +1119,80 @@ fn component_schemas() -> Value {
             "type": "array",
             "items": response_schema("Project")
         },
+        "CodeWorkspace": {
+            "type": "object",
+            "required": [
+                "id", "thread_id", "project_id", "base_sha", "branch",
+                "pull_request_url", "status", "created_at", "updated_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "thread_id": { "type": "string", "format": "uuid" },
+                "project_id": { "type": "string", "format": "uuid" },
+                "base_sha": { "type": "string" },
+                "branch": { "type": ["string", "null"] },
+                "pull_request_url": { "type": ["string", "null"] },
+                "status": { "type": "string", "enum": ["open", "closed"] },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        },
+        "CodeWorkspaceEntry": {
+            "type": "object",
+            "required": ["path", "kind", "size"],
+            "properties": {
+                "path": { "type": "string" },
+                "kind": { "type": "string", "enum": ["file", "directory"] },
+                "size": { "type": "integer", "minimum": 0 }
+            }
+        },
+        "CodeWorkspaceListing": {
+            "type": "object",
+            "required": ["path", "entries", "truncated"],
+            "properties": {
+                "path": { "type": "string" },
+                "entries": {
+                    "type": "array",
+                    "items": response_schema("CodeWorkspaceEntry")
+                },
+                "truncated": { "type": "boolean" }
+            }
+        },
+        "CodeWorkspaceFile": {
+            "type": "object",
+            "required": ["path", "content"],
+            "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" }
+            }
+        },
+        "CodeWorkspaceWriteResult": {
+            "type": "object",
+            "required": ["path", "bytes"],
+            "properties": {
+                "path": { "type": "string" },
+                "bytes": { "type": "integer", "minimum": 0 }
+            }
+        },
+        "CodeWorkspaceDeletion": {
+            "type": "object",
+            "required": ["deleted"],
+            "properties": {
+                "deleted": { "type": "boolean" }
+            }
+        },
+        "RepoDiff": {
+            "type": "object",
+            "required": ["status", "diff", "truncated"],
+            "properties": {
+                "status": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "diff": { "type": "string" },
+                "truncated": { "type": "boolean" }
+            }
+        },
         "LogLine": {
             "type": "object",
             "required": ["at", "message"],
@@ -1213,6 +1413,23 @@ fn component_schemas() -> Value {
             "properties": {
                 "name": { "type": "string" },
                 "repository_url": { "type": "string" }
+            },
+            "additionalProperties": false
+        },
+        "OpenWorkspace": {
+            "type": "object",
+            "required": ["thread_id"],
+            "properties": {
+                "thread_id": { "type": "string", "format": "uuid" }
+            },
+            "additionalProperties": false
+        },
+        "WriteWorkspaceFile": {
+            "type": "object",
+            "required": ["path", "content"],
+            "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" }
             },
             "additionalProperties": false
         },
@@ -1589,7 +1806,7 @@ mod tests {
             assert!(operation.id.starts_with(|c: char| c.is_ascii_lowercase()));
             assert!(matches!(
                 operation.method,
-                "GET" | "POST" | "PATCH" | "DELETE"
+                "GET" | "POST" | "PATCH" | "PUT" | "DELETE"
             ));
             assert!(operation.path.starts_with("/api/"));
             assert!(operation.status >= 200 && operation.status < 300);

@@ -40,7 +40,12 @@ async fn projects_can_attach_an_existing_repository() {
     let router = server.router();
     let bare = dir.path().join("attached.git");
     let status = std::process::Command::new("git")
-        .args(["init", "--bare", bare.to_str().expect("utf-8 path")])
+        .args([
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            bare.to_str().expect("utf-8 path"),
+        ])
         .status()
         .expect("git init");
     assert!(status.success());
@@ -94,6 +99,201 @@ async fn projects_can_attach_an_existing_repository() {
 
     let managed = create_project(&router, Some("Coffee Shop")).await;
     assert_eq!(managed["repository_origin"], "managed");
+}
+
+fn seed_repository(dir: &std::path::Path) -> String {
+    let bare = dir.join("workspace-fixture.git");
+    let work = dir.join("workspace-fixture");
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(
+        dir,
+        &[
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        dir,
+        &["init", "--initial-branch=main", work.to_str().unwrap()],
+    );
+    std::fs::write(work.join("README.md"), "# Fixture\n").unwrap();
+    git(&work, &["add", "--all"]);
+    git(
+        &work,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@localhost",
+            "commit",
+            "-m",
+            "seed",
+        ],
+    );
+    git(
+        &work,
+        &[
+            "push",
+            &format!("file://{}", bare.display()),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    format!("file://{}", bare.display())
+}
+
+#[tokio::test]
+async fn workspaces_edit_and_close_a_thread_checkout() {
+    let (server, dir, _db) = common::test_server().await;
+    let router = server.router();
+    let repository_url = seed_repository(dir.path());
+
+    let project = call(
+        &router,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Workbench", "repository_url": repository_url })),
+    )
+    .await;
+    assert_eq!(project.status(), StatusCode::CREATED);
+    let project = json(project).await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+
+    let thread = call(
+        &router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({ "title": "Work", "project_id": project_id })),
+    )
+    .await;
+    assert_eq!(thread.status(), StatusCode::CREATED);
+    let thread = json(thread).await;
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+
+    let opened = call(
+        &router,
+        Method::POST,
+        "/api/workspaces",
+        Some(json!({ "thread_id": thread_id })),
+    )
+    .await;
+    assert_eq!(opened.status(), StatusCode::CREATED);
+    let workspace = json(opened).await;
+    let workspace_id = workspace["id"].as_str().unwrap().to_string();
+    assert_eq!(workspace["status"], "open");
+    assert_eq!(workspace["thread_id"], thread_id);
+    assert!(!workspace["base_sha"].as_str().unwrap().is_empty());
+
+    let reopened = call(
+        &router,
+        Method::POST,
+        "/api/workspaces",
+        Some(json!({ "thread_id": thread_id })),
+    )
+    .await;
+    assert_eq!(reopened.status(), StatusCode::CREATED);
+    assert_eq!(json(reopened).await["id"], workspace_id);
+
+    let listing = call(
+        &router,
+        Method::GET,
+        &format!("/api/workspaces/{workspace_id}/files"),
+        None,
+    )
+    .await;
+    assert_eq!(listing.status(), StatusCode::OK);
+    let listing = json(listing).await;
+    assert!(listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["path"] == "README.md"));
+
+    let written = call(
+        &router,
+        Method::PUT,
+        &format!("/api/workspaces/{workspace_id}/file"),
+        Some(json!({ "path": "src/lib.rs", "content": "pub fn value() -> u8 { 1 }\n" })),
+    )
+    .await;
+    assert_eq!(written.status(), StatusCode::OK);
+
+    let read = call(
+        &router,
+        Method::GET,
+        &format!("/api/workspaces/{workspace_id}/file?path=src/lib.rs"),
+        None,
+    )
+    .await;
+    assert_eq!(read.status(), StatusCode::OK);
+    assert_eq!(json(read).await["content"], "pub fn value() -> u8 { 1 }\n");
+
+    let diff = call(
+        &router,
+        Method::GET,
+        &format!("/api/workspaces/{workspace_id}/diff"),
+        None,
+    )
+    .await;
+    assert_eq!(diff.status(), StatusCode::OK);
+    assert!(json(diff).await["status"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|line| line.as_str().unwrap().contains("src/lib.rs")));
+
+    let traversal = call(
+        &router,
+        Method::GET,
+        &format!("/api/workspaces/{workspace_id}/file?path=../secret"),
+        None,
+    )
+    .await;
+    assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
+
+    let closed = call(
+        &router,
+        Method::DELETE,
+        &format!("/api/workspaces/{workspace_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(closed.status(), StatusCode::OK);
+    assert_eq!(json(closed).await["status"], "closed");
+
+    let after_close = call(
+        &router,
+        Method::GET,
+        &format!("/api/workspaces/{workspace_id}/file?path=README.md"),
+        None,
+    )
+    .await;
+    assert_eq!(after_close.status(), StatusCode::CONFLICT);
+
+    let unscoped = call(
+        &router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({ "title": "Loose" })),
+    )
+    .await;
+    let unscoped = json(unscoped).await;
+    let refused = call(
+        &router,
+        Method::POST,
+        "/api/workspaces",
+        Some(json!({ "thread_id": unscoped["id"] })),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]

@@ -88,6 +88,14 @@ impl Repository for LocalRepository {
         clone_into(&self.git, &project.repository_url, dir).await
     }
 
+    async fn head(&self, dir: &Path) -> Result<String> {
+        crate::git::head(&self.git, dir).await
+    }
+
+    async fn diff(&self, dir: &Path) -> Result<workbench_core::RepoDiff> {
+        crate::git::diff(&self.git, dir).await
+    }
+
     async fn commit_and_push(
         &self,
         _project: &Project,

@@ -19,6 +19,7 @@ pub mod test_support;
 pub mod testing;
 pub mod util;
 pub mod webhook;
+pub mod workspaces;
 
 pub use agents::{
     glob_matches, render_prompt, repository_matches, validate_agent, validate_name, validate_skill,
@@ -48,11 +49,13 @@ pub use domain::{
     allocate_slug, app_url, default_board_stages, normalize_labels, slugify, AppKind, Artifact,
     Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId, ChatApproval,
     ChatDelta, ChatMessage, ChatPart, ChatRole, ChatStatus, ChatToolCall, ChatToolResult,
-    ChatTranscript, ChatTurn, Counts, Deployment, GeneratedProject, GenerationRequest, LogLine,
-    Manifest, MessageStatus, NewThreadMessage, Overview, Priority, Project, ProjectId,
-    ProjectOverview, RepositoryOrigin, Stage, StageCount, StagePatch, Thread, ThreadDetail,
-    ThreadId, ThreadMessage, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
-    WorkItemPatch, MAX_SLUG_LEN,
+    ChatTranscript, ChatTurn, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceEntry,
+    CodeWorkspaceEntryKind, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
+    CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts, Deployment, GeneratedProject,
+    GenerationRequest, LogLine, Manifest, MessageStatus, NewThreadMessage, Overview, Priority,
+    Project, ProjectId, ProjectOverview, RepoDiff, RepositoryOrigin, Stage, StageCount, StagePatch,
+    Thread, ThreadDetail, ThreadId, ThreadMessage, ToolDefinition, WorkItem, WorkItemDetail,
+    WorkItemId, WorkItemInput, WorkItemPatch, MAX_SLUG_LEN,
 };
 pub use error::{Error, Result};
 pub use event::{Event, PublishedEvent};

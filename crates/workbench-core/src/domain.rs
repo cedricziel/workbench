@@ -6,6 +6,8 @@ use uuid::Uuid;
 
 pub type ProjectId = Uuid;
 pub type AttemptId = Uuid;
+pub type ThreadId = Uuid;
+pub type CodeWorkspaceId = Uuid;
 
 /// Wall-clock time at microsecond precision.
 ///
@@ -612,8 +614,6 @@ pub struct ChatTranscript {
     pub status: ChatStatus,
 }
 
-pub type ThreadId = Uuid;
-
 /// A durable conversation. `project_id` is the scope the thread was created in;
 /// it is cleared by the database when the project is deleted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -660,6 +660,111 @@ pub struct NewThreadMessage {
     #[serde(default)]
     pub content: Vec<ChatPart>,
     pub status: MessageStatus,
+}
+
+/// One editable checkout of a project repository, owned by a conversation
+/// thread while it is open.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodeWorkspace {
+    pub id: CodeWorkspaceId,
+    pub thread_id: ThreadId,
+    pub project_id: ProjectId,
+    /// Commit the checkout started from; diffs are relative to it.
+    pub base_sha: String,
+    /// Branch published for this workspace, once it has a pull request.
+    pub branch: Option<String>,
+    pub pull_request_url: Option<String>,
+    pub status: CodeWorkspaceStatus,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl CodeWorkspace {
+    pub fn open(thread_id: ThreadId, project_id: ProjectId, base_sha: impl Into<String>) -> Self {
+        let now = now();
+        Self {
+            id: Uuid::new_v4(),
+            thread_id,
+            project_id,
+            base_sha: base_sha.into(),
+            branch: None,
+            pull_request_url: None,
+            status: CodeWorkspaceStatus::Open,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeWorkspaceStatus {
+    Open,
+    Closed,
+}
+
+impl CodeWorkspaceStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CodeWorkspaceStatus::Open => "open",
+            CodeWorkspaceStatus::Closed => "closed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "open" => CodeWorkspaceStatus::Open,
+            "closed" => CodeWorkspaceStatus::Closed,
+            _ => return None,
+        })
+    }
+}
+
+/// One entry in a workspace listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeWorkspaceEntry {
+    pub path: String,
+    pub kind: CodeWorkspaceEntryKind,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeWorkspaceEntryKind {
+    File,
+    Directory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeWorkspaceListing {
+    pub path: String,
+    pub entries: Vec<CodeWorkspaceEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeWorkspaceFile {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeWorkspaceWriteResult {
+    pub path: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeWorkspaceDeletion {
+    pub deleted: bool,
+}
+
+/// Difference between a workspace checkout and its base commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoDiff {
+    pub status: Vec<String>,
+    pub diff: String,
+    pub truncated: bool,
 }
 
 /// Lowercase, hyphen-separated ASCII. Falls back to nothing rather than

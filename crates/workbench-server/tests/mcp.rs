@@ -11,7 +11,7 @@ use rmcp::ServerHandler;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
-use workbench_core::{Attempt, Stage};
+use workbench_core::{api, Attempt, Stage};
 use workbench_server::mcp::{Toolset, WorkbenchHandler};
 use workbench_server::Server;
 
@@ -83,6 +83,13 @@ async fn tool_inventory_is_project_first() {
             "delete_trigger",
             "list_runs",
             "get_run",
+            "open_workspace",
+            "close_workspace",
+            "list_workspace_files",
+            "read_workspace_file",
+            "write_workspace_file",
+            "delete_workspace_file",
+            "get_workspace_diff",
             "wait_for_attempt",
         ]
     );
@@ -114,6 +121,14 @@ async fn tool_inventory_is_project_first() {
     assert!(required("list_projects").is_null());
     assert!(required("get_project").is_null());
     assert!(required("get_health").is_null());
+    assert_eq!(required("open_workspace"), json!(["thread_id"]));
+    assert_eq!(required("read_workspace_file"), json!(["id", "path"]));
+    assert_eq!(
+        required("write_workspace_file"),
+        json!(["id", "path", "content"])
+    );
+    assert_eq!(required("delete_workspace_file"), json!(["id", "path"]));
+    assert_eq!(required("get_workspace_diff"), json!(["id"]));
 }
 
 #[tokio::test]
@@ -121,7 +136,12 @@ async fn create_project_attaches_an_existing_repository() {
     let (server, dir, _db) = test_server().await;
     let bare = dir.path().join("attached.git");
     let status = std::process::Command::new("git")
-        .args(["init", "--bare", bare.to_str().unwrap()])
+        .args([
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            bare.to_str().unwrap(),
+        ])
         .status()
         .expect("git init");
     assert!(status.success());
@@ -406,7 +426,10 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
         "workbench"
     );
     assert_eq!(messages[1]["id"], 2);
-    assert_eq!(tools_of(&messages[1]["result"]).len(), 40);
+    assert_eq!(
+        tools_of(&messages[1]["result"]).len(),
+        api::OPERATIONS.len() + 1
+    );
     assert!(
         !output.stderr.is_empty(),
         "logs belong on stderr, not stdout"
@@ -704,7 +727,7 @@ async fn http_transport_is_stateless_and_matches_stdio() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(tools_of(&listed["result"]).len(), 40);
+    assert_eq!(tools_of(&listed["result"]).len(), api::OPERATIONS.len() + 1);
     assert_eq!(listed["result"]["ttlMs"], 300_000);
     assert_eq!(listed["result"]["cacheScope"], "public");
     let catalog = Toolset::new(server.factory.clone()).tools();

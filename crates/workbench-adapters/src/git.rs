@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 use workbench_core::util::redact;
-use workbench_core::Result;
+use workbench_core::{RepoDiff, Result};
 
 /// Git tracing variables are removed from every child process so a debug build
 /// of the runtime cannot write commands, including headers, to a trace file.
@@ -167,6 +167,38 @@ pub(crate) async fn clone_into(runner: &GitRunner, url: &str, dir: &Path) -> Res
             .await?;
     }
     Ok(())
+}
+
+/// Current commit of a checkout; errors on an unborn branch.
+pub(crate) async fn head(runner: &GitRunner, dir: &Path) -> Result<String> {
+    let value = runner
+        .run(Some(dir), &["rev-parse", "HEAD"], "rev-parse")
+        .await?;
+    Ok(value.trim().to_string())
+}
+
+/// Working-tree status plus a unified diff against the checkout's base.
+/// Intent-to-add makes new files visible to `git diff` without committing them.
+pub(crate) async fn diff(runner: &GitRunner, dir: &Path) -> Result<RepoDiff> {
+    runner
+        .run(Some(dir), &["add", "--intent-to-add", "--all"], "add")
+        .await?;
+    let status = runner
+        .run(Some(dir), &["status", "--porcelain"], "status")
+        .await?;
+    let diff = runner
+        .run(Some(dir), &["diff", "--no-color"], "diff")
+        .await?;
+    Ok(RepoDiff {
+        status: status
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+        diff,
+        truncated: false,
+    })
 }
 
 /// Commits the whole working tree once (even when nothing changed) and pushes

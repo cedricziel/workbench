@@ -819,6 +819,18 @@ impl Paths {
         self.data_dir.join("worktrees")
     }
 
+    /// Checkout directory for one code workspace. Siblings are attempt
+    /// worktrees, so neither tree is ever inside the other.
+    pub fn workspace_dir(&self, id: crate::domain::CodeWorkspaceId) -> PathBuf {
+        self.worktrees_dir().join(format!("ws-{id}"))
+    }
+
+    /// Cargo target directory for a workspace's checks. It lives outside the
+    /// checkout so build output never enters a diff or a commit.
+    pub fn checks_dir(&self, id: crate::domain::CodeWorkspaceId) -> PathBuf {
+        self.data_dir.join("checks").join(id.to_string())
+    }
+
     pub fn builds_dir(&self) -> PathBuf {
         self.data_dir.join("builds")
     }
