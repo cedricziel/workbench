@@ -2,19 +2,19 @@
 
 ## 1. Skill catalog (workbench-core) — PR 1
 
-- [ ] 1.1 Reject `--` in skill names
-- [ ] 1.2 `Skill.builtin`, `Skill.files`, optional timestamps; deterministic
+- [x] 1.1 Reject `--` in skill names
+- [x] 1.2 `Skill.builtin`, `Skill.files`, optional timestamps; deterministic
       `SKILL.md` rendering with a double-quoted description
-- [ ] 1.3 Embed `crates/workbench-core/skills/` with `include_dir`; build
+- [x] 1.3 Embed `crates/workbench-core/skills/` with `include_dir`; build
       built-ins with digests; generate `tools.md`, `agent-tools.md`, and
       `placeholders.md`
-- [ ] 1.4 Merge built-ins in `Factory::list_skills`/`get_skill`; `409` for
+- [x] 1.4 Merge built-ins in `Factory::list_skills`/`get_skill`; `409` for
       built-in names before the store; `400` for built-in skills on agents;
       built-ins without an event store
-- [ ] 1.5 `read_skill_file` operation (registry, read-only) and
+- [x] 1.5 `read_skill_file` operation (registry, read-only) and
       `GET /api/skills/{name}/file?path=`
-- [ ] 1.6 Shared guidance renderer; console operator uses it
-- [ ] 1.7 Placeholder content for all six skills (frontmatter plus a short
+- [x] 1.6 Shared guidance renderer; console operator uses it
+- [x] 1.7 Placeholder content for all six skills (frontmatter plus a short
       body), so the catalog and tests are real
 
 ## 2. Skill content — PR 2
