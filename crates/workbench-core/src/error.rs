@@ -57,6 +57,8 @@ pub enum Error {
     #[error("invalid authentication state: {0}")]
     AuthState(String),
     #[error(transparent)]
+    BuiltinSkills(#[from] crate::skills::CatalogError),
+    #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 

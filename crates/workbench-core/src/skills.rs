@@ -81,41 +81,83 @@ struct Builtin {
     files: BTreeMap<String, String>,
 }
 
-static CATALOG: LazyLock<Vec<Builtin>> = LazyLock::new(build_catalog);
+/// An embedded skill that cannot be served, named so the defect is findable.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("built-in skill `{skill}` is invalid: {reason}")]
+pub struct CatalogError {
+    pub skill: String,
+    pub reason: String,
+}
 
-fn build_catalog() -> Vec<Builtin> {
-    let mut catalog: Vec<Builtin> = EMBEDDED.dirs().map(build_builtin).collect();
+impl CatalogError {
+    fn new(skill: &str, reason: impl Into<String>) -> Self {
+        Self {
+            skill: skill.to_string(),
+            reason: reason.into(),
+        }
+    }
+}
+
+static CATALOG: LazyLock<Result<Vec<Builtin>, CatalogError>> =
+    LazyLock::new(|| build_catalog(&EMBEDDED));
+
+/// Checks that every embedded skill can be served. Startup calls this and
+/// refuses to serve on error, so a broken `SKILL.md` fails the process with a
+/// message instead of surfacing later inside a request.
+pub fn validate_builtin_catalog() -> Result<(), CatalogError> {
+    CATALOG.as_ref().map(|_| ()).map_err(Clone::clone)
+}
+
+/// The validated catalog. A catalog that failed validation serves no
+/// built-ins; startup has already refused to run in that case.
+fn catalog() -> &'static [Builtin] {
+    CATALOG.as_deref().unwrap_or_default()
+}
+
+fn build_catalog(root: &Dir<'static>) -> Result<Vec<Builtin>, CatalogError> {
+    let mut catalog = root
+        .dirs()
+        .map(build_builtin)
+        .collect::<Result<Vec<_>, _>>()?;
     catalog.sort_by(|a, b| {
         (a.skill.name != ROUTER, &a.skill.name).cmp(&(b.skill.name != ROUTER, &b.skill.name))
     });
-    catalog
+    Ok(catalog)
 }
 
-// Embedded content is authored in this repository, so a malformed skill is a
-// build defect that the catalog tests catch; it is not a runtime condition.
-fn build_builtin(dir: &Dir<'static>) -> Builtin {
+fn build_builtin(dir: &Dir<'static>) -> Result<Builtin, CatalogError> {
     let name = dir
         .path()
         .file_name()
         .and_then(|name| name.to_str())
-        .expect("skill directories have UTF-8 names")
+        .ok_or_else(|| {
+            CatalogError::new(
+                &dir.path().display().to_string(),
+                "the directory name is not UTF-8",
+            )
+        })?
         .to_string();
     let mut files = BTreeMap::new();
-    collect_files(dir, dir, &mut files);
+    collect_files(&name, dir, dir, &mut files)?;
     files.extend(generated_files(&name));
 
     let skill_md = files
         .get(SKILL_FILE)
-        .unwrap_or_else(|| panic!("built-in skill `{name}` has no {SKILL_FILE}"));
+        .ok_or_else(|| CatalogError::new(&name, format!("{SKILL_FILE} is missing")))?;
     let (declared, description, body) = parse_skill_md(skill_md)
-        .unwrap_or_else(|err| panic!("built-in skill `{name}` is malformed: {err}"));
-    assert_eq!(declared, name, "frontmatter name must match the directory");
+        .map_err(|err| CatalogError::new(&name, format!("{SKILL_FILE} is malformed: {err}")))?;
+    if declared != name {
+        return Err(CatalogError::new(
+            &name,
+            format!("{SKILL_FILE} declares the name `{declared}`, which must match the directory"),
+        ));
+    }
 
     let manifest = files
         .iter()
         .map(|(path, text)| file_entry(path, text))
         .collect();
-    Builtin {
+    Ok(Builtin {
         skill: Skill {
             name,
             description,
@@ -126,23 +168,39 @@ fn build_builtin(dir: &Dir<'static>) -> Builtin {
             updated_at: None,
         },
         files,
-    }
+    })
 }
 
-fn collect_files(root: &Dir<'static>, dir: &Dir<'static>, out: &mut BTreeMap<String, String>) {
+fn collect_files(
+    skill: &str,
+    root: &Dir<'static>,
+    dir: &Dir<'static>,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), CatalogError> {
     for file in dir.files() {
         let path = file
             .path()
             .strip_prefix(root.path())
-            .expect("embedded files live under their skill directory");
-        let text = file
-            .contents_utf8()
-            .unwrap_or_else(|| panic!("{} is not UTF-8", file.path().display()));
-        out.insert(path.to_string_lossy().into_owned(), text.to_string());
+            .map_err(|_| {
+                CatalogError::new(
+                    skill,
+                    format!("{} is outside the skill directory", file.path().display()),
+                )
+            })?
+            .to_string_lossy()
+            .into_owned();
+        let text = file.contents_utf8().ok_or_else(|| {
+            CatalogError::new(
+                skill,
+                format!("{} is not valid UTF-8", file.path().display()),
+            )
+        })?;
+        out.insert(path, text.to_string());
     }
     for child in dir.dirs() {
-        collect_files(root, child, out);
+        collect_files(skill, root, child, out)?;
     }
+    Ok(())
 }
 
 /// Reference files rendered from code so they cannot drift from it.
@@ -262,7 +320,7 @@ fn render_placeholders() -> String {
 
 /// Built-in skills: the router first, then the rest by name.
 pub fn builtin_skills() -> Vec<Skill> {
-    CATALOG
+    catalog()
         .iter()
         .map(|builtin| builtin.skill.clone())
         .collect()
@@ -270,11 +328,13 @@ pub fn builtin_skills() -> Vec<Skill> {
 
 /// The advice both surfaces give a model: the router skill, an index of the
 /// other built-in skills, and how to load one.
-pub fn guidance() -> String {
-    let router = find(ROUTER).expect("the router skill is embedded");
+pub fn guidance() -> Result<String, CatalogError> {
+    CATALOG.as_ref().map_err(Clone::clone)?;
+    let router = find(ROUTER)
+        .ok_or_else(|| CatalogError::new(ROUTER, "the router skill is not embedded"))?;
     let mut out = router.skill.body.trim_end().to_string();
     out.push_str("\n\nSkills for specific jobs:\n");
-    for builtin in CATALOG
+    for builtin in catalog()
         .iter()
         .filter(|builtin| builtin.skill.name != ROUTER)
     {
@@ -288,7 +348,7 @@ pub fn guidance() -> String {
          files with `read_skill_file`, or read `skill://<name>/SKILL.md` where your client \
          supports skill resources.",
     );
-    out
+    Ok(out)
 }
 
 pub fn builtin_skill(name: &str) -> Option<Skill> {
@@ -305,7 +365,7 @@ pub fn builtin_file(name: &str, path: &str) -> Option<String> {
 }
 
 fn find(name: &str) -> Option<&'static Builtin> {
-    CATALOG.iter().find(|builtin| builtin.skill.name == name)
+    catalog().iter().find(|builtin| builtin.skill.name == name)
 }
 
 #[cfg(test)]
@@ -438,7 +498,7 @@ mod tests {
 
     #[test]
     fn guidance_is_the_router_body_an_index_and_a_loading_line() {
-        let text = guidance();
+        let text = guidance().unwrap();
         let router = builtin_skill(ROUTER).unwrap();
         assert!(text.starts_with(router.body.trim_end()));
         for skill in builtin_skills().iter().filter(|skill| skill.name != ROUTER) {
@@ -524,7 +584,7 @@ mod tests {
 
     #[test]
     fn guidance_fits_the_instruction_budget() {
-        let size = guidance().len();
+        let size = guidance().unwrap().len();
         assert!(size <= 8 * 1024, "guidance is {size} bytes");
     }
 
@@ -535,5 +595,72 @@ mod tests {
         for path in [SKILL_FILE, "references/concepts.md", "references/tools.md"] {
             assert!(paths.contains(&path), "{path}");
         }
+    }
+
+    use include_dir::{DirEntry, File};
+
+    fn skill_dir(path: &'static str, files: &'static [DirEntry<'static>]) -> Dir<'static> {
+        Dir::new(path, files)
+    }
+
+    fn rejected(root: &Dir<'static>) -> CatalogError {
+        match build_catalog(root) {
+            Ok(_) => panic!("the malformed catalog was accepted"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn a_malformed_embedded_skill_is_an_error_naming_the_skill() {
+        static BAD: [DirEntry<'static>; 1] = [DirEntry::File(File::new(
+            "broken/SKILL.md",
+            b"no frontmatter here",
+        ))];
+        static DIRS: [DirEntry<'static>; 1] = [DirEntry::Dir(Dir::new("broken", &BAD))];
+        let err = rejected(&skill_dir("", &DIRS));
+        assert_eq!(err.skill, "broken");
+        assert!(err.to_string().contains("`broken`"), "{err}");
+        assert!(err.reason.contains("malformed"), "{err}");
+    }
+
+    #[test]
+    fn an_embedded_skill_without_skill_md_is_an_error() {
+        static FILES: [DirEntry<'static>; 1] = [DirEntry::File(File::new("empty/notes.md", b"x"))];
+        static DIRS: [DirEntry<'static>; 1] = [DirEntry::Dir(Dir::new("empty", &FILES))];
+        let err = rejected(&skill_dir("", &DIRS));
+        assert_eq!(err.skill, "empty");
+        assert!(err.reason.contains("SKILL.md is missing"), "{err}");
+    }
+
+    #[test]
+    fn an_embedded_skill_that_misnames_itself_is_an_error() {
+        static FILES: [DirEntry<'static>; 1] = [DirEntry::File(File::new(
+            "alpha/SKILL.md",
+            b"---\nname: beta\ndescription: \"d\"\n---\n\nbody",
+        ))];
+        static DIRS: [DirEntry<'static>; 1] = [DirEntry::Dir(Dir::new("alpha", &FILES))];
+        let err = rejected(&skill_dir("", &DIRS));
+        assert_eq!(err.skill, "alpha");
+        assert!(err.reason.contains("`beta`"), "{err}");
+    }
+
+    #[test]
+    fn a_non_utf8_embedded_file_is_an_error_naming_the_file() {
+        static FILES: [DirEntry<'static>; 1] = [DirEntry::File(File::new(
+            "bin/references/blob.md",
+            &[0xff, 0xfe],
+        ))];
+        static REFS: [DirEntry<'static>; 1] = [DirEntry::Dir(Dir::new("bin/references", &FILES))];
+        static DIRS: [DirEntry<'static>; 1] = [DirEntry::Dir(Dir::new("bin", &REFS))];
+        let err = rejected(&skill_dir("", &DIRS));
+        assert_eq!(err.skill, "bin");
+        assert!(err.reason.contains("blob.md"), "{err}");
+        assert!(err.reason.contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn the_shipped_catalog_validates_and_guidance_is_available() {
+        validate_builtin_catalog().unwrap();
+        assert!(guidance().is_ok());
     }
 }
