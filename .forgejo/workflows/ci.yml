@@ -101,8 +101,9 @@ jobs:
       REGISTRY: code.58lab.org
     steps:
       - uses: actions/checkout@v7
+      # A deploy that cannot run must fail the job: a green run has to mean
+      # the commit shipped, so this never skips, for push or dispatch.
       - name: Check deploy secrets
-        id: secrets
         env:
           REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
@@ -110,6 +111,7 @@ jobs:
           WORKBENCH_FORGEJO_HOST: ${{ secrets.WORKBENCH_FORGEJO_HOST }}
           WORKBENCH_FORGEJO_OWNER: ${{ secrets.WORKBENCH_FORGEJO_OWNER }}
           WORKBENCH_FORGEJO_TOKEN: ${{ secrets.WORKBENCH_FORGEJO_TOKEN }}
+          WORKBENCH_PUBLIC_URL: ${{ secrets.WORKBENCH_PUBLIC_URL }}
         run: |
           set -eu
           missing=""
@@ -119,15 +121,13 @@ jobs:
           [ -n "${WORKBENCH_FORGEJO_HOST:-}" ] || missing="$missing WORKBENCH_FORGEJO_HOST"
           [ -n "${WORKBENCH_FORGEJO_OWNER:-}" ] || missing="$missing WORKBENCH_FORGEJO_OWNER"
           [ -n "${WORKBENCH_FORGEJO_TOKEN:-}" ] || missing="$missing WORKBENCH_FORGEJO_TOKEN"
+          [ -n "${WORKBENCH_PUBLIC_URL:-}" ] || missing="$missing WORKBENCH_PUBLIC_URL"
           if [ -n "$missing" ]; then
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Deploy secrets not configured (missing:$missing); skipping image build/push and deployment."
-          else
-            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "::error::Cannot deploy: missing deploy secrets:$missing"
+            exit 1
           fi
       - name: Select image
         id: target
-        if: steps.secrets.outputs.ready == 'true'
         env:
           # Passed through the environment, never interpolated into the script.
           IMAGE_SHA: ${{ github.event.inputs.image_sha }}
@@ -151,7 +151,7 @@ jobs:
           echo "sha=$IMAGE_SHA" >> "$GITHUB_OUTPUT"
       - name: Build and push image
         id: build
-        if: steps.secrets.outputs.ready == 'true' && steps.target.outputs.rollback != 'true'
+        if: steps.target.outputs.rollback != 'true'
         env:
           REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
@@ -163,7 +163,22 @@ jobs:
           # The runner's buildx uses the docker-container driver; without
           # --load the image stays in the build cache and the deploy step
           # cannot find it.
-          docker build --load -t "$IMAGE:latest" -t "$IMAGE:${{ github.sha }}" .
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # The Dockerfile cannot see Cargo.toml, so the image version label
+          # comes from the workspace version here.
+          VERSION="$(awk '/^\[workspace.package\]/{s=1;next} /^\[/{s=0} s&&/^version *=/{gsub(/[" ]/,"",$0); sub(/version=/,""); print; exit}' Cargo.toml)"
+          [ -n "$VERSION" ] || { echo "::error::cannot read the workspace version from Cargo.toml"; exit 1; }
+          docker build --load \
+            --build-arg GIT_SHA="${{ github.sha }}" \
+            --build-arg BUILD_TIME="$BUILD_TIME" \
+            --build-arg VERSION="$VERSION" \
+            -t "$IMAGE:latest" -t "$IMAGE:${{ github.sha }}" .
+          # Refuse to push an image that does not name the commit it was built from.
+          revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE:${{ github.sha }}")"
+          [ "$revision" = "${{ github.sha }}" ] || {
+            echo "::error::built image revision label is '$revision', expected ${{ github.sha }}"
+            exit 1
+          }
           docker push "$IMAGE:latest"
           docker push "$IMAGE:${{ github.sha }}"
           # The digest the registry serves for the SHA tag is what the deploy
@@ -173,7 +188,7 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Verify rollback image
         id: rollback
-        if: steps.secrets.outputs.ready == 'true' && steps.target.outputs.rollback == 'true'
+        if: steps.target.outputs.rollback == 'true'
         env:
           REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
@@ -184,10 +199,12 @@ jobs:
           echo "Rolling back to $IMAGE_SHA ($digest)"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Deploy to hive
-        if: steps.secrets.outputs.ready == 'true'
         env:
           TRUENAS_API_KEY: ${{ secrets.TRUENAS_API_KEY }}
           DEPLOY_SHA: ${{ steps.target.outputs.sha }}
+          # The public health URL must report this commit; for a rollback it
+          # is the image's commit, not the workflow's.
+          EXPECTED_COMMIT: ${{ steps.target.outputs.sha }}
           EXPECTED_DIGEST: ${{ steps.build.outputs.digest || steps.rollback.outputs.digest }}
           WORKBENCH_DEPLOY_URL: https://hive-mcp.58lab.org/mcp
           WORKBENCH_FORGEJO_HOST: ${{ secrets.WORKBENCH_FORGEJO_HOST }}
@@ -213,3 +230,26 @@ jobs:
           # the deploy must always prove the digest it expects.
           [ -n "$EXPECTED_DIGEST" ] || { echo "::error::no image digest to verify"; exit 1; }
           IMAGE="$REGISTRY/${{ github.repository }}:$DEPLOY_SHA" scripts/deploy-truenas.sh
+      # The queryable record of what shipped: a commit status on the deployed
+      # SHA. `GET /repos/<repo>/commits/<sha>/statuses` lists it afterwards.
+      - name: Record deploy
+        if: success()
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_SHA: ${{ steps.target.outputs.sha }}
+          DIGEST: ${{ steps.build.outputs.digest || steps.rollback.outputs.digest }}
+          PUBLIC_URL: ${{ secrets.WORKBENCH_PUBLIC_URL }}
+        run: |
+          set -eu
+          api="${GITHUB_API_URL:-http://192.168.178.6:30142/api/v1}"
+          body="$(printf '{"state":"success","context":"deploy/hive","description":"deployed %s","target_url":"%s/api/health"}' "$DIGEST" "${PUBLIC_URL%/}")"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            -H "Authorization: token $TOKEN" -H 'Content-Type: application/json' \
+            -d "$body" "$api/repos/${{ github.repository }}/statuses/$DEPLOY_SHA")"
+          case "$code" in
+            2??) echo "Recorded deploy/hive success on $DEPLOY_SHA" ;;
+            *)
+              echo "::error::deployed $DEPLOY_SHA but could not record deploy status: HTTP $code"
+              exit 1
+              ;;
+          esac
