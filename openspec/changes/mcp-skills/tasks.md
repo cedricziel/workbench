@@ -19,13 +19,13 @@
 
 ## 2. Skill content — PR 2
 
-- [ ] 2.1 `workbench-factory` body and `references/concepts.md`
-- [ ] 2.2 `shipping-attempts` (+ `app-contract.md`, `writing-prompts.md`)
-- [ ] 2.3 `working-the-board` (+ `stage-routing.md`)
-- [ ] 2.4 `changing-code` (+ `workspace-limits.md`, `publish-checklist.md`)
-- [ ] 2.5 `diagnosing-failures` (+ `failure-catalog.md`)
-- [ ] 2.6 `event-agents` body
-- [ ] 2.7 Content tests: tool mentions, links, 8 KiB guidance cap
+- [x] 2.1 `workbench-factory` body and `references/concepts.md`
+- [x] 2.2 `shipping-attempts` (+ `app-contract.md`, `writing-prompts.md`)
+- [x] 2.3 `working-the-board` (+ `stage-routing.md`)
+- [x] 2.4 `changing-code` (+ `workspace-limits.md`, `publish-checklist.md`)
+- [x] 2.5 `diagnosing-failures` (+ `failure-catalog.md`)
+- [x] 2.6 `event-agents` body
+- [x] 2.7 Content tests: tool mentions, links, 8 KiB guidance cap
 
 ## 3. MCP surface (workbench-server) — PR 3
 

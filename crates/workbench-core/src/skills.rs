@@ -518,6 +518,85 @@ mod tests {
         }
     }
 
+    const TOOL_PREFIXES: [&str; 16] = [
+        "list_", "get_", "create_", "update_", "delete_", "submit_", "wait_", "move_", "start_",
+        "open_", "close_", "read_", "write_", "run_", "publish_", "post_",
+    ];
+
+    /// Every `(skill, path, text)` of every built-in file, generated ones included.
+    fn all_files() -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for skill in builtin_skills() {
+            for file in &skill.files {
+                let text = builtin_file(&skill.name, &file.path).unwrap();
+                out.push((skill.name.clone(), file.path.clone(), text));
+            }
+        }
+        out
+    }
+
+    /// Backticked identifiers that look like a tool name.
+    fn tool_mentions(text: &str) -> Vec<&str> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|span| {
+                span.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                    && TOOL_PREFIXES.iter().any(|prefix| span.starts_with(prefix))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tool_mentions_name_real_tools() {
+        let mut mentions = 0;
+        for (skill, path, text) in all_files() {
+            for tool in tool_mentions(&text) {
+                let known = api::OPERATIONS
+                    .iter()
+                    .any(|operation| operation.mcp.name == tool)
+                    || tool == api::WAIT_FOR_ATTEMPT.name
+                    || AGENT_TOOLS.contains(&tool);
+                assert!(known, "{skill}/{path} mentions unknown tool `{tool}`");
+                mentions += 1;
+            }
+        }
+        assert!(mentions > 0);
+    }
+
+    #[test]
+    fn relative_links_resolve_to_files_of_the_same_skill() {
+        for (skill, path, text) in all_files().iter().filter(|(_, path, _)| path == SKILL_FILE) {
+            let mut rest = text.as_str();
+            while let Some((_, after)) = rest.split_once("](") {
+                let (target, tail) = after.split_once(')').expect("link is closed");
+                rest = tail;
+                if target.contains("://") || target.starts_with('#') {
+                    continue;
+                }
+                assert!(
+                    builtin_file(skill, target).is_some(),
+                    "{skill}/{path} links to missing `{target}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guidance_fits_the_instruction_budget() {
+        let size = guidance().unwrap().len();
+        assert!(size <= 8 * 1024, "guidance is {size} bytes");
+    }
+
+    #[test]
+    fn the_router_ships_its_skill_file_and_concepts() {
+        let skill = builtin_skill(ROUTER).unwrap();
+        let paths: Vec<&str> = skill.files.iter().map(|file| file.path.as_str()).collect();
+        for path in [SKILL_FILE, "references/concepts.md", "references/tools.md"] {
+            assert!(paths.contains(&path), "{path}");
+        }
+    }
+
     use include_dir::{DirEntry, File};
 
     fn skill_dir(path: &'static str, files: &'static [DirEntry<'static>]) -> Dir<'static> {
