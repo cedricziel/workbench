@@ -19,14 +19,22 @@ export default defineConfig({
   build: {
     outDir: "../crates/workbench-server/static",
     emptyOutDir: true,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks(id) {
-          if (!id.includes("node_modules")) return undefined;
-          if (id.includes("@assistant-ui")) return "assistant-ui";
-          if (id.includes("/react/") || id.includes("scheduler"))
-            return "react";
-          return "vendor";
+        advancedChunks: {
+          maxSize: 480000,
+          groups: [
+            {
+              name: "markdown",
+              test: /react-markdown|remark|rehype|unified|mdast|micromark/,
+            },
+            {
+              name: "react",
+              test: /node_modules\/(react|react-dom|scheduler)\//,
+            },
+            { name: "assistant-ui", test: /@assistant-ui/ },
+            { name: "vendor", test: /node_modules/ },
+          ],
         },
       },
     },

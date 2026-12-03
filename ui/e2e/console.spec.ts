@@ -94,3 +94,165 @@ test("renders the console, a tool card, and an error card", async ({
   await expect(page.getByText("Attempt deployed")).toBeVisible();
   await expect(page.getByRole("alert")).toContainText("attempt not found");
 });
+
+test("lists, creates, renames, and deletes threads", async ({ page }) => {
+  type Row = {
+    id: string;
+    title: string;
+    project_id: string | null;
+    created_at: string;
+    updated_at: string;
+  };
+  let rows: Row[] = [
+    {
+      id: "thread-1",
+      title: "First",
+      project_id: null,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    },
+    {
+      id: "thread-2",
+      title: "Second",
+      project_id: null,
+      created_at: "2026-01-01T00:00:01Z",
+      updated_at: "2026-01-01T00:00:01Z",
+    },
+  ];
+
+  await page.route("**/auth/me", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
+  );
+  await page.route("**/api/projects", (route) => route.fulfill({ json: [] }));
+  await page.route(/\/api\/events/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: ": connected\n\n",
+    }),
+  );
+  await page.route("**/api/chat", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: 'data: {"content":[{"type":"text","text":"hi"}],"status":"complete"}\n\ndata: [DONE]\n\n',
+    }),
+  );
+  await page.route(/\/api\/threads/, (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const method = request.method();
+    const parts = url.pathname.split("/").filter(Boolean);
+    const id = parts[2];
+    if (method === "GET" && !id) return route.fulfill({ json: rows });
+    if (method === "GET" && id) {
+      const row = rows.find((item) => item.id === id);
+      return route.fulfill({ json: { ...row, messages: [] } });
+    }
+    if (method === "POST") {
+      const now = new Date().toISOString();
+      const row = {
+        id: `thread-${rows.length + 1}`,
+        title: "New conversation",
+        project_id: null,
+        created_at: now,
+        updated_at: now,
+      };
+      rows.push(row);
+      return route.fulfill({ json: row });
+    }
+    if (method === "PATCH" && id) {
+      const body = request.postDataJSON() as { title?: string };
+      rows = rows.map((item) =>
+        item.id === id ? { ...item, title: body.title ?? item.title } : item,
+      );
+      return route.fulfill({ json: rows.find((item) => item.id === id) });
+    }
+    if (method === "DELETE" && id) {
+      rows = rows.filter((item) => item.id !== id);
+      return route.fulfill({ status: 204 });
+    }
+    return route.fulfill({ status: 404 });
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Chat" }).click();
+
+  await expect(page.getByRole("button", { name: "First" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Second" })).toBeVisible();
+
+  await page.getByRole("button", { name: "New" }).click();
+  await page
+    .getByPlaceholder("Describe the app or the change…")
+    .fill("hello");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByRole("button", { name: "hello" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Rename" }).last().click();
+  await page.getByLabel("Conversation title").fill("Renamed");
+  await page.getByRole("button", { name: "Save" }).click();
+  await expect(page.getByRole("button", { name: "Renamed" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Delete" }).last().click();
+  await expect(page.getByRole("button", { name: "Renamed" })).toHaveCount(0);
+});
+
+test("selects the project created in an unscoped thread", async ({ page }) => {
+  const project = {
+    id: "project-9",
+    slug: "new-shop",
+    name: "New Shop",
+    url: "/apps/projects/new-shop/",
+    repository_url: "file:///data/repos/new-shop.git",
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    deleted_at: null,
+  };
+  const thread = {
+    id: "thread-1",
+    title: "New conversation",
+    project_id: null,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+
+  await page.route("**/auth/me", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
+  );
+  await page.route("**/api/projects", (route) =>
+    route.fulfill({ json: [project] }),
+  );
+  await page.route(/\/api\/events/, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: ": connected\n\n",
+    }),
+  );
+  await page.route(/\/api\/threads/, (route) => {
+    const url = new URL(route.request().url());
+    return route.fulfill({
+      json: url.pathname.endsWith("/threads")
+        ? [thread]
+        : { ...thread, messages: [] },
+    });
+  });
+  await page.route("**/api/chat", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: `data: {"content":[{"type":"tool-call","toolCallId":"call-1","toolName":"create_project","args":{},"result":${JSON.stringify(project)}}],"status":"complete"}\n\ndata: [DONE]\n\n`,
+    }),
+  );
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Chat" }).click();
+  await page
+    .getByPlaceholder("Describe the app or the change…")
+    .fill("create a shop");
+  await page.getByRole("button", { name: "Send" }).click();
+
+  await expect(
+    page.getByRole("button", { name: /New Shop/ }),
+  ).toHaveAttribute("aria-current", "true");
+});

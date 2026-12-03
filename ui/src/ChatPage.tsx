@@ -16,8 +16,12 @@ import {
   MessagePartPrimitive,
   MessagePrimitive,
   QueueItemPrimitive,
+  ThreadListItemPrimitive,
+  ThreadListPrimitive,
   ThreadPrimitive,
+  useAui,
   useAuiState,
+  useRemoteThreadListRuntime,
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { isAttempt, type Attempt } from "./attempts";
@@ -25,12 +29,7 @@ import { useLiveAttempt, useLiveProject, useProjectDeleted } from "./live";
 import { isProject, type Project } from "./projects";
 import { useFactoryRuntime } from "./runtime";
 import { useShell } from "./shell";
-import {
-  createThread,
-  getThread,
-  listThreads,
-  type ThreadDetail,
-} from "./threads";
+import { useThreadListAdapter } from "./threads";
 
 type ToolProps = {
   toolName: string;
@@ -591,79 +590,79 @@ function ThreadViewport() {
 }
 
 
-function storedThread(projectId: string): string {
-  try {
-    return localStorage.getItem(`workbench.thread.${projectId || "none"}`) ?? "";
-  } catch {
-    return "";
-  }
+function useThreadRuntimeHook() {
+  const remoteId = useAuiState((state) => state.threadListItem.remoteId);
+  return useFactoryRuntime(remoteId ?? "");
 }
 
-function rememberThread(projectId: string, threadId: string): void {
-  try {
-    localStorage.setItem(`workbench.thread.${projectId || "none"}`, threadId);
-  } catch {
-    // Storage can be unavailable; the selected thread still works for the session.
-  }
+function ThreadListItem() {
+  const aui = useAui();
+  const item = useAuiState((state) => state.threadListItem);
+  const [renaming, setRenaming] = useState(false);
+  const [draft, setDraft] = useState("");
+
+  const title = item.title ?? "New conversation";
+  return (
+    <ThreadListItemPrimitive.Root className="thread-item">
+      <ThreadListItemPrimitive.Trigger className="thread-trigger">
+        <ThreadListItemPrimitive.Title />
+      </ThreadListItemPrimitive.Trigger>
+      {renaming ? (
+        <form
+          className="rename"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void aui.threads.item({ id: item.id }).rename(draft);
+            setRenaming(false);
+          }}
+        >
+          <input
+            aria-label="Conversation title"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+          />
+          <button type="submit">Save</button>
+          <button type="button" onClick={() => setRenaming(false)}>
+            Cancel
+          </button>
+        </form>
+      ) : (
+        <>
+          <button
+            type="button"
+            onClick={() => {
+              setDraft(title);
+              setRenaming(true);
+            }}
+          >
+            Rename
+          </button>
+          <ThreadListItemPrimitive.Delete>Delete</ThreadListItemPrimitive.Delete>
+        </>
+      )}
+    </ThreadListItemPrimitive.Root>
+  );
 }
 
 export function ChatPage() {
   const { projectId } = useShell();
-  const [thread, setThread] = useState<ThreadDetail | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const adapter = useThreadListAdapter(projectId);
+  const runtime = useRemoteThreadListRuntime({
+    adapter,
+    runtimeHook: useThreadRuntimeHook,
+  });
 
-  useEffect(() => {
-    let cancelled = false;
-    setThread(null);
-    setError(null);
-    (async () => {
-      const threads = await listThreads(projectId || undefined);
-      const scoped = projectId
-        ? threads
-        : threads.filter((item) => item.project_id === null);
-      const stored = storedThread(projectId);
-      const selected =
-        scoped.find((item) => item.id === stored) ??
-        scoped[0] ??
-        (await createThread(projectId ? { project_id: projectId } : {}));
-      const detail = await getThread(selected.id);
-      if (cancelled) return;
-      rememberThread(projectId, detail.id);
-      setThread(detail);
-    })().catch((cause: unknown) => {
-      if (!cancelled) {
-        setError(
-          cause instanceof Error
-            ? cause.message
-            : "failed to open a conversation",
-        );
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [projectId]);
-
-  if (error) {
-    return (
-      <p className="muted" role="alert">
-        {error}
-      </p>
-    );
-  }
-  if (!thread) {
-    return <p className="muted">Opening the conversation…</p>;
-  }
-  return <Conversation key={thread.id} thread={thread} />;
-}
-
-function Conversation({ thread }: { thread: ThreadDetail }) {
-  const runtime = useFactoryRuntime(thread.id, thread.messages);
   return (
     <AssistantRuntimeProvider runtime={runtime}>
-      <ThreadPrimitive.Root className="thread">
-        <ThreadViewport />
-      </ThreadPrimitive.Root>
+      <div className="chat-page">
+        <ThreadListPrimitive.Root className="thread-bar">
+          <ThreadListPrimitive.New>New</ThreadListPrimitive.New>
+          <ThreadListPrimitive.Items components={{ ThreadListItem }} />
+        </ThreadListPrimitive.Root>
+        <ThreadPrimitive.Root className="thread">
+          <ThreadViewport />
+        </ThreadPrimitive.Root>
+      </div>
     </AssistantRuntimeProvider>
   );
 }
