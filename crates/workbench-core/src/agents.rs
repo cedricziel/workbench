@@ -411,6 +411,11 @@ pub fn validate_agent(agent: &AgentDefinition) -> Result<()> {
 
 pub fn validate_skill(skill: &Skill) -> Result<()> {
     validate_name(&skill.name)?;
+    if skill.name.contains("--") {
+        return Err(Error::InvalidRequest(
+            "skill names must not contain consecutive hyphens".to_string(),
+        ));
+    }
     validate_description(&skill.description)?;
     if skill.body.trim().is_empty() {
         return Err(Error::InvalidRequest("body must not be empty".to_string()));
@@ -671,6 +676,14 @@ mod tests {
         for bad in ["", "-lead", "trail-", "Upper", "with space", "under_score"] {
             assert!(validate_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn skill_names_reject_consecutive_hyphens() {
+        validate_skill(&Skill::new("two-words", "Two words", "Body.")).unwrap();
+        let err = validate_skill(&Skill::new("two--words", "Two words", "Body.")).unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err}");
+        validate_name("two--words").unwrap();
     }
 
     #[test]
