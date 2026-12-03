@@ -316,6 +316,19 @@ signal that is not exported returns `404`; a Content-Type other than
 1 MiB returns `413`; an unreachable or slow (10 s) collector returns `502`.
 Otherwise the collector's status and body come back unchanged.
 
+The console reads that element before its first render. With traces or logs on,
+it loads the OpenTelemetry browser SDK (a separate chunk, about 35 kB gzip) and
+waits for it to start, so the initial requests are traced. With no element, the
+chunk is never downloaded. If the SDK fails to start, the console logs a
+warning and renders anyway. The SDK records fetch requests, document load,
+navigation (including route changes), unhandled errors, clicks, and web vitals.
+Fetch requests to the console origin carry a W3C `traceparent` header, so a
+browser span and the server's request span share one trace. Cross-origin
+requests do not, and `/otlp/` requests are not traced. Resource attributes are
+`service.name` (the backend name plus `-ui`, default `workbench-ui`),
+`service.version`, and `OTEL_RESOURCE_ATTRIBUTES` without `service.name`. The
+browser SDK has no metrics support, so browser metrics are not exported.
+
 These two routes are public even with `WORKBENCH_AUTH=oidc`, so the browser can
 export without a session. Anyone who can reach the server can push up to 1 MiB
 per request to your collector. There is no rate limit.

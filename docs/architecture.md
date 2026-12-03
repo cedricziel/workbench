@@ -696,6 +696,30 @@ inserts `<script type="application/json" id="workbench-telemetry">` before
 and `logs`. `<` is escaped as `\u003c`. No endpoint or header appears in the
 page.
 
+**Browser SDK.** `ui/src/main.tsx` calls `readTelemetrySettings`
+(`ui/src/telemetry.ts`), which returns `null` when the element is missing,
+malformed, or has both `traces` and `logs` false. Otherwise `main.tsx` awaits a
+dynamic `import("./telemetry-sdk")` before the first render, so the initial
+requests are traced. That module is its own chunk (about 35 kB gzip) and is
+never fetched without settings. A failed start logs a `console.warn` and the
+console still renders.
+
+`startTelemetry` in `ui/src/telemetry-sdk.ts` calls `startBrowserSdk` with
+fetch, document-load, navigation, errors, user-action, and web-vitals
+instrumentations. Traces export to `<origin>/otlp/v1/traces` and logs to
+`<origin>/otlp/v1/logs`. The SDK starts both signals, so a signal the server
+does not export gets a processor that drops everything and nothing reaches its
+relay route. The fetch instrumentation ignores `/otlp/` URLs, so exports are
+not traced. It adds `traceparent` to same-origin requests only, which links
+browser spans to the server spans from `instrument_request`. The SDK has no
+metrics, so there is no browser metrics path.
+
+Packages are pinned exactly in `ui/package.json`: `@opentelemetry/browser-sdk`
+0.9.2, `@opentelemetry/browser-instrumentation` 0.13.0 (imported from its
+`experimental/*` subpaths), and `@opentelemetry/api` 1.10.0.
+`ui/e2e/telemetry.spec.ts` covers the no-settings case (no SDK chunk, no
+`/otlp/` request) and the traced case (relay export and `traceparent`).
+
 ## Deploying workbench itself
 
 Workbench is a container image built from the repository `Dockerfile`, served
