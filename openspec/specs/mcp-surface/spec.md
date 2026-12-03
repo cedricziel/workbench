@@ -2,33 +2,45 @@
 
 ## Purpose
 
-Defines the project-first MCP surface: tools to create and read projects, start
-and inspect attempts, and the unchanged JSON-RPC stdio transport contract.
+Defines the MCP surface: the project-first tool inventory, factory resources,
+workflow prompts, attempt tasks, and the stateless stdio and Streamable HTTP
+transports that serve protocol revision `2026-07-28`.
 
 ## Requirements
 
 ### Requirement: Project-first tool inventory
 
 The MCP `tools/list` response SHALL expose exactly these tools:
-`create_project`, `list_projects`, `get_project`, `update_project`,
-`delete_project`, `submit_attempt`, `list_attempts`, `get_attempt`,
-`wait_for_attempt`, `get_health`, `get_overview`, `get_board`, `create_stage`,
-`update_stage`, `delete_stage`, `create_work_item`, `get_work_item`,
-`update_work_item`, `move_work_item`, `delete_work_item`, and `start_work_item`.
+`get_health`, `create_project`, `list_projects`, `get_project`,
+`update_project`, `delete_project`, `submit_attempt`, `list_attempts`,
+`get_attempt`, `list_deliveries`, `get_delivery`, `list_agents`, `create_agent`,
+`get_agent`, `update_agent`, `delete_agent`, `list_skills`, `create_skill`,
+`get_skill`, `update_skill`, `delete_skill`, `list_triggers`, `create_trigger`,
+`get_trigger`, `update_trigger`, `delete_trigger`, `list_runs`, `get_run`,
+`wait_for_attempt`, `get_overview`, `get_board`, `create_stage`, `update_stage`,
+`delete_stage`, `create_work_item`, `get_work_item`, `update_work_item`,
+`move_work_item`, `delete_work_item`, and `start_work_item`.
 No job-shaped or legacy tool names SHALL be advertised. The inventory SHALL be
 generated from the shared operation registry, with `wait_for_attempt` as the
 only tool that has no HTTP counterpart. The same inventory SHALL be returned
-over every transport.
+over every transport, in a deterministic order that does not change while the
+registry is unchanged.
 
 #### Scenario: Tool list is project-first
 
 - **WHEN** an MCP client calls `tools/list`
-- **THEN** the returned tool names are `create_project`, `list_projects`,
-  `get_project`, `update_project`, `delete_project`, `submit_attempt`,
-  `list_attempts`, `get_attempt`, `wait_for_attempt`, `get_health`,
-  `get_overview`, `get_board`, `create_stage`, `update_stage`, `delete_stage`,
-  `create_work_item`, `get_work_item`, `update_work_item`, `move_work_item`,
-  `delete_work_item`, and `start_work_item`
+- **THEN** the returned tool names are `get_health`, `create_project`,
+  `list_projects`, `get_project`, `update_project`, `delete_project`,
+  `submit_attempt`, `list_attempts`, `get_attempt`, `list_deliveries`,
+  `get_delivery`, `list_agents`, `create_agent`, `get_agent`, `update_agent`,
+  `delete_agent`, `list_skills`, `create_skill`, `get_skill`, `update_skill`,
+  `delete_skill`, `list_triggers`, `create_trigger`, `get_trigger`,
+  `update_trigger`, `delete_trigger`, `list_runs`, `get_run`,
+  `wait_for_attempt`, `get_overview`, `get_board`, `create_stage`,
+  `update_stage`, `delete_stage`, `create_work_item`, `get_work_item`,
+  `update_work_item`, `move_work_item`, `delete_work_item`, and
+  `start_work_item`
+- **AND** the order is stable across calls
 
 #### Scenario: Removed tools are not callable
 
@@ -38,8 +50,8 @@ over every transport.
 #### Scenario: Inventory matches across transports
 
 - **WHEN** a client lists tools once over stdio and once over HTTP
-- **THEN** both responses contain the same tool names, descriptions, and input
-  schemas
+- **THEN** both responses contain the same tool names, descriptions, titles,
+  input schemas, output schemas, and annotations
 
 ### Requirement: create_project tool
 
@@ -135,26 +147,6 @@ return that attempt, including stage, logs, error, and deployment.
 - **THEN** the result is not an error
 - **AND** its text content is the attempt JSON with its current stage and logs
 
-### Requirement: MCP transport contract
-
-The MCP server SHALL serve line-delimited JSON-RPC 2.0 over stdio and Streamable
-HTTP at `POST /mcp`. Both transports SHALL answer `initialize`, `ping`,
-`tools/list`, and `tools/call`, and SHALL NOT answer notifications. Over stdio,
-logs SHALL stay on stderr and every stdout line SHALL be a JSON-RPC message.
-
-#### Scenario: Initialize and notifications
-
-- **WHEN** an MCP client sends `initialize` over either transport
-- **THEN** the response reports server name `workbench` and a tools capability
-- **WHEN** the client then sends a notification without an id
-- **THEN** no response is written for the notification
-
-#### Scenario: Stdout stays protocol-clean
-
-- **WHEN** the MCP server runs with logging enabled
-- **THEN** every line on stdout is a JSON-RPC message
-- **AND** log output appears on stderr
-
 ### Requirement: Project management tools
 
 `update_project` SHALL accept a project `id` and a non-empty `name` and return
@@ -191,39 +183,6 @@ outside each tool's schema SHALL produce an `isError` result.
 - **AND** its text content reports status `ok`, a live project count, and an
   attempt count
 
-### Requirement: Streamable HTTP transport
-
-`POST /mcp` SHALL accept a JSON-RPC 2.0 request or notification as a JSON body
-and SHALL operate statelessly: no `Mcp-Session-Id` SHALL be issued or required.
-A request SHALL receive its JSON-RPC response as `application/json`; a
-notification SHALL receive `202 Accepted` with an empty body. `GET /mcp` and
-`DELETE /mcp` SHALL return `405 Method Not Allowed` because the server opens no
-server-initiated stream and keeps no session. The transport SHALL reject a
-request whose `Origin` header is present and does not match the request host
-with `403 Forbidden`.
-
-#### Scenario: Call a tool over HTTP
-
-- **WHEN** a client posts an `initialize` request followed by a `tools/call`
-  request for `create_project` to `/mcp`
-- **THEN** each response is `200` with a matching JSON-RPC result
-- **AND** no session header is required between the calls
-
-#### Scenario: Notification over HTTP
-
-- **WHEN** a client posts a JSON-RPC notification to `/mcp`
-- **THEN** the response is `202` with an empty body
-
-#### Scenario: Cross-origin request is rejected
-
-- **WHEN** a client posts to `/mcp` with an `Origin` header for another host
-- **THEN** the response is `403` and no tool runs
-
-#### Scenario: No server-initiated stream
-
-- **WHEN** a client sends `GET /mcp` or `DELETE /mcp`
-- **THEN** the response is `405`
-
 ### Requirement: Wait for attempt tool
 
 `wait_for_attempt` SHALL accept a required attempt `id` and an optional
@@ -256,60 +215,6 @@ current state immediately. An unknown attempt id SHALL produce a tool error.
 
 - **WHEN** an MCP client calls `wait_for_attempt` with an id that does not exist
 - **THEN** the result has `isError` true
-
-### Requirement: Structured tool results
-
-Every successful tool result SHALL include both `content` with a JSON text
-block and `structuredContent`. Object results SHALL be returned as-is; array
-results SHALL be wrapped as `{"items": [...]}` because MCP requires
-`structuredContent` to be an object. Tool errors SHALL keep `isError` true and
-SHALL report the error as text content.
-
-#### Scenario: Structured project result
-
-- **WHEN** a client calls `create_project` successfully
-- **THEN** the result has `isError` false
-- **AND** `structuredContent` is the project object
-- **AND** the text content parses to the same object
-
-#### Scenario: Array results are wrapped
-
-- **WHEN** a client calls `list_projects` successfully
-- **THEN** `structuredContent.items` is the project array
-- **AND** the text content parses to that array
-
-#### Scenario: Errors stay textual
-
-- **WHEN** a client calls `get_project` with an unknown id
-- **THEN** the result has `isError` true
-- **AND** its text content names the missing project
-
-### Requirement: Tool annotations
-
-`tools/list` SHALL advertise `readOnlyHint` true for `list_projects`,
-`get_project`, `list_attempts`, `get_attempt`, `wait_for_attempt`, and
-`get_health`, and false for `create_project`, `update_project`,
-`delete_project`, and `submit_attempt`. Every tool SHALL advertise
-`openWorldHint` false and `destructiveHint` false.
-
-#### Scenario: Write tools are marked
-
-- **WHEN** a client lists tools
-- **THEN** `create_project`, `update_project`, `delete_project`, and
-  `submit_attempt` have `readOnlyHint` false
-- **AND** every read tool has `readOnlyHint` true
-
-### Requirement: Initialize workflow instructions
-
-The `initialize` result SHALL include instructions describing the project-first
-workflow: resolve or create a project, submit an attempt, call
-`wait_for_attempt` until terminal, then report the deployment URL.
-
-#### Scenario: Instructions describe the workflow
-
-- **WHEN** an MCP client sends `initialize`
-- **THEN** the result's `instructions` mention `create_project`,
-  `submit_attempt`, and `wait_for_attempt`
 
 ### Requirement: Authenticated HTTP transport
 
@@ -374,3 +279,412 @@ true, not protocol errors. Unknown tools SHALL remain protocol errors.
 - **WHEN** an MCP client calls `start_work_item` for an idle item
 - **THEN** the result is not an error
 - **AND** it returns the queued attempt with the item id and origin stage
+
+### Requirement: Discovery and protocol negotiation
+
+The server SHALL implement `server/discover` and SHALL report only protocol
+version `2026-07-28` as supported. The result SHALL include `supportedVersions`,
+`capabilities` with a `tools` capability, server identity under
+`_meta["io.modelcontextprotocol/serverInfo"]`, `instructions`, `ttlMs`, and
+`cacheScope`. A request declaring any other protocol version SHALL be rejected
+with error code `-32022` and `data.supported` listing `2026-07-28`.
+
+#### Scenario: Discover the server
+
+- **WHEN** a client calls `server/discover`
+- **THEN** the result reports `supportedVersions` containing `2026-07-28`
+- **AND** it includes the server name and version
+- **AND** it includes instructions mentioning `create_project`,
+  `submit_attempt`, and `wait_for_attempt`
+
+#### Scenario: Unsupported version is rejected
+
+- **WHEN** a request declares protocol version `2025-11-25`
+- **THEN** the response is error `-32022`
+- **AND** `data.supported` contains `2026-07-28`
+
+#### Scenario: Legacy handshake is refused
+
+- **WHEN** a client sends `initialize`
+- **THEN** the response is error `-32601`
+- **AND** the error names the supported revision
+
+### Requirement: Per-request metadata
+
+Every request SHALL carry `params._meta` with
+`io.modelcontextprotocol/protocolVersion` and
+`io.modelcontextprotocol/clientCapabilities`. A request missing either required
+field SHALL be rejected with error code `-32602`; over HTTP the status SHALL be
+`400`. The server SHALL NOT infer protocol version or capabilities from an
+earlier request on the same connection.
+
+#### Scenario: Missing metadata is rejected
+
+- **WHEN** a client sends `tools/list` without `_meta`
+- **THEN** the response is error `-32602`
+- **AND** no tool list is returned
+
+#### Scenario: Metadata is not carried across requests
+
+- **WHEN** a client sends one valid request and then a request without `_meta`
+- **THEN** the second request is rejected even though the first succeeded
+
+### Requirement: Result envelope and caching
+
+Every result SHALL include `resultType` set to `"complete"` and server identity
+under `_meta["io.modelcontextprotocol/serverInfo"]`. `server/discover` and
+`tools/list` SHALL include `ttlMs` and `cacheScope`; both SHALL use a
+non-negative `ttlMs` and `cacheScope` `"public"`. The tool catalog SHALL be
+returned in a deterministic order that does not change while the registry is
+unchanged.
+
+#### Scenario: Every result is typed
+
+- **WHEN** a client calls `server/discover`, `tools/list`, or `tools/call`
+- **THEN** each result has `resultType` `"complete"`
+- **AND** each result identifies the server in `_meta`
+
+#### Scenario: Catalog caching hints are present
+
+- **WHEN** a client calls `tools/list`
+- **THEN** the result has a non-negative `ttlMs`
+- **AND** `cacheScope` is `"public"`
+
+#### Scenario: Tool order is stable
+
+- **WHEN** a client calls `tools/list` twice
+- **THEN** both responses contain the same tool names in the same order
+
+### Requirement: Complete tool definitions
+
+Every tool in `tools/list` SHALL have a non-empty `title`, an `inputSchema`, and
+an `outputSchema` describing its success value. The `outputSchema` SHALL be
+self-contained: every `$ref` SHALL resolve within that tool's schema and no
+`$ref` SHALL point at the OpenAPI components document.
+
+#### Scenario: Tool output schemas resolve
+
+- **WHEN** a client lists tools
+- **THEN** every tool has an `outputSchema`
+- **AND** every `$ref` inside it starts with `#/$defs/`
+- **AND** every referenced definition exists in the same schema
+
+#### Scenario: Structured results satisfy the declared root
+
+- **WHEN** a client calls a tool and reads `structuredContent`
+- **THEN** its top-level JSON type matches the tool's `outputSchema` root type
+
+### Requirement: Tool results are complete and unwrapped
+
+Every successful tool result SHALL include `content` with a JSON text block and
+`structuredContent` carrying the tool's value unchanged. A tool whose value is
+an array SHALL return `structuredContent` as that array; it SHALL NOT be wrapped
+in an object. Tool errors SHALL keep `isError` true and SHALL report the error
+as text content.
+
+#### Scenario: Structured project result
+
+- **WHEN** a client calls `create_project` successfully
+- **THEN** the result has `isError` false and `resultType` `"complete"`
+- **AND** `structuredContent` is the project object
+- **AND** the text content parses to the same object
+
+#### Scenario: Array results stay arrays
+
+- **WHEN** a client calls `list_projects` or `list_attempts` successfully
+- **THEN** `structuredContent` is the JSON array itself
+- **AND** the text content parses to that array
+
+#### Scenario: Errors stay textual
+
+- **WHEN** a client calls `get_project` with an unknown id
+- **THEN** the result has `isError` true and `resultType` `"complete"`
+- **AND** its text content names the missing project
+
+### Requirement: Tool safety annotations
+
+`tools/list` SHALL advertise `readOnlyHint` true for every read tool and false
+for every tool that changes state. It SHALL advertise `destructiveHint` true for
+`delete_project`, `delete_stage`, and `delete_work_item` and false for every
+other tool. It SHALL advertise `idempotentHint` true for reads, renames, stage
+edits, moves, deletes, and `update_work_item`, and false for creates, attempt
+submission, and starting a card. Every tool SHALL advertise `openWorldHint`
+false and SHALL carry a non-empty human-readable `title`.
+
+#### Scenario: Destructive tools are marked
+
+- **WHEN** a client lists tools
+- **THEN** `delete_project`, `delete_stage`, and `delete_work_item` have
+  `destructiveHint` true
+- **AND** every other tool has `destructiveHint` false
+
+#### Scenario: Read tools are marked
+
+- **WHEN** a client lists tools
+- **THEN** every read tool has `readOnlyHint` true
+- **AND** every mutating tool has `readOnlyHint` false
+
+#### Scenario: Tool titles are present
+
+- **WHEN** a client lists tools
+- **THEN** every tool has a non-empty `title`
+
+### Requirement: Streamable HTTP endpoint
+
+`POST /mcp` SHALL accept a single JSON-RPC 2.0 request or notification as a JSON
+body and SHALL operate statelessly: no `Mcp-Session-Id` SHALL be issued or
+required. A request SHALL receive its JSON-RPC response as `application/json`; a
+notification SHALL receive `202 Accepted` with an empty body. A malformed body
+SHALL return `400` with a JSON-RPC error. An unknown RPC method SHALL return
+`404` with error code `-32601`. `GET /mcp` and `DELETE /mcp` SHALL return `405
+Method Not Allowed`. The transport SHALL reject a request whose `Origin` header
+is present and does not match the request host with `403 Forbidden`.
+
+#### Scenario: Call a tool over HTTP
+
+- **WHEN** a client posts a `tools/call` request for `create_project` to `/mcp`
+  with the required metadata headers
+- **THEN** the response is `200` with a matching JSON-RPC result
+- **AND** no session header is required between calls
+
+#### Scenario: Notification over HTTP
+
+- **WHEN** a client posts a JSON-RPC notification to `/mcp`
+- **THEN** the response is `202` with an empty body
+
+#### Scenario: Unknown method over HTTP
+
+- **WHEN** a client posts a request for a method the server does not implement
+- **THEN** the response is `404` with error code `-32601`
+
+#### Scenario: Cross-origin request is rejected
+
+- **WHEN** a client posts to `/mcp` with an `Origin` header for another host
+- **THEN** the response is `403` and no tool runs
+
+#### Scenario: No session or server-initiated stream
+
+- **WHEN** a client sends `GET /mcp` or `DELETE /mcp`
+- **THEN** the response is `405`
+
+### Requirement: HTTP request metadata headers
+
+Every `POST /mcp` request SHALL include `MCP-Protocol-Version` and `Mcp-Method`.
+A `tools/call` request SHALL also include `Mcp-Name`. Header values SHALL match
+the corresponding body values, comparing header names case-insensitively and
+decoding a `=?base64?…?=` encoded value before comparison. A missing or
+mismatched header SHALL return `400` with error code `-32020`, and no tool SHALL
+run.
+
+#### Scenario: Valid headers are accepted
+
+- **WHEN** a client posts `tools/call` with `MCP-Protocol-Version` matching
+  `_meta`, `Mcp-Method: tools/call`, and `Mcp-Name` matching the tool name
+- **THEN** the request is dispatched normally
+
+#### Scenario: Missing header is rejected
+
+- **WHEN** a client posts a request without `Mcp-Method`
+- **THEN** the response is `400` with error `-32020`
+- **AND** no tool runs
+
+#### Scenario: Version header mismatch is rejected
+
+- **WHEN** `MCP-Protocol-Version` differs from the request's `_meta` version
+- **THEN** the response is `400` with error `-32020`
+
+#### Scenario: Encoded tool name is decoded
+
+- **WHEN** `Mcp-Name` is a base64 sentinel encoding of the tool name
+- **THEN** the request is dispatched as if it were plain
+
+### Requirement: Stdio transport stays protocol-clean
+
+The MCP server SHALL serve one JSON-RPC message per line over stdio, SHALL write
+no log output to stdout, SHALL leave logs on stderr, and SHALL NOT answer a
+notification. It SHALL NOT require HTTP metadata headers on stdio.
+
+#### Scenario: Stdout stays protocol-clean
+
+- **WHEN** the server runs with logging enabled
+- **THEN** every line on stdout is a JSON-RPC message
+- **AND** log output appears on stderr
+
+#### Scenario: Notifications are not answered
+
+- **WHEN** a client sends a notification without an id over stdio
+- **THEN** no response is written
+
+### Requirement: Agent, skill, trigger, and run tools
+
+The MCP surface SHALL expose the event-agent management operations from the
+shared registry: `list_deliveries`, `get_delivery`, `list_agents`,
+`create_agent`, `get_agent`, `update_agent`, `delete_agent`, `list_skills`,
+`create_skill`, `get_skill`, `update_skill`, `delete_skill`, `list_triggers`,
+`create_trigger`, `get_trigger`, `update_trigger`, `delete_trigger`, `list_runs`,
+and `get_run`. Each SHALL accept the same arguments as its HTTP operation and
+return the same JSON. Referenced agents, skills, and triggers SHALL NOT be
+deleted while another definition references them.
+
+#### Scenario: Manage agent definitions over MCP
+
+- **WHEN** a client creates an agent, reads it, updates it, and deletes it
+- **THEN** each result is not an error and carries the definition JSON
+- **AND** deleting a referenced agent returns a tool error
+
+#### Scenario: Read deliveries and runs over MCP
+
+- **WHEN** a client calls `list_deliveries`, `get_delivery`, `list_runs`, or
+  `get_run` for an existing record
+- **THEN** the result is the same JSON as the HTTP endpoint
+
+### Requirement: Factory resources
+
+The server SHALL declare the `resources` capability and expose factory state at
+`workbench://` URIs. It SHALL list the roots `workbench://projects`,
+`workbench://deliveries`, `workbench://agents`, `workbench://skills`,
+`workbench://triggers`, and `workbench://runs`, and SHALL publish templates for
+`workbench://projects/{slug}`, `workbench://projects/{slug}/board`,
+`workbench://projects/{slug}/attempts`, `workbench://attempts/{id}`,
+`workbench://attempts/{id}/logs`, and one entity URI for deliveries, agents,
+skills, triggers, and runs. Reads SHALL return `application/json`, except
+attempt logs which SHALL return `text/markdown`. Resource reads SHALL be
+cache-scoped `private` and SHALL return error `-32602` for an unknown or
+deleted resource.
+
+#### Scenario: List resources and templates
+
+- **WHEN** a client calls `resources/list` and `resources/templates/list`
+- **THEN** the roots include `workbench://projects`
+- **AND** the templates include `workbench://projects/{slug}/board`
+- **AND** both results carry caching hints
+
+#### Scenario: Read a project and its board
+
+- **WHEN** a client reads `workbench://projects/{slug}` and its `/board`
+- **THEN** the content is JSON with the project slug and the ordered board
+
+#### Scenario: Read attempt logs as Markdown
+
+- **WHEN** a client reads `workbench://attempts/{id}/logs`
+- **THEN** the content type is `text/markdown`
+- **AND** the text names the attempt stage and includes a Logs section
+
+#### Scenario: Unknown resources are invalid params
+
+- **WHEN** a client reads `workbench://projects/missing`
+- **THEN** the response is error `-32602`
+
+### Requirement: Workflow prompts
+
+The server SHALL declare the `prompts` capability and SHALL expose
+`ship_feature`, `fix_failed_attempt`, `triage_board`, and
+`review_deployment`. `ship_feature` SHALL require `description` and accept an
+optional `project_slug`; `fix_failed_attempt` SHALL require `attempt_id`;
+`triage_board` and `review_deployment` SHALL require `project_slug`. Each
+prompt SHALL return one user message that references the relevant tools and
+`workbench://` resources. A missing required argument or an unknown prompt
+SHALL return error `-32602`.
+
+#### Scenario: List prompts
+
+- **WHEN** a client calls `prompts/list`
+- **THEN** the names include `ship_feature`, `fix_failed_attempt`,
+  `triage_board`, and `review_deployment`
+- **AND** each declares its arguments
+
+#### Scenario: Render a prompt
+
+- **WHEN** a client calls `prompts/get` for `ship_feature` with a description
+  and project slug
+- **THEN** the message mentions the description and
+  `workbench://projects/{slug}`
+
+#### Scenario: Reject a missing argument
+
+- **WHEN** a client calls `prompts/get` for `ship_feature` without a description
+- **THEN** the response is error `-32602`
+
+### Requirement: Attempt tasks
+
+The server SHALL advertise the `io.modelcontextprotocol/tasks` extension.
+When a client declares the extension, `submit_attempt` and `start_work_item`
+SHALL return a `CreateTaskResult` with `resultType: "task"` instead of a
+completed tool result. The task SHALL poll the durable attempt, report the
+current stage as its status message, and settle as `completed` with the
+attempt JSON when the attempt is deployed, or as `failed` with the attempt
+error when it fails. Task TTL SHALL be 24 hours and the suggested poll interval
+1 second. `tasks/get` SHALL return the current task, `tasks/cancel` SHALL be
+cooperative, and a client that does not declare the extension SHALL receive
+the normal tool result. The task store SHALL be shared across stateless HTTP
+requests; a process restart MAY lose open task handles while the attempt rows
+remain durable. `wait_for_attempt` SHALL remain as the fallback for clients
+without the extension.
+
+#### Scenario: Submit an attempt as a task
+
+- **WHEN** a client declaring the tasks extension calls `submit_attempt`
+- **THEN** the result has `resultType` `"task"` and a `taskId`
+- **AND** `tasks/get` reports status `working` or a terminal status
+
+#### Scenario: Poll a task to completion
+
+- **WHEN** the attempt reaches `deployed` and the client calls `tasks/get`
+- **THEN** the task status is `completed`
+- **AND** the task result contains the deployed attempt JSON
+
+#### Scenario: Clients without the extension still work
+
+- **WHEN** a client without the tasks extension calls `submit_attempt`
+- **THEN** the result is the normal queued attempt JSON
+
+### Requirement: Server Card and AI Catalog
+
+The server SHALL publish a Server Card at `GET /mcp/server-card` with media type
+`application/mcp-server-card+json`. The card SHALL include the Server Card
+`$schema`, a reverse-DNS `name`, title, description, version, repository, and a
+`streamable-http` remote whose absolute URL is derived from the request host and
+`X-Forwarded-Proto` and whose `supportedProtocolVersions` is `["2026-07-28"]`.
+The card SHALL NOT enumerate primitives. The response SHALL include
+`Access-Control-Allow-Origin: *`, `Cache-Control: public, max-age=3600`, and an
+`ETag`; a matching `If-None-Match` SHALL return `304`. The server SHALL also
+serve `/.well-known/ai-catalog.json` linking to the card. Both endpoints SHALL
+remain public when authentication is enabled.
+
+#### Scenario: Fetch the server card
+
+- **WHEN** a client requests `/mcp/server-card` with a host and forwarded scheme
+- **THEN** the response is `200` with the card media type
+- **AND** the remote URL is `https://<host>/mcp`
+- **AND** the supported versions are `["2026-07-28"]`
+
+#### Scenario: Cache validation
+
+- **WHEN** a client repeats the request with the returned `ETag`
+- **THEN** the response is `304 Not Modified`
+
+#### Scenario: Discovery catalog
+
+- **WHEN** a client requests `/.well-known/ai-catalog.json`
+- **THEN** the entry type is `application/mcp-server-card+json`
+- **AND** its URL points at `/mcp/server-card`
+
+### Requirement: Protected-resource metadata
+
+When OIDC authentication is enabled, the server SHALL serve RFC 9728
+protected-resource metadata at `GET /.well-known/oauth-protected-resource` with
+the MCP `resource` (`<base>/mcp`), the configured `authorization_servers`, and
+`bearer_methods_supported` containing `header`. The endpoint SHALL be public.
+When authentication is disabled it SHALL return `404`.
+
+#### Scenario: Discover the authorization server
+
+- **WHEN** a client requests `/.well-known/oauth-protected-resource` with auth
+  enabled
+- **THEN** the response names the MCP resource and the OIDC issuer
+- **AND** it advertises header bearer tokens
+
+#### Scenario: Disabled auth has no metadata
+
+- **WHEN** a client requests the endpoint with auth disabled
+- **THEN** the response is `404`
