@@ -1,6 +1,6 @@
 # MCP protocol assessment and proposals
 
-Status: proposal. No behavior described here is implemented yet.
+Status: P0–P3, P6, and P7 are implemented. P4, P5, P8, and P9 remain proposals.
 
 The factory's MCP server is a 2024-era tools-only server. The protocol has moved
 twice since then, and the current revision (`2026-07-28`) is a good match for a
@@ -83,11 +83,11 @@ specification recommends for modern-only servers.
 | P8  | `mcp-apps-board`             | Extension (Stable)    | Interactive board and attempt progress inside the chat                 | L      | P0, P1     |
 | P9  | `mcp-skills`                 | Extension (Beta)      | Reuse prompts first; revisit only if skills add integrity and approval | S      | P2         |
 
-P0 is written as a full OpenSpec change in
-`openspec/changes/mcp-protocol-2026-07-28/`. The rest are proposals below and
-become changes when accepted.
+P0 was archived as `openspec/changes/archive/2026-12-03-mcp-protocol-2026-07-28/`.
+The P1–P3, P6, and P7 slices are implemented in the same surface; P4, P5, P8,
+and P9 remain proposals.
 
-## P0 — Protocol 2026-07-28 on `rmcp`
+## P0 — Protocol 2026-07-28 on `rmcp` (implemented)
 
 **What changes**
 
@@ -133,7 +133,7 @@ rest of this roadmap would otherwise keep extending.
 - `POST /mcp` without `Mcp-Method` fails with `400` and `-32020`; a correct
   request succeeds; an unknown method is `404` with `-32601`.
 
-## P1 — Resources
+## P1 — Resources (implemented)
 
 **What**
 
@@ -165,7 +165,7 @@ through `subscriptions/listen`.
 
 **Deferred**: binary resources (screenshots, artifacts) and directory reads.
 
-## P2 — Prompts and completion
+## P2 — Prompts (implemented)
 
 **What**
 
@@ -180,14 +180,13 @@ argument completion.
   running and what needs attention, recommend moves.
 - `prompts/list` returns arguments and descriptions; `prompts/get` returns user
   messages that reference resource URIs instead of inlining large payloads.
-- `completion/complete` suggests project slugs and stage names for those
-  arguments.
+- `completion/complete` for project slugs and stage names is deferred.
 
 **Why prompts and not only tools**: prompts are user-controlled. They are the
 right place for "how this factory expects work to be done" without spending
 model turns rediscovering it.
 
-## P3 — Tasks
+## P3 — Tasks (implemented)
 
 **What**
 
@@ -208,7 +207,7 @@ client advertised the extension.
   `input_required` (see P5).
 - `notifications/tasks` is emitted on a `subscriptions/listen` stream when the
   client requested it. Polling remains the fallback.
-- Remove `wait_for_attempt`; `tasks/get` replaces it.
+- Keep `wait_for_attempt` as the fallback for clients without the extension.
 
 **Why this is the highest-value extension**: attempts are already durable rows
 with a stage and logs. The current blocking helper ties up a connection for up to
@@ -268,7 +267,7 @@ MCP clients that cannot see that UI need the protocol-level equivalent.
 **Non-goal**: URL-mode elicitation and third-party OAuth. The factory does not
 hold third-party secrets on behalf of users.
 
-## P6 — Server Card
+## P6 — Server Card (implemented)
 
 **What**
 
@@ -284,7 +283,7 @@ Serve a public, cacheable card at `GET /mcp/server-card`, the recommended
 **Why**: a client or registry can discover the factory before connecting.
 Cheap, additive, and independent of the rest.
 
-## P7 — Authorization metadata
+## P7 — Authorization metadata (implemented)
 
 **What**
 
