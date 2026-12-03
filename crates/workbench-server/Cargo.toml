@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum.workspace = true
 include_dir.workspace = true
+rmcp = { version = "3", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server", "transport-streamable-http-server-session", "base64", "uuid"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

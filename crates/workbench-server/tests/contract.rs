@@ -4,26 +4,13 @@ use axum::http::{Method, StatusCode};
 use common::*;
 use serde_json::{json, Value};
 use workbench_core::api;
-use workbench_server::mcp::handle_message;
-
-async fn rpc(server: &workbench_server::Server, message: Value) -> Value {
-    handle_message(&server.factory, message)
-        .await
-        .expect("request should be answered")
-}
+use workbench_server::mcp::Toolset;
 
 async fn tool(server: &workbench_server::Server, name: &str, arguments: Value) -> Value {
-    let response = rpc(
-        server,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": name, "arguments": arguments }
-        }),
-    )
-    .await;
-    response["result"].clone()
+    Toolset::new(server.factory.clone())
+        .call(name, arguments)
+        .await
+        .expect("tool should be dispatched")
 }
 
 fn payload(result: &Value) -> Value {
@@ -54,12 +41,8 @@ async fn registry_operations_exist_on_http_mcp_and_openapi() {
     let router = server.router();
 
     let document = json(call(&router, Method::GET, "/openapi.json", None).await).await;
-    let tools = rpc(
-        &server,
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
-    )
-    .await;
-    let tool_names: Vec<String> = tools["result"]["tools"]
+    let tools = Toolset::new(server.factory.clone()).tools();
+    let tool_names: Vec<String> = tools["tools"]
         .as_array()
         .expect("tool list")
         .iter()

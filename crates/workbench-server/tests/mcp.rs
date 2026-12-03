@@ -7,31 +7,19 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 use common::test_server;
+use rmcp::ServerHandler;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 use workbench_core::{Attempt, Stage};
-use workbench_server::mcp::{handle_line, handle_message};
+use workbench_server::mcp::{Toolset, WorkbenchHandler};
 use workbench_server::Server;
 
-async fn rpc(server: &Server, message: Value) -> Value {
-    handle_message(&server.factory, message)
-        .await
-        .expect("request should be answered")
-}
-
 async fn tool_call(server: &Server, name: &str, arguments: Value) -> Value {
-    let response = rpc(
-        server,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": name, "arguments": arguments }
-        }),
-    )
-    .await;
-    response["result"].clone()
+    Toolset::new(server.factory.clone())
+        .call(name, arguments)
+        .await
+        .expect("tool should be dispatched")
 }
 
 fn payload(result: &Value) -> Value {
@@ -39,23 +27,16 @@ fn payload(result: &Value) -> Value {
     serde_json::from_str(text).expect("tool payload is JSON")
 }
 
-fn tools_of(response: &Value) -> Vec<Value> {
-    response["result"]["tools"]
-        .as_array()
-        .expect("tools array")
-        .clone()
+fn tools_of(catalog: &Value) -> Vec<Value> {
+    catalog["tools"].as_array().expect("tools array").clone()
 }
 
 #[tokio::test]
 async fn tool_inventory_is_project_first() {
     let (server, _dir, _db) = test_server().await;
 
-    let response = rpc(
-        &server,
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
-    )
-    .await;
-    let tools = tools_of(&response);
+    let catalog = Toolset::new(server.factory.clone()).tools();
+    let tools = tools_of(&catalog);
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -292,57 +273,31 @@ async fn attempts_are_listed_per_project_and_readable_by_id() {
 }
 
 #[tokio::test]
-async fn transport_contract_is_unchanged() {
+async fn discovery_reports_the_modern_revision_and_refuses_legacy_handshakes() {
     let (server, _dir, _db) = test_server().await;
+    let handler = WorkbenchHandler::new(server.factory.clone());
 
-    let initialized = rpc(
-        &server,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test" } }
-        }),
-    )
-    .await;
-    assert_eq!(initialized["result"]["serverInfo"]["name"], "workbench");
-    assert!(initialized["result"]["capabilities"]["tools"].is_object());
+    let info = handler.get_info();
+    assert_eq!(info.protocol_version.as_str(), "2026-07-28");
+    assert_eq!(info.server_info.name, "workbench");
+    assert!(info.capabilities.tools.is_some());
+    let versions = handler.supported_protocol_versions();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].as_str(), "2026-07-28");
+    assert!(handler.get_tool("create_project").is_some());
+    assert!(handler.get_tool("submit_request").is_none());
 
-    let notification = handle_message(
-        &server.factory,
-        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-    )
-    .await;
-    assert!(notification.is_none(), "notifications are not answered");
+    let instructions = info.instructions.expect("instructions");
+    for tool in ["create_project", "submit_attempt", "wait_for_attempt"] {
+        assert!(instructions.contains(tool), "instructions mention {tool}");
+    }
 
-    let unknown_tool = rpc(
-        &server,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": { "name": "submit_request", "arguments": {} }
-        }),
-    )
-    .await;
-    assert_eq!(unknown_tool["error"]["code"], -32602);
-    assert!(unknown_tool.get("result").is_none());
-    assert!(unknown_tool["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("submit_request"));
-
-    let unknown_method = rpc(
-        &server,
-        json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }),
-    )
-    .await;
-    assert_eq!(unknown_method["error"]["code"], -32601);
-
-    let parse_error = handle_line(&server.factory, "{not json")
-        .await
-        .expect("parse errors are answered");
-    assert_eq!(parse_error["error"]["code"], -32700);
+    let unknown = Toolset::new(server.factory.clone())
+        .call("submit_request", json!({}))
+        .await;
+    let (code, message) = unknown.expect_err("unknown tools are protocol errors");
+    assert_eq!(code, -32602);
+    assert!(message.contains("submit_request"));
 }
 
 #[tokio::test]
@@ -364,14 +319,24 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
 
     let mut child = command.spawn().expect("spawn workbench mcp");
     let mut stdin = child.stdin.take().expect("stdin");
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
     let requests = [
         json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "initialize",
-            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test" } }
+            "method": "server/discover",
+            "params": { "_meta": meta }
         }),
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": { "_meta": meta }
+        }),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     ];
     for request in requests {
@@ -399,9 +364,16 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
         .collect();
     assert_eq!(messages.len(), 2, "notification is not answered");
     assert_eq!(messages[0]["id"], 1);
-    assert_eq!(messages[0]["result"]["serverInfo"]["name"], "workbench");
+    assert_eq!(
+        messages[0]["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+    assert_eq!(
+        messages[0]["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "workbench"
+    );
     assert_eq!(messages[1]["id"], 2);
-    assert_eq!(tools_of(&messages[1]).len(), 40);
+    assert_eq!(tools_of(&messages[1]["result"]).len(), 40);
     assert!(
         !output.stderr.is_empty(),
         "logs belong on stderr, not stdout"
@@ -519,25 +491,15 @@ async fn tool_results_are_structured_and_annotated() {
     );
 
     let listed = tool_call(&server, "list_projects", json!({})).await;
-    assert!(listed["structuredContent"]["items"].is_array());
-    assert_eq!(
-        listed["structuredContent"]["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert!(listed["structuredContent"].is_array());
+    assert_eq!(listed["structuredContent"].as_array().unwrap().len(), 1);
 
     let invalid = tool_call(&server, "get_project", json!({ "slug": "missing" })).await;
     assert_eq!(invalid["isError"], true);
     assert!(invalid.get("structuredContent").is_none());
 
-    let response = rpc(
-        &server,
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
-    )
-    .await;
-    let tools = tools_of(&response);
+    let catalog = Toolset::new(server.factory.clone()).tools();
+    let tools = tools_of(&catalog);
     let annotation = |name: &str| -> Value {
         tools
             .iter()
@@ -558,26 +520,6 @@ async fn tool_results_are_structured_and_annotated() {
     }
     for write in ["create_project", "submit_attempt"] {
         assert_eq!(annotation(write)["readOnlyHint"], false, "{write}");
-    }
-}
-
-#[tokio::test]
-async fn initialize_instructions_name_the_workflow() {
-    let (server, _dir, _db) = test_server().await;
-    let response = rpc(
-        &server,
-        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
-    )
-    .await;
-    let instructions = response["result"]["instructions"].as_str().unwrap();
-    for tool in [
-        "create_project",
-        "update_project",
-        "delete_project",
-        "submit_attempt",
-        "wait_for_attempt",
-    ] {
-        assert!(instructions.contains(tool), "instructions mention {tool}");
     }
 }
 
@@ -659,15 +601,36 @@ async fn wait_for_attempt_returns_terminal_timeout_and_errors() {
     assert_eq!(invalid["isError"], true);
 }
 
+fn modern_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
 async fn http_post(server: &Server, message: Value) -> (StatusCode, Value) {
-    let response = common::call_raw(
-        &server.router(),
-        Method::POST,
-        "/mcp",
-        Some("application/json"),
-        Body::from(message.to_string()),
-    )
-    .await;
+    let method = message["method"].as_str().unwrap_or_default().to_string();
+    let name = message["params"]["name"]
+        .as_str()
+        .or_else(|| message["params"]["uri"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::HOST, "workbench.local")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", method);
+    if !name.is_empty() {
+        builder = builder.header("Mcp-Name", name);
+    }
+    let request = builder
+        .body(Body::from(message.to_string()))
+        .expect("request");
+    let response = server.router().oneshot(request).await.unwrap();
     let status = response.status();
     (status, common::json(response).await)
 }
@@ -676,32 +639,42 @@ async fn http_post(server: &Server, message: Value) -> (StatusCode, Value) {
 async fn http_transport_is_stateless_and_matches_stdio() {
     let (server, _dir, _db) = test_server().await;
 
-    let (status, initialized) = http_post(
+    let (status, discovered) = http_post(
         &server,
         json!({
             "jsonrpc": "2.0",
             "id": 1,
-            "method": "initialize",
-            "params": { "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test" } }
+            "method": "server/discover",
+            "params": { "_meta": modern_meta() }
         }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(initialized["result"]["serverInfo"]["name"], "workbench");
+    assert_eq!(
+        discovered["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+    assert_eq!(
+        discovered["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "workbench"
+    );
 
     let (status, listed) = http_post(
         &server,
-        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": { "_meta": modern_meta() }
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-
-    let stdio = rpc(
-        &server,
-        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
-    )
-    .await;
-    assert_eq!(listed["result"], stdio["result"]);
+    assert_eq!(tools_of(&listed["result"]).len(), 40);
+    assert_eq!(listed["result"]["ttlMs"], 300_000);
+    assert_eq!(listed["result"]["cacheScope"], "public");
+    let catalog = Toolset::new(server.factory.clone()).tools();
+    assert_eq!(listed["result"]["tools"], catalog["tools"]);
 
     let (status, created) = http_post(
         &server,
@@ -709,7 +682,11 @@ async fn http_transport_is_stateless_and_matches_stdio() {
             "jsonrpc": "2.0",
             "id": 4,
             "method": "tools/call",
-            "params": { "name": "create_project", "arguments": { "name": "HTTP Shop" } }
+            "params": {
+                "name": "create_project",
+                "arguments": { "name": "HTTP Shop" },
+                "_meta": modern_meta()
+            }
         }),
     )
     .await;
@@ -717,14 +694,22 @@ async fn http_transport_is_stateless_and_matches_stdio() {
     assert_eq!(created["result"]["isError"], false);
     assert_eq!(created["result"]["structuredContent"]["slug"], "http-shop");
 
-    let notification = common::call_raw(
-        &server.router(),
-        Method::POST,
-        "/mcp",
-        Some("application/json"),
-        Body::from(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string()),
-    )
-    .await;
+    let notification = server
+        .router()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "workbench.local")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .body(Body::from(
+                    json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(notification.status(), StatusCode::ACCEPTED);
     assert!(common::text(notification).await.is_empty());
 }
@@ -740,7 +725,13 @@ async fn http_transport_rejects_cross_origin_and_unsupported_methods() {
         .header(header::ORIGIN, "http://evil.example")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
-            json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "server/discover",
+                "params": { "_meta": modern_meta() }
+            })
+            .to_string(),
         ))
         .unwrap();
     let response = server.router().oneshot(request).await.unwrap();

@@ -269,8 +269,24 @@ async fn bearer_authenticates_api_mcp_and_me() {
     let mcp = post_json(
         &fixture.router,
         "/mcp",
-        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-        &[authorization],
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }),
+        &[
+            authorization,
+            ("host", "workbench.local"),
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/list"),
+            ("Accept", "application/json, text/event-stream"),
+        ],
     )
     .await;
     assert_eq!(mcp.status(), StatusCode::OK);
