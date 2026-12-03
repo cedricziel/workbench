@@ -26,10 +26,10 @@ its project.
 
 ## 3. PR 3 — Bounded checks
 
-- [ ] 3.1 Add `CheckKind`, `CheckResult`, and a `CheckRunner` port with a fake for tests; verify an invalid check name is refused before the runner is called
-- [ ] 3.2 Implement `CargoChecker` with fixed argv per check, cleared environment plus `PATH`/`HOME`/`CARGO_HOME`/`RUSTUP_HOME`/`TERM`/`CARGO_TARGET_DIR`, a ten-minute timeout, a 32 KiB output tail, and a per-workspace lock; verify adapter tests cover a passing fmt check, a failing clippy check, a missing secret in the child environment, and a timeout that kills the process
-- [ ] 3.3 Add `Factory::run_workspace_check` and register `run_workspace_check` over HTTP and MCP; verify a nonzero exit returns a normal result with its exit code, an unknown check is a tool error, and the contract test covers both surfaces
-- [ ] 3.4 Document the check set, timeout, output cap, and scrubbed environment, including the trusted-local warning; verify the verify skill runs all three checks on a workspace and reads the result
+- [x] 3.1 Add `CheckKind`, `CheckResult`, and a `CheckRunner` port with a fake for tests; verify an invalid check name is refused before the runner is called
+- [x] 3.2 Implement `CargoChecker` with fixed argv per check, cleared environment plus `PATH`/`HOME`/`CARGO_HOME`/`RUSTUP_HOME`/`TERM`/`CARGO_TARGET_DIR`, a ten-minute timeout, a 32 KiB output tail, and a per-workspace lock; verify adapter tests cover a passing fmt check, a failing clippy check, a missing secret in the child environment, and a timeout that kills the process
+- [x] 3.3 Add `Factory::run_workspace_check` and register `run_workspace_check` over HTTP and MCP; verify a nonzero exit returns a normal result with its exit code, an unknown check is a tool error, and the contract test covers both surfaces
+- [x] 3.4 Document the check set, timeout, output cap, and scrubbed environment, including the trusted-local warning; verify the verify skill runs all three checks on a workspace and reads the result
 
 ## 4. PR 4 — Publish pull requests
 

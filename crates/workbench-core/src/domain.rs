@@ -767,6 +767,46 @@ pub struct RepoDiff {
     pub truncated: bool,
 }
 
+/// One bounded check that can run in a code workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckKind {
+    Fmt,
+    Clippy,
+    Test,
+}
+
+impl CheckKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckKind::Fmt => "fmt",
+            CheckKind::Clippy => "clippy",
+            CheckKind::Test => "test",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "fmt" => CheckKind::Fmt,
+            "clippy" => CheckKind::Clippy,
+            "test" => CheckKind::Test,
+            _ => return None,
+        })
+    }
+}
+
+/// Outcome of one workspace check. A non-zero exit is a normal result; only
+/// infrastructure failures become errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckResult {
+    pub check: CheckKind,
+    pub exit_code: i32,
+    pub output: String,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+}
+
 /// Lowercase, hyphen-separated ASCII. Falls back to nothing rather than
 /// emitting invalid path characters.
 pub fn slugify(input: &str) -> String {

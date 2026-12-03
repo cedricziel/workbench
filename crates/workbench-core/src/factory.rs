@@ -5,14 +5,15 @@ use crate::agents::{
 use crate::config::Paths;
 use crate::domain::{
     allocate_slug, default_board_stages, normalize_labels, Attempt, AttemptId, Board, BoardStage,
-    BoardStageId, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId,
-    CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts, GenerationRequest,
-    Project, ProjectId, RepositoryOrigin, Stage, StagePatch, ThreadId, WorkItem, WorkItemDetail,
-    WorkItemId, WorkItemInput, WorkItemPatch,
+    BoardStageId, CheckKind, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceFile,
+    CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts,
+    GenerationRequest, Project, ProjectId, RepositoryOrigin, Stage, StagePatch, ThreadId, WorkItem,
+    WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
 };
 use crate::event::{Event, PublishedEvent};
 use crate::ports::{
-    Agent, BoardStore, Builder, ConversationStore, Deployer, EventStore, Repository, Store,
+    Agent, BoardStore, Builder, CheckRunner, ConversationStore, Deployer, EventStore, Repository,
+    Store,
 };
 use crate::runner::{AgentRunner, RunInput};
 use crate::webhook::{Delivery, DeliveryStatus, WebhookEvent, WebhookReceipt};
@@ -38,6 +39,7 @@ pub struct Factory {
     agent: Arc<dyn Agent>,
     builder: Arc<dyn Builder>,
     deployer: Arc<dyn Deployer>,
+    checker: Arc<dyn CheckRunner>,
     paths: Paths,
     creation: tokio::sync::Mutex<()>,
     /// Wakes idle workers after an in-process enqueue.
@@ -66,6 +68,7 @@ impl Factory {
         builder: Arc<dyn Builder>,
         deployer: Arc<dyn Deployer>,
         conversations: Arc<dyn ConversationStore>,
+        checker: Arc<dyn CheckRunner>,
         paths: Paths,
     ) -> Self {
         Self {
@@ -76,6 +79,7 @@ impl Factory {
             agent,
             builder,
             deployer,
+            checker,
             paths,
             creation: tokio::sync::Mutex::new(()),
             notify: Arc::new(Notify::new()),
@@ -369,6 +373,23 @@ impl Factory {
         let (_, dir) = self.workspace_checkout(id).await?;
         let diff = self.repository.diff(&dir).await?;
         Ok(workspaces::cap_diff(diff))
+    }
+
+    /// Runs one named check in the workspace. Build output goes to the checks
+    /// directory, outside the checkout.
+    pub async fn run_workspace_check(
+        &self,
+        id: CodeWorkspaceId,
+        check: &str,
+    ) -> Result<crate::domain::CheckResult> {
+        let check = CheckKind::parse(check).ok_or_else(|| {
+            Error::InvalidRequest(format!(
+                "unknown check {check:?}; expected one of fmt, clippy, test"
+            ))
+        })?;
+        let (_, dir) = self.workspace_checkout(id).await?;
+        let target = self.paths.checks_dir(id);
+        self.checker.run(&dir, check, &target).await
     }
 
     /// Returns the live project and checkout directory for an open workspace,
@@ -1534,8 +1555,8 @@ mod tests {
     use crate::runner::AgentRunner;
     use crate::test_support::TestDatabase;
     use crate::testing::{
-        FakeAgent, FakeBuilder, FakeDeployer, FakeRepository, InsertFailingStore, NoWakeupStore,
-        ScriptedChatModel, ScriptedTurn,
+        FakeAgent, FakeBuilder, FakeCheckRunner, FakeDeployer, FakeRepository, InsertFailingStore,
+        NoWakeupStore, ScriptedChatModel, ScriptedTurn,
     };
     use crate::webhook::{Forge, RepoRef, WebhookEvent, WebhookEventKind};
     use crate::{ChatToolCall, DeliveryStatus, PostgresStore};
@@ -1591,6 +1612,7 @@ mod tests {
             builder.clone(),
             deployer.clone(),
             store.clone(),
+            Arc::new(FakeCheckRunner),
             paths,
         );
         factory.set_concurrency(concurrency);
@@ -1779,6 +1801,19 @@ mod tests {
         let diff = h.factory.workspace_diff(workspace.id).await.unwrap();
         assert!(diff.diff.is_empty());
         assert!(!diff.truncated);
+
+        let result = h
+            .factory
+            .run_workspace_check(workspace.id, "fmt")
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, 0);
+        let err = h
+            .factory
+            .run_workspace_check(workspace.id, "shell")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
 
         h.factory.close_workspace(workspace.id).await.unwrap();
         assert!(!h.factory.paths().workspace_dir(workspace.id).exists());
@@ -2706,7 +2741,8 @@ mod tests {
                 FakeAgent::new(),
                 FakeBuilder::new(),
                 FakeDeployer::new(),
-                store,
+                store.clone(),
+                Arc::new(FakeCheckRunner),
                 paths,
             )
             .with_events(event_store, Some(runner)),

@@ -1,3 +1,4 @@
+mod checks;
 mod crypto;
 mod forge;
 mod forgejo;
@@ -10,6 +11,7 @@ mod template;
 mod webhook;
 mod workspace;
 
+pub use checks::{CargoChecker, DEFAULT_CHECK_TIMEOUT};
 pub use forge::{ForgejoClient, GithubClient};
 pub use forgejo::ForgejoRepository;
 pub use git::{write_askpass_script, GitRunner, ASKPASS_SCRIPT, REMOVED_GIT_ENV};

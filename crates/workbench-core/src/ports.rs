@@ -1,9 +1,9 @@
 use crate::agents::{AgentDefinition, Run, Skill, Trigger};
 use crate::domain::{
     Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId, ChatDelta, ChatMessage,
-    ChatTurn, CodeWorkspace, CodeWorkspaceId, Counts, Deployment, GeneratedProject,
-    GenerationRequest, NewThreadMessage, Overview, Project, ProjectId, RepoDiff, Thread,
-    ThreadDetail, ThreadId, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId,
+    ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId, Counts, Deployment,
+    GeneratedProject, GenerationRequest, NewThreadMessage, Overview, Project, ProjectId, RepoDiff,
+    Thread, ThreadDetail, ThreadId, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId,
 };
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
@@ -276,4 +276,12 @@ pub trait Workspace: Send + Sync {
 pub trait ForgeClient: Send + Sync {
     fn forge(&self) -> Forge;
     async fn comment(&self, repository: &RepoRef, number: u64, body: &str) -> Result<()>;
+}
+
+/// Runs one bounded check in a workspace checkout.
+#[async_trait]
+pub trait CheckRunner: Send + Sync {
+    /// `target_dir` lives outside the checkout so build output never becomes a
+    /// diff or a commit.
+    async fn run(&self, dir: &Path, check: CheckKind, target_dir: &Path) -> Result<CheckResult>;
 }

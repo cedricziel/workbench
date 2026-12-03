@@ -21,11 +21,12 @@ use tokio_stream::wrappers::{BroadcastStream, IntervalStream, ReceiverStream};
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 use workbench_core::{
-    AgentDefinition, AgentPatch, AuthService, ChatRole, CodeWorkspace, CodeWorkspaceDeletion,
-    CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceWriteResult,
-    ConversationStore, Delivery, Error, Factory, Forge, Manifest, Priority, PublishedEvent,
-    RepoDiff, Run, Skill, SkillPatch, StagePatch, Thread, ThreadDetail, ThreadId, Trigger,
-    TriggerPatch, WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch,
+    AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
+    CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
+    CodeWorkspaceWriteResult, ConversationStore, Delivery, Error, Factory, Forge, Manifest,
+    Priority, PublishedEvent, RepoDiff, Run, Skill, SkillPatch, StagePatch, Thread, ThreadDetail,
+    ThreadId, Trigger, TriggerPatch, WebhookEventKind, WebhookProvider, WebhookRequest,
+    WorkItemInput, WorkItemPatch,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -142,6 +143,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(delete_workspace_file),
         )
         .route("/api/workspaces/{id}/diff", get(get_workspace_diff))
+        .route("/api/workspaces/{id}/checks", post(run_workspace_check))
         .route("/apps/projects/{slug}", get(redirect_app))
         .route("/apps/projects/{slug}/", get(serve_app_index))
         .route("/apps/projects/{slug}/{*path}", get(serve_app_file))
@@ -1227,6 +1229,29 @@ async fn get_workspace_diff(
 ) -> Result<Json<RepoDiff>, ApiError> {
     let id = parse_workspace_id(&id)?;
     Ok(Json(state.factory.workspace_diff(id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunWorkspaceCheck {
+    check: String,
+}
+
+async fn run_workspace_check(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<CheckResult>, ApiError> {
+    let id = parse_workspace_id(&id)?;
+    let body = extract_body(body)?;
+    let request: RunWorkspaceCheck = serde_json::from_value(body)
+        .map_err(|err| ApiError::BadRequest(format!("invalid JSON body: {err}")))?;
+    Ok(Json(
+        state
+            .factory
+            .run_workspace_check(id, &request.check)
+            .await?,
+    ))
 }
 
 async fn redirect_app(AxumPath(slug): AxumPath<String>) -> Redirect {

@@ -118,7 +118,9 @@ Workspace operations are registry operations, so they exist over HTTP and MCP:
 - every path is relative to the checkout; absolute paths, `..`, `.git`, and
   symlinks that escape the checkout are rejected;
 - reads cap at 256 KiB, writes at 1 MiB, diffs at 64 KiB, and listings at 1,000
-  entries with a depth bound of eight.
+  entries with a depth bound of eight;
+- `fmt`, `clippy`, and `test` run with a fixed argv and a scrubbed environment;
+  output is capped at 32 KiB and a check is killed after ten minutes.
 
 Workspaces are not attempts: they never enter the queue, never write attempt
 rows, and never change a deployment. They are the interactive path for changing
@@ -359,6 +361,7 @@ and write every project. That remains on the roadmap.
 | PUT    | `/api/workspaces/:id/file`                                         | `{ path, content }` → write a text file.             |
 | DELETE | `/api/workspaces/:id/file?path=`                                   | Delete a file or empty directory.                    |
 | GET    | `/api/workspaces/:id/diff`                                         | Status and capped diff against the base commit.      |
+| POST   | `/api/workspaces/:id/checks`                                       | `{ check }` → bounded check result.                  |
 | GET    | `/projects/:slug`, `/projects/:slug/board`, `/projects/:slug/chat` | Console routes served by the SPA shell.              |
 | GET    | `/apps/projects/:slug`                                             | `308` to the trailing-slash URL.                     |
 | GET    | `/apps/projects/:slug/`, `/apps/projects/:slug/{*path}`            | Serve the current deployment, or `404`.              |
@@ -509,6 +512,7 @@ Tools (generated from the operation registry, plus `wait_for_attempt`):
 | `write_workspace_file`  | `id`, `path`, `content`                                | `{ path, bytes }`.                                                    |
 | `delete_workspace_file` | `id`, `path`                                           | `{ deleted: true }`.                                                  |
 | `get_workspace_diff`    | `id`                                                   | `{ status, diff, truncated }`.                                        |
+| `run_workspace_check`   | `id`, `check`                                          | `{ check, exit_code, output, truncated, timed_out, duration_ms }`.    |
 
 Agent, skill, and trigger management (`list`, `create`, `get`, `update`,
 `delete`) and delivery/run reads (`list_deliveries`, `get_delivery`,
