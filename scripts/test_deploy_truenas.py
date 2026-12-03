@@ -18,6 +18,8 @@ SCRIPT = os.path.join(ROOT, "scripts", "deploy-truenas.sh")
 REPO = "registry.example/cedricziel/workbench"
 IMAGE = f"{REPO}:0123456789abcdef0123456789abcdef01234567"
 PREVIOUS_IMAGE = f"{REPO}:fedcba9876543210fedcba9876543210fedcba98"
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+OTHER_COMMIT = "fedcba9876543210fedcba9876543210fedcba98"
 DIGEST = "sha256:" + "a" * 64
 OTHER_DIGEST = "sha256:" + "b" * 64
 API_KEY = "test-key"
@@ -37,6 +39,9 @@ class MockState:
         self.image_tags = [IMAGE]
         self.repo_digests = [f"{REPO}@{DIGEST}"]
         self.unrelated_images = 3
+        # Answers to GET /api/health, in order; the last one repeats.
+        self.health = [(200, {"status": "ok", "commit": COMMIT})]
+        self.health_requests = 0
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -73,6 +78,23 @@ class Handler(BaseHTTPRequestHandler):
                 "isError": is_error,
             },
         }
+
+    def do_GET(self):
+        state = self.server.state
+        if self.path != "/api/health":
+            return self._send_json(404, {"message": "not found"})
+        index = min(state.health_requests, len(state.health) - 1)
+        state.health_requests += 1
+        code, body = state.health[index]
+        if isinstance(body, str):
+            raw = body.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        return self._send_json(code, body)
 
     def do_POST(self):
         state = self.server.state
@@ -234,7 +256,15 @@ class Handler(BaseHTTPRequestHandler):
         return self._send_json(400, {"message": f"unknown tool {name}"})
 
 
-def run_script(mode, expected_digest=None, configure=None, summary_path=None):
+def run_script(
+    mode,
+    expected_digest=None,
+    configure=None,
+    summary_path=None,
+    expected_commit=None,
+    public_url=False,
+    timeout="10",
+):
     state = MockState(mode)
     if configure:
         configure(state)
@@ -251,7 +281,7 @@ def run_script(mode, expected_digest=None, configure=None, summary_path=None):
                 "IMAGE": IMAGE,
                 "APP_NAME": "workbench",
                 "WORKBENCH_PORT": "30087",
-                "DEPLOY_TIMEOUT": "10",
+                "DEPLOY_TIMEOUT": timeout,
                 "WORKBENCH_FORGEJO_HOST": "https://code.example",
                 "WORKBENCH_FORGEJO_OWNER": "cedric",
                 "WORKBENCH_FORGEJO_REPO_PREFIX": "workbench-",
@@ -264,7 +294,12 @@ def run_script(mode, expected_digest=None, configure=None, summary_path=None):
         )
         env.pop("WORKBENCH_PUBLIC_URL", None)
         env.pop("EXPECTED_DIGEST", None)
+        env.pop("EXPECTED_COMMIT", None)
         env.pop("GITHUB_STEP_SUMMARY", None)
+        if public_url:
+            env["WORKBENCH_PUBLIC_URL"] = f"http://127.0.0.1:{server.server_port}"
+        if expected_commit:
+            env["EXPECTED_COMMIT"] = expected_commit
         if expected_digest:
             env["EXPECTED_DIGEST"] = expected_digest
         if summary_path:
@@ -577,6 +612,148 @@ class DeployScriptTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, value)
             self.assertIn("EXPECTED_DIGEST must be sha256:<64 hex>", result.stderr)
 
+    def test_matching_commit_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = os.path.join(tmp, "summary.md")
+            result, state = run_script(
+                "existing",
+                DIGEST,
+                summary_path=summary,
+                expected_commit=COMMIT,
+                public_url=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(summary) as handle:
+                text = handle.read()
+        self.assertIn(f"reports commit {COMMIT}", result.stderr)
+        self.assertEqual(state.health_requests, 1)
+        self.assertIn(f"- commit: `{COMMIT}`", text)
+
+    def test_health_converges_to_the_new_commit(self):
+        def old_then_new(state):
+            state.health = [
+                (200, {"status": "ok", "commit": OTHER_COMMIT}),
+                (200, {"status": "ok", "commit": COMMIT}),
+            ]
+
+        result, state = run_script(
+            "existing",
+            DIGEST,
+            configure=old_then_new,
+            expected_commit=COMMIT,
+            public_url=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(state.health_requests, 2)
+
+    def test_commit_mismatch_fails(self):
+        def old_only(state):
+            state.health = [(200, {"status": "ok", "commit": OTHER_COMMIT})]
+
+        result, _ = run_script(
+            "existing",
+            DIGEST,
+            configure=old_only,
+            expected_commit=COMMIT,
+            public_url=True,
+            timeout="1",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"reported commit {OTHER_COMMIT} after 1s", result.stderr)
+        self.assertIn(f"expected commit {COMMIT}", result.stderr)
+        self.assertIn(f"previous image was {PREVIOUS_IMAGE}", result.stderr)
+
+    def test_health_without_commit_fails(self):
+        def legacy(state):
+            state.health = [(200, {"status": "ok", "projects": 1, "attempts": 0})]
+
+        result, _ = run_script(
+            "existing",
+            DIGEST,
+            configure=legacy,
+            expected_commit=COMMIT,
+            public_url=True,
+            timeout="1",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reported no commit field", result.stderr)
+
+    def test_non_json_health_fails(self):
+        def login_page(state):
+            state.health = [(200, "<html>sign in</html>")]
+
+        result, _ = run_script(
+            "existing",
+            DIGEST,
+            configure=login_page,
+            expected_commit=COMMIT,
+            public_url=True,
+            timeout="1",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reported a non-JSON body", result.stderr)
+
+    def test_unhealthy_health_fails(self):
+        def down(state):
+            state.health = [(502, {"error": "bad gateway"})]
+
+        result, _ = run_script(
+            "existing",
+            DIGEST,
+            configure=down,
+            expected_commit=COMMIT,
+            public_url=True,
+            timeout="1",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reported HTTP 502", result.stderr)
+
+    def test_digest_is_checked_before_health(self):
+        result, state = run_script(
+            "existing",
+            OTHER_DIGEST,
+            expected_commit=COMMIT,
+            public_url=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("digest mismatch", result.stderr)
+        self.assertEqual(state.health_requests, 0)
+
+    def test_expected_commit_requires_public_url(self):
+        env = self._base_env()
+        env["EXPECTED_COMMIT"] = COMMIT
+        result = self._run_direct(env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("EXPECTED_COMMIT needs WORKBENCH_PUBLIC_URL", result.stderr)
+
+    def test_rejects_malformed_expected_commit(self):
+        for value in ("main", COMMIT[:7], COMMIT + "0", COMMIT.upper()):
+            env = self._base_env()
+            env["EXPECTED_COMMIT"] = value
+            env["WORKBENCH_PUBLIC_URL"] = "http://127.0.0.1:1"
+            result = self._run_direct(env)
+            self.assertNotEqual(result.returncode, 0, value)
+            self.assertIn("EXPECTED_COMMIT must be a 40-character", result.stderr)
+
+    def test_plain_health_check_without_expected_commit(self):
+        def any_body(state):
+            state.health = [(200, "not json")]
+
+        result, state = run_script(
+            "existing", DIGEST, configure=any_body, public_url=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("health check passed", result.stderr)
+        self.assertEqual(state.health_requests, 1)
+
+    def test_secrets_never_printed_when_checking_commit(self):
+        result, _ = run_script(
+            "existing", DIGEST, expected_commit=COMMIT, public_url=True
+        )
+        output = result.stdout + result.stderr
+        for secret in (API_KEY, FORGEJO_TOKEN, MODEL_API_KEY):
+            self.assertNotIn(secret, output)
+
     def _base_env(self):
         env = dict(os.environ)
         for variable in (
@@ -587,6 +764,7 @@ class DeployScriptTest(unittest.TestCase):
             "WORKBENCH_DEPLOY_URL",
             "WORKBENCH_PUBLIC_URL",
             "EXPECTED_DIGEST",
+            "EXPECTED_COMMIT",
         ):
             env.pop(variable, None)
         env["TRUENAS_API_KEY"] = API_KEY
