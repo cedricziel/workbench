@@ -69,6 +69,7 @@ pub use ports::{
 };
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
 pub use runner::{AgentRunner, RunInput};
+pub use skills::SkillFileContent;
 pub use store::PostgresStore;
 pub use webhook::{
     hmac_sha256_hex, sha256_hex, verify_hmac_sha256_hex, Delivery, DeliveryStatus, Forge, RepoRef,

@@ -371,6 +371,23 @@ impl Toolset {
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
+            "read_skill_file" => {
+                if let Err(err) = only_keys(object, &["name", "path"]) {
+                    return Ok(err);
+                }
+                let name = match required_string(object, "name") {
+                    Ok(name) => name,
+                    Err(err) => return Ok(err),
+                };
+                let path = match required_string(object, "path") {
+                    Ok(path) => path,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.read_skill_file(&name, &path).await {
+                    Ok(file) => Ok(tool_result(json!(file), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
             "update_skill" => {
                 if let Err(err) = only_keys(object, &["name", "description", "body"]) {
                     return Ok(err);

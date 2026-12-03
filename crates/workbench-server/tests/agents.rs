@@ -175,6 +175,110 @@ async fn built_in_skills_lead_the_list_and_are_read_only() {
 }
 
 #[tokio::test]
+async fn skill_files_are_readable_over_http_and_mcp() {
+    let (server, _dir, _db) = test_server().await;
+    let router = server.router();
+
+    let response = call(
+        &router,
+        Method::GET,
+        "/api/skills/workbench-factory/file?path=references/tools.md",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let over_http = json(response).await;
+    assert_eq!(over_http["path"], "references/tools.md");
+    assert_eq!(over_http["media_type"], "text/markdown");
+    assert!(over_http["text"]
+        .as_str()
+        .unwrap()
+        .contains("`wait_for_attempt`"));
+
+    let over_mcp = tool(
+        &server,
+        "read_skill_file",
+        json!({ "name": "workbench-factory", "path": "references/tools.md" }),
+    )
+    .await;
+    assert_eq!(over_mcp["isError"], false, "{over_mcp}");
+    assert_eq!(over_mcp["structuredContent"], over_http);
+
+    for (uri, status) in [
+        (
+            "/api/skills/changing-code/file?path=../workbench-factory/SKILL.md",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/skills/changing-code/file?path=/etc/passwd",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/api/skills/changing-code/file", StatusCode::BAD_REQUEST),
+        (
+            "/api/skills/changing-code/file?path=missing.md",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/skills/missing/file?path=SKILL.md",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let response = call(&router, Method::GET, uri, None).await;
+        assert_eq!(response.status(), status, "{uri}");
+    }
+
+    let traversal = tool(
+        &server,
+        "read_skill_file",
+        json!({ "name": "changing-code", "path": "../workbench-factory/SKILL.md" }),
+    )
+    .await;
+    assert_eq!(traversal["isError"], true);
+}
+
+#[tokio::test]
+async fn stored_skill_files_render_deterministically() {
+    let (server, _dir, _db) = test_server().await;
+    let router = server.router();
+    let created = call(
+        &router,
+        Method::POST,
+        "/api/skills",
+        Some(json!({
+            "name": "tricky",
+            "description": "Use: when \"quoted\"\nover two lines",
+            "body": "Body text.\n"
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created = json(created).await;
+
+    let uri = "/api/skills/tricky/file?path=SKILL.md";
+    let first = json(call(&router, Method::GET, uri, None).await).await;
+    let second = json(call(&router, Method::GET, uri, None).await).await;
+    assert_eq!(first, second);
+    assert_eq!(
+        first["text"],
+        "---\nname: tricky\ndescription: \"Use: when \\\"quoted\\\"\\nover two lines\"\n---\n\nBody text.\n"
+    );
+    assert_eq!(first["media_type"], "text/markdown");
+    assert_eq!(
+        created["files"][0]["size"],
+        first["text"].as_str().unwrap().len()
+    );
+
+    let only = call(
+        &router,
+        Method::GET,
+        "/api/skills/tricky/file?path=references/tools.md",
+        None,
+    )
+    .await;
+    assert_eq!(only.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn references_block_deletion_with_a_conflict() {
     let (server, _dir, _db) = test_server().await;
     let router = server.router();

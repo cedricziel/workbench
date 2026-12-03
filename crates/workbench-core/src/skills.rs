@@ -5,6 +5,7 @@ use crate::agents::{Skill, SkillFile, AGENT_TOOLS, PLACEHOLDERS};
 use crate::api;
 use crate::webhook::sha256_hex;
 use include_dir::{include_dir, Dir};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -12,6 +13,14 @@ static EMBEDDED: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/skills");
 
 /// The skill that routes to the others; it lists first and opens the guidance.
 const ROUTER: &str = "workbench-factory";
+
+/// The text of one skill file and how to read it.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillFileContent {
+    pub path: String,
+    pub media_type: &'static str,
+    pub text: String,
+}
 
 /// The entry file every skill has.
 pub const SKILL_FILE: &str = "SKILL.md";

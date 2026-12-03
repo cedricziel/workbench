@@ -17,11 +17,12 @@ use crate::ports::{
     Repository, Store,
 };
 use crate::runner::{AgentRunner, RunInput};
-use crate::skills;
+use crate::skills::{self, SkillFileContent};
 use crate::webhook::{Delivery, DeliveryStatus, WebhookEvent, WebhookReceipt};
 use crate::workspaces;
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
+use std::path::Component;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -912,6 +913,36 @@ impl Factory {
             None => None,
         }
         .ok_or_else(|| Error::SkillNotFound(name.to_string()))
+    }
+
+    /// Reads one file of a skill. Paths follow the workspace rules: relative,
+    /// without `..`. A stored skill has only `SKILL.md`.
+    pub async fn read_skill_file(&self, name: &str, path: &str) -> Result<SkillFileContent> {
+        let path = workspaces::relative(path)?
+            .components()
+            .filter_map(|part| match part {
+                Component::Normal(part) => part.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        let text = match skills::builtin_file(name, &path) {
+            Some(text) => Some(text),
+            None if skills::is_builtin(name) => None,
+            None => {
+                let skill = self.get_skill(name).await?;
+                (path == skills::SKILL_FILE).then(|| skill.skill_md())
+            }
+        };
+        let text = text.ok_or_else(|| Error::SkillFileNotFound {
+            skill: name.to_string(),
+            path: path.clone(),
+        })?;
+        Ok(SkillFileContent {
+            media_type: skills::media_type(&path),
+            path,
+            text,
+        })
     }
 
     pub async fn update_skill(&self, name: &str, patch: SkillPatch) -> Result<Skill> {
@@ -1821,6 +1852,49 @@ mod tests {
         assert!(matches!(updated, Err(Error::Conflict(_))), "{updated:?}");
         let deleted = h.factory.delete_skill("shipping-attempts").await;
         assert!(matches!(deleted, Err(Error::Conflict(_))), "{deleted:?}");
+    }
+
+    #[tokio::test]
+    async fn built_in_skill_files_are_readable_without_an_event_store() {
+        let h = harness().await;
+        let entry = h
+            .factory
+            .read_skill_file("changing-code", "./SKILL.md")
+            .await
+            .unwrap();
+        assert_eq!(entry.path, "SKILL.md");
+        assert_eq!(entry.media_type, "text/markdown");
+        assert!(entry.text.starts_with("---\nname: changing-code\n"));
+
+        let tools = h
+            .factory
+            .read_skill_file("workbench-factory", "references/tools.md")
+            .await
+            .unwrap();
+        assert!(tools.text.contains("`create_project`"));
+        assert!(tools.text.contains("`read_skill_file`"));
+    }
+
+    #[tokio::test]
+    async fn skill_file_paths_are_validated_and_looked_up() {
+        let h = harness().await;
+        for path in ["../workbench-factory/SKILL.md", "/etc/passwd"] {
+            let err = h.factory.read_skill_file("changing-code", path).await;
+            assert!(
+                matches!(err, Err(Error::InvalidRequest(_))),
+                "{path}: {err:?}"
+            );
+        }
+        let err = h
+            .factory
+            .read_skill_file("changing-code", "missing.md")
+            .await;
+        assert!(
+            matches!(err, Err(Error::SkillFileNotFound { .. })),
+            "{err:?}"
+        );
+        let err = h.factory.read_skill_file("rust", "SKILL.md").await;
+        assert!(matches!(err, Err(Error::SkillNotFound(_))), "{err:?}");
     }
 
     #[tokio::test]

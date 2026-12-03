@@ -24,9 +24,9 @@ use workbench_core::{
     AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
     CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
     CodeWorkspaceWriteResult, ConversationStore, Delivery, Error, Factory, Forge, Manifest,
-    Priority, PublishedEvent, PublishedWorkspace, RepoDiff, Run, Skill, SkillPatch, StagePatch,
-    Thread, ThreadDetail, ThreadId, Trigger, TriggerPatch, WebhookEventKind, WebhookProvider,
-    WebhookRequest, WorkItemInput, WorkItemPatch,
+    Priority, PublishedEvent, PublishedWorkspace, RepoDiff, Run, Skill, SkillFileContent,
+    SkillPatch, StagePatch, Thread, ThreadDetail, ThreadId, Trigger, TriggerPatch,
+    WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -129,6 +129,7 @@ pub fn router(state: AppState) -> Router {
             "/api/skills/{name}",
             get(get_skill).patch(update_skill).delete(delete_skill),
         )
+        .route("/api/skills/{name}/file", get(read_skill_file))
         .route("/api/triggers", post(create_trigger).get(list_triggers))
         .route(
             "/api/triggers/{id}",
@@ -926,6 +927,17 @@ async fn get_skill(
     Ok(Json(state.factory.get_skill(&name).await?))
 }
 
+async fn read_skill_file(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    Query(query): Query<PathQuery>,
+) -> Result<Json<SkillFileContent>, ApiError> {
+    let path = query
+        .path
+        .ok_or_else(|| ApiError::BadRequest("`path` is required".into()))?;
+    Ok(Json(state.factory.read_skill_file(&name, &path).await?))
+}
+
 async fn update_skill(
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
@@ -1173,7 +1185,7 @@ struct WriteWorkspaceFile {
 }
 
 #[derive(Debug, Deserialize)]
-struct WorkspacePathQuery {
+struct PathQuery {
     path: Option<String>,
 }
 
@@ -1199,7 +1211,7 @@ async fn close_workspace(
 async fn list_workspace_files(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Query(query): Query<WorkspacePathQuery>,
+    Query(query): Query<PathQuery>,
 ) -> Result<Json<CodeWorkspaceListing>, ApiError> {
     let id = parse_workspace_id(&id)?;
     let path = query.path.unwrap_or_default();
@@ -1209,7 +1221,7 @@ async fn list_workspace_files(
 async fn read_workspace_file(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Query(query): Query<WorkspacePathQuery>,
+    Query(query): Query<PathQuery>,
 ) -> Result<Json<CodeWorkspaceFile>, ApiError> {
     let id = parse_workspace_id(&id)?;
     let path = query
@@ -1238,7 +1250,7 @@ async fn write_workspace_file(
 async fn delete_workspace_file(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Query(query): Query<WorkspacePathQuery>,
+    Query(query): Query<PathQuery>,
 ) -> Result<Json<CodeWorkspaceDeletion>, ApiError> {
     let id = parse_workspace_id(&id)?;
     let path = query
@@ -1816,6 +1828,7 @@ impl From<Error> for ApiError {
             Error::DeliveryNotFound(id) => ApiError::NotFound(format!("delivery not found: {id}")),
             Error::AgentNotFound(name) => ApiError::NotFound(format!("agent not found: {name}")),
             Error::SkillNotFound(name) => ApiError::NotFound(format!("skill not found: {name}")),
+            err @ Error::SkillFileNotFound { .. } => ApiError::NotFound(err.to_string()),
             Error::TriggerNotFound(id) => ApiError::NotFound(format!("trigger not found: {id}")),
             Error::RunNotFound(id) => ApiError::NotFound(format!("run not found: {id}")),
             Error::WorkspaceNotFound(id) => {

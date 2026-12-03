@@ -18,6 +18,8 @@ pub enum Error {
     AgentNotFound(String),
     #[error("skill not found: {0}")]
     SkillNotFound(String),
+    #[error("skill file not found: {skill}/{path}")]
+    SkillFileNotFound { skill: String, path: String },
     #[error("trigger not found: {0}")]
     TriggerNotFound(Uuid),
     #[error("run not found: {0}")]

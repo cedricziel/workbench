@@ -20,7 +20,7 @@ pub const MAX_WRITE_BYTES: usize = 1024 * 1024;
 /// Largest diff a workspace returns.
 pub const MAX_DIFF_BYTES: usize = 64 * 1024;
 
-fn relative(path: &str) -> Result<PathBuf> {
+pub(crate) fn relative(path: &str) -> Result<PathBuf> {
     let path = Path::new(path);
     if path.is_absolute() {
         return Err(Error::InvalidRequest(

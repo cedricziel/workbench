@@ -588,6 +588,24 @@ pub const OPERATIONS: &[Operation] = &[
         },
     },
     Operation {
+        id: "read_skill_file",
+        summary: "Read one file of a skill.",
+        method: "GET",
+        path: "/api/skills/{name}/file",
+        request: None,
+        response: "SkillFileContent",
+        status: 200,
+        mcp: McpTool {
+            name: "read_skill_file",
+            title: "Read skill file",
+            description: "Read one file of a skill by its path relative to the skill directory, such as SKILL.md or references/tools.md. Absolute paths and `..` are refused.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string","description":"Relative file path, e.g. SKILL.md."}},"required":["name","path"],"additionalProperties":false}"#,
+        },
+    },
+    Operation {
         id: "update_skill",
         summary: "Update a skill.",
         method: "PATCH",
@@ -1713,6 +1731,15 @@ fn component_schemas() -> Value {
                 "files": { "type": "array", "items": response_schema("SkillFile") },
                 "created_at": { "type": ["string", "null"], "format": "date-time" },
                 "updated_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        },
+        "SkillFileContent": {
+            "type": "object",
+            "required": ["path", "media_type", "text"],
+            "properties": {
+                "path": { "type": "string" },
+                "media_type": { "type": "string", "enum": ["text/markdown", "text/plain"] },
+                "text": { "type": "string" }
             }
         },
         "SkillList": {
