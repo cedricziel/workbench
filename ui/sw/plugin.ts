@@ -6,6 +6,8 @@ import type { Plugin } from "vite";
 export type BuiltFile = { path: string; contents: Uint8Array };
 
 const WORKER = "sw.js";
+/** Loaded only when the server enables browser telemetry; precaching it would download it for everyone. */
+const OPTIONAL_CHUNK = "assets/telemetry-sdk-";
 
 /** Stamps the worker with a hash of every built file so any byte change ships a new worker and cache. */
 export function renderServiceWorker(
@@ -22,7 +24,11 @@ export function renderServiceWorker(
   }
   const buildId = hash.digest("hex").slice(0, 16);
   const precache = built
-    .filter((file) => file.path.startsWith("assets/"))
+    .filter(
+      (file) =>
+        file.path.startsWith("assets/") &&
+        !file.path.startsWith(OPTIONAL_CHUNK),
+    )
     .map((file) => `/${file.path}`);
   return template
     .replaceAll("__BUILD_ID__", buildId)
