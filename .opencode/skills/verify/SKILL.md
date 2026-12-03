@@ -68,6 +68,13 @@ PROJECT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects" \
 PROJECT_ID=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 SLUG=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["slug"])')
 
+# Before the first deployment the app URL answers a readable 404, for HEAD too.
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
+curl -sS "http://127.0.0.1:$PORT/apps/projects/$SLUG/" | grep -q "No deployment yet"
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
+curl -sS "http://127.0.0.1:$PORT/apps/projects/nope/" | grep -q "No such project"
+curl -fsS "http://127.0.0.1:$PORT/projects/$SLUG/attempts" | grep -q 'id="root"'
+
 curl -fsS "http://127.0.0.1:$PORT/openapi.json" \
   | python3 -c 'import json,sys; doc=json.load(sys.stdin); assert doc["openapi"].startswith("3.1"); assert "/api/projects/{id}" in doc["paths"]; print(sorted(doc["paths"]))'
 
@@ -164,6 +171,8 @@ curl -fsS -X DELETE "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID" >/dev/null
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID")" = "404" ]
 
 curl -fsS "http://127.0.0.1:$PORT/apps/projects/$SLUG/" | grep -q "smoke test page"
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "200" ]
+curl -fsS "http://127.0.0.1:$PORT/projects/$SLUG/attempts/$ATTEMPT_ID" | grep -q 'id="root"'
 curl -fsS "http://127.0.0.1:$PORT/api/health"
 curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'id="root"'
 

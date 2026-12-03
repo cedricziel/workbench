@@ -57,6 +57,10 @@ export function getAttempt(id: string): Promise<Attempt> {
   return request<Attempt>(`/api/attempts/${id}`);
 }
 
+export function listProjectAttempts(projectId: string): Promise<Attempt[]> {
+  return request<Attempt[]>(`/api/projects/${projectId}/attempts`);
+}
+
 export function createProject(name: string): Promise<Project> {
   const trimmed = name.trim();
   return request<Project>(

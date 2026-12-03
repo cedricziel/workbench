@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { requireOk } from "./auth";
+import { AttemptsPage } from "./AttemptsPage";
 import { BoardPage } from "./BoardPage";
 import { ChatPage } from "./ChatPage";
 import { OverviewPage } from "./OverviewPage";
@@ -16,7 +17,7 @@ import { ShellContext } from "./shell";
 
 const STORAGE_KEY = "workbench.project";
 
-type Destination = "overview" | "board" | "chat";
+type Destination = "overview" | "board" | "chat" | "attempts";
 
 type Identity = {
   authenticated: boolean;
@@ -36,14 +37,19 @@ function storedProjectId(): string {
   }
 }
 
-function readLocation(): { destination: Destination; slug: string | null } {
+function readLocation(): {
+  destination: Destination;
+  slug: string | null;
+  attemptId: string | null;
+} {
   const match = window.location.pathname.match(
-    /^\/projects\/([^/]+)(?:\/(board|chat))?\/?$/,
+    /^\/projects\/([^/]+)(?:\/(board|chat)|\/(attempts)(?:\/([^/]+))?)?\/?$/,
   );
-  if (!match) return { destination: "overview", slug: null };
+  if (!match) return { destination: "overview", slug: null, attemptId: null };
   return {
-    destination: match[2] === "chat" ? "chat" : "board",
+    destination: match[3] ? "attempts" : match[2] === "chat" ? "chat" : "board",
     slug: decodeURIComponent(match[1]),
+    attemptId: match[4] ? decodeURIComponent(match[4]) : null,
   };
 }
 
@@ -63,6 +69,7 @@ export default function App() {
   const [destination, setDestination] = useState<Destination>(
     () => readLocation().destination,
   );
+  const [attemptId, setAttemptId] = useState(() => readLocation().attemptId);
 
   useEffect(() => {
     try {
@@ -84,7 +91,11 @@ export default function App() {
   }, [projectId, projects, projectsLoaded]);
 
   useEffect(() => {
-    const onPop = () => setDestination(readLocation().destination);
+    const onPop = () => {
+      const route = readLocation();
+      setDestination(route.destination);
+      setAttemptId(route.attemptId);
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
@@ -104,9 +115,11 @@ export default function App() {
     if (project) {
       if (project.id !== projectId) setProjectId(project.id);
       setDestination(route.destination);
+      setAttemptId(route.attemptId);
     } else {
       window.history.replaceState({}, "", "/");
       setDestination("overview");
+      setAttemptId(null);
     }
   }, [projectId, projects, projectsLoaded]);
 
@@ -138,6 +151,7 @@ export default function App() {
           : "/";
       window.history.pushState({}, "", path);
       setDestination(next);
+      setAttemptId(null);
     },
     [projectId, projects],
   );
@@ -160,6 +174,7 @@ export default function App() {
     (project: Project) => {
       rememberProject(project);
       setProjectId(project.id);
+      setAttemptId(null);
       if (destination !== "overview") {
         window.history.pushState(
           {},
@@ -174,6 +189,7 @@ export default function App() {
   const handleSelect = useCallback(
     (id: string) => {
       setProjectId(id);
+      setAttemptId(null);
       const project = projects.find((item) => item.id === id);
       if (destination !== "overview" && project) {
         window.history.pushState(
@@ -192,6 +208,7 @@ export default function App() {
       await refreshProjects();
       rememberProject(project);
       setProjectId(project.id);
+      setAttemptId(null);
       if (destination !== "overview") {
         window.history.pushState(
           {},
@@ -274,6 +291,13 @@ export default function App() {
             >
               Chat
             </button>
+            <button
+              type="button"
+              className={destination === "attempts" ? "active" : ""}
+              onClick={() => navigate("attempts")}
+            >
+              Attempts
+            </button>
           </nav>
 
           <ProjectSidebar
@@ -304,6 +328,8 @@ export default function App() {
               <OverviewPage onOpenBoard={(project) => navigate("board", project)} />
             ) : destination === "board" ? (
               <BoardPage />
+            ) : destination === "attempts" ? (
+              <AttemptsPage attemptId={attemptId} />
             ) : (
               <ChatPage />
             )}

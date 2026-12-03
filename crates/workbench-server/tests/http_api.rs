@@ -31,7 +31,12 @@ async fn ui_serves_the_shell_and_rejects_unknown_assets() {
     let body = text(index).await;
     assert!(body.contains("workbench"), "{body}");
 
-    for path in ["/projects/coffee-shop/board", "/projects/coffee-shop/chat"] {
+    for path in [
+        "/projects/coffee-shop/board",
+        "/projects/coffee-shop/chat",
+        "/projects/coffee-shop/attempts",
+        "/projects/coffee-shop/attempts/6f1c2f0e-1d7e-4a52-9a52-0d1f3e8f7c11",
+    ] {
         let route = call(&router, Method::GET, path, None).await;
         assert_eq!(route.status(), StatusCode::OK, "{path}");
         let body = text(route).await;

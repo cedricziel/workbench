@@ -60,6 +60,8 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{slug}", get(index))
         .route("/projects/{slug}/board", get(index))
         .route("/projects/{slug}/chat", get(index))
+        .route("/projects/{slug}/attempts", get(index))
+        .route("/projects/{slug}/attempts/{attempt_id}", get(index))
         .route("/assets/{*path}", get(ui_asset))
         .route("/manifest.webmanifest", get(web_manifest))
         .route("/sw.js", get(service_worker))
