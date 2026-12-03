@@ -1158,8 +1158,6 @@ impl Toolset {
     }
 }
 
-const INSTRUCTIONS: &str = "Call create_project (or find an existing project with list_projects or get_project by id or slug), then submit_attempt, then wait_for_attempt until the attempt is terminal, and report the deployment URL. Rename with update_project and retire a project with delete_project.";
-
 /// How long a client may reuse a skills answer. Stored skills can change, so
 /// the window is short.
 const SKILLS_TTL_MS: u64 = 30_000;
@@ -1201,7 +1199,7 @@ impl ServerHandler for WorkbenchHandler {
         );
         info.protocol_version = rmcp::model::ProtocolVersion::V_2026_07_28;
         info.server_info = rmcp::model::Implementation::new("workbench", env!("CARGO_PKG_VERSION"));
-        info.instructions = Some(INSTRUCTIONS.to_string());
+        info.instructions = Some(workbench_core::skills::guidance());
         info
     }
 
@@ -1518,6 +1516,11 @@ impl WorkbenchHandler {
             None => "Find an existing project with `list_projects` or `get_project`, or create one with `create_project`.".to_string(),
         }
         };
+        let skill_line = |name: &str| {
+            format!(
+                "Load the built-in skill `{name}` first: read `skill://{name}/SKILL.md`, or call `get_skill` with `{name}`."
+            )
+        };
         let (description, text) = match request.name.as_str() {
             "ship_feature" => {
                 let description = required("description")?;
@@ -1525,7 +1528,8 @@ impl WorkbenchHandler {
                 (
                     "Ship a feature through the factory",
                     format!(
-                        "Ship this feature with the workbench factory.\n\n{}\n\n1. Call `submit_attempt` with the project id and this prompt: {description}\n2. Call `wait_for_attempt` until the attempt is deployed or failed.\n3. Report the deployment URL, or the error if it failed.",
+                        "Ship this feature with the workbench factory.\n\n{}\n\n{}\n\n1. Call `submit_attempt` with the project id and this prompt: {description}\n2. Call `wait_for_attempt` until the attempt is deployed or failed.\n3. Report the deployment URL, or the error if it failed.",
+                        skill_line("shipping-attempts"),
                         project_line(slug)
                     ),
                 )
@@ -1535,7 +1539,8 @@ impl WorkbenchHandler {
                 (
                     "Diagnose and retry a failed attempt",
                     format!(
-                        "Diagnose the failed attempt `{attempt_id}`.\n\n1. Read `workbench://attempts/{attempt_id}` and `workbench://attempts/{attempt_id}/logs`.\n2. Explain the failure in one paragraph.\n3. Submit a corrected attempt on the same project with `submit_attempt`.\n4. Call `wait_for_attempt` until it is terminal, then report the URL or the new error."
+                        "Diagnose the failed attempt `{attempt_id}`.\n\n{}\n\n1. Read `workbench://attempts/{attempt_id}` and `workbench://attempts/{attempt_id}/logs`.\n2. Explain the failure in one paragraph.\n3. Submit a corrected attempt on the same project with `submit_attempt`.\n4. Call `wait_for_attempt` until it is terminal, then report the URL or the new error.",
+                        skill_line("diagnosing-failures")
                     ),
                 )
             }
@@ -1544,7 +1549,8 @@ impl WorkbenchHandler {
                 (
                     "Triage a project's board",
                     format!(
-                        "Triage project `{slug}`.\n\n1. Read `workbench://projects/{slug}/board` and call `get_overview`.\n2. Summarize what is running and what needs attention.\n3. Recommend the next moves. Do not change state unless asked."
+                        "Triage project `{slug}`.\n\n{}\n\n1. Read `workbench://projects/{slug}/board` and call `get_overview`.\n2. Summarize what is running and what needs attention.\n3. Recommend the next moves. Do not change state unless asked.",
+                        skill_line("working-the-board")
                     ),
                 )
             }
@@ -1553,7 +1559,8 @@ impl WorkbenchHandler {
                 (
                     "Review a deployed project",
                     format!(
-                        "Review project `{slug}`.\n\n1. Read `workbench://projects/{slug}` and `workbench://projects/{slug}/board`.\n2. Fetch the project's app URL and check that it serves the deployed page.\n3. Report the URL, the latest attempt stage, and any mismatch."
+                        "Review project `{slug}`.\n\n{}\n\n1. Read `workbench://projects/{slug}` and `workbench://projects/{slug}/board`.\n2. Fetch the project's app URL and check that it serves the deployed page.\n3. Report the URL, the latest attempt stage, and any mismatch.",
+                        skill_line("shipping-attempts")
                     ),
                 )
             }

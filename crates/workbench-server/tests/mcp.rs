@@ -347,8 +347,17 @@ async fn discovery_reports_the_modern_revision_and_refuses_legacy_handshakes() {
     assert!(handler.get_tool("submit_request").is_none());
 
     let instructions = info.instructions.expect("instructions");
-    for tool in ["create_project", "submit_attempt", "wait_for_attempt"] {
-        assert!(instructions.contains(tool), "instructions mention {tool}");
+    assert_eq!(instructions, workbench_core::skills::guidance());
+    for needle in [
+        "create_project",
+        "submit_attempt",
+        "wait_for_attempt",
+        "skill://workbench-factory/SKILL.md",
+    ] {
+        assert!(
+            instructions.contains(needle),
+            "instructions mention {needle}"
+        );
     }
     let extension = &serde_json::to_value(&info.capabilities).unwrap()["extensions"]
         ["io.modelcontextprotocol/skills"];
@@ -999,6 +1008,49 @@ async fn prompts_describe_factory_workflows() {
         prompt["result"]["description"],
         "Ship a feature through the factory"
     );
+
+    let attempt_id = Uuid::new_v4().to_string();
+    for (name, arguments, skill) in [
+        (
+            "ship_feature",
+            json!({ "description": "x" }),
+            "shipping-attempts",
+        ),
+        (
+            "fix_failed_attempt",
+            json!({ "attempt_id": attempt_id }),
+            "diagnosing-failures",
+        ),
+        (
+            "triage_board",
+            json!({ "project_slug": "shop" }),
+            "working-the-board",
+        ),
+        (
+            "review_deployment",
+            json!({ "project_slug": "shop" }),
+            "shipping-attempts",
+        ),
+    ] {
+        let (_, prompt) = http_post(
+            &server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "prompts/get",
+                "params": { "name": name, "arguments": arguments, "_meta": modern_meta() }
+            }),
+        )
+        .await;
+        let text = prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name}: {prompt}"));
+        assert!(text.contains(&format!("`{skill}`")), "{name}: {text}");
+        assert!(
+            text.contains(&format!("skill://{skill}/SKILL.md")),
+            "{name}: {text}"
+        );
+    }
 
     let (status, missing) = http_post(
         &server,
