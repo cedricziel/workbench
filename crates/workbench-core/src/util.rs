@@ -2,13 +2,27 @@ use std::path::Path;
 
 /// Recursively copy a directory tree. Symlinks and special files are skipped.
 pub async fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    copy_dir_excluding(from, to, None).await
+}
+
+/// Like [`copy_dir`], but never reads or writes the top-level entry named
+/// `excluded`. Skipping beats copying and deleting: on slow volumes every
+/// file written costs, and a git checkout carries dozens of them.
+pub async fn copy_dir_excluding(
+    from: &Path,
+    to: &Path,
+    excluded: Option<&str>,
+) -> std::io::Result<()> {
     tokio::fs::create_dir_all(to).await?;
     let mut entries = tokio::fs::read_dir(from).await?;
     while let Some(entry) = entries.next_entry().await? {
+        if excluded.is_some_and(|name| entry.file_name() == name) {
+            continue;
+        }
         let file_type = entry.file_type().await?;
         let target = to.join(entry.file_name());
         if file_type.is_dir() {
-            Box::pin(copy_dir(&entry.path(), &target)).await?;
+            Box::pin(copy_dir_excluding(&entry.path(), &target, None)).await?;
         } else if file_type.is_file() {
             tokio::fs::copy(entry.path(), &target).await?;
         }
@@ -58,5 +72,34 @@ mod tests {
             .unwrap();
         assert!(dst.path().join("copy/file.txt").is_file());
         assert!(!dst.path().join("copy/link").exists());
+    }
+
+    #[tokio::test]
+    async fn copy_dir_excluding_skips_the_named_top_level_entry_only() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(src.path().join(".git/objects"))
+            .await
+            .unwrap();
+        tokio::fs::write(src.path().join(".git/HEAD"), "ref")
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(src.path().join("docs/.git"))
+            .await
+            .unwrap();
+        tokio::fs::write(src.path().join("docs/.git/keep"), "nested")
+            .await
+            .unwrap();
+        tokio::fs::write(src.path().join("index.html"), "hi")
+            .await
+            .unwrap();
+
+        let copy = dst.path().join("copy");
+        copy_dir_excluding(src.path(), &copy, Some(".git"))
+            .await
+            .unwrap();
+        assert!(copy.join("index.html").is_file());
+        assert!(!copy.join(".git").exists());
+        assert!(copy.join("docs/.git/keep").is_file());
     }
 }
