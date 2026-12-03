@@ -1,4 +1,5 @@
 use crate::auth;
+use crate::build_info::BuildInfo;
 use crate::chat::{ChatFrame, ChatRequest, ChatService};
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
@@ -254,7 +255,7 @@ async fn server_card(headers: HeaderMap) -> Response {
         "name": "org.58lab/workbench",
         "title": "Workbench",
         "description": "A software factory: projects, build attempts, boards, and deployments.",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": BuildInfo::CURRENT.display_version(),
         "repository": {
             "url": "https://code.58lab.org/cedricziel/workbench",
             "source": "forgejo"
@@ -295,7 +296,7 @@ fn public_base(headers: &HeaderMap) -> Option<String> {
 }
 
 fn public_json(headers: &HeaderMap, content_type: &str, body: Value) -> Response {
-    let etag = format!("\"{}\"", env!("CARGO_PKG_VERSION"));
+    let etag = BuildInfo::CURRENT.etag();
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -442,11 +443,7 @@ async fn openapi() -> Json<Value> {
 
 async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let counts = state.factory.counts().await?;
-    Ok(Json(json!({
-        "status": "ok",
-        "projects": counts.projects,
-        "attempts": counts.attempts,
-    })))
+    Ok(Json(BuildInfo::CURRENT.health(counts)))
 }
 
 /// Streams factory changes as server-sent events. Every connection starts with

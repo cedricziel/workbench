@@ -5,13 +5,24 @@
 #
 # Required:
 #   TRUENAS_API_KEY   TrueNAS API key with the APPS_WRITE role
-#   IMAGE             e.g. code.58lab.org/cedricziel/workbench:latest
+#   IMAGE             e.g. code.58lab.org/cedricziel/workbench:<commit-sha>
+#                     CI pins the commit SHA tag; never the mutable :latest.
 #
 # Optional:
+#   EXPECTED_DIGEST       sha256:<64 hex> the registry serves for IMAGE. When
+#                         set, the deploy fails unless the workbench container
+#                         runs IMAGE and hive holds that image under exactly
+#                         this digest. CI always sets it; leave it unset for a
+#                         local deploy that does not need the proof.
+#   EXPECTED_COMMIT       40-hex commit SHA the app must report. When set, the
+#                         deploy fails unless <WORKBENCH_PUBLIC_URL>/api/health
+#                         reports this commit within DEPLOY_TIMEOUT; it
+#                         requires WORKBENCH_PUBLIC_URL. CI always sets it.
 #   WORKBENCH_DEPLOY_URL  default: https://hive-mcp.58lab.org/mcp
 #   APP_NAME              default: workbench
 #   WORKBENCH_PORT        host port, default: 30087
-#   WORKBENCH_PUBLIC_URL  health-checked at <url>/api/health after deploy
+#   WORKBENCH_PUBLIC_URL  health-checked at <url>/api/health after deploy; with
+#                         EXPECTED_COMMIT, the commit it reports is checked
 #   DEPLOY_TIMEOUT        seconds per wait phase, default: 300
 #   WORKBENCH_FORGEJO_HOST        Forgejo base URL, empty selects local repositories
 #   WORKBENCH_FORGEJO_OWNER       organization that owns generated repositories
@@ -45,7 +56,7 @@ log() {
 }
 
 [ -n "${TRUENAS_API_KEY:-}" ] || die "set TRUENAS_API_KEY (TrueNAS API key with APPS_WRITE)"
-[ -n "${IMAGE:-}" ] || die "set IMAGE, e.g. code.58lab.org/cedricziel/workbench:latest"
+[ -n "${IMAGE:-}" ] || die "set IMAGE, e.g. code.58lab.org/cedricziel/workbench:<commit-sha>"
 
 WORKBENCH_DEPLOY_URL="${WORKBENCH_DEPLOY_URL:-https://hive-mcp.58lab.org/mcp}"
 APP_NAME="${APP_NAME:-workbench}"
@@ -61,6 +72,15 @@ esac
 case "$DEPLOY_TIMEOUT" in
     *[!0-9]* | '' | 0) die "DEPLOY_TIMEOUT must be a positive number of seconds, got '$DEPLOY_TIMEOUT'" ;;
 esac
+if [[ -n "${EXPECTED_DIGEST:-}" && ! "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    die "EXPECTED_DIGEST must be sha256:<64 hex>, got '${EXPECTED_DIGEST}'"
+fi
+if [[ -n "${EXPECTED_COMMIT:-}" && ! "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    die "EXPECTED_COMMIT must be a 40-character lowercase hex commit SHA, got '${EXPECTED_COMMIT}'"
+fi
+if [[ -n "${EXPECTED_COMMIT:-}" && -z "${WORKBENCH_PUBLIC_URL:-}" ]]; then
+    die "EXPECTED_COMMIT needs WORKBENCH_PUBLIC_URL to check <url>/api/health"
+fi
 
 # Values for the create payload. Exported so the Python client reads them from
 # the environment; the API key and Forgejo token never appear on a command line
@@ -70,6 +90,8 @@ export WB_API_KEY="$TRUENAS_API_KEY"
 export WB_APP="$APP_NAME"
 export WB_PORT="$WORKBENCH_PORT"
 export WB_IMAGE="$IMAGE"
+export WB_EXPECTED_DIGEST="${EXPECTED_DIGEST:-}"
+export WB_EXPECTED_COMMIT="${EXPECTED_COMMIT:-}"
 export WB_TIMEOUT="$DEPLOY_TIMEOUT"
 export WB_PUBLIC_URL="${WORKBENCH_PUBLIC_URL:-}"
 export WORKBENCH_FORGEJO_HOST="${WORKBENCH_FORGEJO_HOST:-}"
@@ -106,6 +128,10 @@ API_KEY = os.environ["WB_API_KEY"]
 APP = os.environ["WB_APP"]
 PORT = os.environ["WB_PORT"]
 IMAGE = os.environ["WB_IMAGE"]
+EXPECTED_DIGEST = os.environ.get("WB_EXPECTED_DIGEST", "")
+EXPECTED_COMMIT = os.environ.get("WB_EXPECTED_COMMIT", "")
+STEP_SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY", "")
+SERVICE = "workbench"
 TIMEOUT = int(os.environ["WB_TIMEOUT"])
 PUBLIC_URL = os.environ.get("WB_PUBLIC_URL", "").rstrip("/")
 FORGEJO_HOST = os.environ.get("WORKBENCH_FORGEJO_HOST", "")
@@ -335,12 +361,6 @@ def apply_config(client):
     `app_pull_images` keeps the installed config, so without this step a model
     or Forgejo value changed in CI never reaches an existing deployment.
     """
-    config = client.call("apps", {"op": "config", "name": APP})
-    if not isinstance(config, dict):
-        fail("apps(config) returned no configuration")
-    revision = config.get("revision")
-    if not revision:
-        fail("apps(config) returned no revision")
     log("applying environment configuration")
     result = client.call(
         "call_method",
@@ -436,26 +456,178 @@ def wait_for_running(client):
     fail(f"timed out after {TIMEOUT}s waiting for '{APP}' to become RUNNING")
 
 
-def health_check():
+def observe_health(url):
+    """What the health URL says: (commit or None, description of what was seen)."""
+    try:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            body = response.read().decode(errors="replace")
+    except urllib.error.HTTPError as exc:
+        return None, f"HTTP {exc.code}"
+    except (urllib.error.URLError, OSError) as exc:
+        return None, f"no response ({getattr(exc, 'reason', exc)})"
+    try:
+        document = json.loads(body)
+    except ValueError:
+        return None, "a non-JSON body"
+    commit = document.get("commit") if isinstance(document, dict) else None
+    if not isinstance(commit, str) or not commit:
+        return None, "no commit field"
+    return commit, f"commit {commit}"
+
+
+def health_check(previous):
     if not PUBLIC_URL:
         return
     url = f"{PUBLIC_URL}/api/health"
     deadline = time.monotonic() + TIMEOUT
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=10) as response:
-                if response.status == 200:
-                    log(f"health check passed: {url}")
-                    return
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError):
-            pass
+    seen = "no response"
+    while True:
+        if EXPECTED_COMMIT:
+            commit, seen = observe_health(url)
+            if commit == EXPECTED_COMMIT:
+                log(f"health check passed: {url} reports commit {commit}")
+                return
+        else:
+            try:
+                with urllib.request.urlopen(url, timeout=10) as response:
+                    if response.status == 200:
+                        log(f"health check passed: {url}")
+                        return
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+                pass
+        if time.monotonic() >= deadline:
+            break
         time.sleep(3)
+    if EXPECTED_COMMIT:
+        fail(
+            f"health check failed: {url} reported {seen} after {TIMEOUT}s, "
+            f"expected commit {EXPECTED_COMMIT}; previous image was {previous}"
+        )
     fail(f"health check failed: {url}")
+
+
+def records(value, key):
+    """The record dicts inside a tool answer.
+
+    Hive answers `apps(containers)` with `{"op": ..., "result": {<id>: {...}}}`,
+    an object keyed by container ID. A bare list, or a list under `key`, is
+    accepted too.
+    """
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    if isinstance(value, dict):
+        for name in ("result", key):
+            inner = value.get(name)
+            if isinstance(inner, (list, dict)):
+                found = records(inner, key)
+                if found:
+                    return found
+        return [item for item in value.values() if isinstance(item, dict)]
+    return []
+
+
+def workbench_containers(client):
+    return [
+        container
+        for container in records(
+            client.call("apps", {"op": "containers", "name": APP}), "containers"
+        )
+        if container.get("service_name") == SERVICE
+    ]
+
+
+def is_running(container):
+    state = str(container.get("state", "")).lower()
+    if state:
+        return state == "running"
+    return str(container.get("status", "")).lower().startswith(("up", "running"))
+
+
+def image_repository(image):
+    name, _, tag = image.rpartition(":")
+    if name and "/" not in tag:
+        return name
+    return image
+
+
+def mismatch(message, previous):
+    fail(f"{message}; previous image was {previous}")
+
+
+def verify_release(client, previous):
+    """Prove which build runs: the container's image and the digest behind it."""
+    containers = workbench_containers(client)
+    running = [container for container in containers if is_running(container)]
+    if len(running) != 1 or len(containers) != 1:
+        mismatch(
+            f"expected exactly one running '{SERVICE}' container, found "
+            f"{len(running)} running of {len(containers)}",
+            previous,
+        )
+    actual_image = running[0].get("image")
+    if actual_image != IMAGE:
+        mismatch(
+            f"container runs image {actual_image!r}, expected {IMAGE!r}", previous
+        )
+
+    candidates = records(
+        client.call(
+            "call_method",
+            {
+                "method": "app.image.query",
+                "params": [[["repo_tags", "rin", IMAGE]]],
+            },
+        ),
+        "images",
+    )
+    images = [
+        image
+        for image in candidates
+        if isinstance(image.get("repo_tags"), list) and IMAGE in image["repo_tags"]
+    ]
+    if not images:
+        mismatch(f"hive has no local image tagged {IMAGE}", previous)
+    wanted = f"{image_repository(IMAGE)}@{EXPECTED_DIGEST}"
+    present = sorted(
+        {
+            digest
+            for image in images
+            for digest in image.get("repo_digests") or []
+            if isinstance(digest, str)
+        }
+    )
+    if wanted not in present:
+        actual = ", ".join(present) or "none reported"
+        mismatch(
+            f"digest mismatch for {IMAGE}: expected {EXPECTED_DIGEST}, "
+            f"hive holds {actual}",
+            previous,
+        )
+
+
+def record_release(previous, digest):
+    log(f"verified {IMAGE} running with digest {digest}")
+    if not STEP_SUMMARY:
+        return
+    with open(STEP_SUMMARY, "a") as handle:
+        handle.write(
+            "### Deploy\n\n"
+            f"- image: `{IMAGE}`\n"
+            f"- digest: `{digest}`\n"
+            f"- commit: `{EXPECTED_COMMIT or 'not checked'}`\n"
+            f"- previous image: `{previous}`\n"
+        )
 
 
 def main():
     client = McpClient(URL, API_KEY)
     if app_exists(client):
+        previous = ", ".join(
+            str(container.get("image"))
+            for container in workbench_containers(client)
+            if is_running(container)
+        ) or "unknown"
+        log(f"previous image: {previous}")
         apply_config(client)
         log(f"app '{APP}' exists; pulling {IMAGE} and redeploying")
         result = client.call("app_pull_images", {"target": APP, "redeploy": True})
@@ -464,6 +636,8 @@ def main():
             fail("app_pull_images did not return a job id")
         wait_for_job(client, job_id)
     else:
+        previous = "none (first install)"
+        log(f"previous image: {previous}")
         log(f"app '{APP}' not found; creating it")
         payload = {
             "app_name": APP,
@@ -480,7 +654,15 @@ def main():
         if job_id is not None:
             wait_for_job(client, job_id)
     wait_for_running(client)
-    health_check()
+    # The digest names the hive-side cause, so it is checked before the public
+    # URL, which can only say that the wrong build answers.
+    if EXPECTED_DIGEST:
+        verify_release(client, previous)
+    else:
+        log("EXPECTED_DIGEST not set; skipping digest verification")
+    health_check(previous)
+    if EXPECTED_DIGEST:
+        record_release(previous, EXPECTED_DIGEST)
 
 
 try:

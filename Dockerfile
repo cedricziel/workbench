@@ -21,11 +21,22 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY --from=ui /crates/workbench-server/static ./crates/workbench-server/static
-RUN cargo build --release -p workbench-server --bin workbench
+# The binary compiles its identity in from these; `unknown` keeps a plain
+# `docker build .` working.
+ARG GIT_SHA=unknown
+ARG BUILD_TIME=unknown
+RUN GIT_SHA="$GIT_SHA" BUILD_TIME="$BUILD_TIME" \
+    cargo build --release -p workbench-server --bin workbench
 
 # The runtime keeps the Rust toolchain: code-workspace checks run `cargo`
 # inside the factory and must not depend on the host having one.
 FROM rust:slim-bookworm AS runtime
+
+# Read only by the labels below; the binary carries its own identity.
+ARG GIT_SHA=unknown
+ARG VERSION=unknown
+LABEL org.opencontainers.image.revision="$GIT_SHA" \
+      org.opencontainers.image.version="$VERSION"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git \

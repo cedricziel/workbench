@@ -4,7 +4,8 @@ use axum::http::{header, Method, StatusCode};
 use common::*;
 use serde_json::json;
 use uuid::Uuid;
-use workbench_core::api;
+use workbench_core::{api, Counts};
+use workbench_server::build_info::BuildInfo;
 
 #[tokio::test]
 async fn ui_serves_the_shell_and_rejects_unknown_assets() {
@@ -855,8 +856,22 @@ async fn project_management_renames_and_soft_deletes() {
     let health = json(call(&router, Method::GET, "/api/health", None).await).await;
     assert_eq!(
         health,
-        json!({ "status": "ok", "projects": 0, "attempts": 0 })
+        BuildInfo::CURRENT.health(Counts {
+            projects: 0,
+            attempts: 0
+        })
     );
+}
+
+#[tokio::test]
+async fn health_reports_build_identity() {
+    let (server, _dir, _db) = common::test_server().await;
+    let router = server.router();
+
+    let health = json(call(&router, Method::GET, "/api/health", None).await).await;
+    assert_eq!(health["version"], BuildInfo::CURRENT.version);
+    assert_eq!(health["commit"], BuildInfo::CURRENT.commit);
+    assert_eq!(health["built_at"], BuildInfo::CURRENT.built_at);
 }
 
 #[tokio::test]
@@ -874,7 +889,10 @@ async fn health_counts_projects_and_attempts() {
     let health = json(call(&router, Method::GET, "/api/health", None).await).await;
     assert_eq!(
         health,
-        json!({ "status": "ok", "projects": 1, "attempts": 1 }),
+        BuildInfo::CURRENT.health(Counts {
+            projects: 1,
+            attempts: 1
+        }),
         "health reports stored counts"
     );
 }

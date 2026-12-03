@@ -12,6 +12,11 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python3 scripts/test_deploy_truenas.py
+python3 scripts/test_registry_digest.py
+python3 scripts/test_release_check.py
+python3 scripts/test_registry_retag.py
+python3 scripts/test_release_notes.py
+python3 scripts/test_forgejo_release.py
 ```
 
 Behavioral smoke tests (server, HTTP pipeline, deployed page, MCP handshake)

@@ -1,3 +1,4 @@
+use crate::build_info::BuildInfo;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::service::RequestContext;
 use rmcp::task_manager::{TaskExit, TaskManager, TaskOptions};
@@ -98,14 +99,7 @@ impl Toolset {
                     return Ok(err);
                 }
                 match self.factory.counts().await {
-                    Ok(counts) => Ok(tool_result(
-                        json!({
-                            "status": "ok",
-                            "projects": counts.projects,
-                            "attempts": counts.attempts,
-                        }),
-                        false,
-                    )),
+                    Ok(counts) => Ok(tool_result(BuildInfo::CURRENT.health(counts), false)),
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
@@ -1198,7 +1192,8 @@ impl ServerHandler for WorkbenchHandler {
                 .build(),
         );
         info.protocol_version = rmcp::model::ProtocolVersion::V_2026_07_28;
-        info.server_info = rmcp::model::Implementation::new("workbench", env!("CARGO_PKG_VERSION"));
+        info.server_info =
+            rmcp::model::Implementation::new("workbench", BuildInfo::CURRENT.display_version());
         // `Server::build` refuses to start on an invalid catalog; this only
         // keeps a handler built without it from panicking or going silent.
         info.instructions = Some(

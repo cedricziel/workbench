@@ -1,0 +1,125 @@
+# Releasing
+
+Every push to `main` deploys and is named by its commit SHA. A **release** is a
+milestone on top of that: a `vX.Y.Z` tag, a Forgejo release with notes, and a
+`:vX.Y.Z` image tag that names the image already built for the tagged commit.
+
+A tag is not a deploy gate. Pushing one never builds, pushes a new image, or
+touches hive; the commit it names is already running (or was).
+
+## When to tag
+
+Tag a `main` commit only when it is **already deployed and healthy**. Before
+you tag a commit `M`:
+
+1. The `ci` run for `M` finished green, including the deploy job.
+2. `GET /repos/cedricziel/workbench/commits/M/statuses` lists a successful
+   `deploy/hive` status.
+3. `<WORKBENCH_PUBLIC_URL>/api/health` reports `"commit": "M"` and the version
+   you are about to release.
+
+The release workflow does not check any of this. It cannot: re-releasing an
+older tag with `workflow_dispatch` legitimately runs while a newer commit is
+deployed. It does check what it can prove from the repository and the registry:
+that the tag equals the workspace version, that the commit is on `main`, and
+that `:<sha>` exists.
+
+## Version numbers
+
+The version is `[workspace.package] version` in `Cargo.toml`. While it is
+`0.x`:
+
+- Bump **MINOR** (`0.1.0` to `0.2.0`) for a breaking change to the MCP or HTTP
+  contract: a changed route, JSON shape, or tool schema.
+- Bump **PATCH** for everything else.
+
+Mark such commits with `!` (`feat(mcp)!: …`) or a `BREAKING CHANGE:` footer, so
+they appear under Breaking changes in the notes. Do the same for a storage
+layout change, because it limits rollback (below).
+
+The bump is a normal pull request that edits `Cargo.toml` and nothing else
+that matters. Merge it, let it deploy, then tag the merge commit. Builds
+between releases report `X.Y.Z+<sha7>`; the release tag is the one that
+matches `X.Y.Z` exactly.
+
+## Cutting a release
+
+```sh
+git fetch origin
+git tag -a vX.Y.Z -m "vX.Y.Z" <commit>
+git push origin vX.Y.Z
+```
+
+The tag must be pushed from a commit that already contains
+`.forgejo/workflows/release.yml`, because Forgejo runs the workflow file from
+the tagged commit. For an older commit, run the `release` workflow by hand with
+`workflow_dispatch` from `main` and pass the tag as the `tag` input.
+
+The `release` workflow then:
+
+1. Checks that the tag is `vX.Y.Z`, equals the workspace version at the tagged
+   commit, and that the commit is an ancestor of `origin/main`.
+2. Makes `:vX.Y.Z` name the same manifest as `:<tagged-sha>`, with no rebuild.
+   It fails if `:<tagged-sha>` is missing, and it never moves a `:vX.Y.Z` that
+   already names another digest.
+3. Creates the Forgejo release for the tag with generated notes.
+
+It needs only `REGISTRY_USER` and `REGISTRY_TOKEN` (`write:package`) and the
+Actions token. It uses no hive or TrueNAS credentials.
+
+The workflow is safe to re-run. If `:vX.Y.Z` already names the right digest, it
+writes nothing; if the release already exists, it leaves it unchanged. To
+correct a bad release, delete the release and the `:vX.Y.Z` registry tag by
+hand, then re-run.
+
+## Release notes
+
+The body is built from the commits in `<previous v* tag>..<tag>`, with merge
+commits skipped, because the commits they merge carry the subjects. If there is
+no previous tag, the range is all history.
+
+The first line is `Changes since vA.B.C.`, or, with no previous tag,
+`First release: every change up to <sha7>.`
+
+Each commit is one line, `- **scope:** subject (sha7)`, in these sections, in
+this order, with empty sections left out:
+
+| Section          | Commits                                                      |
+| ---------------- | ------------------------------------------------------------ |
+| Breaking changes | `type!:` subjects and commits with a `BREAKING CHANGE:` footer. These appear only here. |
+| Features         | `feat`                                                       |
+| Fixes            | `fix`                                                        |
+| Performance      | `perf`                                                       |
+| Reverts          | `revert`                                                     |
+| Other changes    | subjects that are not conventional commits, and other types  |
+
+`build`, `chore`, `ci`, `docs`, `refactor`, `style`, and `test` commits are not
+listed. One closing line counts them: `N maintenance commits (…) are not
+listed.`
+
+The workflow adds a last line naming the image and its digest.
+
+So the notes for `v0.1.0`, which has no previous tag, begin
+`First release: every change up to <sha7>.`, list every feature and fix in
+the history of the tagged commit, then give the maintenance count and the image
+line. That is long once; later releases cover only the commits since the last
+tag.
+
+## Rollback
+
+`:vX.Y.Z` is the same manifest as the commit's image. To go back to a release,
+dispatch `ci` with `image_sha` set to the release commit:
+
+```sh
+git rev-parse vX.Y.Z^{commit}
+```
+
+The deploy job verifies the registry digest and that the public health URL
+reports that commit. An image built before the build identity landed does not
+report a commit, so rolling back to one fails that check.
+
+Rollback is only safe when **no storage-layout change happened between the two
+versions**. Workbench has no migrations: the schema is created at startup with
+`CREATE TABLE IF NOT EXISTS`, so an older binary can misread or fail on a newer
+layout. If a layout change is in between, restore a snapshot taken before the
+upgrade, or start from an empty database.

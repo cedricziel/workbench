@@ -1,0 +1,102 @@
+name: release
+
+# Tags are milestones, not deploy gates. This workflow never builds, never
+# pushes a new image, and never touches hive: it names an image that CI
+# already built for the tagged commit. The tag is pushed by a person.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: >-
+          Release an existing tag again, e.g. v0.1.0. Every step is
+          idempotent; an existing release is left unchanged.
+        required: true
+        type: string
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: ghcr.io/catthehacker/ubuntu:act-latest
+    env:
+      REGISTRY: code.58lab.org
+    steps:
+      # Full history and tags: the ancestry check needs origin/main and the
+      # notes need the previous tag.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      # A release that cannot run must fail, never skip.
+      - name: Check release secrets
+        env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          set -eu
+          missing=""
+          [ -n "${REGISTRY_USER:-}" ] || missing="$missing REGISTRY_USER"
+          [ -n "${REGISTRY_TOKEN:-}" ] || missing="$missing REGISTRY_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error::Cannot release: missing secrets:$missing"
+            exit 1
+          fi
+      - name: Check tag
+        id: check
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          # Passed through the environment, never interpolated into the script.
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="${GITHUB_REF#refs/tags/}"
+          fi
+          # release-check validates the tag before anything else uses it.
+          commit="$(scripts/release-check.sh "$tag" origin/main)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag from $commit"
+      - name: Tag the image
+        id: image
+        env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          TAG: ${{ steps.check.outputs.tag }}
+          COMMIT: ${{ steps.check.outputs.commit }}
+        run: |
+          set -eu
+          REPOSITORY="${{ github.repository }}"
+          digest="$(scripts/registry-retag.sh "$REPOSITORY" "$COMMIT" "$TAG")"
+          # A separate read of both tags: they must name one manifest.
+          from="$(scripts/registry-digest.sh "$REPOSITORY" "$COMMIT")"
+          to="$(scripts/registry-digest.sh "$REPOSITORY" "$TAG")"
+          if [ "$from" != "$digest" ] || [ "$to" != "$digest" ]; then
+            echo "::error::$COMMIT is $from and $TAG is $to; expected both $digest"
+            exit 1
+          fi
+          echo "$REGISTRY/$REPOSITORY:$TAG is $digest, the same manifest as :$COMMIT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      # Last, so an existing release always means the image tag exists.
+      - name: Create release
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORGEJO_REPOSITORY: ${{ github.repository }}
+          TAG: ${{ steps.check.outputs.tag }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -eu
+          notes="$(mktemp)"
+          {
+            scripts/release-notes.sh "$TAG"
+            printf '\nImage: `%s/%s:%s` (`%s`)\n' "$REGISTRY" "$FORGEJO_REPOSITORY" "$TAG" "$DIGEST"
+          } > "$notes"
+          cat "$notes"
+          FORGEJO_API="${GITHUB_API_URL:-http://192.168.178.6:30142/api/v1}" \
+            scripts/forgejo-release.sh "$TAG" "$notes"
