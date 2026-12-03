@@ -1199,7 +1199,12 @@ impl ServerHandler for WorkbenchHandler {
         );
         info.protocol_version = rmcp::model::ProtocolVersion::V_2026_07_28;
         info.server_info = rmcp::model::Implementation::new("workbench", env!("CARGO_PKG_VERSION"));
-        info.instructions = Some(workbench_core::skills::guidance());
+        // `Server::build` refuses to start on an invalid catalog; this only
+        // keeps a handler built without it from panicking or going silent.
+        info.instructions = Some(
+            workbench_core::skills::guidance()
+                .unwrap_or_else(|err| format!("The factory guidance is unavailable: {err}")),
+        );
         info
     }
 

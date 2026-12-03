@@ -347,7 +347,7 @@ async fn discovery_reports_the_modern_revision_and_refuses_legacy_handshakes() {
     assert!(handler.get_tool("submit_request").is_none());
 
     let instructions = info.instructions.expect("instructions");
-    assert_eq!(instructions, workbench_core::skills::guidance());
+    assert_eq!(instructions, workbench_core::skills::guidance().unwrap());
     for needle in [
         "create_project",
         "submit_attempt",
