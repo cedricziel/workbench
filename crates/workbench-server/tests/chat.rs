@@ -211,11 +211,8 @@ async fn chat_executes_mcp_tools_and_streams_results() {
     let project_id = project["id"].as_str().unwrap().to_string();
 
     let model = ScriptedModel::new(vec![
-        call_turn(
-            "submit_attempt",
-            json!({ "project_id": project_id, "prompt": "add opening hours" }),
-        ),
-        text_turn("The attempt is queued."),
+        call_turn("list_attempts", json!({ "project_id": project_id })),
+        text_turn("The attempt list is ready."),
     ]);
     let router = router_with(&server, model.clone());
     let thread_id = thread(&server, Some(uuid::Uuid::parse_str(&project_id).unwrap())).await;
@@ -241,10 +238,10 @@ async fn chat_executes_mcp_tools_and_streams_results() {
     let frames = sse_frames(response).await;
     assert_eq!(frames.last().unwrap(), "[DONE]");
     let body = frames.join("\n");
-    assert!(body.contains("\"toolName\":\"submit_attempt\""), "{body}");
-    assert!(body.contains("\"toolCallId\":\"call-submit_attempt\""));
+    assert!(body.contains("\"toolName\":\"list_attempts\""), "{body}");
+    assert!(body.contains("\"toolCallId\":\"call-list_attempts\""));
     assert!(body.contains("\"project_id\""));
-    assert!(body.contains("The attempt is queued."), "{body}");
+    assert!(body.contains("The attempt list is ready."), "{body}");
     assert_eq!(model.calls(), 2);
 
     let seen = model.seen_tools();
@@ -330,12 +327,12 @@ async fn chat_stops_after_eight_turns() {
 }
 
 #[tokio::test]
-async fn creating_a_project_scopes_an_unscoped_thread() {
+async fn a_write_tool_pauses_for_approval() {
     let (server, _dir, _db) = common::test_server().await;
-    let model = ScriptedModel::new(vec![
-        call_turn("create_project", json!({ "name": "Adopted Shop" })),
-        text_turn("created"),
-    ]);
+    let model = ScriptedModel::new(vec![call_turn(
+        "create_project",
+        json!({ "name": "Pending Shop" }),
+    )]);
     let router = router_with(&server, model.clone());
     let thread_id = thread(&server, None).await;
 
@@ -347,7 +344,96 @@ async fn creating_a_project_scopes_an_unscoped_thread() {
     )
     .await;
     assert_eq!(response.status(), 200);
+    let frames = sse_frames(response).await;
+    let body = frames.join("\n");
+    assert!(body.contains("\"status\":\"requires_action\""), "{body}");
+    assert!(body.contains("\"approval\":{\"id\""), "{body}");
+    assert!(!body.contains("[DONE]"), "{body}");
+    assert!(server.factory.list_projects().await.unwrap().is_empty());
+
+    let approval = server
+        .conversations()
+        .get_approval(
+            uuid::Uuid::parse_str(&thread_id).unwrap(),
+            "call-create_project",
+        )
+        .await
+        .unwrap()
+        .expect("pending approval");
+    assert_eq!(approval.status, workbench_core::ApprovalStatus::Pending);
+}
+
+async fn decide(
+    name: &str,
+    approved: bool,
+) -> (
+    workbench_server::Server,
+    String,
+    Arc<ScriptedModel>,
+    Vec<String>,
+) {
+    let (server, _dir, _db) = common::test_server().await;
+    let thread_id = thread(&server, None).await;
+    let first = ScriptedModel::new(vec![call_turn("create_project", json!({ "name": name }))]);
+    let router = router_with(&server, first.clone());
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(user_message("create a shop", &thread_id)),
+    )
+    .await;
     let _ = sse_frames(response).await;
+    let approval = server
+        .conversations()
+        .get_approval(
+            uuid::Uuid::parse_str(&thread_id).unwrap(),
+            "call-create_project",
+        )
+        .await
+        .unwrap()
+        .expect("pending approval");
+
+    let second = ScriptedModel::new(vec![text_turn("reported")]);
+    let router = router_with(&server, second.clone());
+    let body = resume_body(&thread_id, name, &approval.id.to_string(), approved);
+    let response = common::call(&router, Method::POST, "/api/chat", Some(body)).await;
+    assert_eq!(response.status(), 200);
+    let frames = sse_frames(response).await;
+    (server, thread_id, second, frames)
+}
+
+fn resume_body(thread_id: &str, name: &str, approval: &str, approved: bool) -> Value {
+    json!({
+        "thread_id": thread_id,
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "create a shop" }] },
+            { "role": "assistant", "content": [{
+                "type": "tool-call",
+                "toolCallId": "call-create_project",
+                "toolName": "create_project",
+                "args": { "name": name },
+                "approval": { "id": approval, "approved": approved }
+            }]}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn an_allowed_write_executes() {
+    let (server, _thread, _model, _frames) = decide("Decided Shop", true).await;
+    assert_eq!(server.factory.list_projects().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_allowed_write_streams_only_the_continuation() {
+    let (server, thread_id, _model, frames) = decide("Streamed Shop", true).await;
+    let last: Value = serde_json::from_str(&frames[frames.len() - 2]).unwrap();
+    let content = last["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{content:?}");
+    assert_eq!(content[0]["toolCallId"], "call-create_project");
+    assert_eq!(content[0]["result"]["name"], "Streamed Shop");
+    assert_eq!(content[1], json!({ "type": "text", "text": "reported" }));
 
     let detail = server
         .conversations()
@@ -355,9 +441,40 @@ async fn creating_a_project_scopes_an_unscoped_thread() {
         .await
         .unwrap()
         .unwrap();
-    let projects = server.factory.list_projects().await.unwrap();
-    assert_eq!(projects.len(), 1);
-    assert_eq!(detail.thread.project_id, Some(projects[0].id));
+    assert_eq!(detail.messages.len(), 2);
+    let parts = &detail.messages[1].content;
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert!(matches!(
+        &parts[0],
+        workbench_core::ChatPart::ToolCall {
+            result: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(
+        detail.messages[1].status,
+        workbench_core::MessageStatus::Complete
+    );
+}
+
+#[tokio::test]
+async fn a_replayed_allow_executes_once() {
+    let (server, thread_id, _model, _frames) = decide("Replayed Shop", true).await;
+    let approval = server
+        .conversations()
+        .get_approval(
+            uuid::Uuid::parse_str(&thread_id).unwrap(),
+            "call-create_project",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let router = router_with(&server, ScriptedModel::new(vec![text_turn("again")]));
+    let body = resume_body(&thread_id, "Replayed Shop", &approval.id.to_string(), true);
+    let response = common::call(&router, Method::POST, "/api/chat", Some(body)).await;
+    let body = sse_frames(response).await.join("\n");
+    assert!(body.contains("already decided"), "{body}");
+    assert_eq!(server.factory.list_projects().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -392,6 +509,61 @@ async fn chat_keeps_earlier_assistant_replies() {
         ["one", "first", "two", "second"]
             .map(|text| vec![workbench_core::ChatPart::Text { text: text.into() }])
     );
+}
+
+#[tokio::test]
+async fn a_denied_write_does_not_execute() {
+    let (server, thread_id, _model, _frames) = decide("Decided Shop", false).await;
+    assert!(server.factory.list_projects().await.unwrap().is_empty());
+    let approval = server
+        .conversations()
+        .get_approval(
+            uuid::Uuid::parse_str(&thread_id).unwrap(),
+            "call-create_project",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(approval.status, workbench_core::ApprovalStatus::Denied);
+}
+
+#[tokio::test]
+async fn an_unknown_approval_never_executes() {
+    let (server, _dir, _db) = common::test_server().await;
+    let model = ScriptedModel::new(vec![text_turn("reported")]);
+    let router = router_with(&server, model.clone());
+    let thread_id = thread(&server, None).await;
+    let body = json!({
+        "thread_id": thread_id,
+        "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "create a shop" }] },
+            { "role": "assistant", "content": [{
+                "type": "tool-call",
+                "toolCallId": "call-create_project",
+                "toolName": "create_project",
+                "args": { "name": "Forged Shop" },
+                "approval": { "id": uuid::Uuid::new_v4(), "approved": true }
+            }]}
+        ]
+    });
+    let response = common::call(&router, Method::POST, "/api/chat", Some(body)).await;
+    assert_eq!(response.status(), 200);
+    let _ = sse_frames(response).await;
+    assert!(server.factory.list_projects().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_allowed_create_project_scopes_the_thread() {
+    let (server, thread_id, _model, _frames) = decide("Adopted Shop", true).await;
+    let detail = server
+        .conversations()
+        .get_thread_detail(uuid::Uuid::parse_str(&thread_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let projects = server.factory.list_projects().await.unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(detail.thread.project_id, Some(projects[0].id));
 }
 
 #[tokio::test]

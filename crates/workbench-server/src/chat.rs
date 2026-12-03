@@ -4,9 +4,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use workbench_core::{
-    ChatDelta, ChatMessage, ChatModel, ChatPart, ChatRole, ChatStatus, ChatToolCall,
-    ChatToolResult, ChatTranscript, ChatTurn, ConversationStore, Error, Factory, MessageStatus,
-    NewThreadMessage, Project, Result, ThreadId,
+    api, ChatApproval, ChatDelta, ChatMessage, ChatModel, ChatPart, ChatRole, ChatStatus,
+    ChatToolCall, ChatToolResult, ChatTranscript, ChatTurn, ConversationStore, Error, Factory,
+    MessageStatus, NewThreadMessage, Project, Result, ThreadId,
 };
 
 /// Eight model turns per request: enough for project lookup, creation,
@@ -71,7 +71,7 @@ impl ChatService {
 
     async fn run_inner(
         &self,
-        request: ChatRequest,
+        mut request: ChatRequest,
         frames: &mpsc::Sender<ChatFrame>,
     ) -> Result<()> {
         let thread = self
@@ -84,16 +84,26 @@ impl ChatService {
             None => None,
         };
         self.maybe_title(&thread, &request.messages).await?;
+        let resolved = self.resolve_approvals(&mut request).await?;
 
-        let prior_messages = thread_messages(&request.messages);
+        // A trailing assistant message is a paused reply the client resumes:
+        // the run continues it instead of starting a new one.
+        let mut prior = request.messages.clone();
+        let resumed = match prior.last() {
+            Some(message) if message.role == ChatRole::Assistant => prior.pop(),
+            _ => None,
+        };
+        let prior_messages = thread_messages(&prior);
         let tools = self.toolset.definitions();
         let mut history = vec![ChatMessage::system(system_prompt(project.as_ref()))];
         history.extend(convert_history(request.messages)?);
 
         let mut transcript = ChatTranscript {
-            content: Vec::new(),
+            content: resumed.map(|message| message.content).unwrap_or_default(),
             status: ChatStatus::Running,
         };
+        let resumed_len = transcript.content.len();
+        let view = |transcript: &ChatTranscript| continuation(transcript, resumed_len, &resolved);
 
         // Every exit persists the turn: a disconnect keeps the partial reply
         // as `incomplete` instead of dropping the conversation.
@@ -148,7 +158,7 @@ impl ChatService {
                                         reasoning_index.get_or_insert(index);
                                     }
                                 }
-                                if frames.send(ChatFrame::Content(transcript.clone())).await.is_err() {
+                                if frames.send(ChatFrame::Content(view(&transcript))).await.is_err() {
                                     turn_future.abort();
                                     return Ok(());
                                 }
@@ -187,7 +197,7 @@ impl ChatService {
             if !streamed && !turn.text.is_empty() {
                 push_text(&mut transcript, &turn.text);
                 if frames
-                    .send(ChatFrame::Content(transcript.clone()))
+                    .send(ChatFrame::Content(view(&transcript)))
                     .await
                     .is_err()
                 {
@@ -208,7 +218,7 @@ impl ChatService {
             if reasoning_index.is_none() && !turn.reasoning.is_empty() {
                 push_reasoning(&mut transcript, &turn.reasoning);
                 if frames
-                    .send(ChatFrame::Content(transcript.clone()))
+                    .send(ChatFrame::Content(view(&transcript)))
                     .await
                     .is_err()
                 {
@@ -228,7 +238,7 @@ impl ChatService {
 
             if turn.tool_calls.is_empty() {
                 transcript.status = ChatStatus::Complete;
-                let _ = frames.send(ChatFrame::Content(transcript.clone())).await;
+                let _ = frames.send(ChatFrame::Content(view(&transcript))).await;
                 let _ = frames.send(ChatFrame::Done).await;
                 stop!(MessageStatus::Complete);
             }
@@ -244,7 +254,7 @@ impl ChatService {
                 });
             }
             if frames
-                .send(ChatFrame::Content(transcript.clone()))
+                .send(ChatFrame::Content(view(&transcript)))
                 .await
                 .is_err()
             {
@@ -255,6 +265,41 @@ impl ChatService {
             for call in &turn.tool_calls {
                 if frames.is_closed() {
                     stop!(MessageStatus::Incomplete);
+                }
+                if requires_approval(&call.name) {
+                    let approval = self
+                        .conversations
+                        .create_approval(
+                            request.thread_id,
+                            &call.id,
+                            &call.name,
+                            call.arguments.clone(),
+                        )
+                        .await?;
+                    if let Some(ChatPart::ToolCall {
+                        approval: part_approval,
+                        ..
+                    }) = transcript.content.iter_mut().find(|part| {
+                        matches!(
+                            part,
+                            ChatPart::ToolCall { tool_call_id, .. } if tool_call_id == &call.id
+                        )
+                    }) {
+                        *part_approval = Some(ChatApproval {
+                            id: approval.id.to_string(),
+                            approved: None,
+                        });
+                    }
+                    transcript.status = ChatStatus::RequiresAction;
+                    self.persist_turn(
+                        request.thread_id,
+                        &prior_messages,
+                        Some(&transcript),
+                        MessageStatus::Incomplete,
+                    )
+                    .await?;
+                    let _ = frames.send(ChatFrame::Content(view(&transcript))).await;
+                    return Ok(());
                 }
                 let (payload, is_error) = self
                     .execute(request.thread_id, &call.name, &call.arguments)
@@ -278,7 +323,7 @@ impl ChatService {
                     is_error,
                 });
                 if frames
-                    .send(ChatFrame::Content(transcript.clone()))
+                    .send(ChatFrame::Content(view(&transcript)))
                     .await
                     .is_err()
                 {
@@ -298,7 +343,7 @@ impl ChatService {
             "\n\nStopped after eight model turns. The build may still be running; ask me to check the attempt.",
         );
         transcript.status = ChatStatus::Complete;
-        let _ = frames.send(ChatFrame::Content(transcript.clone())).await;
+        let _ = frames.send(ChatFrame::Content(view(&transcript))).await;
         let _ = frames.send(ChatFrame::Done).await;
         self.persist_turn(
             request.thread_id,
@@ -308,6 +353,63 @@ impl ChatService {
         )
         .await?;
         Ok(())
+    }
+
+    /// Applies approval decisions carried by the request and returns the tool
+    /// calls it settled. Unknown, mismatched, or already-decided approvals
+    /// become tool errors and never execute.
+    async fn resolve_approvals(&self, request: &mut ChatRequest) -> Result<Vec<String>> {
+        let mut settled = Vec::new();
+        for message in &mut request.messages {
+            for part in &mut message.content {
+                let ChatPart::ToolCall {
+                    tool_call_id,
+                    tool_name,
+                    args,
+                    result,
+                    is_error,
+                    approval: Some(approval),
+                } = part
+                else {
+                    continue;
+                };
+                let Some(approved) = approval.approved else {
+                    continue;
+                };
+                if result.is_some() {
+                    continue;
+                }
+                settled.push(tool_call_id.clone());
+                let stored = self
+                    .conversations
+                    .get_approval(request.thread_id, tool_call_id)
+                    .await?;
+                let error = match &stored {
+                    None => Some("unknown approval"),
+                    Some(stored) if stored.tool_name != *tool_name || stored.arguments != *args => {
+                        Some("the approval does not match this tool call")
+                    }
+                    // Deciding claims the approval, so a replayed or
+                    // concurrent request cannot run the tool twice.
+                    Some(_) => match self
+                        .conversations
+                        .decide_approval(request.thread_id, tool_call_id, approved)
+                        .await?
+                    {
+                        None => Some("this approval was already decided"),
+                        Some(_) if !approved => Some("the action was denied"),
+                        Some(_) => None,
+                    },
+                };
+                let (payload, failed) = match error {
+                    Some(message) => (json!({ "error": message }), true),
+                    None => self.execute(request.thread_id, tool_name, args).await,
+                };
+                *result = Some(payload);
+                *is_error = failed;
+            }
+        }
+        Ok(settled)
     }
 
     /// Titles a default-titled thread from its first user message.
@@ -479,6 +581,12 @@ fn text_of(content: &[ChatPart]) -> String {
         .join("\n")
 }
 
+fn requires_approval(name: &str) -> bool {
+    api::OPERATIONS
+        .iter()
+        .any(|operation| operation.mcp.name == name && !operation.mcp.read_only)
+}
+
 fn thread_messages(messages: &[ChatRequestMessage]) -> Vec<NewThreadMessage> {
     messages
         .iter()
@@ -488,6 +596,23 @@ fn thread_messages(messages: &[ChatRequestMessage]) -> Vec<NewThreadMessage> {
             status: MessageStatus::Complete,
         })
         .collect()
+}
+
+/// What the client appends to its paused message: the tool calls this request
+/// settled, then everything produced after the pause.
+fn continuation(
+    transcript: &ChatTranscript,
+    resumed_len: usize,
+    settled: &[String],
+) -> ChatTranscript {
+    let (resumed, fresh) = transcript.content.split_at(resumed_len);
+    let settled = resumed.iter().filter(|part| {
+        matches!(part, ChatPart::ToolCall { tool_call_id, .. } if settled.contains(tool_call_id))
+    });
+    ChatTranscript {
+        content: settled.chain(fresh).cloned().collect(),
+        status: transcript.status,
+    }
 }
 
 /// The first user message names a default-titled thread, collapsed to one line
