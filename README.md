@@ -76,8 +76,10 @@ leaves the repository in place.
 A thread scoped to a project can open a code workspace: `POST /api/workspaces`
 with its `thread_id` checks the repository out under
 `$WORKBENCH_DATA_DIR/worktrees/ws-<id>/`. The workspace tools list, read, write,
-delete, and diff files inside that checkout, with path containment and size
-limits. Workspaces never create attempts or deployments.
+delete, and diff files inside that checkout, run bounded `fmt`, `clippy`, and
+`test` checks, and publish a `workbench/ws-*` branch as a pull request. Paths
+stay inside the checkout and a publish never pushes `main` or deploys.
+Workspaces never create attempts or deployments.
 
 ### MCP
 

@@ -7,13 +7,14 @@ use crate::domain::{
     allocate_slug, default_board_stages, normalize_labels, Attempt, AttemptId, Board, BoardStage,
     BoardStageId, CheckKind, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceFile,
     CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts,
-    GenerationRequest, Project, ProjectId, RepositoryOrigin, Stage, StagePatch, ThreadId, WorkItem,
-    WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
+    GenerationRequest, NewPullRequest, Project, ProjectId, PublishedWorkspace, RepositoryOrigin,
+    Stage, StagePatch, ThreadId, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
+    WorkItemPatch,
 };
 use crate::event::{Event, PublishedEvent};
 use crate::ports::{
-    Agent, BoardStore, Builder, CheckRunner, ConversationStore, Deployer, EventStore, Repository,
-    Store,
+    Agent, BoardStore, Builder, CheckRunner, ConversationStore, Deployer, EventStore, PullRequests,
+    Repository, Store,
 };
 use crate::runner::{AgentRunner, RunInput};
 use crate::webhook::{Delivery, DeliveryStatus, WebhookEvent, WebhookReceipt};
@@ -40,6 +41,7 @@ pub struct Factory {
     builder: Arc<dyn Builder>,
     deployer: Arc<dyn Deployer>,
     checker: Arc<dyn CheckRunner>,
+    pull_requests: Option<Arc<dyn PullRequests>>,
     paths: Paths,
     creation: tokio::sync::Mutex<()>,
     /// Wakes idle workers after an in-process enqueue.
@@ -69,6 +71,7 @@ impl Factory {
         deployer: Arc<dyn Deployer>,
         conversations: Arc<dyn ConversationStore>,
         checker: Arc<dyn CheckRunner>,
+        pull_requests: Option<Arc<dyn PullRequests>>,
         paths: Paths,
     ) -> Self {
         Self {
@@ -80,6 +83,7 @@ impl Factory {
             builder,
             deployer,
             checker,
+            pull_requests,
             paths,
             creation: tokio::sync::Mutex::new(()),
             notify: Arc::new(Notify::new()),
@@ -373,6 +377,90 @@ impl Factory {
         let (_, dir) = self.workspace_checkout(id).await?;
         let diff = self.repository.diff(&dir).await?;
         Ok(workspaces::cap_diff(diff))
+    }
+
+    /// Commits the workspace, pushes a `workbench/` branch, and opens (or
+    /// reuses) a pull request against `main`.
+    pub async fn publish_workspace(
+        &self,
+        id: CodeWorkspaceId,
+        title: &str,
+        body: &str,
+    ) -> Result<PublishedWorkspace> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(Error::InvalidRequest(
+                "a publish title must not be empty".into(),
+            ));
+        }
+        let (project, dir) = self.workspace_checkout(id).await?;
+        let mut workspace = self
+            .store
+            .get_workspace(id)
+            .await?
+            .ok_or(Error::WorkspaceNotFound(id))?;
+
+        let diff = self.repository.diff(&dir).await?;
+        let has_changes = !diff.status.is_empty();
+        if !has_changes && workspace.branch.is_none() {
+            return Err(Error::InvalidRequest(
+                "nothing to publish: the workspace has no changes".into(),
+            ));
+        }
+
+        let branch = workspace
+            .branch
+            .clone()
+            .unwrap_or_else(|| format!("workbench/ws-{}", &workspace.id.simple().to_string()[..8]));
+
+        if has_changes {
+            if workspace.pull_request_url.is_none() && self.pull_requests.is_none() {
+                return Err(Error::InvalidRequest(
+                    "the active repository adapter does not support pull requests".into(),
+                ));
+            }
+            self.repository
+                .publish_branch(&project, &dir, &branch, title)
+                .await?;
+            workspace.branch = Some(branch.clone());
+            workspace.updated_at = crate::domain::now();
+            self.store.update_workspace(workspace.clone()).await?;
+        }
+
+        if let Some(url) = workspace.pull_request_url.clone() {
+            return Ok(PublishedWorkspace {
+                branch,
+                pull_request_url: url,
+            });
+        }
+
+        let pull_requests = self.pull_requests.as_ref().ok_or_else(|| {
+            Error::InvalidRequest(
+                "the active repository adapter does not support pull requests".into(),
+            )
+        })?;
+        let request = NewPullRequest {
+            branch: branch.clone(),
+            base: "main".into(),
+            title: title.to_string(),
+            body: body.to_string(),
+        };
+        let opened = match pull_requests.open(&project, request).await {
+            Ok(opened) => opened,
+            Err(Error::Conflict(_)) => pull_requests
+                .find(&project, &branch)
+                .await?
+                .ok_or_else(|| Error::Conflict("pull request was not found".into()))?,
+            Err(err) => return Err(err),
+        };
+
+        workspace.pull_request_url = Some(opened.url.clone());
+        workspace.updated_at = crate::domain::now();
+        self.store.update_workspace(workspace).await?;
+        Ok(PublishedWorkspace {
+            branch,
+            pull_request_url: opened.url,
+        })
     }
 
     /// Runs one named check in the workspace. Build output goes to the checks
@@ -1555,8 +1643,8 @@ mod tests {
     use crate::runner::AgentRunner;
     use crate::test_support::TestDatabase;
     use crate::testing::{
-        FakeAgent, FakeBuilder, FakeCheckRunner, FakeDeployer, FakeRepository, InsertFailingStore,
-        NoWakeupStore, ScriptedChatModel, ScriptedTurn,
+        FakeAgent, FakeBuilder, FakeCheckRunner, FakeDeployer, FakePullRequests, FakeRepository,
+        InsertFailingStore, NoWakeupStore, ScriptedChatModel, ScriptedTurn,
     };
     use crate::webhook::{Forge, RepoRef, WebhookEvent, WebhookEventKind};
     use crate::{ChatToolCall, DeliveryStatus, PostgresStore};
@@ -1572,6 +1660,7 @@ mod tests {
         agent: Arc<FakeAgent>,
         builder: Arc<FakeBuilder>,
         deployer: Arc<FakeDeployer>,
+        pull_requests: Arc<FakePullRequests>,
         factory: Arc<Factory>,
     }
 
@@ -1590,7 +1679,22 @@ mod tests {
         harness_with(concurrency, |store| store).await
     }
 
+    async fn harness_without_pull_requests() -> Harness {
+        harness_full(crate::factory::DEFAULT_CONCURRENCY, |store| store, None).await
+    }
+
     async fn harness_with<F>(concurrency: usize, wrap: F) -> Harness
+    where
+        F: FnOnce(Arc<PostgresStore>) -> Arc<dyn Store>,
+    {
+        harness_full(concurrency, wrap, Some(FakePullRequests::new())).await
+    }
+
+    async fn harness_full<F>(
+        concurrency: usize,
+        wrap: F,
+        pull_requests: Option<Arc<FakePullRequests>>,
+    ) -> Harness
     where
         F: FnOnce(Arc<PostgresStore>) -> Arc<dyn Store>,
     {
@@ -1603,6 +1707,8 @@ mod tests {
         let agent = FakeAgent::new();
         let builder = FakeBuilder::new();
         let deployer = FakeDeployer::new();
+        let pull_requests_for_factory = pull_requests.clone();
+        let pull_requests = pull_requests.unwrap_or_default();
         let board: Arc<dyn BoardStore> = store.clone();
         let mut factory = Factory::new(
             wrap(Arc::clone(&store)),
@@ -1613,6 +1719,7 @@ mod tests {
             deployer.clone(),
             store.clone(),
             Arc::new(FakeCheckRunner),
+            pull_requests_for_factory.map(|pull_requests| pull_requests as Arc<dyn PullRequests>),
             paths,
         );
         factory.set_concurrency(concurrency);
@@ -1625,6 +1732,7 @@ mod tests {
             agent,
             builder,
             deployer,
+            pull_requests,
             factory,
         }
     }
@@ -1823,6 +1931,96 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn publishing_commits_a_branch_and_opens_one_pull_request() {
+        let h = harness().await;
+        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let thread = h
+            .store
+            .create_thread("Work", Some(project.id))
+            .await
+            .unwrap();
+        let workspace = h.factory.open_workspace(thread.id).await.unwrap();
+        h.repository.set_changes(true);
+
+        let published = h
+            .factory
+            .publish_workspace(workspace.id, "Change things", "Body")
+            .await
+            .unwrap();
+        assert!(published.branch.starts_with("workbench/ws-"));
+        assert_eq!(
+            published.pull_request_url,
+            "https://forge.test/cedricziel/workbench/pulls/1"
+        );
+        assert_eq!(
+            h.repository.published_branches(),
+            vec![published.branch.clone()]
+        );
+        let requests = h.pull_requests.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].title, "Change things");
+        assert_eq!(requests[0].base, "main");
+
+        let stored = h.store.get_workspace(workspace.id).await.unwrap().unwrap();
+        assert_eq!(stored.branch.as_deref(), Some(published.branch.as_str()));
+        assert_eq!(
+            stored.pull_request_url.as_deref(),
+            Some(published.pull_request_url.as_str())
+        );
+
+        h.repository.set_changes(true);
+        let again = h
+            .factory
+            .publish_workspace(workspace.id, "Change more", "")
+            .await
+            .unwrap();
+        assert_eq!(again.pull_request_url, published.pull_request_url);
+        assert_eq!(h.pull_requests.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn publishing_an_unchanged_workspace_is_refused() {
+        let h = harness().await;
+        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let thread = h
+            .store
+            .create_thread("Work", Some(project.id))
+            .await
+            .unwrap();
+        let workspace = h.factory.open_workspace(thread.id).await.unwrap();
+
+        let err = h
+            .factory
+            .publish_workspace(workspace.id, "Nothing", "")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
+        assert!(h.repository.published_branches().is_empty());
+        assert!(h.pull_requests.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn publishing_without_a_forge_pushes_nothing() {
+        let h = harness_without_pull_requests().await;
+        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let thread = h
+            .store
+            .create_thread("Work", Some(project.id))
+            .await
+            .unwrap();
+        let workspace = h.factory.open_workspace(thread.id).await.unwrap();
+        h.repository.set_changes(true);
+
+        let err = h
+            .factory
+            .publish_workspace(workspace.id, "Change", "")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
+        assert!(h.repository.published_branches().is_empty());
     }
 
     #[tokio::test]
@@ -2743,6 +2941,7 @@ mod tests {
                 FakeDeployer::new(),
                 store.clone(),
                 Arc::new(FakeCheckRunner),
+                None,
                 paths,
             )
             .with_events(event_store, Some(runner)),

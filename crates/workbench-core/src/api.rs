@@ -878,6 +878,24 @@ pub const OPERATIONS: &[Operation] = &[
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"check":{"type":"string","enum":["fmt","clippy","test"]}},"required":["id","check"],"additionalProperties":false}"#,
         },
     },
+    Operation {
+        id: "publish_workspace",
+        summary: "Publish the workspace as a pull request.",
+        method: "POST",
+        path: "/api/workspaces/{id}/publish",
+        request: Some("PublishWorkspace"),
+        response: "PublishedWorkspace",
+        status: 200,
+        mcp: McpTool {
+            name: "publish_workspace",
+            title: "Publish workspace",
+            description: "Commit the workspace, push a workbench/ branch, and open or reuse a pull request against main. Never pushes main and never deploys.",
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"body":{"type":"string","description":"Optional pull request body."}},"required":["id","title"],"additionalProperties":false}"#,
+        },
+    },
 ];
 
 fn schema(raw: &str) -> Value {
@@ -1211,6 +1229,14 @@ fn component_schemas() -> Value {
                 "truncated": { "type": "boolean" }
             }
         },
+        "PublishedWorkspace": {
+            "type": "object",
+            "required": ["branch", "pull_request_url"],
+            "properties": {
+                "branch": { "type": "string" },
+                "pull_request_url": { "type": "string" }
+            }
+        },
         "CheckResult": {
             "type": "object",
             "required": [
@@ -1470,6 +1496,15 @@ fn component_schemas() -> Value {
             "required": ["check"],
             "properties": {
                 "check": { "type": "string", "enum": ["fmt", "clippy", "test"] }
+            },
+            "additionalProperties": false
+        },
+        "PublishWorkspace": {
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+                "title": { "type": "string", "minLength": 1 },
+                "body": { "type": "string" }
             },
             "additionalProperties": false
         },

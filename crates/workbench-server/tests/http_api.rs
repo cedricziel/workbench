@@ -259,6 +259,24 @@ async fn workspaces_edit_and_close_a_thread_checkout() {
     .await;
     assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
 
+    let published = call(
+        &router,
+        Method::POST,
+        &format!("/api/workspaces/{workspace_id}/publish"),
+        Some(json!({ "title": "Smoke change", "body": "Body" })),
+    )
+    .await;
+    assert_eq!(published.status(), StatusCode::OK);
+    let published = json(published).await;
+    assert!(published["branch"]
+        .as_str()
+        .unwrap()
+        .starts_with("workbench/"));
+    assert!(published["pull_request_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://forge.test/"));
+
     let closed = call(
         &router,
         Method::DELETE,

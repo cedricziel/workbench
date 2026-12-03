@@ -379,6 +379,17 @@ async fn workspace_operations_work_over_http_and_mcp() {
     assert_eq!(
         call(
             &router,
+            Method::POST,
+            &format!("/api/workspaces/{workspace_id}/publish"),
+            Some(json!({ "title": "Contract change" })),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
             Method::DELETE,
             &format!("/api/workspaces/{workspace_id}/file?path=src/lib.rs"),
             None,
@@ -428,6 +439,10 @@ async fn workspace_operations_work_over_http_and_mcp() {
         (
             "run_workspace_check",
             json!({ "id": workspace_id, "check": "fmt" }),
+        ),
+        (
+            "publish_workspace",
+            json!({ "id": workspace_id, "title": "MCP change" }),
         ),
         (
             "delete_workspace_file",

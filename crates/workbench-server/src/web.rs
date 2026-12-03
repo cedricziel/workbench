@@ -24,9 +24,9 @@ use workbench_core::{
     AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
     CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
     CodeWorkspaceWriteResult, ConversationStore, Delivery, Error, Factory, Forge, Manifest,
-    Priority, PublishedEvent, RepoDiff, Run, Skill, SkillPatch, StagePatch, Thread, ThreadDetail,
-    ThreadId, Trigger, TriggerPatch, WebhookEventKind, WebhookProvider, WebhookRequest,
-    WorkItemInput, WorkItemPatch,
+    Priority, PublishedEvent, PublishedWorkspace, RepoDiff, Run, Skill, SkillPatch, StagePatch,
+    Thread, ThreadDetail, ThreadId, Trigger, TriggerPatch, WebhookEventKind, WebhookProvider,
+    WebhookRequest, WorkItemInput, WorkItemPatch,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -144,6 +144,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/workspaces/{id}/diff", get(get_workspace_diff))
         .route("/api/workspaces/{id}/checks", post(run_workspace_check))
+        .route("/api/workspaces/{id}/publish", post(publish_workspace))
         .route("/apps/projects/{slug}", get(redirect_app))
         .route("/apps/projects/{slug}/", get(serve_app_index))
         .route("/apps/projects/{slug}/{*path}", get(serve_app_file))
@@ -1250,6 +1251,35 @@ async fn run_workspace_check(
         state
             .factory
             .run_workspace_check(id, &request.check)
+            .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishWorkspace {
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+async fn publish_workspace(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<PublishedWorkspace>, ApiError> {
+    let id = parse_workspace_id(&id)?;
+    let body = extract_body(body)?;
+    let request: PublishWorkspace = serde_json::from_value(body)
+        .map_err(|err| ApiError::BadRequest(format!("invalid JSON body: {err}")))?;
+    Ok(Json(
+        state
+            .factory
+            .publish_workspace(
+                id,
+                &request.title,
+                request.body.as_deref().unwrap_or_default(),
+            )
             .await?,
     ))
 }

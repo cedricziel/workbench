@@ -52,17 +52,19 @@ pub use domain::{
     ChatTranscript, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceDeletion,
     CodeWorkspaceEntry, CodeWorkspaceEntryKind, CodeWorkspaceFile, CodeWorkspaceId,
     CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts, Deployment,
-    GeneratedProject, GenerationRequest, LogLine, Manifest, MessageStatus, NewThreadMessage,
-    Overview, Priority, Project, ProjectId, ProjectOverview, RepoDiff, RepositoryOrigin, Stage,
-    StageCount, StagePatch, Thread, ThreadDetail, ThreadId, ThreadMessage, ToolDefinition,
-    WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, MAX_SLUG_LEN,
+    GeneratedProject, GenerationRequest, LogLine, Manifest, MessageStatus, NewPullRequest,
+    NewThreadMessage, Overview, Priority, Project, ProjectId, ProjectOverview, PublishedWorkspace,
+    PullRequest, RepoDiff, RepositoryOrigin, Stage, StageCount, StagePatch, Thread, ThreadDetail,
+    ThreadId, ThreadMessage, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
+    WorkItemPatch, MAX_SLUG_LEN,
 };
 pub use error::{Error, Result};
 pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
 pub use ports::{
     Agent, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
-    ConversationStore, Deployer, EventStore, ForgeClient, Repository, Store, Workspace,
+    ConversationStore, Deployer, EventStore, ForgeClient, PullRequests, Repository, Store,
+    Workspace,
 };
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
 pub use runner::{AgentRunner, RunInput};

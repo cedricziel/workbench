@@ -2,8 +2,9 @@ use crate::agents::{AgentDefinition, Run, Skill, Trigger};
 use crate::domain::{
     Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId, ChatDelta, ChatMessage,
     ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId, Counts, Deployment,
-    GeneratedProject, GenerationRequest, NewThreadMessage, Overview, Project, ProjectId, RepoDiff,
-    Thread, ThreadDetail, ThreadId, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId,
+    GeneratedProject, GenerationRequest, NewPullRequest, NewThreadMessage, Overview, Project,
+    ProjectId, PullRequest, RepoDiff, Thread, ThreadDetail, ThreadId, ToolDefinition, WorkItem,
+    WorkItemDetail, WorkItemId,
 };
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
@@ -78,6 +79,15 @@ pub trait Repository: Send + Sync {
     async fn head(&self, dir: &Path) -> Result<String>;
     /// Working-tree status and unified diff against the checkout's base.
     async fn diff(&self, dir: &Path) -> Result<RepoDiff>;
+    /// Commits the working tree and pushes `HEAD` to a branch. Implementations
+    /// SHALL reject `main` and SHALL NOT force-push.
+    async fn publish_branch(
+        &self,
+        project: &Project,
+        dir: &Path,
+        branch: &str,
+        message: &str,
+    ) -> Result<()>;
     /// Commits the working tree once and pushes it to `main`.
     async fn commit_and_push(
         &self,
@@ -276,6 +286,14 @@ pub trait Workspace: Send + Sync {
 pub trait ForgeClient: Send + Sync {
     fn forge(&self) -> Forge;
     async fn comment(&self, repository: &RepoRef, number: u64, body: &str) -> Result<()>;
+}
+
+/// Opens pull requests on the project's forge.
+#[async_trait]
+pub trait PullRequests: Send + Sync {
+    fn supports(&self) -> bool;
+    async fn open(&self, project: &Project, request: NewPullRequest) -> Result<PullRequest>;
+    async fn find(&self, project: &Project, branch: &str) -> Result<Option<PullRequest>>;
 }
 
 /// Runs one bounded check in a workspace checkout.

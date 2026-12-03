@@ -120,13 +120,16 @@ Workspace operations are registry operations, so they exist over HTTP and MCP:
 - reads cap at 256 KiB, writes at 1 MiB, diffs at 64 KiB, and listings at 1,000
   entries with a depth bound of eight;
 - `fmt`, `clippy`, and `test` run with a fixed argv and a scrubbed environment;
-  output is capped at 32 KiB and a check is killed after ten minutes.
+  output is capped at 32 KiB and a check is killed after ten minutes;
+- publishing commits the checkout, pushes a `workbench/ws-*` branch, and opens
+  or reuses a Forgejo pull request against `main`; `main` is never pushed and
+  nothing is deployed.
 
 Workspaces are not attempts: they never enter the queue, never write attempt
 rows, and never change a deployment. They are the interactive path for changing
-real code; publishing a branch and opening a pull request come next.
-`CARGO_TARGET_DIR` and other check output live under `$DATA/checks/`, outside
-the checkout, so build output cannot be committed.
+real code; CI gates the published branch and the existing deploy pipeline
+handles `main`. `CARGO_TARGET_DIR` and other check output live under
+`$DATA/checks/`, outside the checkout, so build output cannot be committed.
 
 ### App contract
 
@@ -362,6 +365,7 @@ and write every project. That remains on the roadmap.
 | DELETE | `/api/workspaces/:id/file?path=`                                   | Delete a file or empty directory.                    |
 | GET    | `/api/workspaces/:id/diff`                                         | Status and capped diff against the base commit.      |
 | POST   | `/api/workspaces/:id/checks`                                       | `{ check }` → bounded check result.                  |
+| POST   | `/api/workspaces/:id/publish`                                      | `{ title, body? }` → branch and pull-request URL.    |
 | GET    | `/projects/:slug`, `/projects/:slug/board`, `/projects/:slug/chat` | Console routes served by the SPA shell.              |
 | GET    | `/apps/projects/:slug`                                             | `308` to the trailing-slash URL.                     |
 | GET    | `/apps/projects/:slug/`, `/apps/projects/:slug/{*path}`            | Serve the current deployment, or `404`.              |
@@ -513,6 +517,7 @@ Tools (generated from the operation registry, plus `wait_for_attempt`):
 | `delete_workspace_file` | `id`, `path`                                           | `{ deleted: true }`.                                                  |
 | `get_workspace_diff`    | `id`                                                   | `{ status, diff, truncated }`.                                        |
 | `run_workspace_check`   | `id`, `check`                                          | `{ check, exit_code, output, truncated, timed_out, duration_ms }`.    |
+| `publish_workspace`     | `id`, `title`, `body?`                                 | `{ branch, pull_request_url }`.                                       |
 
 Agent, skill, and trigger management (`list`, `create`, `get`, `update`,
 `delete`) and delivery/run reads (`list_deliveries`, `get_delivery`,

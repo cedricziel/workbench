@@ -201,6 +201,48 @@ pub(crate) async fn diff(runner: &GitRunner, dir: &Path) -> Result<RepoDiff> {
     })
 }
 
+/// Commits the working tree and pushes it to a workspace branch. `main` is
+/// refused and nothing is forced.
+pub(crate) async fn publish_branch(
+    runner: &GitRunner,
+    dir: &Path,
+    branch: &str,
+    summary: &str,
+) -> Result<()> {
+    if branch == "main" || branch == "master" || branch.is_empty() {
+        return Err(workbench_core::Error::InvalidRequest(format!(
+            "refusing to publish to {branch:?}"
+        )));
+    }
+    let summary = summary.lines().next().unwrap_or_default().trim();
+    let message = if summary.is_empty() {
+        "workspace change".to_string()
+    } else {
+        summary.to_string()
+    };
+    runner.run(Some(dir), &["add", "--all"], "add").await?;
+    runner
+        .run(
+            Some(dir),
+            &[
+                "-c",
+                "user.name=workbench",
+                "-c",
+                "user.email=workbench@localhost",
+                "commit",
+                "-m",
+                &message,
+            ],
+            "commit",
+        )
+        .await?;
+    let target = format!("HEAD:refs/heads/{branch}");
+    runner
+        .run(Some(dir), &["push", "origin", &target], "push")
+        .await?;
+    Ok(())
+}
+
 /// Commits the whole working tree once (even when nothing changed) and pushes
 /// it to the repository's `main`.
 pub(crate) async fn commit_and_push(

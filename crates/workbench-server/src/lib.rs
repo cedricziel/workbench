@@ -8,14 +8,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use workbench_adapters::{
-    write_askpass_script, CargoChecker, ForgejoClient, ForgejoRepository, ForgejoWebhook,
-    GitWorkspace, GithubClient, GithubWebhook, LocalDeployer, LocalRepository, OidcProvider,
-    OpenAiChatModel, StaticBuilder, TemplateAgent, DEFAULT_CHECK_TIMEOUT,
+    write_askpass_script, CargoChecker, ForgejoClient, ForgejoPullRequests, ForgejoRepository,
+    ForgejoWebhook, GitWorkspace, GithubClient, GithubWebhook, LocalDeployer, LocalRepository,
+    OidcProvider, OpenAiChatModel, StaticBuilder, TemplateAgent, DEFAULT_CHECK_TIMEOUT,
 };
 use workbench_core::{
     AgentRunner, AuthService, BearerAuthenticator, BoardStore, ChatModel, Config,
-    ConversationStore, EventStore, Factory, Forge, ForgeClient, PostgresStore, Repository,
-    SessionAuthenticator, SessionStore, Store, WebhookProvider,
+    ConversationStore, EventStore, Factory, Forge, ForgeClient, PostgresStore, PullRequests,
+    Repository, SessionAuthenticator, SessionStore, Store, WebhookProvider,
 };
 
 /// Composition root: everything the surfaces need, built once at startup.
@@ -41,6 +41,16 @@ impl Server {
     /// Builds on an explicit configuration. Tests use this with
     /// [`Config::local`] so they never depend on process environment.
     pub async fn build_with_config(config: Config) -> anyhow::Result<Self> {
+        Self::build_with_config_and_pull_requests(config, None).await
+    }
+
+    /// Builds with an explicit pull-request adapter. Production derives one
+    /// from the Forgejo configuration; tests inject a fake.
+    #[doc(hidden)]
+    pub async fn build_with_config_and_pull_requests(
+        config: Config,
+        pull_requests: Option<Arc<dyn PullRequests>>,
+    ) -> anyhow::Result<Self> {
         let paths = config.paths();
         paths
             .create_all()
@@ -83,6 +93,13 @@ impl Server {
         let repository: Arc<dyn Repository> = match config.forgejo() {
             Some(forgejo) => Arc::new(ForgejoRepository::new(forgejo, paths.askpass_path())?),
             None => Arc::new(LocalRepository::new(paths.repos_dir())),
+        };
+        let pull_requests: Option<Arc<dyn PullRequests>> = match pull_requests {
+            Some(pull_requests) => Some(pull_requests),
+            None => match config.forgejo() {
+                Some(forgejo) => Some(Arc::new(ForgejoPullRequests::new(forgejo)?)),
+                None => None,
+            },
         };
         let agent = Arc::new(TemplateAgent);
         let builder = Arc::new(StaticBuilder::new(paths.builds_dir()));
@@ -145,6 +162,7 @@ impl Server {
             deployer,
             Arc::clone(&conversations),
             Arc::new(CargoChecker::new(DEFAULT_CHECK_TIMEOUT)),
+            pull_requests,
             paths,
         )
         .with_events(event_store, runner);

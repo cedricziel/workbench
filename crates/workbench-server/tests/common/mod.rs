@@ -24,9 +24,14 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub async fn test_server() -> (Server, tempfile::TempDir, TestDatabase) {
     let dir = tempfile::tempdir().expect("temp dir");
     let db = TestDatabase::start().await;
-    let server = Server::build_with_config(Config::local(dir.path(), db.url()))
-        .await
-        .expect("server should build on a local data dir");
+    let pull_requests: std::sync::Arc<dyn workbench_core::PullRequests> =
+        workbench_core::testing::FakePullRequests::new();
+    let server = Server::build_with_config_and_pull_requests(
+        Config::local(dir.path(), db.url()),
+        Some(pull_requests),
+    )
+    .await
+    .expect("server should build on a local data dir");
     (server, dir, db)
 }
 
