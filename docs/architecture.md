@@ -327,7 +327,12 @@ and write every project. That remains on the roadmap.
 | GET    | `/auth/logout`                                                     | Delete the session; redirect to the provider or `/`. |
 | GET    | `/auth/me`                                                         | Current identity, or anonymous local state.          |
 | GET    | `/api/health`                                                      | Liveness plus project and attempt counts.            |
-| POST   | `/api/chat`                                                        | `{ messages, project_id? }` → SSE stream.            |
+| POST   | `/api/chat`                                                        | `{ thread_id, messages }` → SSE stream.              |
+| GET    | `/api/threads?project_id=`                                         | List threads, optionally for one project.            |
+| POST   | `/api/threads`                                                     | `{ title?, project_id? }` → thread.                  |
+| GET    | `/api/threads/:id`                                                 | One thread with its messages.                        |
+| PATCH  | `/api/threads/:id`                                                 | `{ title?, project_id? }` → change title or project. |
+| DELETE | `/api/threads/:id`                                                 | Delete a thread and its messages.                    |
 | GET    | `/api/events`                                                      | Factory changes as an SSE stream.                    |
 | GET    | `/openapi.json`                                                    | OpenAPI 3.1 document for the API.                    |
 | POST   | `/api/projects`                                                    | `{ "name"?, "repository_url"? }` → `201` project.    |
@@ -403,17 +408,51 @@ top-level rather than in a same-origin iframe.
 
 ### Conversation
 
-`POST /api/chat` runs a model tool loop against the same MCP toolset. The
-browser posts the message history and an optional `project_id`; the server
-streams cumulative assistant content as server-sent events and ends with
-`data: [DONE]`. Tool calls and results appear as message parts, so the UI
-renders them without executing anything.
+`POST /api/chat` runs a model tool loop against the same MCP toolset. The body
+is `{ thread_id, messages }`. The thread must already exist; create it with
+`POST /api/threads`. The browser sends the thread's active message path, and
+the server rewrites the thread's stored messages on each turn. The server streams
+cumulative assistant content as server-sent events and ends with
+`data: [DONE]`. Tool calls and results appear as message parts.
+
+Threads, messages, and approvals live in Postgres. A thread without a title is
+named from its first user message, up to 60 characters. Only the active branch
+is stored; edited or regenerated alternatives are gone after a reload.
+
+The run stores the turn before it starts and again after every tool result,
+with the reply marked `incomplete`. It becomes `complete` when the run
+finishes. A client disconnect or a server crash leaves an incomplete reply,
+never a lost turn or an unrecorded write.
 
 The loop is capped at eight model turns. A missing model configuration returns
 `503`; an upstream failure before the first frame returns `502`; later failures
-arrive as an `error` event. The model key stays server-side. Conversations are
-not persisted: the browser owns the thread, while projects and attempts remain
-durable in the store.
+arrive as an `error` event. The model key stays server-side.
+
+#### Write-tool approval
+
+A tool whose MCP annotation is not read-only is not executed. The server stores
+a pending approval, keyed by thread and tool call. The stream then ends with
+status `requires_action` and an `approval` part on the tool call, without
+`[DONE]`. The console shows Allow and Deny on the tool card, and a reloaded
+thread keeps a pending approval answerable.
+
+The client resumes by posting the history again with the paused assistant
+message last and its approval part carrying `approved: true` or `false`.
+
+- Allow: the approval is claimed with a conditional update, so the first
+  decision wins, and then the tool runs.
+- Deny, an unknown approval, a tool name or arguments mismatch, or an approval
+  already decided: the call gets an error result and never runs.
+
+The resumed run continues the same assistant message and streams only the tool
+calls it settled plus new output. Before it asks the model again, it settles
+every open tool call in order: read tools run, and the next write tool pauses
+again. Each approval records the turns the reply had used, and a resume
+continues from there, so the eight-turn cap spans resumes.
+
+A tool call left undecided in an earlier message, because the user typed
+instead of deciding, goes to the model with an error result. Model APIs reject
+unanswered tool calls.
 
 ### Live updates
 
