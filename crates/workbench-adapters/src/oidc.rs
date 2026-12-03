@@ -38,6 +38,7 @@ pub struct OidcProvider {
 
 impl OidcProvider {
     pub fn new(config: &OidcConfig) -> Result<Self> {
+        crate::crypto::install_provider();
         let issuer = IssuerUrl::new(config.issuer().to_string())
             .map_err(|err| Error::Config(format!("invalid OIDC issuer: {err}")))?;
         let redirect_url = RedirectUrl::new(config.redirect_url().to_string())

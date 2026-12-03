@@ -25,6 +25,7 @@ pub struct ForgejoRepository {
 
 impl ForgejoRepository {
     pub fn new(config: &ForgejoConfig, askpass: PathBuf) -> Result<Self> {
+        crate::crypto::install_provider();
         let client = reqwest::Client::builder()
             .user_agent("workbench")
             .timeout(Duration::from_secs(30))
