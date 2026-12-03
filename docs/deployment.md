@@ -294,6 +294,9 @@ python3 scripts/test_deploy_truenas.py
 python3 scripts/test_registry_digest.py
 ```
 
+CI runs both in the `deploy-scripts` job on every event, pull requests included, and
+the `deploy` job needs it.
+
 The second script runs `registry-digest.sh` against a mock registry. The first runs the deploy script against a local mock MCP server and asserts the
 initialize/session handshake, authorization header, app lookup, image pull and
 job polling for an existing app, the structured `app.create` payload for a

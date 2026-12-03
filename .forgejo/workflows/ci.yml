@@ -75,11 +75,23 @@ jobs:
       - name: Console smoke test
         run: cd ui && pnpm test:e2e
 
+  deploy-scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: ghcr.io/catthehacker/ubuntu:act-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test deploy scripts
+        run: |
+          python3 scripts/test_deploy_truenas.py
+          python3 scripts/test_registry_digest.py
+
   deploy:
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch'
-    needs: [test, ui]
+    needs: [test, ui, deploy-scripts]
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/catthehacker/ubuntu:act-latest
@@ -89,10 +101,6 @@ jobs:
       REGISTRY: code.58lab.org
     steps:
       - uses: actions/checkout@v7
-      - name: Test deploy script
-        run: |
-          python3 scripts/test_deploy_truenas.py
-          python3 scripts/test_registry_digest.py
       - name: Check deploy secrets
         id: secrets
         env:
