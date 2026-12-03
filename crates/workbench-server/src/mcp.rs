@@ -998,6 +998,8 @@ impl ServerHandler for WorkbenchHandler {
         let mut info = rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()
                 .enable_tools()
+                .enable_resources()
+                .enable_prompts()
                 .build(),
         );
         info.protocol_version = rmcp::model::ProtocolVersion::V_2026_07_28;
@@ -1044,6 +1046,369 @@ impl ServerHandler for WorkbenchHandler {
             )),
         }
     }
+
+    async fn list_resources(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::ListResourcesResult, ErrorData> {
+        Ok(
+            rmcp::model::ListResourcesResult::with_all_items(self.root_resources())
+                .with_ttl_ms(30_000)
+                .with_cache_scope(rmcp::model::CacheScope::Public),
+        )
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::ListResourceTemplatesResult, ErrorData> {
+        Ok(
+            rmcp::model::ListResourceTemplatesResult::with_all_items(self.resource_templates())
+                .with_ttl_ms(30_000)
+                .with_cache_scope(rmcp::model::CacheScope::Public),
+        )
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::ListPromptsResult, ErrorData> {
+        Ok(
+            rmcp::model::ListPromptsResult::with_all_items(self.prompts())
+                .with_ttl_ms(300_000)
+                .with_cache_scope(rmcp::model::CacheScope::Public),
+        )
+    }
+
+    async fn get_prompt(
+        &self,
+        request: rmcp::model::GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::GetPromptResponse, ErrorData> {
+        self.prompt(request).map(Into::into)
+    }
+
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::ReadResourceResponse, ErrorData> {
+        let (mime_type, text) = self.read_resource_value(&request.uri).await?;
+        Ok(
+            rmcp::model::ReadResourceResult::new(vec![rmcp::model::ResourceContents::text(
+                text,
+                request.uri,
+            )
+            .with_mime_type(mime_type)])
+            .with_ttl_ms(0)
+            .with_cache_scope(rmcp::model::CacheScope::Private)
+            .into(),
+        )
+    }
+}
+
+impl WorkbenchHandler {
+    fn prompts(&self) -> Vec<rmcp::model::Prompt> {
+        let argument = |name: &str, description: &str, required: bool| {
+            rmcp::model::PromptArgument::new(name)
+                .with_description(description)
+                .with_required(required)
+        };
+        vec![
+            rmcp::model::Prompt::new(
+                "ship_feature",
+                Some("Ship a feature through the factory."),
+                Some(vec![
+                    argument("description", "What to build.", true),
+                    argument("project_slug", "Project to build into.", false),
+                ]),
+            )
+            .with_title("Ship a feature"),
+            rmcp::model::Prompt::new(
+                "fix_failed_attempt",
+                Some("Diagnose a failed attempt and retry it."),
+                Some(vec![argument("attempt_id", "Failed attempt UUID.", true)]),
+            )
+            .with_title("Fix a failed attempt"),
+            rmcp::model::Prompt::new(
+                "triage_board",
+                Some("Summarize a project's board and suggest moves."),
+                Some(vec![argument("project_slug", "Project to triage.", true)]),
+            )
+            .with_title("Triage the board"),
+            rmcp::model::Prompt::new(
+                "review_deployment",
+                Some("Verify a project's deployed app and report."),
+                Some(vec![argument("project_slug", "Project to review.", true)]),
+            )
+            .with_title("Review a deployment"),
+        ]
+    }
+
+    fn prompt(
+        &self,
+        request: rmcp::model::GetPromptRequestParams,
+    ) -> std::result::Result<rmcp::model::GetPromptResult, ErrorData> {
+        let arguments = request.arguments.unwrap_or_default();
+        let required = |key: &str| {
+            arguments
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        format!("`{key}` is required for {}", request.name),
+                        None,
+                    )
+                })
+        };
+        let project_line = |slug: Option<&str>| {
+            match slug {
+            Some(slug) => format!("Use project `{slug}` (resource: workbench://projects/{slug})."),
+            None => "Find an existing project with `list_projects` or `get_project`, or create one with `create_project`.".to_string(),
+        }
+        };
+        let (description, text) = match request.name.as_str() {
+            "ship_feature" => {
+                let description = required("description")?;
+                let slug = arguments.get("project_slug").and_then(Value::as_str);
+                (
+                    "Ship a feature through the factory",
+                    format!(
+                        "Ship this feature with the workbench factory.\n\n{}\n\n1. Call `submit_attempt` with the project id and this prompt: {description}\n2. Call `wait_for_attempt` until the attempt is deployed or failed.\n3. Report the deployment URL, or the error if it failed.",
+                        project_line(slug)
+                    ),
+                )
+            }
+            "fix_failed_attempt" => {
+                let attempt_id = required("attempt_id")?;
+                (
+                    "Diagnose and retry a failed attempt",
+                    format!(
+                        "Diagnose the failed attempt `{attempt_id}`.\n\n1. Read `workbench://attempts/{attempt_id}` and `workbench://attempts/{attempt_id}/logs`.\n2. Explain the failure in one paragraph.\n3. Submit a corrected attempt on the same project with `submit_attempt`.\n4. Call `wait_for_attempt` until it is terminal, then report the URL or the new error."
+                    ),
+                )
+            }
+            "triage_board" => {
+                let slug = required("project_slug")?;
+                (
+                    "Triage a project's board",
+                    format!(
+                        "Triage project `{slug}`.\n\n1. Read `workbench://projects/{slug}/board` and call `get_overview`.\n2. Summarize what is running and what needs attention.\n3. Recommend the next moves. Do not change state unless asked."
+                    ),
+                )
+            }
+            "review_deployment" => {
+                let slug = required("project_slug")?;
+                (
+                    "Review a deployed project",
+                    format!(
+                        "Review project `{slug}`.\n\n1. Read `workbench://projects/{slug}` and `workbench://projects/{slug}/board`.\n2. Fetch the project's app URL and check that it serves the deployed page.\n3. Report the URL, the latest attempt stage, and any mismatch."
+                    ),
+                )
+            }
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown prompt: {other}"),
+                    None,
+                ))
+            }
+        };
+        Ok(
+            rmcp::model::GetPromptResult::new(vec![rmcp::model::PromptMessage::new_text(
+                rmcp::model::Role::User,
+                text,
+            )])
+            .with_description(description),
+        )
+    }
+
+    fn root_resources(&self) -> Vec<rmcp::model::Resource> {
+        let entries = [
+            ("workbench://projects", "projects", "Live projects"),
+            ("workbench://deliveries", "deliveries", "Webhook deliveries"),
+            ("workbench://agents", "agents", "Agent definitions"),
+            ("workbench://skills", "skills", "Reusable skills"),
+            ("workbench://triggers", "triggers", "Event triggers"),
+            ("workbench://runs", "runs", "Event-agent runs"),
+        ];
+        entries
+            .into_iter()
+            .map(|(uri, name, title)| {
+                rmcp::model::Resource::new(uri, name)
+                    .with_title(title)
+                    .with_description(title)
+                    .with_mime_type("application/json")
+            })
+            .collect()
+    }
+
+    fn resource_templates(&self) -> Vec<rmcp::model::ResourceTemplate> {
+        let entries = [
+            ("workbench://projects/{slug}", "project", "One project"),
+            (
+                "workbench://projects/{slug}/board",
+                "project-board",
+                "A project's board",
+            ),
+            (
+                "workbench://projects/{slug}/attempts",
+                "project-attempts",
+                "A project's attempts",
+            ),
+            ("workbench://attempts/{id}", "attempt", "One attempt"),
+            (
+                "workbench://attempts/{id}/logs",
+                "attempt-logs",
+                "One attempt's logs",
+            ),
+            ("workbench://deliveries/{id}", "delivery", "One delivery"),
+            ("workbench://agents/{name}", "agent", "One agent"),
+            ("workbench://skills/{name}", "skill", "One skill"),
+            ("workbench://triggers/{id}", "trigger", "One trigger"),
+            ("workbench://runs/{id}", "run", "One run"),
+        ];
+        entries
+            .into_iter()
+            .map(|(template, name, title)| {
+                rmcp::model::ResourceTemplate::new(template, name)
+                    .with_title(title)
+                    .with_description(title)
+            })
+            .collect()
+    }
+
+    async fn read_resource_value(
+        &self,
+        uri: &str,
+    ) -> std::result::Result<(&'static str, String), ErrorData> {
+        let path = uri
+            .strip_prefix("workbench://")
+            .ok_or_else(|| resource_not_found(uri))?;
+        let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        if segments.iter().any(|part| part.contains('?')) {
+            return Err(resource_not_found(uri));
+        }
+        match segments.as_slice() {
+            ["projects"] => self.json(self.toolset.factory.list_projects().await).await,
+            ["projects", slug] => {
+                let project = self
+                    .toolset
+                    .factory
+                    .get_project_by_slug(slug)
+                    .await
+                    .map_err(|err| ErrorData::internal_error(err.to_string(), None))?
+                    .ok_or_else(|| resource_not_found(uri))?;
+                self.json(Ok(project)).await
+            }
+            ["projects", slug, "board"] => {
+                let project = self
+                    .project_by_slug(slug)
+                    .await
+                    .ok_or_else(|| resource_not_found(uri))?;
+                self.json(self.toolset.factory.board(project.id).await)
+                    .await
+            }
+            ["projects", slug, "attempts"] => {
+                let project = self
+                    .project_by_slug(slug)
+                    .await
+                    .ok_or_else(|| resource_not_found(uri))?;
+                self.json(self.toolset.factory.list_attempts(project.id).await)
+                    .await
+            }
+            ["attempts", id] => {
+                let id = uuid(id).ok_or_else(|| resource_not_found(uri))?;
+                self.json(self.toolset.factory.get_attempt(id).await).await
+            }
+            ["attempts", id, "logs"] => {
+                let id = uuid(id).ok_or_else(|| resource_not_found(uri))?;
+                let attempt = self
+                    .toolset
+                    .factory
+                    .get_attempt(id)
+                    .await
+                    .map_err(|_| resource_not_found(uri))?;
+                Ok(("text/markdown", attempt_logs(&attempt)))
+            }
+            ["deliveries"] => {
+                self.json(self.toolset.factory.list_deliveries().await)
+                    .await
+            }
+            ["deliveries", id] => {
+                let id = uuid(id).ok_or_else(|| resource_not_found(uri))?;
+                self.json(self.toolset.factory.get_delivery(id).await).await
+            }
+            ["agents"] => self.json(self.toolset.factory.list_agents().await).await,
+            ["agents", name] => self.json(self.toolset.factory.get_agent(name).await).await,
+            ["skills"] => self.json(self.toolset.factory.list_skills().await).await,
+            ["skills", name] => self.json(self.toolset.factory.get_skill(name).await).await,
+            ["triggers"] => self.json(self.toolset.factory.list_triggers().await).await,
+            ["triggers", id] => {
+                let id = uuid(id).ok_or_else(|| resource_not_found(uri))?;
+                self.json(self.toolset.factory.get_trigger(id).await).await
+            }
+            ["runs"] => self.json(self.toolset.factory.list_runs().await).await,
+            ["runs", id] => {
+                let id = uuid(id).ok_or_else(|| resource_not_found(uri))?;
+                self.json(self.toolset.factory.get_run(id).await).await
+            }
+            _ => Err(resource_not_found(uri)),
+        }
+    }
+
+    async fn project_by_slug(&self, slug: &str) -> Option<workbench_core::Project> {
+        self.toolset
+            .factory
+            .get_project_by_slug(slug)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn json<T: serde::Serialize>(
+        &self,
+        value: workbench_core::Result<T>,
+    ) -> std::result::Result<(&'static str, String), ErrorData> {
+        let value = value.map_err(|_| ErrorData::internal_error("read failed", None))?;
+        let text = serde_json::to_string_pretty(&value)
+            .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
+        Ok(("application/json", text))
+    }
+}
+
+fn uuid(value: &str) -> Option<Uuid> {
+    Uuid::parse_str(value).ok()
+}
+
+fn resource_not_found(uri: &str) -> ErrorData {
+    ErrorData::resource_not_found(
+        format!("resource not found: {uri}"),
+        Some(json!({ "uri": uri })),
+    )
+}
+
+fn attempt_logs(attempt: &Attempt) -> String {
+    let mut text = format!(
+        "# Attempt {}\n\n- project: {}\n- stage: {}\n- created: {}\n",
+        attempt.id,
+        attempt.project_id,
+        attempt.stage.as_str(),
+        attempt.created_at
+    );
+    if let Some(error) = &attempt.error {
+        text.push_str(&format!("\n**Error:** {error}\n"));
+    }
+    text.push_str("\n## Logs\n\n");
+    for line in &attempt.logs {
+        text.push_str(&format!("- {} {}\n", line.at, line.message));
+    }
+    text
 }
 
 /// MCP stdio transport: one JSON-RPC message per line, responses on stdout,

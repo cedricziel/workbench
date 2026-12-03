@@ -474,6 +474,15 @@ Agent, skill, and trigger management (`list`, `create`, `get`, `update`,
 `list_runs`, `get_run`) are generated from the same registry. Webhook ingress
 has no MCP tool.
 
+Prompts (`ship_feature`, `fix_failed_attempt`, `triage_board`, `review_deployment`) are user-invoked workflows over the same tools and resources.
+
+Resources mirror the same state without a tool call. `workbench://projects`,
+`workbench://deliveries`, `workbench://agents`, `workbench://skills`,
+`workbench://triggers`, and `workbench://runs` list the roots; templates cover
+one project, its board and attempts, one attempt and its logs, and one of each
+other entity. Reads return JSON, or Markdown for logs, with `cacheScope`
+`private`. Unknown resources are `-32602`.
+
 Successful results carry the JSON as text content and the exact value as
 `structuredContent`; arrays stay arrays. Every result includes
 `resultType: "complete"`. Each tool advertises a `title`, `readOnlyHint`, a
