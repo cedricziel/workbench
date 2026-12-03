@@ -21,9 +21,9 @@ push to main
         ├─ call_method("app.create", custom_app + structured compose config)
         │        → poll job
         ├─ apps(op="show") until RUNNING
-        ├─ optional /api/health check on WORKBENCH_PUBLIC_URL
-        └─ apps(op="containers") + app.image.query → running image and
-           digest must match IMAGE and EXPECTED_DIGEST
+        ├─ apps(op="containers") + app.image.query → running image and
+        │  digest must match IMAGE and EXPECTED_DIGEST
+        └─ /api/health on WORKBENCH_PUBLIC_URL → must report EXPECTED_COMMIT
 ```
 
 All deploys use the same script, locally or in CI:
@@ -112,9 +112,10 @@ Add the secrets:
 | `WORKBENCH_FORGEJO_OWNER` | Organization that owns generated repositories; must exist.                                                                 |
 | `WORKBENCH_FORGEJO_TOKEN` | Organization token with `write:organization` and `write:repository`.                                                       |
 
-The workflow skips the deploy when any of `REGISTRY_USER`, `REGISTRY_TOKEN`,
-`TRUENAS_API_KEY`, or the three Forgejo secrets is missing; workbench needs all
-of them in production. `WORKBENCH_FORGEJO_REPO_PREFIX` is optional and defaults
+The deploy job fails, naming each one, when any of `REGISTRY_USER`,
+`REGISTRY_TOKEN`, `TRUENAS_API_KEY`, the three Forgejo secrets, or
+`WORKBENCH_PUBLIC_URL` is empty, on a push to `main` and on a manual run alike.
+It never skips: a green run means the commit shipped. `WORKBENCH_FORGEJO_REPO_PREFIX` is optional and defaults
 to `workbench-`; set it as a repository variable if you need another prefix.
 
 The token is passed to the container through the generated app configuration
@@ -190,8 +191,10 @@ The app binds host port `30087` by default (`WORKBENCH_PORT` overrides it when
 running the script manually). Change the workflow env or the variable if that
 port is taken on hive.
 
-`WORKBENCH_PUBLIC_URL` is optional; when set, the script polls
-`<url>/api/health` after the app is RUNNING.
+`WORKBENCH_PUBLIC_URL` is required in CI: the script polls `<url>/api/health`
+after the app is RUNNING and requires it to report the deployed commit (see
+[Build identity](#build-identity)). Run by hand without `EXPECTED_COMMIT`, it
+is optional and any HTTP 200 passes.
 
 ## First deploy
 
@@ -246,6 +249,35 @@ logs `verified <image> running with digest <digest>` and, when
 `GITHUB_STEP_SUMMARY` is set, writes the image, digest, and previous image
 there.
 
+## Build identity
+
+The binary is built with the commit and build time (`GIT_SHA` and `BUILD_TIME`
+build arguments, `unknown` for a plain `docker build .` or `cargo build`), and
+`GET /api/health` reports them:
+
+```json
+{"status":"ok","projects":1,"attempts":0,"version":"0.1.0","commit":"<40-hex sha>","built_at":"2026-12-03T19:41:10Z"}
+```
+
+MCP `server_info` and `/mcp/server-card` report `<version>+<sha7>` (for
+example `0.1.0+f08fb41`), and that string is the ETag of the public JSON
+documents, so clients revalidate on every new build. The image carries the OCI
+labels `org.opencontainers.image.revision` (the commit) and
+`org.opencontainers.image.version`; CI checks the revision label before it
+pushes.
+
+`EXPECTED_COMMIT` (40 hex, requires `WORKBENCH_PUBLIC_URL`) makes the script
+poll `<url>/api/health` until it reports that commit, after the digest check.
+The old container answering with another commit keeps the poll going; at
+`DEPLOY_TIMEOUT` the deploy fails with `health check failed: <url> reported
+<what it saw> after <n>s, expected commit <sha>; previous image was <image>`.
+CI sets it to the deployed SHA, which for a rollback is the image's SHA.
+
+After a successful deploy CI writes a commit status with context
+`deploy/hive` on the deployed SHA, so what shipped is queryable:
+`GET <forgejo>/api/v1/repos/<owner>/<repo>/commits/<sha>/statuses`. The live
+answer to "what is running" is `GET <public url>/api/health`.
+
 ## Behavior and limits
 
 - **Persistence:** the compose file runs a `postgres` service with the named
@@ -280,7 +312,10 @@ there.
   the registry, takes its digest as `EXPECTED_DIGEST`, and deploys through the
   same script and verification. There is no automatic rollback. The older
   binary runs against the current database, so roll back only across
-  non-destructive migrations; otherwise start from a fresh database.
+  non-destructive migrations; otherwise start from a fresh database. An image
+  built before the build identity has no `commit` in `/api/health`, so rolling
+  back to one runs it and then fails the commit check
+  (`reported no commit field`).
 - **Security:** set `WORKBENCH_AUTH=oidc` before exposing the app. Without it
   the HTTP API and MCP are open, and generated apps are served from the same
   surface. Keep `TRUENAS_API_KEY`, `WORKBENCH_FORGEJO_TOKEN`,
