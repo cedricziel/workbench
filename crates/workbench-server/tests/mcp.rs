@@ -855,3 +855,94 @@ async fn resources_expose_projects_attempts_and_logs() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(missing["error"]["code"], -32602);
 }
+
+#[tokio::test]
+async fn prompts_describe_factory_workflows() {
+    let (server, _dir, _db) = test_server().await;
+
+    let (status, listed) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "prompts/list",
+            "params": { "_meta": modern_meta() }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let names: Vec<&str> = listed["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|prompt| prompt["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "ship_feature",
+            "fix_failed_attempt",
+            "triage_board",
+            "review_deployment"
+        ]
+    );
+
+    let (status, prompt) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "prompts/get",
+            "params": {
+                "name": "ship_feature",
+                "arguments": { "description": "add a contact page", "project_slug": "shop" },
+                "_meta": modern_meta()
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("add a contact page"), "{text}");
+    assert!(text.contains("workbench://projects/shop"), "{text}");
+    assert_eq!(
+        prompt["result"]["description"],
+        "Ship a feature through the factory"
+    );
+
+    let (status, missing) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "prompts/get",
+            "params": {
+                "name": "ship_feature",
+                "arguments": {},
+                "_meta": modern_meta()
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing["error"]["code"], -32602);
+
+    let (status, unknown) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "prompts/get",
+            "params": {
+                "name": "missing",
+                "arguments": {},
+                "_meta": modern_meta()
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unknown["error"]["code"], -32602);
+}

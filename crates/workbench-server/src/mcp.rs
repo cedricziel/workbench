@@ -999,6 +999,7 @@ impl ServerHandler for WorkbenchHandler {
             rmcp::model::ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                .enable_prompts()
                 .build(),
         );
         info.protocol_version = rmcp::model::ProtocolVersion::V_2026_07_28;
@@ -1070,6 +1071,26 @@ impl ServerHandler for WorkbenchHandler {
         )
     }
 
+    async fn list_prompts(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::ListPromptsResult, ErrorData> {
+        Ok(
+            rmcp::model::ListPromptsResult::with_all_items(self.prompts())
+                .with_ttl_ms(300_000)
+                .with_cache_scope(rmcp::model::CacheScope::Public),
+        )
+    }
+
+    async fn get_prompt(
+        &self,
+        request: rmcp::model::GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::GetPromptResponse, ErrorData> {
+        self.prompt(request).map(Into::into)
+    }
+
     async fn read_resource(
         &self,
         request: rmcp::model::ReadResourceRequestParams,
@@ -1090,6 +1111,123 @@ impl ServerHandler for WorkbenchHandler {
 }
 
 impl WorkbenchHandler {
+    fn prompts(&self) -> Vec<rmcp::model::Prompt> {
+        let argument = |name: &str, description: &str, required: bool| {
+            rmcp::model::PromptArgument::new(name)
+                .with_description(description)
+                .with_required(required)
+        };
+        vec![
+            rmcp::model::Prompt::new(
+                "ship_feature",
+                Some("Ship a feature through the factory."),
+                Some(vec![
+                    argument("description", "What to build.", true),
+                    argument("project_slug", "Project to build into.", false),
+                ]),
+            )
+            .with_title("Ship a feature"),
+            rmcp::model::Prompt::new(
+                "fix_failed_attempt",
+                Some("Diagnose a failed attempt and retry it."),
+                Some(vec![argument("attempt_id", "Failed attempt UUID.", true)]),
+            )
+            .with_title("Fix a failed attempt"),
+            rmcp::model::Prompt::new(
+                "triage_board",
+                Some("Summarize a project's board and suggest moves."),
+                Some(vec![argument("project_slug", "Project to triage.", true)]),
+            )
+            .with_title("Triage the board"),
+            rmcp::model::Prompt::new(
+                "review_deployment",
+                Some("Verify a project's deployed app and report."),
+                Some(vec![argument("project_slug", "Project to review.", true)]),
+            )
+            .with_title("Review a deployment"),
+        ]
+    }
+
+    fn prompt(
+        &self,
+        request: rmcp::model::GetPromptRequestParams,
+    ) -> std::result::Result<rmcp::model::GetPromptResult, ErrorData> {
+        let arguments = request.arguments.unwrap_or_default();
+        let required = |key: &str| {
+            arguments
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        format!("`{key}` is required for {}", request.name),
+                        None,
+                    )
+                })
+        };
+        let project_line = |slug: Option<&str>| {
+            match slug {
+            Some(slug) => format!("Use project `{slug}` (resource: workbench://projects/{slug})."),
+            None => "Find an existing project with `list_projects` or `get_project`, or create one with `create_project`.".to_string(),
+        }
+        };
+        let (description, text) = match request.name.as_str() {
+            "ship_feature" => {
+                let description = required("description")?;
+                let slug = arguments.get("project_slug").and_then(Value::as_str);
+                (
+                    "Ship a feature through the factory",
+                    format!(
+                        "Ship this feature with the workbench factory.\n\n{}\n\n1. Call `submit_attempt` with the project id and this prompt: {description}\n2. Call `wait_for_attempt` until the attempt is deployed or failed.\n3. Report the deployment URL, or the error if it failed.",
+                        project_line(slug)
+                    ),
+                )
+            }
+            "fix_failed_attempt" => {
+                let attempt_id = required("attempt_id")?;
+                (
+                    "Diagnose and retry a failed attempt",
+                    format!(
+                        "Diagnose the failed attempt `{attempt_id}`.\n\n1. Read `workbench://attempts/{attempt_id}` and `workbench://attempts/{attempt_id}/logs`.\n2. Explain the failure in one paragraph.\n3. Submit a corrected attempt on the same project with `submit_attempt`.\n4. Call `wait_for_attempt` until it is terminal, then report the URL or the new error."
+                    ),
+                )
+            }
+            "triage_board" => {
+                let slug = required("project_slug")?;
+                (
+                    "Triage a project's board",
+                    format!(
+                        "Triage project `{slug}`.\n\n1. Read `workbench://projects/{slug}/board` and call `get_overview`.\n2. Summarize what is running and what needs attention.\n3. Recommend the next moves. Do not change state unless asked."
+                    ),
+                )
+            }
+            "review_deployment" => {
+                let slug = required("project_slug")?;
+                (
+                    "Review a deployed project",
+                    format!(
+                        "Review project `{slug}`.\n\n1. Read `workbench://projects/{slug}` and `workbench://projects/{slug}/board`.\n2. Fetch the project's app URL and check that it serves the deployed page.\n3. Report the URL, the latest attempt stage, and any mismatch."
+                    ),
+                )
+            }
+            other => {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown prompt: {other}"),
+                    None,
+                ))
+            }
+        };
+        Ok(
+            rmcp::model::GetPromptResult::new(vec![rmcp::model::PromptMessage::new_text(
+                rmcp::model::Role::User,
+                text,
+            )])
+            .with_description(description),
+        )
+    }
+
     fn root_resources(&self) -> Vec<rmcp::model::Resource> {
         let entries = [
             ("workbench://projects", "projects", "Live projects"),

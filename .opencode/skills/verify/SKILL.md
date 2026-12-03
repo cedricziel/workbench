@@ -145,6 +145,14 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"workbench://projects/$SLUG\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}" \
   | python3 -c 'import json,sys; text=json.load(sys.stdin)["result"]["contents"][0]["text"]; assert json.loads(text)["slug"] == sys.argv[1]' "$SLUG"
 
+curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -H 'mcp-protocol-version: 2026-07-28' \
+  -H 'mcp-method: prompts/list' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"prompts/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
+  | python3 -c 'import json,sys; names=[p["name"] for p in json.load(sys.stdin)["result"]["prompts"]]; assert "ship_feature" in names, names'
+
 if [ -n "${WORKBENCH_MODEL_API_KEY:-}" ]; then
   curl -sS -N --max-time 120 "http://127.0.0.1:$PORT/api/chat" \
     -H 'content-type: application/json' \
