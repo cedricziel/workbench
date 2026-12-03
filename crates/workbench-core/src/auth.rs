@@ -98,6 +98,10 @@ pub struct RequestCredentials {
 #[async_trait]
 pub trait AuthProvider: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Issuer used for MCP protected-resource metadata, when the provider has one.
+    fn issuer(&self) -> Option<&str> {
+        None
+    }
     async fn begin(&self) -> Result<AuthorizationStart>;
     async fn complete(&self, code: &str, pending: &PendingLogin) -> Result<CompletedLogin>;
     async fn logout_url(&self, id_token: Option<&str>) -> Option<String>;
@@ -287,6 +291,10 @@ impl AuthService {
 
     pub fn provider_name(&self) -> &'static str {
         self.provider.name()
+    }
+
+    pub fn issuer(&self) -> Option<&str> {
+        self.provider.issuer()
     }
 
     pub fn cookie_secure(&self) -> bool {

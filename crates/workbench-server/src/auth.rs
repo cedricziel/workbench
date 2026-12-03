@@ -192,6 +192,7 @@ fn is_public(path: &str) -> bool {
             | "/webhooks/github"
             | "/mcp/server-card"
             | "/.well-known/ai-catalog.json"
+            | "/.well-known/oauth-protected-resource"
     )
 }
 

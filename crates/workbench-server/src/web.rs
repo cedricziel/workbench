@@ -57,6 +57,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/mcp/server-card", get(server_card))
         .route("/.well-known/ai-catalog.json", get(ai_catalog))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth_protected_resource),
+        )
         .route("/openapi.json", get(openapi))
         .route("/auth/login", get(auth::login))
         .route("/auth/callback", get(auth::callback))
@@ -159,6 +163,22 @@ async fn ui_asset(AxumPath(path): AxumPath<String>) -> Response {
         .header(header::CONTENT_TYPE, content_type(Path::new(&path)))
         .body(Body::from(file.contents()))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// RFC 9728 protected-resource metadata for MCP authorization discovery.
+async fn oauth_protected_resource(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(base) = public_base(&headers) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some(issuer) = state.auth.as_ref().and_then(|auth| auth.issuer()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let document = json!({
+        "resource": format!("{base}/mcp"),
+        "authorization_servers": [issuer],
+        "bearer_methods_supported": ["header"]
+    });
+    public_json(&headers, "application/json", document)
 }
 
 /// Public, cacheable identity and connection metadata for this server.

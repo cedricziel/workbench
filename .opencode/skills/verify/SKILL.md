@@ -206,6 +206,9 @@ sleep 0.7
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/projects")" = "401" ]
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")" = "302" ]
 
+curl -fsS "http://127.0.0.1:$PORT/.well-known/oauth-protected-resource" \
+  | python3 -c 'import json,sys; doc=json.load(sys.stdin); assert doc["authorization_servers"], doc'
+
 # Bearer token works for the API, MCP, and identity endpoint.
 curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/api/projects"
 curl -fsS -H 'authorization: Bearer smoke-token' \

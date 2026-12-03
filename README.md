@@ -92,6 +92,8 @@ or a slug. Renaming changes only the display name; deleting is a soft delete
 that hides the project and its app URL while keeping its records, repository,
 and deployments.
 
+When authentication is enabled, `/.well-known/oauth-protected-resource` publishes the MCP resource and OIDC issuer for RFC 9728 clients.
+
 `GET /mcp/server-card` publishes a Server Card (and `/.well-known/ai-catalog.json` an AI Catalog entry) so clients can discover the endpoint, protocol version, and repository before connecting.
 
 When a client declares the `io.modelcontextprotocol/tasks` extension, `submit_attempt` and `start_work_item` return a task handle instead of blocking; poll it with `tasks/get` and cancel with `tasks/cancel`. `wait_for_attempt` stays for clients without the extension.

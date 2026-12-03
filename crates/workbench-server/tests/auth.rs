@@ -402,3 +402,22 @@ async fn disabled_auth_keeps_the_surfaces_open() {
     assert_eq!(me["authenticated"], false);
     assert_eq!(me["mode"], "disabled");
 }
+
+#[tokio::test]
+async fn protected_resource_metadata_names_the_issuer() {
+    let fixture = auth_fixture().await;
+    let response = get(
+        &fixture.router,
+        "/.well-known/oauth-protected-resource",
+        &[("host", "workbench.local"), ("x-forwarded-proto", "https")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let document = json(response).await;
+    assert_eq!(document["resource"], "https://workbench.local/mcp");
+    assert_eq!(
+        document["authorization_servers"],
+        json!(["https://idp.example.test"])
+    );
+    assert_eq!(document["bearer_methods_supported"], json!(["header"]));
+}
