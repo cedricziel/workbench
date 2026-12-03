@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      image_sha:
+        description: >-
+          Roll back: deploy the image already built for this 40-hex commit SHA
+          instead of building. Leave empty to build and deploy this commit.
+        required: false
+        default: ''
+        type: string
 
 jobs:
   test:
@@ -67,11 +75,23 @@ jobs:
       - name: Console smoke test
         run: cd ui && pnpm test:e2e
 
+  deploy-scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: ghcr.io/catthehacker/ubuntu:act-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test deploy scripts
+        run: |
+          python3 scripts/test_deploy_truenas.py
+          python3 scripts/test_registry_digest.py
+
   deploy:
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'workflow_dispatch'
-    needs: [test, ui]
+    needs: [test, ui, deploy-scripts]
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/catthehacker/ubuntu:act-latest
@@ -81,8 +101,6 @@ jobs:
       REGISTRY: code.58lab.org
     steps:
       - uses: actions/checkout@v7
-      - name: Test deploy script
-        run: python3 scripts/test_deploy_truenas.py
       - name: Check deploy secrets
         id: secrets
         env:
@@ -107,14 +125,40 @@ jobs:
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Build and push image
+      - name: Select image
+        id: target
         if: steps.secrets.outputs.ready == 'true'
+        env:
+          # Passed through the environment, never interpolated into the script.
+          IMAGE_SHA: ${{ github.event.inputs.image_sha }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          if [ -z "$IMAGE_SHA" ]; then
+            echo "rollback=false" >> "$GITHUB_OUTPUT"
+            echo "sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$IMAGE_SHA" in
+            *[!0-9a-f]*) bad=1 ;;
+            *) bad=0 ;;
+          esac
+          if [ "$bad" -ne 0 ] || [ "${#IMAGE_SHA}" -ne 40 ]; then
+            echo "::error::image_sha must be a 40-character lowercase hex commit SHA"
+            exit 1
+          fi
+          echo "rollback=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$IMAGE_SHA" >> "$GITHUB_OUTPUT"
+      - name: Build and push image
+        id: build
+        if: steps.secrets.outputs.ready == 'true' && steps.target.outputs.rollback != 'true'
         env:
           REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         run: |
           set -eu
-          IMAGE="$REGISTRY/${{ github.repository }}"
+          REPOSITORY="${{ github.repository }}"
+          IMAGE="$REGISTRY/$REPOSITORY"
           echo "$REGISTRY_TOKEN" | docker login "$REGISTRY" -u "$REGISTRY_USER" --password-stdin
           # The runner's buildx uses the docker-container driver; without
           # --load the image stays in the build cache and the deploy step
@@ -122,10 +166,29 @@ jobs:
           docker build --load -t "$IMAGE:latest" -t "$IMAGE:${{ github.sha }}" .
           docker push "$IMAGE:latest"
           docker push "$IMAGE:${{ github.sha }}"
+          # The digest the registry serves for the SHA tag is what the deploy
+          # step requires hive to be running.
+          digest="$(scripts/registry-digest.sh "$REPOSITORY" "${{ github.sha }}")"
+          echo "Pushed $IMAGE:${{ github.sha }} as $digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Verify rollback image
+        id: rollback
+        if: steps.secrets.outputs.ready == 'true' && steps.target.outputs.rollback == 'true'
+        env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          IMAGE_SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          set -eu
+          digest="$(scripts/registry-digest.sh "${{ github.repository }}" "$IMAGE_SHA")"
+          echo "Rolling back to $IMAGE_SHA ($digest)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Deploy to hive
         if: steps.secrets.outputs.ready == 'true'
         env:
           TRUENAS_API_KEY: ${{ secrets.TRUENAS_API_KEY }}
+          DEPLOY_SHA: ${{ steps.target.outputs.sha }}
+          EXPECTED_DIGEST: ${{ steps.build.outputs.digest || steps.rollback.outputs.digest }}
           WORKBENCH_DEPLOY_URL: https://hive-mcp.58lab.org/mcp
           WORKBENCH_FORGEJO_HOST: ${{ secrets.WORKBENCH_FORGEJO_HOST }}
           WORKBENCH_FORGEJO_OWNER: ${{ secrets.WORKBENCH_FORGEJO_OWNER }}
@@ -145,4 +208,8 @@ jobs:
           WORKBENCH_AUTH_API_TOKENS: ${{ secrets.WORKBENCH_AUTH_API_TOKENS }}
           WORKBENCH_PUBLIC_URL: ${{ secrets.WORKBENCH_PUBLIC_URL }}
         run: |
-          IMAGE="$REGISTRY/${{ github.repository }}:latest" scripts/deploy-truenas.sh
+          set -eu
+          # The app config must name the immutable SHA tag, never :latest, and
+          # the deploy must always prove the digest it expects.
+          [ -n "$EXPECTED_DIGEST" ] || { echo "::error::no image digest to verify"; exit 1; }
+          IMAGE="$REGISTRY/${{ github.repository }}:$DEPLOY_SHA" scripts/deploy-truenas.sh

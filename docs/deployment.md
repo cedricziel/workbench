@@ -9,17 +9,21 @@ push to main
   │
   ├─ CI: fmt, clippy, tests
   ├─ build container image
-  ├─ push code.58lab.org/cedricziel/workbench:latest (+ commit sha)
-  └─ scripts/deploy-truenas.sh → https://hive-mcp.58lab.org/mcp
+  ├─ push code.58lab.org/cedricziel/workbench:<commit-sha> (+ :latest)
+  ├─ read the digest the registry serves for :<commit-sha>
+  └─ scripts/deploy-truenas.sh  (IMAGE=…:<commit-sha>, EXPECTED_DIGEST=<digest>) → https://hive-mcp.58lab.org/mcp
         ├─ initialize → Mcp-Session-Id
         ├─ apps(op="show")            → exists?
+        ├─ apps(op="containers")      → running image, logged as the previous image
         ├─ app_pull_images(redeploy)  → poll jobs(op="show")
 
         │  (or, first install)
         ├─ call_method("app.create", custom_app + structured compose config)
         │        → poll job
         ├─ apps(op="show") until RUNNING
-        └─ optional /api/health check on WORKBENCH_PUBLIC_URL
+        ├─ optional /api/health check on WORKBENCH_PUBLIC_URL
+        └─ apps(op="containers") + app.image.query → running image and
+           digest must match IMAGE and EXPECTED_DIGEST
 ```
 
 All deploys use the same script, locally or in CI:
@@ -64,7 +68,8 @@ repository. Add these repository secrets (Settings → Actions → Secrets):
 | `REGISTRY_USER`  | Forgejo username.           |
 | `REGISTRY_TOKEN` | Token with `write:package`. |
 
-The workflow pushes `code.58lab.org/<owner>/<repo>:latest` and `:<commit-sha>`.
+The workflow pushes `code.58lab.org/<owner>/<repo>:<commit-sha>` and `:latest`.
+`:latest` is for humans; the deployed app always references the SHA tag.
 If the package is private, hive must authenticate to pull it: in TrueNAS, add
 the registry under **Apps → Configuration → Registries** with the same
 credentials. Making the package public avoids this.
@@ -211,7 +216,8 @@ served by `workbench mcp` (stdio).
 
 ```sh
 TRUENAS_API_KEY=... \
-IMAGE=code.58lab.org/cedricziel/workbench:latest \
+IMAGE=code.58lab.org/cedricziel/workbench:<commit-sha> \
+EXPECTED_DIGEST=sha256:<digest the registry serves for that tag> \
 WORKBENCH_FORGEJO_HOST=http://192.168.178.6:30142 \
 WORKBENCH_FORGEJO_OWNER=workbench \
 WORKBENCH_FORGEJO_TOKEN=... \
@@ -229,6 +235,17 @@ Useful optional variables: `WORKBENCH_DEPLOY_URL` (default
 `workbench-`), `WORKBENCH_PUBLIC_URL`, and `DEPLOY_TIMEOUT` (default 300s per
 wait phase).
 
+`EXPECTED_DIGEST` (`sha256:<64 hex>`) turns on release verification: after the
+app is `RUNNING` and healthy, the script requires exactly one running
+`workbench` container whose image is exactly `IMAGE`, and a local image on hive
+tagged `IMAGE` whose `repo_digests` contain `<repository>@<EXPECTED_DIGEST>`.
+Anything else, including an image hive does not list, fails the deploy with the
+expected and actual digests and the previous image. CI always sets it; leave it
+unset for a local deploy that does not need the proof. On success the script
+logs `verified <image> running with digest <digest>` and, when
+`GITHUB_STEP_SUMMARY` is set, writes the image, digest, and previous image
+there.
+
 ## Behavior and limits
 
 - **Persistence:** the compose file runs a `postgres` service with the named
@@ -244,9 +261,11 @@ wait phase).
   layout (`jobs/`, `apps/<uuid>/`, in-memory history) or a SQLite database.
   Point it at a fresh database — or remove the `workbench-db` volume — when
   upgrading from a layout that had one, and keep it fresh on rollback too.
-- **Image updates:** an existing app is updated with `app_pull_images` and
-  `redeploy: true`, so `:latest` is actually pulled. The script polls the
-  returned job and fails if it ends `FAILED` or `ABORTED`.
+- **Image updates:** an existing app is rewritten with the new `IMAGE` (a commit
+  SHA tag in CI), then `app_pull_images` with `redeploy: true` pulls it. The
+  script polls the returned job and fails if it ends `FAILED` or `ABORTED`.
+  Before the rewrite it reads the running `workbench` container's image and
+  logs `previous image: …`.
 - **Compose changes:** `app_pull_images` only pulls images and redeploys. Port,
   environment, or volume changes after the app exists are not applied
   automatically; update the app in the TrueNAS UI or delete it and let CI
@@ -254,10 +273,14 @@ wait phase).
 - **Failure handling:** a failed create or pull job, an `apps` tool error other
   than `ENOENT`, or a `CRASHED` app state aborts the deploy non-zero. `STOPPED`
   is treated as transient while compose recreates containers.
-- **Rollback:** each build is also tagged with its commit SHA, but the app runs
-  `:latest`. Revert the commit and push to roll back; the data directory from
-  the newer version is not compatible with the older job-based model, so start
-  fresh.
+- **Rollback:** every deploy names the commit SHA tag, and the previous image
+  is logged and written to the job summary. To roll back, run the `ci` workflow
+  manually (`workflow_dispatch`) with `image_sha` set to the 40-hex commit SHA
+  of an earlier build. The job skips the build, checks that the tag exists in
+  the registry, takes its digest as `EXPECTED_DIGEST`, and deploys through the
+  same script and verification. There is no automatic rollback. The older
+  binary runs against the current database, so roll back only across
+  non-destructive migrations; otherwise start from a fresh database.
 - **Security:** set `WORKBENCH_AUTH=oidc` before exposing the app. Without it
   the HTTP API and MCP are open, and generated apps are served from the same
   surface. Keep `TRUENAS_API_KEY`, `WORKBENCH_FORGEJO_TOKEN`,
@@ -268,9 +291,14 @@ wait phase).
 
 ```sh
 python3 scripts/test_deploy_truenas.py
+python3 scripts/test_registry_digest.py
 ```
 
-This runs the deploy script against a local mock MCP server and asserts the
+CI runs both in the `deploy-scripts` job on every event, pull requests included, and
+the `deploy` job needs it.
+
+The second script runs `registry-digest.sh` against a mock registry. The first runs the deploy script against a local mock MCP server and asserts the
 initialize/session handshake, authorization header, app lookup, image pull and
 job polling for an existing app, the structured `app.create` payload for a
-missing app, tool-error handling, and argument validation.
+missing app, tool-error handling, argument validation, and the digest verification (match,
+mismatch, wrong container image, image absent on hive, `EXPECTED_DIGEST` unset).

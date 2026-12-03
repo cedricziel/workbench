@@ -8,16 +8,52 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "deploy-truenas.sh")
-IMAGE = "registry.example/cedricziel/workbench:latest"
+REPO = "registry.example/cedricziel/workbench"
+IMAGE = f"{REPO}:0123456789abcdef0123456789abcdef01234567"
+PREVIOUS_IMAGE = "code.58lab.org/cedricziel/workbench:latest"
+DIGEST = "sha256:" + "a" * 64
+OTHER_DIGEST = "sha256:" + "b" * 64
 API_KEY = "test-key"
 FORGEJO_TOKEN = "secret-token"
 MODEL_API_KEY = "model-secret"
+
+
+# `apps(op="containers")` as hive really answers it (captured 2026-12-03): an
+# object keyed by container ID, not a list.
+REAL_CONTAINERS_ANSWER = {
+    "op": "containers",
+    "result": {
+        "0468f354...": {
+            "id": "0468f354...",
+            "image": "code.58lab.org/cedricziel/workbench:latest",
+            "service_name": "workbench",
+            "state": "running",
+        },
+        "1ea3e013...": {
+            "id": "1ea3e013...",
+            "image": "postgres:17-alpine",
+            "service_name": "postgres",
+            "state": "running",
+        },
+    },
+}
+
+
+def containers_answer(*containers):
+    return {
+        "op": "containers",
+        "result": {
+            f"id{n}": {"id": f"id{n}", **container}
+            for n, container in enumerate(containers)
+        },
+    }
 
 
 class MockState:
@@ -27,6 +63,13 @@ class MockState:
         self.created = False
         self.job_polls = {}
         self.requests = []
+        self.container_image = IMAGE
+        self.previous_containers = REAL_CONTAINERS_ANSWER
+        self.containers = None
+        self.deployed = False
+        self.image_tags = [IMAGE]
+        self.repo_digests = [f"{REPO}@{DIGEST}"]
+        self.unrelated_images = 3
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -127,18 +170,25 @@ class Handler(BaseHTTPRequestHandler):
                         is_error=True,
                     )
                 )
-            if arguments.get("op") == "config":
-                return self._send_sse(
-                    self._text_result(
-                        request_id,
+            if arguments.get("op") == "containers":
+                if not state.deployed:
+                    answer = state.previous_containers
+                elif state.containers is not None:
+                    answer = state.containers
+                else:
+                    answer = containers_answer(
                         {
-                            "revision": "rev-1",
-                            "result": {
-                                "services": {"workbench": {"environment": {}}}
-                            },
+                            "service_name": "postgres",
+                            "state": "running",
+                            "image": "postgres:17-alpine",
+                        },
+                        {
+                            "service_name": "workbench",
+                            "state": "running",
+                            "image": state.container_image,
                         },
                     )
-                )
+                return self._send_sse(self._text_result(request_id, answer))
             return self._send_sse(
                 self._text_result(
                     request_id,
@@ -165,7 +215,22 @@ class Handler(BaseHTTPRequestHandler):
                 )
             )
 
+        if name == "call_method" and arguments.get("method") == "app.image.query":
+            images = [
+                {"repo_tags": [f"{REPO}:other{n}"], "repo_digests": []}
+                for n in range(state.unrelated_images)
+            ]
+            if state.image_tags:
+                images.append(
+                    {
+                        "repo_tags": state.image_tags,
+                        "repo_digests": state.repo_digests,
+                    }
+                )
+            return self._send_sse(self._text_result(request_id, images))
+
         if name == "call_method":
+            state.deployed = True
             state.created = True
             return self._send_sse(
                 self._text_result(request_id, {"job_id": 200, "method": "app.create"})
@@ -187,8 +252,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._send_json(400, {"message": f"unknown tool {name}"})
 
 
-def run_script(mode):
+def run_script(mode, expected_digest=None, configure=None, summary_path=None):
     state = MockState(mode)
+    if configure:
+        configure(state)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.state = state
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -214,6 +281,12 @@ def run_script(mode):
             }
         )
         env.pop("WORKBENCH_PUBLIC_URL", None)
+        env.pop("EXPECTED_DIGEST", None)
+        env.pop("GITHUB_STEP_SUMMARY", None)
+        if expected_digest:
+            env["EXPECTED_DIGEST"] = expected_digest
+        if summary_path:
+            env["GITHUB_STEP_SUMMARY"] = summary_path
         result = subprocess.run(
             ["bash", SCRIPT],
             env=env,
@@ -372,6 +445,192 @@ class DeployScriptTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("APP_NAME must be lowercase", result.stderr)
 
+    def test_logs_previous_image(self):
+        result, _ = run_script("existing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"previous image: {PREVIOUS_IMAGE}", result.stderr)
+
+    def test_previous_image_comes_from_the_running_container(self):
+        def configure(state):
+            state.previous_containers = containers_answer(
+                {"service_name": "postgres", "state": "running", "image": "pg"},
+                {
+                    "service_name": "workbench",
+                    "state": "running",
+                    "image": f"{REPO}:feedface",
+                },
+            )
+
+        result, _ = run_script("existing", DIGEST, configure)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"previous image: {REPO}:feedface", result.stderr)
+
+    def test_previous_image_unknown_without_running_container(self):
+        def configure(state):
+            state.previous_containers = containers_answer()
+
+        result, _ = run_script("existing", configure=configure)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("previous image: unknown", result.stderr)
+
+    def test_real_containers_answer_yields_previous_image(self):
+        result, state = run_script("existing", DIGEST)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(state.previous_containers, REAL_CONTAINERS_ANSWER)
+        self.assertIn(
+            "previous image: code.58lab.org/cedricziel/workbench:latest",
+            result.stderr,
+        )
+
+    def test_previous_image_read_before_update(self):
+        _, state = run_script("existing")
+        order = [
+            (request["body"]["params"]["name"], request["body"]["params"]["arguments"])
+            for request in state.requests
+            if request["body"].get("method") == "tools/call"
+        ]
+        config = next(
+            i
+            for i, (n, a) in enumerate(order)
+            if n == "apps" and a.get("op") == "containers"
+        )
+        update = next(
+            i
+            for i, (n, a) in enumerate(order)
+            if n == "call_method" and a.get("method") == "app.update"
+        )
+        self.assertLess(config, update)
+
+    def test_first_install_has_no_previous_image(self):
+        result, _ = run_script("missing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("previous image: none (first install)", result.stderr)
+
+    def test_unset_digest_skips_verification(self):
+        result, state = run_script("existing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Only the pre-deploy read of the previous image, no verification read.
+        self.assertEqual(
+            len([c for c in tool_calls(state, "apps") if c.get("op") == "containers"]),
+            1,
+        )
+        self.assertFalse(
+            [
+                c
+                for c in tool_calls(state, "call_method")
+                if c.get("method") == "app.image.query"
+            ]
+        )
+        self.assertIn("skipping digest verification", result.stderr)
+
+    def test_matching_digest_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = os.path.join(tmp, "summary.md")
+            result, _ = run_script("existing", DIGEST, summary_path=summary)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(
+                f"deploy: verified {IMAGE} running with digest {DIGEST}", result.stderr
+            )
+            with open(summary) as handle:
+                text = handle.read()
+        self.assertIn(IMAGE, text)
+        self.assertIn(DIGEST, text)
+        self.assertIn(PREVIOUS_IMAGE, text)
+
+    def test_matching_digest_passes_on_first_install(self):
+        result, _ = run_script("missing", DIGEST)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("verified", result.stderr)
+
+    def test_digest_mismatch_fails(self):
+        result, _ = run_script("existing", OTHER_DIGEST)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("digest mismatch", result.stderr)
+        self.assertIn(f"expected {OTHER_DIGEST}", result.stderr)
+        self.assertIn(DIGEST, result.stderr)
+        self.assertIn(f"previous image was {PREVIOUS_IMAGE}", result.stderr)
+        self.assertNotIn("verified", result.stderr)
+
+    def test_digest_of_another_repository_fails(self):
+        def configure(state):
+            state.repo_digests = [f"registry.example/other/image@{DIGEST}"]
+
+        result, _ = run_script("existing", DIGEST, configure)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("digest mismatch", result.stderr)
+
+    def test_container_image_mismatch_fails(self):
+        def configure(state):
+            state.container_image = f"{REPO}:latest"
+
+        result, _ = run_script("existing", DIGEST, configure)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"expected {IMAGE!r}", result.stderr)
+        self.assertIn(f"previous image was {PREVIOUS_IMAGE}", result.stderr)
+
+    def test_missing_workbench_container_fails(self):
+        def configure(state):
+            state.containers = containers_answer(
+                {"service_name": "postgres", "state": "running", "image": "pg"}
+            )
+
+        result, _ = run_script("existing", DIGEST, configure)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exactly one running 'workbench' container", result.stderr)
+
+    def test_stopped_workbench_container_fails(self):
+        def configure(state):
+            state.containers = containers_answer(
+                {"service_name": "workbench", "state": "exited", "image": IMAGE}
+            )
+
+        result, _ = run_script("existing", DIGEST, configure)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exactly one running 'workbench' container", result.stderr)
+
+    def test_duplicate_workbench_containers_fail(self):
+        def configure(state):
+            state.containers = containers_answer(
+                {"service_name": "workbench", "state": "running", "image": IMAGE},
+                {"service_name": "workbench", "state": "running", "image": IMAGE},
+            )
+
+        result, _ = run_script("existing", DIGEST, configure)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exactly one running 'workbench' container", result.stderr)
+
+    def test_image_missing_on_hive_fails_closed(self):
+        def configure(state):
+            state.image_tags = []
+
+        result, _ = run_script("existing", DIGEST, configure)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no local image tagged", result.stderr)
+        self.assertIn(f"previous image was {PREVIOUS_IMAGE}", result.stderr)
+
+    def test_image_without_digests_fails_closed(self):
+        def configure(state):
+            state.repo_digests = []
+
+        result, _ = run_script("existing", DIGEST, configure)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("none reported", result.stderr)
+
+    def test_secrets_never_printed_when_verifying(self):
+        for digest in (DIGEST, OTHER_DIGEST):
+            result, _ = run_script("existing", digest)
+            output = result.stdout + result.stderr
+            for secret in (API_KEY, FORGEJO_TOKEN, MODEL_API_KEY):
+                self.assertNotIn(secret, output)
+
+    def test_rejects_malformed_expected_digest(self):
+        for value in ("latest", "sha256:abc", "sha256:" + "G" * 64, DIGEST + "0"):
+            env = self._base_env()
+            env["EXPECTED_DIGEST"] = value
+            result = self._run_direct(env)
+            self.assertNotEqual(result.returncode, 0, value)
+            self.assertIn("EXPECTED_DIGEST must be sha256:<64 hex>", result.stderr)
+
     def _base_env(self):
         env = dict(os.environ)
         for variable in (
@@ -381,6 +640,7 @@ class DeployScriptTest(unittest.TestCase):
             "APP_NAME",
             "WORKBENCH_DEPLOY_URL",
             "WORKBENCH_PUBLIC_URL",
+            "EXPECTED_DIGEST",
         ):
             env.pop(variable, None)
         env["TRUENAS_API_KEY"] = API_KEY
