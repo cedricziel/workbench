@@ -2,8 +2,8 @@ use crate::auth::{Identity, Session, SessionStore};
 use crate::domain::{
     Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId, ChatRole,
     Counts, Deployment, LogLine, MessageStatus, NewThreadMessage, Overview, Priority, Project,
-    ProjectId, ProjectOverview, Stage, StageCount, Thread, ThreadDetail, ThreadId, ThreadMessage,
-    WorkItem, WorkItemDetail, WorkItemId,
+    ProjectId, ProjectOverview, RepositoryOrigin, Stage, StageCount, Thread, ThreadDetail,
+    ThreadId, ThreadMessage, WorkItem, WorkItemDetail, WorkItemId,
 };
 use crate::ports::{BoardStore, ConversationStore, Store};
 use crate::{Error, Result};
@@ -33,11 +33,16 @@ CREATE TABLE IF NOT EXISTS projects (
   slug           text NOT NULL UNIQUE,
   name           text NOT NULL,
   repository_url text NOT NULL,
+  repository_origin text NOT NULL
+                 CHECK (repository_origin IN ('managed', 'attached')),
   url            text NOT NULL,
   created_at     timestamptz NOT NULL,
   updated_at     timestamptz NOT NULL,
   deleted_at     timestamptz
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS projects_repository_url_key
+  ON projects (repository_url);
 
 CREATE TABLE IF NOT EXISTS board_stages (
   seq                 bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
@@ -336,13 +341,14 @@ impl Store for PostgresStore {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             "INSERT INTO projects
-             (id, slug, name, repository_url, url, created_at, updated_at, deleted_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             (id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(project.id)
         .bind(&project.slug)
         .bind(&project.name)
         .bind(&project.repository_url)
+        .bind(project.repository_origin.as_str())
         .bind(&project.url)
         .bind(project.created_at)
         .bind(project.updated_at)
@@ -386,7 +392,7 @@ impl Store for PostgresStore {
 
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>> {
         let row = sqlx::query(
-            "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
+            "SELECT id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
              FROM projects WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(id)
@@ -398,7 +404,7 @@ impl Store for PostgresStore {
 
     async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
         let row = sqlx::query(
-            "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
+            "SELECT id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
              FROM projects WHERE slug = $1 AND deleted_at IS NULL",
         )
         .bind(slug)
@@ -408,9 +414,21 @@ impl Store for PostgresStore {
         row.as_ref().map(project_from_row).transpose()
     }
 
+    async fn get_project_by_repository_url(&self, repository_url: &str) -> Result<Option<Project>> {
+        let row = sqlx::query(
+            "SELECT id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
+             FROM projects WHERE repository_url = $1",
+        )
+        .bind(repository_url)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.as_ref().map(project_from_row).transpose()
+    }
+
     async fn list_projects(&self) -> Result<Vec<Project>> {
         let rows = sqlx::query(
-            "SELECT id, slug, name, repository_url, url, created_at, updated_at, deleted_at
+            "SELECT id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
              FROM projects WHERE deleted_at IS NULL ORDER BY seq DESC",
         )
         .fetch_all(&self.pool)
@@ -1619,11 +1637,18 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
 }
 
 fn project_from_row(row: &PgRow) -> Result<Project> {
+    let origin: String = row.try_get("repository_origin").map_err(db_err)?;
+    let repository_origin = RepositoryOrigin::parse(&origin).ok_or_else(|| {
+        Error::Store(format!(
+            "unknown repository origin {origin:?} in the database"
+        ))
+    })?;
     Ok(Project {
         id: row.try_get("id").map_err(db_err)?,
         slug: row.try_get("slug").map_err(db_err)?,
         name: row.try_get("name").map_err(db_err)?,
         repository_url: row.try_get("repository_url").map_err(db_err)?,
+        repository_origin,
         url: row.try_get("url").map_err(db_err)?,
         created_at: row
             .try_get::<DateTime<Utc>, _>("created_at")
@@ -1743,6 +1768,35 @@ mod tests {
         .await
         .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn projects_round_trip_origin_and_reject_duplicate_repository_urls() {
+        let (_db, store) = store().await;
+        let attached = Project::attached("workbench", "Workbench", "file:///repos/workbench.git");
+        store.insert_project(attached.clone()).await.unwrap();
+
+        let loaded = store
+            .get_project_by_repository_url("file:///repos/workbench.git")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.id, attached.id);
+        assert_eq!(loaded.repository_origin, RepositoryOrigin::Attached);
+
+        let duplicate = Project::new("other", "Other", "file:///repos/workbench.git");
+        let err = store.insert_project(duplicate).await.unwrap_err();
+        assert!(matches!(err, Error::Store(_)), "{err:?}");
+
+        store
+            .soft_delete_project(attached.id, crate::domain::now())
+            .await
+            .unwrap();
+        assert!(store
+            .get_project_by_repository_url("file:///repos/workbench.git")
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

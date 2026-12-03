@@ -57,7 +57,7 @@ impl Toolset {
 
         match name {
             "create_project" => {
-                if let Err(err) = only_keys(object, &["name"]) {
+                if let Err(err) = only_keys(object, &["name", "repository_url"]) {
                     return Ok(err);
                 }
                 let name = match object.get("name") {
@@ -65,7 +65,20 @@ impl Toolset {
                     Some(Value::String(name)) => Some(name.clone()),
                     Some(_) => return Ok(tool_error("`name` must be a string")),
                 };
-                match self.factory.create_project(name.as_deref()).await {
+                let repository_url = match object.get("repository_url") {
+                    None => None,
+                    Some(Value::String(url)) => Some(url.clone()),
+                    Some(_) => return Ok(tool_error("`repository_url` must be a string")),
+                };
+                let created = match repository_url.as_deref() {
+                    Some(url) => {
+                        self.factory
+                            .create_project_from_repository(name.as_deref(), url)
+                            .await
+                    }
+                    None => self.factory.create_project(name.as_deref()).await,
+                };
+                match created {
                     Ok(project) => Ok(tool_result(json!(project), false)),
                     Err(err) => Ok(tool_error(err.to_string())),
                 }

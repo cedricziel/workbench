@@ -117,6 +117,39 @@ async fn tool_inventory_is_project_first() {
 }
 
 #[tokio::test]
+async fn create_project_attaches_an_existing_repository() {
+    let (server, dir, _db) = test_server().await;
+    let bare = dir.path().join("attached.git");
+    let status = std::process::Command::new("git")
+        .args(["init", "--bare", bare.to_str().unwrap()])
+        .status()
+        .expect("git init");
+    assert!(status.success());
+
+    let created = tool_call(
+        &server,
+        "create_project",
+        json!({ "name": "Workbench", "repository_url": bare.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(created["isError"], false);
+    let project = payload(&created);
+    assert_eq!(project["repository_origin"], "attached");
+    assert!(project["repository_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("file://"));
+
+    let duplicate = tool_call(
+        &server,
+        "create_project",
+        json!({ "name": "Again", "repository_url": bare.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(duplicate["isError"], true);
+}
+
+#[tokio::test]
 async fn create_and_list_projects() {
     let (server, _dir, _db) = test_server().await;
 

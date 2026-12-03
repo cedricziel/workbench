@@ -65,7 +65,7 @@ pub const OPERATIONS: &[Operation] = &[
             read_only: false,
             destructive: false,
             idempotent: false,
-            input_schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Optional display name; the slug is derived from it."}},"additionalProperties":false}"#,
+            input_schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Optional display name; the slug is derived from it."},"repository_url":{"type":"string","description":"Optional existing repository URL to attach instead of provisioning one."}},"additionalProperties":false}"#,
         },
     },
     Operation {
@@ -968,7 +968,7 @@ fn component_schemas() -> Value {
         "Project": {
             "type": "object",
             "required": [
-                "id", "slug", "name", "repository_url", "url",
+                "id", "slug", "name", "repository_url", "repository_origin", "url",
                 "created_at", "updated_at", "deleted_at"
             ],
             "properties": {
@@ -976,6 +976,10 @@ fn component_schemas() -> Value {
                 "slug": { "type": "string" },
                 "name": { "type": "string" },
                 "repository_url": { "type": "string" },
+                "repository_origin": {
+                    "type": "string",
+                    "enum": ["managed", "attached"]
+                },
                 "url": { "type": "string" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "updated_at": { "type": "string", "format": "date-time" },
@@ -1207,7 +1211,8 @@ fn component_schemas() -> Value {
         "CreateProject": {
             "type": "object",
             "properties": {
-                "name": { "type": "string" }
+                "name": { "type": "string" },
+                "repository_url": { "type": "string" }
             },
             "additionalProperties": false
         },

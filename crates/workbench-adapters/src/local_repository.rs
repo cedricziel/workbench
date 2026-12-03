@@ -61,6 +61,29 @@ impl Repository for LocalRepository {
         Ok(format!("file://{}", absolute.display()))
     }
 
+    fn validate_attached(&self, url: &str) -> Result<String> {
+        let raw = url.strip_prefix("file://").unwrap_or(url);
+        let path = Path::new(raw);
+        if raw.is_empty() || !path.is_absolute() {
+            return Err(Error::InvalidRequest(format!(
+                "attached repository must be an absolute path or file URL: {url:?}"
+            )));
+        }
+        if !path.exists() {
+            return Err(Error::InvalidRequest(format!(
+                "attached repository does not exist: {}",
+                path.display()
+            )));
+        }
+        let absolute = std::fs::canonicalize(path).map_err(|err| {
+            Error::InvalidRequest(format!(
+                "attached repository {} is unreadable: {err}",
+                path.display()
+            ))
+        })?;
+        Ok(format!("file://{}", absolute.display()))
+    }
+
     async fn checkout(&self, project: &Project, dir: &Path) -> Result<()> {
         clone_into(&self.git, &project.repository_url, dir).await
     }
@@ -127,6 +150,25 @@ mod tests {
         let url = repository.provision(slug).await.unwrap();
         let path = repository.repo_path(slug);
         (Project::new(slug, slug, url), path)
+    }
+
+    #[tokio::test]
+    async fn validate_attached_accepts_a_local_repository_and_rejects_bad_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repository, _, _, _) = layout(dir.path());
+        let bare = dir.path().join("attached.git");
+        git(dir.path(), &["init", "--bare", bare.to_str().unwrap()]);
+
+        let url = repository
+            .validate_attached(bare.to_str().unwrap())
+            .unwrap();
+        assert!(url.starts_with("file://"), "{url}");
+        assert!(url.ends_with("attached.git"), "{url}");
+
+        assert!(repository.validate_attached("relative/repo.git").is_err());
+        assert!(repository
+            .validate_attached(dir.path().join("missing.git").to_str().unwrap())
+            .is_err());
     }
 
     #[tokio::test]

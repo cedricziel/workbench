@@ -50,9 +50,9 @@ pub use domain::{
     ChatDelta, ChatMessage, ChatPart, ChatRole, ChatStatus, ChatToolCall, ChatToolResult,
     ChatTranscript, ChatTurn, Counts, Deployment, GeneratedProject, GenerationRequest, LogLine,
     Manifest, MessageStatus, NewThreadMessage, Overview, Priority, Project, ProjectId,
-    ProjectOverview, Stage, StageCount, StagePatch, Thread, ThreadDetail, ThreadId, ThreadMessage,
-    ToolDefinition, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
-    MAX_SLUG_LEN,
+    ProjectOverview, RepositoryOrigin, Stage, StageCount, StagePatch, Thread, ThreadDetail,
+    ThreadId, ThreadMessage, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
+    WorkItemPatch, MAX_SLUG_LEN,
 };
 pub use error::{Error, Result};
 pub use event::{Event, PublishedEvent};

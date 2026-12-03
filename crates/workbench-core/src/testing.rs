@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, Barrier, Notify};
 struct RepositoryState {
     provisioned: Vec<String>,
     removed: Vec<String>,
+    attached: Vec<String>,
     checkouts: Vec<(String, PathBuf)>,
     commits: Vec<(AttemptId, String)>,
     fail_provision: bool,
@@ -70,6 +71,10 @@ impl FakeRepository {
         self.state().removed.clone()
     }
 
+    pub fn attached(&self) -> Vec<String> {
+        self.state().attached.clone()
+    }
+
     pub fn commits(&self) -> usize {
         self.state().commits.len()
     }
@@ -88,6 +93,16 @@ impl Repository for FakeRepository {
         }
         state.provisioned.push(slug.to_string());
         Ok(format!("file:///fake/{slug}.git"))
+    }
+
+    fn validate_attached(&self, url: &str) -> Result<String> {
+        if !url.starts_with("file://") {
+            return Err(Error::InvalidRequest(
+                "attached repository must be a file URL".into(),
+            ));
+        }
+        self.state().attached.push(url.to_string());
+        Ok(url.to_string())
     }
 
     async fn checkout(&self, project: &Project, dir: &Path) -> Result<()> {
@@ -388,6 +403,11 @@ impl Store for NoWakeupStore {
     async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
         self.inner.get_project_by_slug(slug).await
     }
+    async fn get_project_by_repository_url(&self, repository_url: &str) -> Result<Option<Project>> {
+        self.inner
+            .get_project_by_repository_url(repository_url)
+            .await
+    }
     async fn list_projects(&self) -> Result<Vec<Project>> {
         self.inner.list_projects().await
     }
@@ -452,6 +472,11 @@ impl Store for InsertFailingStore {
 
     async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
         self.inner.get_project_by_slug(slug).await
+    }
+    async fn get_project_by_repository_url(&self, repository_url: &str) -> Result<Option<Project>> {
+        self.inner
+            .get_project_by_repository_url(repository_url)
+            .await
     }
 
     async fn list_projects(&self) -> Result<Vec<Project>> {

@@ -344,8 +344,16 @@ async fn create_project(
     State(state): State<AppState>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<(StatusCode, Json<workbench_core::Project>), ApiError> {
-    let name = parse_project_body(extract_body(body)?)?;
-    let project = state.factory.create_project(name.as_deref()).await?;
+    let (name, repository_url) = parse_project_body(extract_body(body)?)?;
+    let project = match repository_url.as_deref() {
+        Some(url) => {
+            state
+                .factory
+                .create_project_from_repository(name.as_deref(), url)
+                .await?
+        }
+        None => state.factory.create_project(name.as_deref()).await?,
+    };
     Ok((StatusCode::CREATED, Json(project)))
 }
 
@@ -1107,25 +1115,34 @@ fn extract_json<T: serde::de::DeserializeOwned>(
 
 /// Parses `{"name": "..."}`; the name must be a string when present and no
 /// other fields are accepted.
-fn parse_project_body(value: Value) -> Result<Option<String>, ApiError> {
+fn parse_project_body(value: Value) -> Result<(Option<String>, Option<String>), ApiError> {
     let Value::Object(object) = value else {
         return Err(ApiError::BadRequest(
             "request body must be a JSON object".into(),
         ));
     };
     let mut name = None;
+    let mut repository_url = None;
     for (key, value) in object {
         match key.as_str() {
             "name" => match value {
                 Value::String(text) => name = Some(text),
                 _ => return Err(ApiError::BadRequest("`name` must be a string".into())),
             },
+            "repository_url" => match value {
+                Value::String(text) => repository_url = Some(text),
+                _ => {
+                    return Err(ApiError::BadRequest(
+                        "`repository_url` must be a string".into(),
+                    ))
+                }
+            },
             other => {
                 return Err(ApiError::BadRequest(format!("unknown field `{other}`")));
             }
         }
     }
-    Ok(name)
+    Ok((name, repository_url))
 }
 
 /// Parses `{"name": "..."}` for a rename; the name must be a non-empty string
