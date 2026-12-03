@@ -112,6 +112,10 @@ impl AuthProvider for OidcProvider {
         "oidc"
     }
 
+    fn issuer(&self) -> Option<&str> {
+        Some(self.issuer.as_str())
+    }
+
     async fn begin(&self) -> Result<AuthorizationStart> {
         let metadata = self.metadata().await?;
         let client = CoreClient::from_provider_metadata(

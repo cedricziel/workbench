@@ -673,6 +673,10 @@ impl AuthProvider for ScriptedAuthProvider {
         "scripted"
     }
 
+    fn issuer(&self) -> Option<&str> {
+        Some("https://idp.example.test")
+    }
+
     async fn begin(&self) -> Result<AuthorizationStart> {
         let index = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(AuthorizationStart {
