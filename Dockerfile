@@ -23,20 +23,24 @@ COPY crates ./crates
 COPY --from=ui /crates/workbench-server/static ./crates/workbench-server/static
 RUN cargo build --release -p workbench-server --bin workbench
 
-FROM debian:bookworm-slim AS runtime
+# The runtime keeps the Rust toolchain: code-workspace checks run `cargo`
+# inside the factory and must not depend on the host having one.
+FROM rust:slim-bookworm AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home workbench \
     && mkdir -p /data \
-    && chown workbench:workbench /data
+    && chown -R workbench:workbench /data /usr/local/cargo /usr/local/rustup
 
 COPY --from=build /src/target/release/workbench /usr/local/bin/workbench
 
 USER workbench
 ENV WORKBENCH_ADDR=0.0.0.0:8787 \
     WORKBENCH_DATA_DIR=/data \
+    CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
     RUST_LOG=info
 
 VOLUME ["/data"]
