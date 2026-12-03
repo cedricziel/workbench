@@ -18,10 +18,10 @@ async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
     assert!(repository_url.starts_with("file://"), "{repository_url}");
 
     let first = submit_attempt(&router, &project_id, "first prompt builds the shop").await;
-    wait_for_deployed(server.factory.as_ref(), uuid(&first["id"])).await;
+    wait_for_deployed_and_live(&server, uuid(&first["id"])).await;
 
     let second = submit_attempt(&router, &project_id, "second prompt adds opening hours").await;
-    let second = wait_for_deployed(server.factory.as_ref(), uuid(&second["id"])).await;
+    let second = wait_for_deployed_and_live(&server, uuid(&second["id"])).await;
     assert_eq!(second.deployment.as_ref().unwrap().url, project_url);
 
     let bare = repo_path(dir.path(), &slug);

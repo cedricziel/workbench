@@ -25,7 +25,7 @@ async fn deployed_project() -> (
         "a landing page for a coffee shop in Lisbon",
     )
     .await;
-    wait_for_deployed(server.factory.as_ref(), uuid(&attempt["id"])).await;
+    wait_for_deployed_and_live(&server, uuid(&attempt["id"])).await;
 
     let version = current_version_dir(&server.deployments_dir, &project_id).await;
     (server, dir, db, project_id, version)
@@ -185,7 +185,7 @@ async fn deleting_a_project_stops_serving_it_but_not_siblings() {
     let tea = create_project(&router, Some("tea-shop")).await;
     let tea_id = tea["id"].as_str().unwrap().to_string();
     let attempt = submit_attempt(&router, &tea_id, "a landing page for a tea shop").await;
-    wait_for_deployed(server.factory.as_ref(), uuid(&attempt["id"])).await;
+    wait_for_deployed_and_live(&server, uuid(&attempt["id"])).await;
     assert_eq!(
         call(&router, Method::GET, "/apps/projects/tea-shop/", None)
             .await
