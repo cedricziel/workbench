@@ -19,24 +19,5 @@ export default defineConfig({
   build: {
     outDir: "../crates/workbench-server/static",
     emptyOutDir: true,
-    rolldownOptions: {
-      output: {
-        advancedChunks: {
-          maxSize: 480000,
-          groups: [
-            {
-              name: "markdown",
-              test: /react-markdown|remark|rehype|unified|mdast|micromark/,
-            },
-            {
-              name: "react",
-              test: /node_modules\/(react|react-dom|scheduler)\//,
-            },
-            { name: "assistant-ui", test: /@assistant-ui/ },
-            { name: "vendor", test: /node_modules/ },
-          ],
-        },
-      },
-    },
   },
 });
