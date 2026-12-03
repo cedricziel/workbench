@@ -100,8 +100,10 @@ Run `workbench mcp` as an MCP stdio server. Example client entry:
 The server speaks MCP revision `2026-07-28` only. Call `server/discover` first;
 every request then carries its protocol version and client capabilities in
 `params._meta`. Tools are generated from the operation registry:
-`get_health`, project CRUD, attempts, the board, agent/skill/trigger management,
-delivery and run reads, and the `wait_for_attempt` helper. `submit_attempt`
+`get_health`, project CRUD, attempts, the board, code workspaces
+(`open_workspace`, file tools, checks, and `publish_workspace`),
+agent/skill/trigger management, delivery and run reads, and the
+`wait_for_attempt` helper. `submit_attempt`
 requires a `project_id` and a non-empty `prompt`. `get_project` accepts a UUID
 or a slug. Renaming changes only the display name; deleting is a soft delete
 that hides the project and its app URL while keeping its records, repository,
