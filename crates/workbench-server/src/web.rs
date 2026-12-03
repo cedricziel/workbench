@@ -40,6 +40,7 @@ pub struct AppState {
     pub conversations: Arc<dyn ConversationStore>,
     pub auth: Option<Arc<AuthService>>,
     pub webhooks: Vec<Arc<dyn WebhookProvider>>,
+    pub tasks: rmcp::task_manager::TaskManager,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -50,7 +51,10 @@ pub fn router(state: AppState) -> Router {
         .route("/projects/{slug}/board", get(index))
         .route("/projects/{slug}/chat", get(index))
         .route("/assets/{*path}", get(ui_asset))
-        .route_service("/mcp", crate::mcp::http_service(Arc::clone(&state.factory)))
+        .route_service(
+            "/mcp",
+            crate::mcp::http_service(Arc::clone(&state.factory), state.tasks.clone()),
+        )
         .route("/openapi.json", get(openapi))
         .route("/auth/login", get(auth::login))
         .route("/auth/callback", get(auth::callback))

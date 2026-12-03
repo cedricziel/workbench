@@ -29,6 +29,7 @@ pub struct Server {
     conversations: Arc<dyn ConversationStore>,
     auth: Option<Arc<AuthService>>,
     webhooks: Vec<Arc<dyn WebhookProvider>>,
+    tasks: rmcp::task_manager::TaskManager,
 }
 
 impl Server {
@@ -166,6 +167,7 @@ impl Server {
             conversations,
             auth,
             webhooks,
+            tasks: rmcp::task_manager::TaskManager::new(),
         })
     }
 
@@ -181,6 +183,7 @@ impl Server {
             conversations: Arc::clone(&self.conversations),
             auth: self.auth.clone(),
             webhooks: self.webhooks.clone(),
+            tasks: self.tasks.clone(),
         }
     }
 

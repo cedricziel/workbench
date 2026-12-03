@@ -1,5 +1,6 @@
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::service::RequestContext;
+use rmcp::task_manager::{TaskExit, TaskManager, TaskOptions};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::tower::{
     StreamableHttpServerConfig, StreamableHttpService,
@@ -983,12 +984,21 @@ const INSTRUCTIONS: &str = "Call create_project (or find an existing project wit
 #[derive(Clone)]
 pub struct WorkbenchHandler {
     toolset: Toolset,
+    tasks: TaskManager,
 }
 
 impl WorkbenchHandler {
     pub fn new(factory: Arc<Factory>) -> Self {
+        Self::with_tasks(factory, TaskManager::new())
+    }
+
+    /// Share one task store across handler instances. The stateless HTTP
+    /// transport creates a handler per request, so task state cannot live in
+    /// the handler itself.
+    pub fn with_tasks(factory: Arc<Factory>, tasks: TaskManager) -> Self {
         Self {
             toolset: Toolset::new(factory),
+            tasks,
         }
     }
 }
@@ -1000,6 +1010,7 @@ impl ServerHandler for WorkbenchHandler {
                 .enable_tools()
                 .enable_resources()
                 .enable_prompts()
+                .enable_tasks()
                 .build(),
         );
         info.protocol_version = rmcp::model::ProtocolVersion::V_2026_07_28;
@@ -1037,6 +1048,62 @@ impl ServerHandler for WorkbenchHandler {
             .arguments
             .map(Value::Object)
             .unwrap_or_else(|| json!({}));
+        let client_supports_tasks = _context
+            .client_capabilities()
+            .is_some_and(|capabilities| capabilities.supports_tasks());
+        if client_supports_tasks
+            && matches!(request.name.as_ref(), "submit_attempt" | "start_work_item")
+        {
+            let value = match self.toolset.call(&request.name, arguments).await {
+                Ok(value) => value,
+                Err((code, message)) => {
+                    return Err(ErrorData::new(
+                        rmcp::model::ErrorCode(code as i32),
+                        message,
+                        None,
+                    ))
+                }
+            };
+            if let Some(attempt_id) = attempt_id_of(&value) {
+                let factory = Arc::clone(&self.toolset.factory);
+                let task = self.tasks.spawn(
+                    TaskOptions::new()
+                        .with_ttl_ms(86_400_000)
+                        .with_poll_interval_ms(1_000)
+                        .with_status_message("queued"),
+                    move |context| {
+                        Box::pin(async move {
+                            loop {
+                                if context.is_cancel_requested() {
+                                    return Err(TaskExit::Cancelled);
+                                }
+                                let attempt =
+                                    factory.get_attempt(attempt_id).await.map_err(|err| {
+                                        TaskExit::Error(ErrorData::internal_error(
+                                            err.to_string(),
+                                            None,
+                                        ))
+                                    })?;
+                                context.set_status_message(attempt.stage.as_str());
+                                if attempt.stage.is_terminal() {
+                                    let value =
+                                        serde_json::to_value(&attempt).unwrap_or(Value::Null);
+                                    return Ok(CallToolResult::structured(value));
+                                }
+                                tokio::select! {
+                                    _ = context.cancelled() => return Err(TaskExit::Cancelled),
+                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                }
+                            }
+                        })
+                    },
+                );
+                return Ok(rmcp::model::CallToolResponse::Task(
+                    rmcp::model::CreateTaskResult::new(task),
+                ));
+            }
+            return Ok(call_tool_result(value).into());
+        }
         match self.toolset.call(&request.name, arguments).await {
             Ok(value) => Ok(call_tool_result(value).into()),
             Err((code, message)) => Err(ErrorData::new(
@@ -1045,6 +1112,33 @@ impl ServerHandler for WorkbenchHandler {
                 None,
             )),
         }
+    }
+
+    async fn get_task(
+        &self,
+        request: rmcp::model::GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::GetTaskResult, ErrorData> {
+        Ok(rmcp::model::GetTaskResult::new(
+            self.tasks.get_task(&request.task_id)?,
+        ))
+    }
+
+    async fn update_task(
+        &self,
+        request: rmcp::model::UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<(), ErrorData> {
+        self.tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: rmcp::model::CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<(), ErrorData> {
+        self.tasks.cancel_task(&request.task_id)
     }
 
     async fn list_resources(
@@ -1382,6 +1476,14 @@ impl WorkbenchHandler {
     }
 }
 
+fn attempt_id_of(value: &Value) -> Option<Uuid> {
+    value
+        .get("structuredContent")
+        .and_then(|value| value.get("id"))
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+}
+
 fn uuid(value: &str) -> Option<Uuid> {
     Uuid::parse_str(value).ok()
 }
@@ -1426,9 +1528,15 @@ pub async fn serve_stdio(factory: Arc<Factory>) -> anyhow::Result<()> {
 /// Streamable HTTP service for `/mcp`: stateless, JSON responses, no session.
 pub fn http_service(
     factory: Arc<Factory>,
+    tasks: TaskManager,
 ) -> StreamableHttpService<WorkbenchHandler, NeverSessionManager> {
     StreamableHttpService::new(
-        move || Ok(WorkbenchHandler::new(Arc::clone(&factory))),
+        move || {
+            Ok(WorkbenchHandler::with_tasks(
+                Arc::clone(&factory),
+                tasks.clone(),
+            ))
+        },
         Arc::new(NeverSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)

@@ -474,7 +474,7 @@ Agent, skill, and trigger management (`list`, `create`, `get`, `update`,
 `list_runs`, `get_run`) are generated from the same registry. Webhook ingress
 has no MCP tool.
 
-Prompts (`ship_feature`, `fix_failed_attempt`, `triage_board`, `review_deployment`) are user-invoked workflows over the same tools and resources.
+When a client declares `io.modelcontextprotocol/tasks`, `submit_attempt` and `start_work_item` materialize an in-process task backed by the durable attempt; `tasks/get` polls it, `tasks/cancel` is cooperative, and `wait_for_attempt` remains the fallback. Prompts (`ship_feature`, `fix_failed_attempt`, `triage_board`, `review_deployment`) are user-invoked workflows over the same tools and resources.
 
 Resources mirror the same state without a tool call. `workbench://projects`,
 `workbench://deliveries`, `workbench://agents`, `workbench://skills`,
