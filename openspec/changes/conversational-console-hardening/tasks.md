@@ -52,6 +52,6 @@
 ## 9. Verification and documentation
 
 - [x] 9.1 Add a Playwright smoke test with mocked `/api/projects` and `/api/chat` that renders the console, a tool card, and an error card; verify it runs in CI or is explicitly skipped when browsers are unavailable.
-- [ ] 9.2 Update `.opencode/skills/verify/SKILL.md` with thread create/list/reload/delete, tool error, approval, and Markdown checks; verify the skill against a local instance.
+- [x] 9.2 Update `.opencode/skills/verify/SKILL.md` with thread create/list/reload/delete, tool error, approval, and Markdown checks; verify the skill against a local instance.
 - [x] 9.3 Update `docs/architecture.md` and `README.md` with the additive conversation tables in Postgres, per-project thread API, approval flow, and the active-branch limitation; verify the documented routes and env names.
 - [ ] 9.4 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cd ui && pnpm test && pnpm build`, and `python3 scripts/test_deploy_truenas.py`; verify all pass.
