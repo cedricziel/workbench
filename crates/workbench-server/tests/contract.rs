@@ -245,8 +245,19 @@ fn seed_repository(dir: &std::path::Path) -> String {
             .expect("git");
         assert!(status.success(), "git {args:?} failed");
     };
-    git(dir, &["init", "--bare", bare.to_str().unwrap()]);
-    git(dir, &["init", work.to_str().unwrap()]);
+    git(
+        dir,
+        &[
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        dir,
+        &["init", "--initial-branch=main", work.to_str().unwrap()],
+    );
     std::fs::write(work.join("README.md"), "# Contract\n").unwrap();
     git(&work, &["add", "--all"]);
     git(

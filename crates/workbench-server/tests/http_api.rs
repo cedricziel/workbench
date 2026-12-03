@@ -40,7 +40,12 @@ async fn projects_can_attach_an_existing_repository() {
     let router = server.router();
     let bare = dir.path().join("attached.git");
     let status = std::process::Command::new("git")
-        .args(["init", "--bare", bare.to_str().expect("utf-8 path")])
+        .args([
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            bare.to_str().expect("utf-8 path"),
+        ])
         .status()
         .expect("git init");
     assert!(status.success());
@@ -107,8 +112,19 @@ fn seed_repository(dir: &std::path::Path) -> String {
             .expect("git");
         assert!(status.success(), "git {args:?} failed");
     };
-    git(dir, &["init", "--bare", bare.to_str().unwrap()]);
-    git(dir, &["init", work.to_str().unwrap()]);
+    git(
+        dir,
+        &[
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(
+        dir,
+        &["init", "--initial-branch=main", work.to_str().unwrap()],
+    );
     std::fs::write(work.join("README.md"), "# Fixture\n").unwrap();
     git(&work, &["add", "--all"]);
     git(

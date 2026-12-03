@@ -136,7 +136,12 @@ async fn create_project_attaches_an_existing_repository() {
     let (server, dir, _db) = test_server().await;
     let bare = dir.path().join("attached.git");
     let status = std::process::Command::new("git")
-        .args(["init", "--bare", bare.to_str().unwrap()])
+        .args([
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            bare.to_str().unwrap(),
+        ])
         .status()
         .expect("git init");
     assert!(status.success());
