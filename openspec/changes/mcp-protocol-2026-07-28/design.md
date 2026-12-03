@@ -38,7 +38,7 @@ See `proposal.md` for the observed gaps and
 
 ### 1. `Toolset` stays; the protocol moves to `rmcp`
 
-`Toolset` owns the 21 tool calls and the `wait_for_attempt` helper. It is the
+`Toolset` owns every tool call and the `wait_for_attempt` helper. It is the
 only thing the console and the registry need. A new `WorkbenchHandler`
 implements `rmcp::ServerHandler`:
 
