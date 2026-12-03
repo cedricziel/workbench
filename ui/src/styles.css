@@ -285,6 +285,12 @@ header {
   font-size: 0.75rem;
 }
 
+.app-link-missing {
+  color: var(--muted);
+  font-size: 0.75rem;
+  cursor: default;
+}
+
 .danger {
   font: inherit;
   color: var(--danger);
@@ -1498,6 +1504,64 @@ button:disabled {
 
 .attempt-list a {
   color: var(--accent);
+}
+
+.attempts-page .attempt-list {
+  max-width: 48rem;
+}
+
+.attempts-page .attempt-list pre {
+  max-height: 14rem;
+}
+
+.attempt-detail-link,
+.back-link {
+  color: var(--accent);
+  font-size: 0.76rem;
+}
+
+.attempt-meta {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.4rem 1rem;
+  max-width: 48rem;
+  margin: 0 0 1rem;
+  font-size: 0.82rem;
+}
+
+.attempt-meta dt {
+  color: var(--muted);
+}
+
+.attempt-meta dd {
+  margin: 0;
+}
+
+.attempt-prompt {
+  white-space: pre-wrap;
+}
+
+.attempt-error {
+  max-width: 48rem;
+  margin: 0 0 1rem;
+  padding: 0.6rem;
+  color: var(--danger);
+  white-space: pre-wrap;
+  background: rgba(248, 81, 73, 0.08);
+  border: 1px solid rgba(248, 81, 73, 0.5);
+  border-radius: 0.4rem;
+  font-size: 0.78rem;
+}
+
+.attempt-log {
+  max-width: 48rem;
+  margin: 0;
+  padding: 0.6rem;
+  overflow: auto;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  font-size: 0.76rem;
 }
 
 .banner.small {

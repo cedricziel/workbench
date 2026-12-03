@@ -479,3 +479,62 @@ test("switching projects swaps the thread list without moving threads", async ({
   await expect(page.getByRole("button", { name: "Alpha talk" })).toHaveCount(0);
   expect(writes).toEqual([]);
 });
+
+test("browses a project's attempts and reads an attempt's log", async ({
+  page,
+}) => {
+  const failed = {
+    ...attempt,
+    stage: "failed",
+    prompt: "add a menu page",
+    logs: [
+      { at: "2026-01-01T10:00:00Z", message: "attempt queued" },
+      { at: "2026-01-01T10:00:30Z", message: "build exploded in step two" },
+    ],
+    error: "build exploded in step two",
+    deployment: null,
+    created_at: "2026-01-01T10:00:00Z",
+    updated_at: "2026-01-01T10:02:05Z",
+  };
+
+  await page.route("**/auth/me", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
+  );
+  await page.route("**/api/projects", (route) =>
+    route.fulfill({ json: [project] }),
+  );
+  await page.route(`**/api/projects/${project.id}/attempts`, (route) =>
+    route.fulfill({ json: [failed] }),
+  );
+  await page.route(`**/api/attempts/${failed.id}`, (route) =>
+    route.fulfill({ json: failed }),
+  );
+  await page.route("**/api/events", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: ": connected\n\n",
+    }),
+  );
+  await page.route("**/apps/projects/coffee-shop/", (route) =>
+    route.fulfill({ status: 404, body: "" }),
+  );
+
+  await page.goto("/projects/coffee-shop/attempts");
+
+  const row = page.getByRole("listitem").filter({ hasText: "failed" });
+  await expect(row).toContainText("took 2m 5s");
+  await expect(row.locator("p.failure")).toHaveText("build exploded in step two");
+  await expect(page.getByText("no deployment yet").first()).toBeVisible();
+
+  await row.getByRole("link", { name: "details" }).click();
+
+  await expect(page).toHaveURL(/\/projects\/coffee-shop\/attempts\/attempt-1$/);
+  await expect(page.getByText("add a menu page")).toBeVisible();
+  await expect(page.locator("pre.attempt-log")).toContainText(
+    "build exploded in step two",
+  );
+
+  await page.getByRole("link", { name: "← all attempts" }).click();
+  await expect(page).toHaveURL(/\/projects\/coffee-shop\/attempts$/);
+});
