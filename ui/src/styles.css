@@ -285,6 +285,12 @@ header {
   font-size: 0.75rem;
 }
 
+.app-link-missing {
+  color: var(--muted);
+  font-size: 0.75rem;
+  cursor: default;
+}
+
 .danger {
   font: inherit;
   color: var(--danger);

@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { AppLink } from "./applink";
 import type { Project } from "./projects";
 
 type Props = {
@@ -190,9 +191,7 @@ export function ProjectSidebar({
 
       {active ? (
         <div className="projects-links">
-          <a href={active.url} target="_blank" rel="noreferrer">
-            open app
-          </a>
+          <AppLink url={active.url} />
           <a href={active.repository_url} target="_blank" rel="noreferrer">
             repository
           </a>

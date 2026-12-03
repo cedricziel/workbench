@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AppLink } from "./applink";
 import { getOverview, type Overview } from "./board";
 import { useLiveProjects } from "./live";
 import type { Project } from "./projects";
@@ -126,14 +127,10 @@ export function OverviewPage({
                 >
                   {project.needs_attention} need attention
                 </span>
-                <a
-                  href={project.url}
-                  target="_blank"
-                  rel="noreferrer"
+                <AppLink
+                  url={project.url}
                   onClick={(event) => event.stopPropagation()}
-                >
-                  open app
-                </a>
+                />
               </div>
             </button>
           ))}
