@@ -843,6 +843,10 @@ async fn resources_expose_projects_attempts_and_logs() {
         .map(|resource| resource["uri"].as_str().unwrap())
         .collect();
     assert!(uris.contains(&"workbench://projects"), "{uris:?}");
+    assert!(
+        uris.iter().all(|uri| !uri.contains("skills")),
+        "no skills root: {uris:?}"
+    );
     assert_eq!(listed["result"]["cacheScope"], "public");
 
     let (status, templates) = http_post(
@@ -866,6 +870,24 @@ async fn resources_expose_projects_attempts_and_logs() {
         templates.contains(&"workbench://projects/{slug}/board"),
         "{templates:?}"
     );
+    assert!(
+        templates
+            .iter()
+            .all(|template| !template.contains("skills")),
+        "no skills template: {templates:?}"
+    );
+
+    let (_, removed) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "resources/read",
+            "params": { "uri": "workbench://skills", "_meta": modern_meta() }
+        }),
+    )
+    .await;
+    assert_eq!(removed["error"]["code"], -32602);
 
     let project_uri = format!("workbench://projects/{slug}");
     let (status, read) = http_post(

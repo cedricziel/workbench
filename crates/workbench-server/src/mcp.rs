@@ -1578,7 +1578,6 @@ impl WorkbenchHandler {
             ("workbench://projects", "projects", "Live projects"),
             ("workbench://deliveries", "deliveries", "Webhook deliveries"),
             ("workbench://agents", "agents", "Agent definitions"),
-            ("workbench://skills", "skills", "Reusable skills"),
             ("workbench://triggers", "triggers", "Event triggers"),
             ("workbench://runs", "runs", "Event-agent runs"),
         ];
@@ -1614,7 +1613,6 @@ impl WorkbenchHandler {
             ),
             ("workbench://deliveries/{id}", "delivery", "One delivery"),
             ("workbench://agents/{name}", "agent", "One agent"),
-            ("workbench://skills/{name}", "skill", "One skill"),
             ("workbench://triggers/{id}", "trigger", "One trigger"),
             ("workbench://runs/{id}", "run", "One run"),
         ];
@@ -1694,8 +1692,6 @@ impl WorkbenchHandler {
             }
             ["agents"] => self.json(self.toolset.factory.list_agents().await).await,
             ["agents", name] => self.json(self.toolset.factory.get_agent(name).await).await,
-            ["skills"] => self.json(self.toolset.factory.list_skills().await).await,
-            ["skills", name] => self.json(self.toolset.factory.get_skill(name).await).await,
             ["triggers"] => self.json(self.toolset.factory.list_triggers().await).await,
             ["triggers", id] => {
                 let id = uuid(id).ok_or_else(|| resource_not_found(uri))?;
