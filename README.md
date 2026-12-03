@@ -175,7 +175,7 @@ signed-in user can see and act on every project. Per-user ownership is not part
 of this change.
 
 With no auth configured, `/` and the API stay open for local development and
-tests. Health checks use `/api/health`, which is always public.
+tests. Health checks use `/api/health`, which is always public. It also reports the build `version`, `commit`, and `built_at`.
 
 Kanidm setup for the deployed instance is in
 [docs/deployment.md](docs/deployment.md#4-authentication-with-kanidm).

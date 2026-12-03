@@ -14,10 +14,15 @@
 #                         runs IMAGE and hive holds that image under exactly
 #                         this digest. CI always sets it; leave it unset for a
 #                         local deploy that does not need the proof.
+#   EXPECTED_COMMIT       40-hex commit SHA the app must report. When set, the
+#                         deploy fails unless <WORKBENCH_PUBLIC_URL>/api/health
+#                         reports this commit within DEPLOY_TIMEOUT; it
+#                         requires WORKBENCH_PUBLIC_URL. CI always sets it.
 #   WORKBENCH_DEPLOY_URL  default: https://hive-mcp.58lab.org/mcp
 #   APP_NAME              default: workbench
 #   WORKBENCH_PORT        host port, default: 30087
-#   WORKBENCH_PUBLIC_URL  health-checked at <url>/api/health after deploy
+#   WORKBENCH_PUBLIC_URL  health-checked at <url>/api/health after deploy; with
+#                         EXPECTED_COMMIT, the commit it reports is checked
 #   DEPLOY_TIMEOUT        seconds per wait phase, default: 300
 #   WORKBENCH_FORGEJO_HOST        Forgejo base URL, empty selects local repositories
 #   WORKBENCH_FORGEJO_OWNER       organization that owns generated repositories
@@ -70,6 +75,12 @@ esac
 if [[ -n "${EXPECTED_DIGEST:-}" && ! "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
     die "EXPECTED_DIGEST must be sha256:<64 hex>, got '${EXPECTED_DIGEST}'"
 fi
+if [[ -n "${EXPECTED_COMMIT:-}" && ! "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    die "EXPECTED_COMMIT must be a 40-character lowercase hex commit SHA, got '${EXPECTED_COMMIT}'"
+fi
+if [[ -n "${EXPECTED_COMMIT:-}" && -z "${WORKBENCH_PUBLIC_URL:-}" ]]; then
+    die "EXPECTED_COMMIT needs WORKBENCH_PUBLIC_URL to check <url>/api/health"
+fi
 
 # Values for the create payload. Exported so the Python client reads them from
 # the environment; the API key and Forgejo token never appear on a command line
@@ -80,6 +91,7 @@ export WB_APP="$APP_NAME"
 export WB_PORT="$WORKBENCH_PORT"
 export WB_IMAGE="$IMAGE"
 export WB_EXPECTED_DIGEST="${EXPECTED_DIGEST:-}"
+export WB_EXPECTED_COMMIT="${EXPECTED_COMMIT:-}"
 export WB_TIMEOUT="$DEPLOY_TIMEOUT"
 export WB_PUBLIC_URL="${WORKBENCH_PUBLIC_URL:-}"
 export WORKBENCH_FORGEJO_HOST="${WORKBENCH_FORGEJO_HOST:-}"
@@ -117,6 +129,7 @@ APP = os.environ["WB_APP"]
 PORT = os.environ["WB_PORT"]
 IMAGE = os.environ["WB_IMAGE"]
 EXPECTED_DIGEST = os.environ.get("WB_EXPECTED_DIGEST", "")
+EXPECTED_COMMIT = os.environ.get("WB_EXPECTED_COMMIT", "")
 STEP_SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY", "")
 SERVICE = "workbench"
 TIMEOUT = int(os.environ["WB_TIMEOUT"])
@@ -443,20 +456,53 @@ def wait_for_running(client):
     fail(f"timed out after {TIMEOUT}s waiting for '{APP}' to become RUNNING")
 
 
-def health_check():
+def observe_health(url):
+    """What the health URL says: (commit or None, description of what was seen)."""
+    try:
+        with urllib.request.urlopen(url, timeout=10) as response:
+            body = response.read().decode(errors="replace")
+    except urllib.error.HTTPError as exc:
+        return None, f"HTTP {exc.code}"
+    except (urllib.error.URLError, OSError) as exc:
+        return None, f"no response ({getattr(exc, 'reason', exc)})"
+    try:
+        document = json.loads(body)
+    except ValueError:
+        return None, "a non-JSON body"
+    commit = document.get("commit") if isinstance(document, dict) else None
+    if not isinstance(commit, str) or not commit:
+        return None, "no commit field"
+    return commit, f"commit {commit}"
+
+
+def health_check(previous):
     if not PUBLIC_URL:
         return
     url = f"{PUBLIC_URL}/api/health"
     deadline = time.monotonic() + TIMEOUT
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=10) as response:
-                if response.status == 200:
-                    log(f"health check passed: {url}")
-                    return
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError):
-            pass
+    seen = "no response"
+    while True:
+        if EXPECTED_COMMIT:
+            commit, seen = observe_health(url)
+            if commit == EXPECTED_COMMIT:
+                log(f"health check passed: {url} reports commit {commit}")
+                return
+        else:
+            try:
+                with urllib.request.urlopen(url, timeout=10) as response:
+                    if response.status == 200:
+                        log(f"health check passed: {url}")
+                        return
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+                pass
+        if time.monotonic() >= deadline:
+            break
         time.sleep(3)
+    if EXPECTED_COMMIT:
+        fail(
+            f"health check failed: {url} reported {seen} after {TIMEOUT}s, "
+            f"expected commit {EXPECTED_COMMIT}; previous image was {previous}"
+        )
     fail(f"health check failed: {url}")
 
 
@@ -568,6 +614,7 @@ def record_release(previous, digest):
             "### Deploy\n\n"
             f"- image: `{IMAGE}`\n"
             f"- digest: `{digest}`\n"
+            f"- commit: `{EXPECTED_COMMIT or 'not checked'}`\n"
             f"- previous image: `{previous}`\n"
         )
 
@@ -607,12 +654,15 @@ def main():
         if job_id is not None:
             wait_for_job(client, job_id)
     wait_for_running(client)
-    health_check()
+    # The digest names the hive-side cause, so it is checked before the public
+    # URL, which can only say that the wrong build answers.
     if EXPECTED_DIGEST:
         verify_release(client, previous)
-        record_release(previous, EXPECTED_DIGEST)
     else:
         log("EXPECTED_DIGEST not set; skipping digest verification")
+    health_check(previous)
+    if EXPECTED_DIGEST:
+        record_release(previous, EXPECTED_DIGEST)
 
 
 try:
