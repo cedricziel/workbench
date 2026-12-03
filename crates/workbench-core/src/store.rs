@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS projects (
 CREATE UNIQUE INDEX IF NOT EXISTS projects_repository_url_key
   ON projects (repository_url);
 
+-- Databases created before the column existed keep their rows and gain a
+-- managed origin. Startup recovery reads this column, so the upgrade has to
+-- run before the first project query.
+ALTER TABLE projects
+  ADD COLUMN IF NOT EXISTS repository_origin text NOT NULL DEFAULT 'managed';
+
 CREATE TABLE IF NOT EXISTS board_stages (
   seq                 bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
   id                  uuid PRIMARY KEY,
@@ -1957,6 +1963,22 @@ mod tests {
                 .status,
             CodeWorkspaceStatus::Closed
         );
+    }
+
+    #[tokio::test]
+    async fn schema_upgrades_an_existing_projects_table() {
+        let db = TestDatabase::start().await;
+        let store = PostgresStore::connect(db.url()).await.unwrap();
+        let project = new_project("legacy");
+        store.insert_project(project.clone()).await.unwrap();
+        sqlx::query("ALTER TABLE projects DROP COLUMN repository_origin")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let reopened = PostgresStore::connect(db.url()).await.unwrap();
+        let loaded = reopened.get_project(project.id).await.unwrap().unwrap();
+        assert_eq!(loaded.repository_origin, RepositoryOrigin::Managed);
     }
 
     #[tokio::test]
