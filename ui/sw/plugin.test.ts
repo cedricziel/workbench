@@ -38,6 +38,14 @@ describe("renderServiceWorker", () => {
     expect(b).toBe(a);
   });
 
+  it("leaves the optional telemetry chunk out of the precache", () => {
+    const worker = renderServiceWorker(template, [
+      ...build,
+      file("assets/telemetry-sdk-xyz.js", "sdk"),
+    ]);
+    expect(worker).toContain('LIST = ["/assets/index-abc.js"]');
+  });
+
   it("precaches only hashed assets", () => {
     const worker = renderServiceWorker(template, build);
     expect(worker).toContain('LIST = ["/assets/index-abc.js"]');
