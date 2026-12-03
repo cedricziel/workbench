@@ -289,6 +289,14 @@ WITH next AS (
       SELECT 1 FROM attempts running
       WHERE running.project_id = a.project_id
         AND running.stage IN ('generating', 'building', 'deploying'))
+    -- Only a project's oldest queued attempt is eligible. SKIP LOCKED would
+    -- otherwise pass over an older attempt that a concurrent claim has locked
+    -- and let the newer one win the one-running-per-project index.
+    AND NOT EXISTS (
+      SELECT 1 FROM attempts earlier
+      WHERE earlier.project_id = a.project_id
+        AND earlier.stage = 'queued'
+        AND earlier.seq < a.seq)
   ORDER BY a.seq
   FOR UPDATE OF a SKIP LOCKED
   LIMIT 1
@@ -2462,6 +2470,47 @@ mod tests {
             1,
             "two workers claimed the same project"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_claims_on_one_project_claim_the_oldest() {
+        let (db, store) = store().await;
+        let mut workers = vec![Arc::new(store)];
+        for _ in 0..3 {
+            workers.push(Arc::new(PostgresStore::connect(db.url()).await.unwrap()));
+        }
+
+        // The race needs a claim to lock the older row while another skips
+        // it, so one round rarely hits it; many rounds make it routine.
+        for round in 0..50 {
+            let project = new_project(&format!("notes-{round}"));
+            workers[0].insert_project(project.clone()).await.unwrap();
+            let first = Attempt::new(&project, "one");
+            let second = Attempt::new(&project, "two");
+            workers[0].insert_attempt(first.clone()).await.unwrap();
+            workers[0].insert_attempt(second).await.unwrap();
+
+            let claims: Vec<_> = workers
+                .iter()
+                .map(|store| {
+                    let store = Arc::clone(store);
+                    tokio::spawn(async move { store.claim_next_attempt().await.unwrap() })
+                })
+                .collect();
+            let mut claimed = Vec::new();
+            for claim in claims {
+                claimed.extend(claim.await.unwrap().map(|attempt| attempt.id));
+            }
+            assert_eq!(claimed, vec![first.id], "round {round}");
+
+            let mut done = workers[0].get_attempt(first.id).await.unwrap().unwrap();
+            done.stage = Stage::Failed;
+            workers[0].update_attempt(done).await.unwrap();
+            workers[0]
+                .soft_delete_project(project.id, crate::domain::now())
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
