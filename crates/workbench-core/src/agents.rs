@@ -434,6 +434,11 @@ pub fn validate_agent(agent: &AgentDefinition) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for skill in &agent.skills {
         validate_name(skill)?;
+        if skills::is_builtin(skill) {
+            return Err(Error::InvalidRequest(format!(
+                "skill `{skill}` is built in; agents use stored skills only"
+            )));
+        }
         if !seen.insert(skill) {
             return Err(Error::InvalidRequest(format!("duplicate skill `{skill}`")));
         }

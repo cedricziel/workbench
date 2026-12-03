@@ -71,7 +71,10 @@ async fn skills_agents_and_triggers_round_trip() {
     let listed = json(call(&router, Method::GET, "/api/agents", None).await).await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
     let listed = json(call(&router, Method::GET, "/api/skills", None).await).await;
-    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 7);
+    assert_eq!(listed[6]["name"], "rust");
+    assert_eq!(listed[6]["builtin"], false);
     let listed = json(call(&router, Method::GET, "/api/triggers", None).await).await;
     assert_eq!(listed.as_array().unwrap().len(), 1);
 
@@ -100,6 +103,75 @@ async fn skills_agents_and_triggers_round_trip() {
     let disabled = json(disabled).await;
     assert_eq!(disabled["enabled"], false);
     assert_eq!(disabled["actions"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn built_in_skills_lead_the_list_and_are_read_only() {
+    let (server, _dir, _db) = test_server().await;
+    let router = server.router();
+    call(&router, Method::POST, "/api/skills", Some(skill_body())).await;
+
+    let listed = json(call(&router, Method::GET, "/api/skills", None).await).await;
+    let names: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| skill["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names[0], "workbench-factory");
+    assert_eq!(names.last(), Some(&"rust"));
+    assert_eq!(listed[0]["builtin"], true);
+    assert!(listed[0]["created_at"].is_null());
+    assert_eq!(listed[0]["files"][0]["path"], "SKILL.md");
+    let digest = listed[0]["files"][0]["digest"].as_str().unwrap();
+    assert!(
+        digest.starts_with("sha256:") && digest.len() == 71,
+        "{digest}"
+    );
+    assert_eq!(listed[6]["files"].as_array().unwrap().len(), 1);
+
+    let fetched = call(&router, Method::GET, "/api/skills/shipping-attempts", None).await;
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(json(fetched).await["builtin"], true);
+
+    let created = call(
+        &router,
+        Method::POST,
+        "/api/skills",
+        Some(json!({ "name": "shipping-attempts", "description": "Mine", "body": "Mine." })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CONFLICT);
+    let updated = call(
+        &router,
+        Method::PATCH,
+        "/api/skills/shipping-attempts",
+        Some(json!({ "body": "Changed." })),
+    )
+    .await;
+    assert_eq!(updated.status(), StatusCode::CONFLICT);
+    let deleted = call(
+        &router,
+        Method::DELETE,
+        "/api/skills/shipping-attempts",
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::CONFLICT);
+
+    let mut agent = agent_body();
+    agent["skills"] = json!(["changing-code"]);
+    let rejected = call(&router, Method::POST, "/api/agents", Some(agent)).await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    let hyphens = call(
+        &router,
+        Method::POST,
+        "/api/skills",
+        Some(json!({ "name": "two--words", "description": "Two", "body": "Body." })),
+    )
+    .await;
+    assert_eq!(hyphens.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
