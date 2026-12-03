@@ -49,17 +49,28 @@ export const runtimeOptions = {
   unstable_enableMessageQueue: true,
 } as const;
 
-export function useFactoryRuntime(threadId: string) {
+export function useFactoryRuntime() {
   const adapter = useMemo<ChatModelAdapter>(
     () => ({
-      async *run({ messages, abortSignal }) {
+      async *run({
+        messages,
+        abortSignal,
+        unstable_getMessage,
+        unstable_threadId,
+      }) {
+        // Resuming a paused reply passes history up to its parent; the paused
+        // message itself carries the approval decision the server needs.
+        const paused = unstable_getMessage?.();
+        const history =
+          paused && paused.content.length > 0 ? [...messages, paused] : messages;
         const response = requireOk(
           await fetch("/api/chat", {
             method: "POST",
             headers: { "content-type": "application/json" },
             body: JSON.stringify({
-              thread_id: threadId,
-              messages: toServerMessages(messages),
+              // The remote id, settled once the thread list initialized it.
+              thread_id: unstable_threadId,
+              messages: toServerMessages(history),
             }),
             signal: abortSignal,
           }),
@@ -83,11 +94,17 @@ export function useFactoryRuntime(threadId: string) {
                 }
               : part,
           ) as UiContent;
-          yield { content };
+          yield {
+            content,
+            status:
+              frame.status === "requires_action"
+                ? { type: "requires-action", reason: "tool-calls" }
+                : undefined,
+          };
         }
       },
     }),
-    [threadId],
+    [],
   );
 
   return useLocalRuntime(adapter, runtimeOptions);
