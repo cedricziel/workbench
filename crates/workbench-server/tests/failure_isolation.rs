@@ -15,7 +15,7 @@ async fn a_repository_failure_does_not_disturb_the_published_app() {
     let slug = project["slug"].as_str().unwrap().to_string();
 
     let first = submit_attempt(&router, &project_id, "content A is published").await;
-    wait_for_deployed(server.factory.as_ref(), uuid(&first["id"])).await;
+    wait_for_deployed_and_live(&server, uuid(&first["id"])).await;
     let page = text(call(&router, Method::GET, "/apps/projects/coffee-shop/", None).await).await;
     assert!(page.contains("content A is published"));
 

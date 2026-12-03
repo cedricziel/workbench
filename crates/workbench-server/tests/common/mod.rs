@@ -16,6 +16,8 @@ use workbench_server::Server;
 
 const DEFAULT_TEST_TIMEOUT_SECS: u64 = 60;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const POINTER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const POINTER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Starts a container and a server on a fresh data directory.
 ///
@@ -169,13 +171,59 @@ pub fn repo_path(data_dir: &Path, slug: &str) -> PathBuf {
     data_dir.join("repos").join(format!("{slug}.git"))
 }
 
-/// Reads the project's `current` pointer and returns the served version dir.
-pub async fn current_version_dir(deployments: &Path, project_id: &str) -> PathBuf {
+/// Waits until the project's `current` pointer exists, and until it names
+/// `expected` when one is given, then returns the served version dir.
+///
+/// The factory records an attempt as deployed before the deployer moves the
+/// pointer, so reading the pointer straight after `wait_for_deployed` races
+/// the write.
+pub async fn wait_for_current_version(
+    deployments: &Path,
+    project_id: &str,
+    expected: Option<Uuid>,
+) -> PathBuf {
     let project_dir = deployments.join(project_id);
-    let current = tokio::fs::read_to_string(project_dir.join("current"))
-        .await
-        .expect("current pointer");
-    project_dir.join(current.trim())
+    let pointer = project_dir.join("current");
+    let started = Instant::now();
+    loop {
+        let seen = tokio::fs::read_to_string(&pointer)
+            .await
+            .map(|text| text.trim().to_string());
+        if let Ok(current) = &seen {
+            if expected.is_none_or(|id| *current == id.to_string()) {
+                return project_dir.join(current);
+            }
+        }
+        if started.elapsed() >= POINTER_TIMEOUT {
+            let waiting_for = match expected {
+                Some(id) => format!("it to name version {id}"),
+                None => "it to exist".to_string(),
+            };
+            panic!(
+                "waited {POINTER_TIMEOUT:?} for the pointer {} to be activated, expecting {waiting_for}; last read: {seen:?}",
+                pointer.display()
+            );
+        }
+        tokio::time::sleep(POINTER_POLL_INTERVAL).await;
+    }
+}
+
+/// Waits for the project's `current` pointer and returns the served version dir.
+pub async fn current_version_dir(deployments: &Path, project_id: &str) -> PathBuf {
+    wait_for_current_version(deployments, project_id, None).await
+}
+
+/// Waits for the attempt to be deployed and for its version to be live, so a
+/// request for the served app cannot overtake the pointer.
+pub async fn wait_for_deployed_and_live(server: &Server, id: Uuid) -> Attempt {
+    let attempt = wait_for_deployed(&server.factory, id).await;
+    wait_for_current_version(
+        &server.deployments_dir,
+        &attempt.project_id.to_string(),
+        Some(attempt.id),
+    )
+    .await;
+    attempt
 }
 
 pub async fn git_rev_list_count(repo: &Path) -> usize {

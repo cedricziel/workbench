@@ -20,7 +20,7 @@ async fn restart_preserves_projects_attempts_and_the_served_page() {
     let project_id = project["id"].as_str().unwrap().to_string();
     let attempt = submit_attempt(&router, &project_id, "first prompt survives restart").await;
     let attempt_id = uuid(&attempt["id"]);
-    wait_for_deployed(server.factory.as_ref(), attempt_id).await;
+    wait_for_deployed_and_live(&server, attempt_id).await;
 
     let page_before =
         text(call(&router, Method::GET, "/apps/projects/coffee-shop/", None).await).await;
