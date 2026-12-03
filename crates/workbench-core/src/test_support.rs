@@ -92,7 +92,7 @@ impl TestDatabase {
         let mut admin = sqlx::PgConnection::connect(&session.maintenance)
             .await
             .expect("the shared container accepts connections");
-        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(&mut admin)
             .await
             .unwrap_or_else(|err| panic!("creating {name} on the shared container: {err}"));
