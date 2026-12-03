@@ -104,7 +104,7 @@ impl ChatService {
             _ => None,
         };
         let prior_messages = thread_messages(&prior);
-        let mut prior_history = vec![ChatMessage::system(system_prompt(project.as_ref()))];
+        let mut prior_history = vec![ChatMessage::system(system_prompt(project.as_ref())?)];
         prior_history.extend(convert_history(prior)?);
         let tools = self.toolset.definitions();
 
@@ -550,8 +550,8 @@ impl ChatService {
     }
 }
 
-fn system_prompt(project: Option<&Project>) -> String {
-    let mut prompt = workbench_core::skills::guidance();
+fn system_prompt(project: Option<&Project>) -> Result<String> {
+    let mut prompt = workbench_core::skills::guidance()?;
     match project {
         Some(project) => prompt.push_str(&format!(
             "\n\nThe selected project is {} ({}). Submit attempts to this project \
@@ -563,7 +563,7 @@ fn system_prompt(project: Option<&Project>) -> String {
              or create one with create_project, before submitting an attempt.",
         ),
     }
-    prompt
+    Ok(prompt)
 }
 
 fn convert_history(messages: Vec<ChatRequestMessage>) -> Result<Vec<ChatMessage>> {
@@ -722,7 +722,7 @@ mod tests {
 
     #[test]
     fn the_prompt_carries_the_factory_guidance() {
-        let prompt = system_prompt(None);
+        let prompt = system_prompt(None).unwrap();
         assert!(prompt.contains("`wait_for_attempt`"), "{prompt}");
         assert!(
             prompt.contains("- changing-code: Change real code"),
@@ -734,7 +734,7 @@ mod tests {
     #[test]
     fn the_prompt_names_the_selected_project() {
         let project = Project::new("coffee-shop", "Coffee Shop", "file:///repo.git");
-        let prompt = system_prompt(Some(&project));
+        let prompt = system_prompt(Some(&project)).unwrap();
         assert!(prompt.contains(&format!("coffee-shop ({})", project.id)));
         assert!(prompt.contains("- changing-code:"));
     }

@@ -56,6 +56,8 @@ impl Server {
         config: Config,
         pull_requests: Option<Arc<dyn PullRequests>>,
     ) -> anyhow::Result<Self> {
+        workbench_core::skills::validate_builtin_catalog()
+            .context("the embedded built-in skills are invalid; refusing to serve")?;
         let paths = config.paths();
         paths
             .create_all()
