@@ -136,8 +136,17 @@ impl Server {
             _ => None,
         };
 
-        let mut factory = Factory::new(store, board, repository, agent, builder, deployer, paths)
-            .with_events(event_store, runner);
+        let mut factory = Factory::new(
+            store,
+            board,
+            repository,
+            agent,
+            builder,
+            deployer,
+            Arc::clone(&conversations),
+            paths,
+        )
+        .with_events(event_store, runner);
         factory.set_concurrency(config.concurrency());
         let factory = Arc::new(factory);
         factory.recover().await?;

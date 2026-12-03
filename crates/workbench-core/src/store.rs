@@ -1,9 +1,10 @@
 use crate::auth::{Identity, Session, SessionStore};
 use crate::domain::{
     Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId, ChatRole,
-    Counts, Deployment, LogLine, MessageStatus, NewThreadMessage, Overview, Priority, Project,
-    ProjectId, ProjectOverview, RepositoryOrigin, Stage, StageCount, Thread, ThreadDetail,
-    ThreadId, ThreadMessage, WorkItem, WorkItemDetail, WorkItemId,
+    CodeWorkspace, CodeWorkspaceId, CodeWorkspaceStatus, Counts, Deployment, LogLine,
+    MessageStatus, NewThreadMessage, Overview, Priority, Project, ProjectId, ProjectOverview,
+    RepositoryOrigin, Stage, StageCount, Thread, ThreadDetail, ThreadId, ThreadMessage, WorkItem,
+    WorkItemDetail, WorkItemId,
 };
 use crate::ports::{BoardStore, ConversationStore, Store};
 use crate::{Error, Result};
@@ -212,6 +213,21 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   created_at  timestamptz NOT NULL,
   updated_at  timestamptz NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workspaces (
+  seq               bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id                uuid PRIMARY KEY,
+  thread_id         uuid NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  project_id        uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  base_sha          text NOT NULL,
+  branch            text,
+  pull_request_url  text,
+  status            text NOT NULL CHECK (status IN ('open', 'closed')),
+  created_at        timestamptz NOT NULL,
+  updated_at        timestamptz NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS workspaces_one_open_per_thread
+  ON workspaces (thread_id) WHERE status = 'open';
 
 CREATE INDEX IF NOT EXISTS attempts_by_project ON attempts(project_id, seq DESC);
 CREATE INDEX IF NOT EXISTS attempts_queued ON attempts(seq) WHERE stage = 'queued';
@@ -449,6 +465,85 @@ impl Store for PostgresStore {
         .await
         .map_err(db_err)?;
         Ok(changed.rows_affected() == 1)
+    }
+
+    async fn insert_workspace(&self, workspace: CodeWorkspace) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO workspaces
+             (id, thread_id, project_id, base_sha, branch, pull_request_url,
+              status, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(workspace.id)
+        .bind(workspace.thread_id)
+        .bind(workspace.project_id)
+        .bind(&workspace.base_sha)
+        .bind(&workspace.branch)
+        .bind(&workspace.pull_request_url)
+        .bind(workspace.status.as_str())
+        .bind(workspace.created_at)
+        .bind(workspace.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            if is_unique_violation(&err) {
+                Error::Conflict(format!(
+                    "thread {} already has an open workspace",
+                    workspace.thread_id
+                ))
+            } else {
+                constraint_err(err)
+            }
+        })?;
+        Ok(())
+    }
+
+    async fn get_workspace(&self, id: CodeWorkspaceId) -> Result<Option<CodeWorkspace>> {
+        let row = sqlx::query(
+            "SELECT id, thread_id, project_id, base_sha, branch, pull_request_url,
+                    status, created_at, updated_at
+             FROM workspaces WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.as_ref().map(workspace_from_row).transpose()
+    }
+
+    async fn get_open_workspace(&self, thread: ThreadId) -> Result<Option<CodeWorkspace>> {
+        let row = sqlx::query(
+            "SELECT id, thread_id, project_id, base_sha, branch, pull_request_url,
+                    status, created_at, updated_at
+             FROM workspaces WHERE thread_id = $1 AND status = 'open'",
+        )
+        .bind(thread)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.as_ref().map(workspace_from_row).transpose()
+    }
+
+    async fn update_workspace(&self, workspace: CodeWorkspace) -> Result<()> {
+        let changed = sqlx::query(
+            "UPDATE workspaces
+             SET base_sha = $1, branch = $2, pull_request_url = $3,
+                 status = $4, updated_at = $5
+             WHERE id = $6",
+        )
+        .bind(&workspace.base_sha)
+        .bind(&workspace.branch)
+        .bind(&workspace.pull_request_url)
+        .bind(workspace.status.as_str())
+        .bind(workspace.updated_at)
+        .bind(workspace.id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if changed.rows_affected() == 0 {
+            return Err(Error::WorkspaceNotFound(workspace.id));
+        }
+        Ok(())
     }
 
     async fn soft_delete_project(&self, id: ProjectId, deleted_at: DateTime<Utc>) -> Result<bool> {
@@ -1660,6 +1755,27 @@ fn project_from_row(row: &PgRow) -> Result<Project> {
     })
 }
 
+fn workspace_from_row(row: &PgRow) -> Result<CodeWorkspace> {
+    let status: String = row.try_get("status").map_err(db_err)?;
+    let status = CodeWorkspaceStatus::parse(&status)
+        .ok_or_else(|| Error::Store(format!("unknown workspace status {status:?}")))?;
+    Ok(CodeWorkspace {
+        id: row.try_get("id").map_err(db_err)?,
+        thread_id: row.try_get("thread_id").map_err(db_err)?,
+        project_id: row.try_get("project_id").map_err(db_err)?,
+        base_sha: row.try_get("base_sha").map_err(db_err)?,
+        branch: row.try_get("branch").map_err(db_err)?,
+        pull_request_url: row.try_get("pull_request_url").map_err(db_err)?,
+        status,
+        created_at: row
+            .try_get::<DateTime<Utc>, _>("created_at")
+            .map_err(db_err)?,
+        updated_at: row
+            .try_get::<DateTime<Utc>, _>("updated_at")
+            .map_err(db_err)?,
+    })
+}
+
 fn attempt_from_row(row: &PgRow) -> Result<Attempt> {
     let stage: String = row.try_get("stage").map_err(db_err)?;
     let stage = Stage::parse(&stage)
@@ -1797,6 +1913,50 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn workspaces_round_trip_and_allow_one_open_per_thread() {
+        let (_db, store) = store().await;
+        let project = new_project("workbench");
+        store.insert_project(project.clone()).await.unwrap();
+        let thread = ConversationStore::create_thread(&store, "Work", Some(project.id))
+            .await
+            .unwrap();
+
+        let workspace = CodeWorkspace::open(thread.id, project.id, "base-sha");
+        store.insert_workspace(workspace.clone()).await.unwrap();
+        let loaded = store.get_workspace(workspace.id).await.unwrap().unwrap();
+        assert_eq!(loaded.base_sha, "base-sha");
+        assert_eq!(loaded.status, CodeWorkspaceStatus::Open);
+        assert_eq!(
+            store
+                .get_open_workspace(thread.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            workspace.id
+        );
+
+        let second = CodeWorkspace::open(thread.id, project.id, "other");
+        let err = store.insert_workspace(second).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+
+        let mut closed = loaded;
+        closed.status = CodeWorkspaceStatus::Closed;
+        closed.updated_at = crate::domain::now();
+        store.update_workspace(closed.clone()).await.unwrap();
+        assert!(store.get_open_workspace(thread.id).await.unwrap().is_none());
+        assert_eq!(
+            store
+                .get_workspace(closed.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            CodeWorkspaceStatus::Closed
+        );
     }
 
     #[tokio::test]

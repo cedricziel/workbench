@@ -944,6 +944,118 @@ impl Toolset {
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
+            "open_workspace" => {
+                if let Err(err) = only_keys(object, &["thread_id"]) {
+                    return Ok(err);
+                }
+                let thread_id = match uuid_arg(object, "thread_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.open_workspace(thread_id).await {
+                    Ok(workspace) => Ok(tool_result(json!(workspace), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "close_workspace" => {
+                if let Err(err) = only_keys(object, &["id"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.close_workspace(id).await {
+                    Ok(workspace) => Ok(tool_result(json!(workspace), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "list_workspace_files" => {
+                if let Err(err) = only_keys(object, &["id", "path"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let path = match object.get("path") {
+                    None => String::new(),
+                    Some(Value::String(path)) => path.clone(),
+                    Some(_) => return Ok(tool_error("`path` must be a string")),
+                };
+                match self.factory.list_workspace_files(id, &path).await {
+                    Ok(listing) => Ok(tool_result(json!(listing), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "read_workspace_file" => {
+                if let Err(err) = only_keys(object, &["id", "path"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let path = match object.get("path") {
+                    Some(Value::String(path)) => path.clone(),
+                    _ => return Ok(tool_error("`path` must be a string")),
+                };
+                match self.factory.read_workspace_file(id, &path).await {
+                    Ok(file) => Ok(tool_result(json!(file), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "write_workspace_file" => {
+                if let Err(err) = only_keys(object, &["id", "path", "content"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let path = match object.get("path") {
+                    Some(Value::String(path)) => path.clone(),
+                    _ => return Ok(tool_error("`path` must be a string")),
+                };
+                let content = match object.get("content") {
+                    Some(Value::String(content)) => content.clone(),
+                    _ => return Ok(tool_error("`content` must be a string")),
+                };
+                match self.factory.write_workspace_file(id, &path, &content).await {
+                    Ok(result) => Ok(tool_result(json!(result), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "delete_workspace_file" => {
+                if let Err(err) = only_keys(object, &["id", "path"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let path = match object.get("path") {
+                    Some(Value::String(path)) => path.clone(),
+                    _ => return Ok(tool_error("`path` must be a string")),
+                };
+                match self.factory.delete_workspace_file(id, &path).await {
+                    Ok(result) => Ok(tool_result(json!(result), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_workspace_diff" => {
+                if let Err(err) = only_keys(object, &["id"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.workspace_diff(id).await {
+                    Ok(diff) => Ok(tool_result(json!(diff), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
             other => Err((-32602, format!("unknown tool: {other}"))),
         }
     }

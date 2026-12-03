@@ -233,3 +233,183 @@ async fn every_registry_operation_is_callable_over_mcp() {
 fn document_schema(name: &str) -> Value {
     api::openapi()["components"]["schemas"][name].clone()
 }
+
+fn seed_repository(dir: &std::path::Path) -> String {
+    let bare = dir.join("contract-workspace.git");
+    let work = dir.join("contract-workspace");
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(dir, &["init", "--bare", bare.to_str().unwrap()]);
+    git(dir, &["init", work.to_str().unwrap()]);
+    std::fs::write(work.join("README.md"), "# Contract\n").unwrap();
+    git(&work, &["add", "--all"]);
+    git(
+        &work,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@localhost",
+            "commit",
+            "-m",
+            "seed",
+        ],
+    );
+    git(
+        &work,
+        &[
+            "push",
+            &format!("file://{}", bare.display()),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    format!("file://{}", bare.display())
+}
+
+#[tokio::test]
+async fn workspace_operations_work_over_http_and_mcp() {
+    let (server, dir, _db) = test_server().await;
+    let router = server.router();
+    let repository_url = seed_repository(dir.path());
+
+    let project = call(
+        &router,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Contract CodeWorkspace", "repository_url": repository_url })),
+    )
+    .await;
+    assert_eq!(project.status(), StatusCode::CREATED);
+    let project = json(project).await;
+    let project_id = project["id"].as_str().unwrap().to_string();
+
+    let thread = call(
+        &router,
+        Method::POST,
+        "/api/threads",
+        Some(json!({ "title": "HTTP work", "project_id": project_id })),
+    )
+    .await;
+    let thread = json(thread).await;
+    let thread_id = thread["id"].as_str().unwrap().to_string();
+
+    let opened = call(
+        &router,
+        Method::POST,
+        "/api/workspaces",
+        Some(json!({ "thread_id": thread_id })),
+    )
+    .await;
+    assert_eq!(opened.status(), StatusCode::CREATED);
+    let workspace = json(opened).await;
+    let workspace_id = workspace["id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/workspaces/{workspace_id}/files"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::PUT,
+            &format!("/api/workspaces/{workspace_id}/file"),
+            Some(json!({ "path": "src/lib.rs", "content": "pub fn v() -> u8 { 1 }\n" })),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/workspaces/{workspace_id}/file?path=src/lib.rs"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/workspaces/{workspace_id}/diff"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::DELETE,
+            &format!("/api/workspaces/{workspace_id}/file?path=src/lib.rs"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::DELETE,
+            &format!("/api/workspaces/{workspace_id}"),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    let project_id: uuid::Uuid = project_id.parse().unwrap();
+    let mcp_thread = server
+        .conversations()
+        .create_thread("MCP work", Some(project_id))
+        .await
+        .unwrap();
+    let opened = tool(
+        &server,
+        "open_workspace",
+        json!({ "thread_id": mcp_thread.id }),
+    )
+    .await;
+    assert_eq!(opened["isError"], false, "{opened}");
+    let workspace_id = payload(&opened)["id"].as_str().unwrap().to_string();
+
+    for (name, arguments) in [
+        ("list_workspace_files", json!({ "id": workspace_id })),
+        (
+            "read_workspace_file",
+            json!({ "id": workspace_id, "path": "README.md" }),
+        ),
+        (
+            "write_workspace_file",
+            json!({ "id": workspace_id, "path": "src/lib.rs", "content": "pub fn v() {}\n" }),
+        ),
+        ("get_workspace_diff", json!({ "id": workspace_id })),
+        (
+            "delete_workspace_file",
+            json!({ "id": workspace_id, "path": "src/lib.rs" }),
+        ),
+        ("close_workspace", json!({ "id": workspace_id })),
+    ] {
+        let result = tool(&server, name, arguments).await;
+        assert_eq!(result["isError"], false, "{name} returned {result}");
+    }
+}

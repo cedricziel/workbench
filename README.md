@@ -73,6 +73,12 @@ forge is configured — and the project records `repository_origin: "attached"`.
 Attaching never creates or deletes the repository, and deleting the project
 leaves the repository in place.
 
+A thread scoped to a project can open a code workspace: `POST /api/workspaces`
+with its `thread_id` checks the repository out under
+`$WORKBENCH_DATA_DIR/worktrees/ws-<id>/`. The workspace tools list, read, write,
+delete, and diff files inside that checkout, with path containment and size
+limits. Workspaces never create attempts or deployments.
+
 ### MCP
 
 Run `workbench mcp` as an MCP stdio server. Example client entry:

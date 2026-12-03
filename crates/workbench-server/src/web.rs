@@ -2,10 +2,10 @@ use crate::auth;
 use crate::chat::{ChatFrame, ChatRequest, ChatService};
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use include_dir::{include_dir, Dir};
 use serde::Deserialize;
@@ -21,10 +21,11 @@ use tokio_stream::wrappers::{BroadcastStream, IntervalStream, ReceiverStream};
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 use workbench_core::{
-    AgentDefinition, AgentPatch, AuthService, ChatRole, ConversationStore, Delivery, Error,
-    Factory, Forge, Manifest, Priority, PublishedEvent, Run, Skill, SkillPatch, StagePatch, Thread,
-    ThreadDetail, ThreadId, Trigger, TriggerPatch, WebhookEventKind, WebhookProvider,
-    WebhookRequest, WorkItemInput, WorkItemPatch,
+    AgentDefinition, AgentPatch, AuthService, ChatRole, CodeWorkspace, CodeWorkspaceDeletion,
+    CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceWriteResult,
+    ConversationStore, Delivery, Error, Factory, Forge, Manifest, Priority, PublishedEvent,
+    RepoDiff, Run, Skill, SkillPatch, StagePatch, Thread, ThreadDetail, ThreadId, Trigger,
+    TriggerPatch, WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -131,6 +132,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/runs/{id}", get(get_run))
         .route("/webhooks/forgejo", post(receive_forgejo))
         .route("/webhooks/github", post(receive_github))
+        .route("/api/workspaces", post(open_workspace))
+        .route("/api/workspaces/{id}", delete(close_workspace))
+        .route("/api/workspaces/{id}/files", get(list_workspace_files))
+        .route(
+            "/api/workspaces/{id}/file",
+            get(read_workspace_file)
+                .put(write_workspace_file)
+                .delete(delete_workspace_file),
+        )
+        .route("/api/workspaces/{id}/diff", get(get_workspace_diff))
         .route("/apps/projects/{slug}", get(redirect_app))
         .route("/apps/projects/{slug}/", get(serve_app_index))
         .route("/apps/projects/{slug}/{*path}", get(serve_app_file))
@@ -728,6 +739,7 @@ async fn delete_thread(
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let id = parse_thread_id(&id)?;
+    state.factory.close_workspace_for_thread(id).await?;
     if state.conversations.delete_thread(id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -1114,6 +1126,107 @@ async fn receive_webhook(
         }
         Err(err) => ApiError::from(err).into_response(),
     }
+}
+
+fn parse_workspace_id(value: &str) -> Result<CodeWorkspaceId, ApiError> {
+    Uuid::parse_str(value)
+        .map_err(|_| ApiError::BadRequest(format!("invalid workspace id: {value}")))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenWorkspace {
+    thread_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteWorkspaceFile {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspacePathQuery {
+    path: Option<String>,
+}
+
+async fn open_workspace(
+    State(state): State<AppState>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<CodeWorkspace>), ApiError> {
+    let body = extract_body(body)?;
+    let request: OpenWorkspace = serde_json::from_value(body)
+        .map_err(|err| ApiError::BadRequest(format!("invalid JSON body: {err}")))?;
+    let workspace = state.factory.open_workspace(request.thread_id).await?;
+    Ok((StatusCode::CREATED, Json(workspace)))
+}
+
+async fn close_workspace(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<CodeWorkspace>, ApiError> {
+    let id = parse_workspace_id(&id)?;
+    Ok(Json(state.factory.close_workspace(id).await?))
+}
+
+async fn list_workspace_files(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<WorkspacePathQuery>,
+) -> Result<Json<CodeWorkspaceListing>, ApiError> {
+    let id = parse_workspace_id(&id)?;
+    let path = query.path.unwrap_or_default();
+    Ok(Json(state.factory.list_workspace_files(id, &path).await?))
+}
+
+async fn read_workspace_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<WorkspacePathQuery>,
+) -> Result<Json<CodeWorkspaceFile>, ApiError> {
+    let id = parse_workspace_id(&id)?;
+    let path = query
+        .path
+        .ok_or_else(|| ApiError::BadRequest("`path` is required".into()))?;
+    Ok(Json(state.factory.read_workspace_file(id, &path).await?))
+}
+
+async fn write_workspace_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<CodeWorkspaceWriteResult>, ApiError> {
+    let id = parse_workspace_id(&id)?;
+    let body = extract_body(body)?;
+    let request: WriteWorkspaceFile = serde_json::from_value(body)
+        .map_err(|err| ApiError::BadRequest(format!("invalid JSON body: {err}")))?;
+    Ok(Json(
+        state
+            .factory
+            .write_workspace_file(id, &request.path, &request.content)
+            .await?,
+    ))
+}
+
+async fn delete_workspace_file(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<WorkspacePathQuery>,
+) -> Result<Json<CodeWorkspaceDeletion>, ApiError> {
+    let id = parse_workspace_id(&id)?;
+    let path = query
+        .path
+        .ok_or_else(|| ApiError::BadRequest("`path` is required".into()))?;
+    Ok(Json(state.factory.delete_workspace_file(id, &path).await?))
+}
+
+async fn get_workspace_diff(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<RepoDiff>, ApiError> {
+    let id = parse_workspace_id(&id)?;
+    Ok(Json(state.factory.workspace_diff(id).await?))
 }
 
 async fn redirect_app(AxumPath(slug): AxumPath<String>) -> Redirect {
@@ -1626,6 +1739,9 @@ impl From<Error> for ApiError {
             Error::SkillNotFound(name) => ApiError::NotFound(format!("skill not found: {name}")),
             Error::TriggerNotFound(id) => ApiError::NotFound(format!("trigger not found: {id}")),
             Error::RunNotFound(id) => ApiError::NotFound(format!("run not found: {id}")),
+            Error::WorkspaceNotFound(id) => {
+                ApiError::NotFound(format!("workspace not found: {id}"))
+            }
             Error::Conflict(message) => ApiError::Conflict(message),
             Error::InvalidRequest(message) => ApiError::BadRequest(message),
             other => ApiError::Internal(other.to_string()),

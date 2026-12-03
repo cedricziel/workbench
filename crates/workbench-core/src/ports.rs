@@ -1,9 +1,9 @@
 use crate::agents::{AgentDefinition, Run, Skill, Trigger};
 use crate::domain::{
     Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId, ChatDelta, ChatMessage,
-    ChatTurn, Counts, Deployment, GeneratedProject, GenerationRequest, NewThreadMessage, Overview,
-    Project, ProjectId, Thread, ThreadDetail, ThreadId, ToolDefinition, WorkItem, WorkItemDetail,
-    WorkItemId,
+    ChatTurn, CodeWorkspace, CodeWorkspaceId, Counts, Deployment, GeneratedProject,
+    GenerationRequest, NewThreadMessage, Overview, Project, ProjectId, RepoDiff, Thread,
+    ThreadDetail, ThreadId, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId,
 };
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
@@ -74,6 +74,10 @@ pub trait Repository: Send + Sync {
     fn validate_attached(&self, url: &str) -> Result<String>;
     /// Clones the project repository into a fresh directory.
     async fn checkout(&self, project: &Project, dir: &Path) -> Result<()>;
+    /// Current commit of a checkout.
+    async fn head(&self, dir: &Path) -> Result<String>;
+    /// Working-tree status and unified diff against the checkout's base.
+    async fn diff(&self, dir: &Path) -> Result<RepoDiff>;
     /// Commits the working tree once and pushes it to `main`.
     async fn commit_and_push(
         &self,
@@ -101,6 +105,14 @@ pub trait Store: Send + Sync {
     /// deployment URL, and the deletion marker are immutable here. Returns
     /// whether a live row changed.
     async fn update_project(&self, project: Project) -> Result<bool>;
+    /// Inserts an open workspace. A second open workspace for the same thread
+    /// is a conflict.
+    async fn insert_workspace(&self, workspace: CodeWorkspace) -> Result<()>;
+    async fn get_workspace(&self, id: CodeWorkspaceId) -> Result<Option<CodeWorkspace>>;
+    async fn get_open_workspace(&self, thread: ThreadId) -> Result<Option<CodeWorkspace>>;
+    /// Replaces the mutable workspace fields: base commit, branch,
+    /// pull-request URL, status, and `updated_at`.
+    async fn update_workspace(&self, workspace: CodeWorkspace) -> Result<()>;
     /// Sets `deleted_at` when the project is still live. Returns whether a row
     /// changed.
     async fn soft_delete_project(

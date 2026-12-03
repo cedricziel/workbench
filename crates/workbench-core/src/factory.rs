@@ -5,13 +5,18 @@ use crate::agents::{
 use crate::config::Paths;
 use crate::domain::{
     allocate_slug, default_board_stages, normalize_labels, Attempt, AttemptId, Board, BoardStage,
-    BoardStageId, Counts, GenerationRequest, Project, ProjectId, RepositoryOrigin, Stage,
-    StagePatch, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
+    BoardStageId, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId,
+    CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts, GenerationRequest,
+    Project, ProjectId, RepositoryOrigin, Stage, StagePatch, ThreadId, WorkItem, WorkItemDetail,
+    WorkItemId, WorkItemInput, WorkItemPatch,
 };
 use crate::event::{Event, PublishedEvent};
-use crate::ports::{Agent, BoardStore, Builder, Deployer, EventStore, Repository, Store};
+use crate::ports::{
+    Agent, BoardStore, Builder, ConversationStore, Deployer, EventStore, Repository, Store,
+};
 use crate::runner::{AgentRunner, RunInput};
 use crate::webhook::{Delivery, DeliveryStatus, WebhookEvent, WebhookReceipt};
+use crate::workspaces;
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -28,6 +33,7 @@ use uuid::Uuid;
 pub struct Factory {
     store: Arc<dyn Store>,
     board: Arc<dyn BoardStore>,
+    conversations: Arc<dyn ConversationStore>,
     repository: Arc<dyn Repository>,
     agent: Arc<dyn Agent>,
     builder: Arc<dyn Builder>,
@@ -51,6 +57,7 @@ pub struct Factory {
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 impl Factory {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<dyn Store>,
         board: Arc<dyn BoardStore>,
@@ -58,11 +65,13 @@ impl Factory {
         agent: Arc<dyn Agent>,
         builder: Arc<dyn Builder>,
         deployer: Arc<dyn Deployer>,
+        conversations: Arc<dyn ConversationStore>,
         paths: Paths,
     ) -> Self {
         Self {
             store,
             board,
+            conversations,
             repository,
             agent,
             builder,
@@ -240,6 +249,167 @@ impl Factory {
         tracing::info!(project = %project.id, slug = %project.slug, "project created");
         self.publish(Event::ProjectCreated(project.clone()));
         Ok(project)
+    }
+
+    /// Opens the thread's checkout, or returns the open one unchanged. The
+    /// thread must be scoped to a live project.
+    pub async fn open_workspace(&self, thread_id: ThreadId) -> Result<CodeWorkspace> {
+        let thread = self
+            .conversations
+            .get_thread(thread_id)
+            .await?
+            .ok_or(Error::ThreadNotFound(thread_id))?;
+        let project_id = thread.project_id.ok_or_else(|| {
+            Error::Conflict("thread has no project; scope it before opening a workspace".into())
+        })?;
+        let project = self
+            .store
+            .get_project(project_id)
+            .await?
+            .ok_or(Error::ProjectNotFound(project_id))?;
+
+        if let Some(existing) = self.store.get_open_workspace(thread_id).await? {
+            return self.ensure_workspace_checkout(existing, &project).await;
+        }
+
+        let workspace = CodeWorkspace::open(thread_id, project_id, "");
+        let dir = self.paths.workspace_dir(workspace.id);
+        self.repository.checkout(&project, &dir).await?;
+        let mut workspace = workspace;
+        workspace.base_sha = self.repository.head(&dir).await?;
+
+        match self.store.insert_workspace(workspace.clone()).await {
+            Ok(()) => Ok(workspace),
+            Err(Error::Conflict(_)) => {
+                // Another opener won the race; prefer its checkout.
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                let existing = self
+                    .store
+                    .get_open_workspace(thread_id)
+                    .await?
+                    .ok_or_else(|| Error::Conflict("workspace closed during open".into()))?;
+                self.ensure_workspace_checkout(existing, &project).await
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Closes a workspace and removes its checkout. Closing twice is a no-op.
+    pub async fn close_workspace(&self, id: CodeWorkspaceId) -> Result<CodeWorkspace> {
+        let mut workspace = self
+            .store
+            .get_workspace(id)
+            .await?
+            .ok_or(Error::WorkspaceNotFound(id))?;
+        if workspace.status == CodeWorkspaceStatus::Closed {
+            return Ok(workspace);
+        }
+        let dir = self.paths.workspace_dir(workspace.id);
+        match tokio::fs::remove_dir_all(&dir).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        workspace.status = CodeWorkspaceStatus::Closed;
+        workspace.updated_at = crate::domain::now();
+        self.store.update_workspace(workspace.clone()).await?;
+        Ok(workspace)
+    }
+
+    /// Closes the open workspace of a thread, if any. Thread deletion calls
+    /// this so a checkout cannot outlive its conversation.
+    pub async fn close_workspace_for_thread(&self, thread_id: ThreadId) -> Result<()> {
+        if let Some(workspace) = self.store.get_open_workspace(thread_id).await? {
+            self.close_workspace(workspace.id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn list_workspace_files(
+        &self,
+        id: CodeWorkspaceId,
+        path: &str,
+    ) -> Result<CodeWorkspaceListing> {
+        let (_, dir) = self.workspace_checkout(id).await?;
+        workspaces::list(&dir, path).await
+    }
+
+    pub async fn read_workspace_file(
+        &self,
+        id: CodeWorkspaceId,
+        path: &str,
+    ) -> Result<CodeWorkspaceFile> {
+        let (_, dir) = self.workspace_checkout(id).await?;
+        workspaces::read(&dir, path).await
+    }
+
+    pub async fn write_workspace_file(
+        &self,
+        id: CodeWorkspaceId,
+        path: &str,
+        content: &str,
+    ) -> Result<CodeWorkspaceWriteResult> {
+        let (_, dir) = self.workspace_checkout(id).await?;
+        workspaces::write(&dir, path, content).await
+    }
+
+    pub async fn delete_workspace_file(
+        &self,
+        id: CodeWorkspaceId,
+        path: &str,
+    ) -> Result<CodeWorkspaceDeletion> {
+        let (_, dir) = self.workspace_checkout(id).await?;
+        workspaces::delete(&dir, path).await
+    }
+
+    pub async fn workspace_diff(&self, id: CodeWorkspaceId) -> Result<crate::domain::RepoDiff> {
+        let (_, dir) = self.workspace_checkout(id).await?;
+        let diff = self.repository.diff(&dir).await?;
+        Ok(workspaces::cap_diff(diff))
+    }
+
+    /// Returns the live project and checkout directory for an open workspace,
+    /// recreating a checkout that disappeared.
+    async fn workspace_checkout(
+        &self,
+        id: CodeWorkspaceId,
+    ) -> Result<(Project, std::path::PathBuf)> {
+        let workspace = self
+            .store
+            .get_workspace(id)
+            .await?
+            .ok_or(Error::WorkspaceNotFound(id))?;
+        if workspace.status != CodeWorkspaceStatus::Open {
+            return Err(Error::Conflict(format!("workspace {id} is closed")));
+        }
+        let project = self
+            .store
+            .get_project(workspace.project_id)
+            .await?
+            .ok_or(Error::ProjectNotFound(workspace.project_id))?;
+        let workspace = self.ensure_workspace_checkout(workspace, &project).await?;
+        Ok((project, self.paths.workspace_dir(workspace.id)))
+    }
+
+    async fn ensure_workspace_checkout(
+        &self,
+        mut workspace: CodeWorkspace,
+        project: &Project,
+    ) -> Result<CodeWorkspace> {
+        let dir = self.paths.workspace_dir(workspace.id);
+        if !dir.exists() {
+            self.repository.checkout(project, &dir).await?;
+            let head = self.repository.head(&dir).await?;
+            if workspace.base_sha != head {
+                workspace.base_sha = head;
+                workspace.updated_at = crate::domain::now();
+                self.store.update_workspace(workspace.clone()).await?;
+            }
+        }
+        Ok(workspace)
     }
 
     /// Records an attempt as queued and hands it to the project's FIFO worker.
@@ -1420,6 +1590,7 @@ mod tests {
             agent.clone(),
             builder.clone(),
             deployer.clone(),
+            store.clone(),
             paths,
         );
         factory.set_concurrency(concurrency);
@@ -1539,6 +1710,106 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::Store(_)), "{err:?}");
         assert!(h.repository.removed().is_empty());
+    }
+
+    #[tokio::test]
+    async fn opening_a_workspace_checks_out_the_thread_project() {
+        let h = harness().await;
+        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let thread = h
+            .store
+            .create_thread("Work", Some(project.id))
+            .await
+            .unwrap();
+
+        let workspace = h.factory.open_workspace(thread.id).await.unwrap();
+        assert_eq!(workspace.thread_id, thread.id);
+        assert_eq!(workspace.project_id, project.id);
+        assert_eq!(workspace.base_sha, "fake-base-commit");
+        assert_eq!(workspace.status, CodeWorkspaceStatus::Open);
+        assert!(h.factory.paths().workspace_dir(workspace.id).exists());
+
+        let again = h.factory.open_workspace(thread.id).await.unwrap();
+        assert_eq!(again.id, workspace.id);
+    }
+
+    #[tokio::test]
+    async fn an_unscoped_thread_cannot_open_a_workspace() {
+        let h = harness().await;
+        let thread = h.store.create_thread("Loose", None).await.unwrap();
+        let err = h.factory.open_workspace(thread.id).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn workspace_files_are_edited_and_closed() {
+        let h = harness().await;
+        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let thread = h
+            .store
+            .create_thread("Work", Some(project.id))
+            .await
+            .unwrap();
+        let workspace = h.factory.open_workspace(thread.id).await.unwrap();
+
+        let written = h
+            .factory
+            .write_workspace_file(workspace.id, "src/main.rs", "fn main() {}\n")
+            .await
+            .unwrap();
+        assert_eq!(written.bytes, 13);
+
+        let listing = h
+            .factory
+            .list_workspace_files(workspace.id, "")
+            .await
+            .unwrap();
+        assert!(listing
+            .entries
+            .iter()
+            .any(|entry| entry.path == "src/main.rs"));
+
+        let file = h
+            .factory
+            .read_workspace_file(workspace.id, "src/main.rs")
+            .await
+            .unwrap();
+        assert_eq!(file.content, "fn main() {}\n");
+
+        let diff = h.factory.workspace_diff(workspace.id).await.unwrap();
+        assert!(diff.diff.is_empty());
+        assert!(!diff.truncated);
+
+        h.factory.close_workspace(workspace.id).await.unwrap();
+        assert!(!h.factory.paths().workspace_dir(workspace.id).exists());
+        let err = h
+            .factory
+            .read_workspace_file(workspace.id, "src/main.rs")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_checkout_is_recreated() {
+        let h = harness().await;
+        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let thread = h
+            .store
+            .create_thread("Work", Some(project.id))
+            .await
+            .unwrap();
+        let workspace = h.factory.open_workspace(thread.id).await.unwrap();
+        let dir = h.factory.paths().workspace_dir(workspace.id);
+        tokio::fs::remove_dir_all(&dir).await.unwrap();
+
+        let listing = h
+            .factory
+            .list_workspace_files(workspace.id, "")
+            .await
+            .unwrap();
+        assert!(listing.entries.is_empty());
+        assert!(dir.exists());
     }
 
     #[tokio::test]
@@ -2429,12 +2700,13 @@ mod tests {
         ));
         let factory = Arc::new(
             Factory::new(
-                store,
+                store.clone(),
                 board,
                 FakeRepository::new(),
                 FakeAgent::new(),
                 FakeBuilder::new(),
                 FakeDeployer::new(),
+                store,
                 paths,
             )
             .with_events(event_store, Some(runner)),

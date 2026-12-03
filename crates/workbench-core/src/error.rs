@@ -22,6 +22,8 @@ pub enum Error {
     TriggerNotFound(Uuid),
     #[error("run not found: {0}")]
     RunNotFound(Uuid),
+    #[error("workspace not found: {0}")]
+    WorkspaceNotFound(Uuid),
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("agent failed: {0}")]

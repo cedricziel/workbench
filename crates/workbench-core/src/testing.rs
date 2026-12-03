@@ -5,8 +5,9 @@ use crate::auth::{
     AuthProvider, AuthorizationStart, CompletedLogin, Identity, PendingLogin, Session, SessionStore,
 };
 use crate::domain::{
-    AppKind, Artifact, Attempt, AttemptId, ChatDelta, ChatMessage, ChatToolCall, ChatTurn, Counts,
-    Deployment, GeneratedProject, GenerationRequest, Manifest, Project, ProjectId, ToolDefinition,
+    AppKind, Artifact, Attempt, AttemptId, ChatDelta, ChatMessage, ChatToolCall, ChatTurn,
+    CodeWorkspace, CodeWorkspaceId, Counts, Deployment, GeneratedProject, GenerationRequest,
+    Manifest, Project, ProjectId, RepoDiff, ThreadId, ToolDefinition,
 };
 use crate::ports::{Agent, Builder, ChatModel, Deployer, Repository, Store};
 use crate::{Error, Result};
@@ -117,6 +118,18 @@ impl Repository for FakeRepository {
         }
         tokio::fs::create_dir_all(dir).await?;
         Ok(())
+    }
+
+    async fn head(&self, _dir: &Path) -> Result<String> {
+        Ok("fake-base-commit".to_string())
+    }
+
+    async fn diff(&self, _dir: &Path) -> Result<RepoDiff> {
+        Ok(RepoDiff {
+            status: Vec::new(),
+            diff: String::new(),
+            truncated: false,
+        })
     }
 
     async fn commit_and_push(
@@ -424,6 +437,18 @@ impl Store for NoWakeupStore {
     async fn touch_project(&self, id: ProjectId) -> Result<()> {
         self.inner.touch_project(id).await
     }
+    async fn insert_workspace(&self, workspace: CodeWorkspace) -> Result<()> {
+        self.inner.insert_workspace(workspace).await
+    }
+    async fn get_workspace(&self, id: CodeWorkspaceId) -> Result<Option<CodeWorkspace>> {
+        self.inner.get_workspace(id).await
+    }
+    async fn get_open_workspace(&self, thread: ThreadId) -> Result<Option<CodeWorkspace>> {
+        self.inner.get_open_workspace(thread).await
+    }
+    async fn update_workspace(&self, workspace: CodeWorkspace) -> Result<()> {
+        self.inner.update_workspace(workspace).await
+    }
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
         self.inner.insert_attempt(attempt).await
     }
@@ -497,6 +522,18 @@ impl Store for InsertFailingStore {
 
     async fn touch_project(&self, id: ProjectId) -> Result<()> {
         self.inner.touch_project(id).await
+    }
+    async fn insert_workspace(&self, workspace: CodeWorkspace) -> Result<()> {
+        self.inner.insert_workspace(workspace).await
+    }
+    async fn get_workspace(&self, id: CodeWorkspaceId) -> Result<Option<CodeWorkspace>> {
+        self.inner.get_workspace(id).await
+    }
+    async fn get_open_workspace(&self, thread: ThreadId) -> Result<Option<CodeWorkspace>> {
+        self.inner.get_open_workspace(thread).await
+    }
+    async fn update_workspace(&self, workspace: CodeWorkspace) -> Result<()> {
+        self.inner.update_workspace(workspace).await
     }
 
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
