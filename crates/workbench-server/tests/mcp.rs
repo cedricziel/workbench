@@ -614,6 +614,7 @@ async fn http_post(server: &Server, message: Value) -> (StatusCode, Value) {
     let name = message["params"]["name"]
         .as_str()
         .or_else(|| message["params"]["uri"].as_str())
+        .or_else(|| message["params"]["taskId"].as_str())
         .unwrap_or_default()
         .to_string();
     let mut builder = Request::builder()
@@ -945,4 +946,64 @@ async fn prompts_describe_factory_workflows() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(unknown["error"]["code"], -32602);
+}
+
+fn task_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
+        "io.modelcontextprotocol/clientCapabilities": {
+            "extensions": { "io.modelcontextprotocol/tasks": {} }
+        }
+    })
+}
+
+#[tokio::test]
+async fn submit_attempt_becomes_a_pollable_task() {
+    let (server, _dir, _db) = test_server().await;
+    let project = payload(&tool_call(&server, "create_project", json!({ "name": "Tasks" })).await);
+
+    let (status, created) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_attempt",
+                "arguments": { "project_id": project["id"], "prompt": "task smoke" },
+                "_meta": task_meta()
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(created["result"]["resultType"], "task");
+    let task_id = created["result"]["taskId"].as_str().unwrap().to_string();
+
+    let mut task = Value::Null;
+    for _ in 0..50 {
+        let (status, polled) = http_post(
+            &server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tasks/get",
+                "params": { "taskId": task_id, "_meta": task_meta() }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{polled}");
+        task = polled["result"].clone();
+        if matches!(
+            task["status"].as_str(),
+            Some("completed" | "failed" | "cancelled")
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(task["status"], "completed", "{task}");
+    assert_eq!(task["result"]["structuredContent"]["stage"], "deployed");
+    assert_eq!(task["taskId"], task_id);
 }

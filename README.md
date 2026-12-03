@@ -92,6 +92,8 @@ or a slug. Renaming changes only the display name; deleting is a soft delete
 that hides the project and its app URL while keeping its records, repository,
 and deployments.
 
+When a client declares the `io.modelcontextprotocol/tasks` extension, `submit_attempt` and `start_work_item` return a task handle instead of blocking; poll it with `tasks/get` and cancel with `tasks/cancel`. `wait_for_attempt` stays for clients without the extension.
+
 Four prompts encode the factory's workflows: `ship_feature`, `fix_failed_attempt`, `triage_board`, and `review_deployment`.
 
 Factory state is also exposed as MCP resources: `workbench://projects`, per-project boards and attempts, attempts and their logs, deliveries, agents, skills, triggers, and runs. Templates describe the parameterized URIs, and unknown resources return `-32602`.
