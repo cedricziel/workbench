@@ -2,6 +2,8 @@
 # Prints Markdown release notes for <tag> from the conventional commit
 # subjects since the previous v* tag, or since the first commit when there is
 # none. Merge commits are skipped; the commits they merge carry the subjects.
+# If docs/releases/<tag>.md exists in the working tree, its text is printed
+# between the first line and the generated sections.
 #
 # Usage: scripts/release-notes.sh <tag>
 set -euo pipefail
@@ -68,6 +70,10 @@ section() {
 }
 
 printf '%s\n' "$intro"
+hand_written="docs/releases/$tag.md"
+if [ -f "$hand_written" ]; then
+    printf '\n%s\n' "$(cat "$hand_written")"
+fi
 section "Breaking changes" ${breaking[@]+"${breaking[@]}"}
 section "Features" ${features[@]+"${features[@]}"}
 section "Fixes" ${fixes[@]+"${fixes[@]}"}

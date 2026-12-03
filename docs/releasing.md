@@ -81,6 +81,10 @@ no previous tag, the range is all history.
 The first line is `Changes since vA.B.C.`, or, with no previous tag,
 `First release: every change up to <sha7>.`
 
+A tag may carry hand-written notes in `docs/releases/<tag>.md`. They are printed
+after the first line, before the generated sections, which is how a breaking
+migration is spelled out for users.
+
 Each commit is one line, `- **scope:** subject (sha7)`, in these sections, in
 this order, with empty sections left out:
 
