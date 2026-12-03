@@ -1152,7 +1152,9 @@ impl Toolset {
     }
 }
 
-const INSTRUCTIONS: &str = "Call create_project (or find an existing project with list_projects or get_project by id or slug), then submit_attempt, then wait_for_attempt until the attempt is terminal, and report the deployment URL. Rename with update_project and retire a project with delete_project.";
+/// How long a client may reuse a skills answer. Stored skills can change, so
+/// the window is short.
+const SKILLS_TTL_MS: u64 = 30_000;
 
 /// The MCP server. One handler is shared by the stdio and Streamable HTTP
 /// transports; all state lives in the [`Factory`], never in the handler.
@@ -1186,12 +1188,18 @@ impl ServerHandler for WorkbenchHandler {
                 .enable_resources()
                 .enable_prompts()
                 .enable_tasks()
+                .enable_skills_with_directory_read()
                 .build(),
         );
         info.protocol_version = rmcp::model::ProtocolVersion::V_2026_07_28;
         info.server_info =
             rmcp::model::Implementation::new("workbench", BuildInfo::CURRENT.display_version());
-        info.instructions = Some(INSTRUCTIONS.to_string());
+        // `Server::build` refuses to start on an invalid catalog; this only
+        // keeps a handler built without it from panicking or going silent.
+        info.instructions = Some(
+            workbench_core::skills::guidance()
+                .unwrap_or_else(|err| format!("The factory guidance is unavailable: {err}")),
+        );
         info
     }
 
@@ -1361,19 +1369,74 @@ impl ServerHandler for WorkbenchHandler {
         self.prompt(request).map(Into::into)
     }
 
+    async fn list_skills(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::ListSkillsResult, ErrorData> {
+        let skills = self
+            .toolset
+            .factory
+            .list_skills()
+            .await
+            .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
+        Ok(
+            rmcp::model::ListSkillsResult::with_all_items(skills.iter().map(wire_skill).collect())
+                .with_ttl_ms(SKILLS_TTL_MS)
+                .with_cache_scope(rmcp::model::CacheScope::Private),
+        )
+    }
+
+    async fn get_skill(
+        &self,
+        request: rmcp::model::GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::GetSkillResult, ErrorData> {
+        let uri = request.uri;
+        let Some((name, workbench_core::skills::SKILL_FILE)) = split_skill_uri(&uri) else {
+            return Err(skill_not_found(&uri));
+        };
+        let skill = self.skill(&uri, name).await?;
+        Ok(rmcp::model::GetSkillResult::new(wire_skill(&skill))
+            .with_ttl_ms(SKILLS_TTL_MS)
+            .with_cache_scope(rmcp::model::CacheScope::Private))
+    }
+
+    async fn read_resource_directory(
+        &self,
+        request: rmcp::model::ReadResourceDirectoryRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::ReadResourceDirectoryResult, ErrorData> {
+        let uri = request.uri;
+        let (name, path) = split_skill_uri(&uri).ok_or_else(|| skill_not_found(&uri))?;
+        let skill = self.skill(&uri, name).await?;
+        let children = skill_directory(&skill, path.trim_end_matches('/'))
+            .ok_or_else(|| skill_not_found(&uri))?;
+        Ok(
+            rmcp::model::ReadResourceDirectoryResult::with_all_items(children)
+                .with_ttl_ms(SKILLS_TTL_MS)
+                .with_cache_scope(rmcp::model::CacheScope::Private),
+        )
+    }
+
     async fn read_resource(
         &self,
         request: rmcp::model::ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<rmcp::model::ReadResourceResponse, ErrorData> {
         let (mime_type, text) = self.read_resource_value(&request.uri).await?;
+        let ttl_ms = if request.uri.starts_with(SKILL_SCHEME) {
+            SKILLS_TTL_MS
+        } else {
+            0
+        };
         Ok(
             rmcp::model::ReadResourceResult::new(vec![rmcp::model::ResourceContents::text(
                 text,
                 request.uri,
             )
             .with_mime_type(mime_type)])
-            .with_ttl_ms(0)
+            .with_ttl_ms(ttl_ms)
             .with_cache_scope(rmcp::model::CacheScope::Private)
             .into(),
         )
@@ -1443,6 +1506,11 @@ impl WorkbenchHandler {
             None => "Find an existing project with `list_projects` or `get_project`, or create one with `create_project`.".to_string(),
         }
         };
+        let skill_line = |name: &str| {
+            format!(
+                "Load the built-in skill `{name}` first: read `skill://{name}/SKILL.md`, or call `get_skill` with `{name}`."
+            )
+        };
         let (description, text) = match request.name.as_str() {
             "ship_feature" => {
                 let description = required("description")?;
@@ -1450,7 +1518,8 @@ impl WorkbenchHandler {
                 (
                     "Ship a feature through the factory",
                     format!(
-                        "Ship this feature with the workbench factory.\n\n{}\n\n1. Call `submit_attempt` with the project id and this prompt: {description}\n2. Call `wait_for_attempt` until the attempt is deployed or failed.\n3. Report the deployment URL, or the error if it failed.",
+                        "Ship this feature with the workbench factory.\n\n{}\n\n{}\n\n1. Call `submit_attempt` with the project id and this prompt: {description}\n2. Call `wait_for_attempt` until the attempt is deployed or failed.\n3. Report the deployment URL, or the error if it failed.",
+                        skill_line("shipping-attempts"),
                         project_line(slug)
                     ),
                 )
@@ -1460,7 +1529,8 @@ impl WorkbenchHandler {
                 (
                     "Diagnose and retry a failed attempt",
                     format!(
-                        "Diagnose the failed attempt `{attempt_id}`.\n\n1. Read `workbench://attempts/{attempt_id}` and `workbench://attempts/{attempt_id}/logs`.\n2. Explain the failure in one paragraph.\n3. Submit a corrected attempt on the same project with `submit_attempt`.\n4. Call `wait_for_attempt` until it is terminal, then report the URL or the new error."
+                        "Diagnose the failed attempt `{attempt_id}`.\n\n{}\n\n1. Read `workbench://attempts/{attempt_id}` and `workbench://attempts/{attempt_id}/logs`.\n2. Explain the failure in one paragraph.\n3. Submit a corrected attempt on the same project with `submit_attempt`.\n4. Call `wait_for_attempt` until it is terminal, then report the URL or the new error.",
+                        skill_line("diagnosing-failures")
                     ),
                 )
             }
@@ -1469,7 +1539,8 @@ impl WorkbenchHandler {
                 (
                     "Triage a project's board",
                     format!(
-                        "Triage project `{slug}`.\n\n1. Read `workbench://projects/{slug}/board` and call `get_overview`.\n2. Summarize what is running and what needs attention.\n3. Recommend the next moves. Do not change state unless asked."
+                        "Triage project `{slug}`.\n\n{}\n\n1. Read `workbench://projects/{slug}/board` and call `get_overview`.\n2. Summarize what is running and what needs attention.\n3. Recommend the next moves. Do not change state unless asked.",
+                        skill_line("working-the-board")
                     ),
                 )
             }
@@ -1478,7 +1549,8 @@ impl WorkbenchHandler {
                 (
                     "Review a deployed project",
                     format!(
-                        "Review project `{slug}`.\n\n1. Read `workbench://projects/{slug}` and `workbench://projects/{slug}/board`.\n2. Fetch the project's app URL and check that it serves the deployed page.\n3. Report the URL, the latest attempt stage, and any mismatch."
+                        "Review project `{slug}`.\n\n{}\n\n1. Read `workbench://projects/{slug}` and `workbench://projects/{slug}/board`.\n2. Fetch the project's app URL and check that it serves the deployed page.\n3. Report the URL, the latest attempt stage, and any mismatch.",
+                        skill_line("shipping-attempts")
                     ),
                 )
             }
@@ -1503,7 +1575,6 @@ impl WorkbenchHandler {
             ("workbench://projects", "projects", "Live projects"),
             ("workbench://deliveries", "deliveries", "Webhook deliveries"),
             ("workbench://agents", "agents", "Agent definitions"),
-            ("workbench://skills", "skills", "Reusable skills"),
             ("workbench://triggers", "triggers", "Event triggers"),
             ("workbench://runs", "runs", "Event-agent runs"),
         ];
@@ -1539,7 +1610,6 @@ impl WorkbenchHandler {
             ),
             ("workbench://deliveries/{id}", "delivery", "One delivery"),
             ("workbench://agents/{name}", "agent", "One agent"),
-            ("workbench://skills/{name}", "skill", "One skill"),
             ("workbench://triggers/{id}", "trigger", "One trigger"),
             ("workbench://runs/{id}", "run", "One run"),
         ];
@@ -1557,6 +1627,9 @@ impl WorkbenchHandler {
         &self,
         uri: &str,
     ) -> std::result::Result<(&'static str, String), ErrorData> {
+        if uri.starts_with(SKILL_SCHEME) {
+            return self.read_skill_file(uri).await;
+        }
         let path = uri
             .strip_prefix("workbench://")
             .ok_or_else(|| resource_not_found(uri))?;
@@ -1616,8 +1689,6 @@ impl WorkbenchHandler {
             }
             ["agents"] => self.json(self.toolset.factory.list_agents().await).await,
             ["agents", name] => self.json(self.toolset.factory.get_agent(name).await).await,
-            ["skills"] => self.json(self.toolset.factory.list_skills().await).await,
-            ["skills", name] => self.json(self.toolset.factory.get_skill(name).await).await,
             ["triggers"] => self.json(self.toolset.factory.list_triggers().await).await,
             ["triggers", id] => {
                 let id = uuid(id).ok_or_else(|| resource_not_found(uri))?;
@@ -1630,6 +1701,28 @@ impl WorkbenchHandler {
             }
             _ => Err(resource_not_found(uri)),
         }
+    }
+
+    async fn skill(&self, uri: &str, name: &str) -> std::result::Result<Skill, ErrorData> {
+        self.toolset
+            .factory
+            .get_skill(name)
+            .await
+            .map_err(|err| skill_error(uri, err))
+    }
+
+    async fn read_skill_file(
+        &self,
+        uri: &str,
+    ) -> std::result::Result<(&'static str, String), ErrorData> {
+        let (name, path) = split_skill_uri(uri).ok_or_else(|| skill_not_found(uri))?;
+        let file = self
+            .toolset
+            .factory
+            .read_skill_file(name, path)
+            .await
+            .map_err(|err| skill_error(uri, err))?;
+        Ok((file.media_type, file.text))
     }
 
     async fn project_by_slug(&self, slug: &str) -> Option<workbench_core::Project> {
@@ -1669,6 +1762,92 @@ fn resource_not_found(uri: &str) -> ErrorData {
         format!("resource not found: {uri}"),
         Some(json!({ "uri": uri })),
     )
+}
+
+const SKILL_SCHEME: &str = "skill://";
+
+fn skill_uri(name: &str, path: &str) -> String {
+    format!("{SKILL_SCHEME}{name}/{path}")
+}
+
+/// Splits `skill://<name>/<path>` into the skill name and the path, which is
+/// empty for the skill's root directory.
+fn split_skill_uri(uri: &str) -> Option<(&str, &str)> {
+    let rest = uri.strip_prefix(SKILL_SCHEME)?;
+    if rest.contains(['?', '#']) {
+        return None;
+    }
+    let (name, path) = rest.split_once('/').unwrap_or((rest, ""));
+    (!name.is_empty()).then_some((name, path))
+}
+
+fn wire_skill(skill: &Skill) -> rmcp::model::Skill {
+    rmcp::model::Skill::new(
+        skill_uri(&skill.name, workbench_core::skills::SKILL_FILE),
+        rmcp::model::SkillFrontmatter::new(&skill.name, &skill.description),
+        rmcp::model::SkillResources::Files(
+            skill
+                .files
+                .iter()
+                .map(|file| {
+                    rmcp::model::SkillResource::new(
+                        skill_uri(&skill.name, &file.path),
+                        &file.digest,
+                        file.size as u64,
+                    )
+                })
+                .collect(),
+        ),
+    )
+}
+
+/// The direct children of `dir` (a path inside the skill, empty for its root):
+/// files with size and media type, and subdirectories. `None` when no file
+/// of the skill lives under `dir`.
+fn skill_directory(skill: &Skill, dir: &str) -> Option<Vec<rmcp::model::Resource>> {
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut children: Vec<rmcp::model::Resource> = Vec::new();
+    for file in &skill.files {
+        let Some(rest) = file.path.strip_prefix(&prefix) else {
+            continue;
+        };
+        let child = match rest.split_once('/') {
+            None => rmcp::model::Resource::new(skill_uri(&skill.name, &file.path), rest)
+                .with_mime_type(workbench_core::skills::media_type(&file.path))
+                .with_size(file.size as u64),
+            Some((subdirectory, _)) => rmcp::model::Resource::new(
+                skill_uri(&skill.name, &format!("{prefix}{subdirectory}/")),
+                subdirectory,
+            )
+            .with_mime_type(rmcp::model::DIRECTORY_MIME_TYPE),
+        };
+        if !children.iter().any(|existing| existing.uri == child.uri) {
+            children.push(child);
+        }
+    }
+    (!children.is_empty()).then_some(children)
+}
+
+/// An unknown skill or file is a bad parameter, not a missing resource: the
+/// Skills extension specifies `-32602` for both.
+fn skill_not_found(uri: &str) -> ErrorData {
+    ErrorData::invalid_params(
+        format!("skill resource not found: {uri}"),
+        Some(json!({ "uri": uri })),
+    )
+}
+
+fn skill_error(uri: &str, err: workbench_core::Error) -> ErrorData {
+    match err {
+        workbench_core::Error::SkillNotFound(_)
+        | workbench_core::Error::SkillFileNotFound { .. } => skill_not_found(uri),
+        workbench_core::Error::InvalidRequest(message) => ErrorData::invalid_params(message, None),
+        other => ErrorData::internal_error(other.to_string(), None),
+    }
 }
 
 fn attempt_logs(attempt: &Attempt) -> String {

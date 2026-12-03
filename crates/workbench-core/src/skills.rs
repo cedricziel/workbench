@@ -346,7 +346,7 @@ pub fn guidance() -> Result<String, CatalogError> {
     out.push_str(
         "\nLoad a skill before its job: call `get_skill` with its name, read its reference \
          files with `read_skill_file`, or read `skill://<name>/SKILL.md` where your client \
-         supports skill resources.",
+         supports skill resources, for example `skill://workbench-factory/SKILL.md`.",
     );
     Ok(out)
 }
@@ -513,6 +513,7 @@ mod tests {
             "`get_skill`",
             "`read_skill_file`",
             "skill://<name>/SKILL.md",
+            "skill://workbench-factory/SKILL.md",
         ] {
             assert!(text.contains(needle), "{needle}");
         }

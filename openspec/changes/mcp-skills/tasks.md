@@ -29,16 +29,16 @@
 
 ## 3. MCP surface (workbench-server) — PR 3
 
-- [ ] 3.1 Declare the Skills extension with directory reads; implement
+- [x] 3.1 Declare the Skills extension with directory reads; implement
       `skills/list`, `skills/get`, `resources/directory/read`, and `skill://`
       reads with caching hints
-- [ ] 3.2 Remove `workbench://skills` resources
-- [ ] 3.3 `instructions` = shared guidance; workflow prompts name their skill
-- [ ] 3.4 Integration tests, including rmcp `Skill::validate` on every
+- [x] 3.2 Remove `workbench://skills` resources
+- [x] 3.3 `instructions` = shared guidance; workflow prompts name their skill
+- [x] 3.4 Integration tests, including rmcp `Skill::validate` on every
       built-in and a digest round-trip
 
 ## 4. Docs — PR 3
 
-- [ ] 4.1 `docs/architecture.md`, `docs/mcp-protocol-assessment.md` (P9),
+- [x] 4.1 `docs/architecture.md`, `docs/mcp-protocol-assessment.md` (P9),
       README MCP section
-- [ ] 4.2 Verify skill: `skills/list` and a digest check
+- [x] 4.2 Verify skill: `skills/list` and a digest check
