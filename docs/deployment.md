@@ -14,7 +14,7 @@ push to main
   └─ scripts/deploy-truenas.sh  (IMAGE=…:<commit-sha>, EXPECTED_DIGEST=<digest>) → https://hive-mcp.58lab.org/mcp
         ├─ initialize → Mcp-Session-Id
         ├─ apps(op="show")            → exists?
-        ├─ apps(op="config")          → previous image, logged for rollback
+        ├─ apps(op="containers")      → running image, logged as the previous image
         ├─ app_pull_images(redeploy)  → poll jobs(op="show")
 
         │  (or, first install)
@@ -264,7 +264,8 @@ there.
 - **Image updates:** an existing app is rewritten with the new `IMAGE` (a commit
   SHA tag in CI), then `app_pull_images` with `redeploy: true` pulls it. The
   script polls the returned job and fails if it ends `FAILED` or `ABORTED`.
-  Before the rewrite it reads the stored config and logs `previous image: …`.
+  Before the rewrite it reads the running `workbench` container's image and
+  logs `previous image: …`.
 - **Compose changes:** `app_pull_images` only pulls images and redeploys. Port,
   environment, or volume changes after the app exists are not applied
   automatically; update the app in the TrueNAS UI or delete it and let CI

@@ -342,34 +342,6 @@ def compose_config():
     }
 
 
-def read_config(client):
-    config = client.call("apps", {"op": "config", "name": APP})
-    if not isinstance(config, dict):
-        fail("apps(config) returned no configuration")
-    if not config.get("revision"):
-        fail("apps(config) returned no revision")
-    return config
-
-
-def service_image(config, service=SERVICE):
-    """The image an app config assigns to a compose service, or None."""
-    roots = [config]
-    result = config.get("result")
-    if isinstance(result, dict):
-        roots.append(result)
-    for root in list(roots):
-        stored = root.get("custom_compose_config")
-        if isinstance(stored, dict):
-            roots.append(stored)
-    for root in roots:
-        services = root.get("services")
-        if isinstance(services, dict) and isinstance(services.get(service), dict):
-            image = services[service].get("image")
-            if isinstance(image, str) and image:
-                return image
-    return None
-
-
 def apply_config(client):
     """Merge the current environment into an existing app's stored config.
 
@@ -489,7 +461,12 @@ def health_check():
 
 
 def records(value, key):
-    """The list inside a tool answer, which may be bare or nested under a key."""
+    """The record dicts inside a tool answer.
+
+    Hive answers `apps(containers)` with `{"op": ..., "result": {<id>: {...}}}`,
+    an object keyed by container ID. A bare list, or a list under `key`, is
+    accepted too.
+    """
     if isinstance(value, list):
         return [item for item in value if isinstance(item, dict)]
     if isinstance(value, dict):
@@ -499,7 +476,18 @@ def records(value, key):
                 found = records(inner, key)
                 if found:
                     return found
+        return [item for item in value.values() if isinstance(item, dict)]
     return []
+
+
+def workbench_containers(client):
+    return [
+        container
+        for container in records(
+            client.call("apps", {"op": "containers", "name": APP}), "containers"
+        )
+        if container.get("service_name") == SERVICE
+    ]
 
 
 def is_running(container):
@@ -522,13 +510,7 @@ def mismatch(message, previous):
 
 def verify_release(client, previous):
     """Prove which build runs: the container's image and the digest behind it."""
-    containers = [
-        container
-        for container in records(
-            client.call("apps", {"op": "containers", "name": APP}), "containers"
-        )
-        if container.get("service_name") == SERVICE
-    ]
+    containers = workbench_containers(client)
     running = [container for container in containers if is_running(container)]
     if len(running) != 1 or len(containers) != 1:
         mismatch(
@@ -593,7 +575,11 @@ def record_release(previous, digest):
 def main():
     client = McpClient(URL, API_KEY)
     if app_exists(client):
-        previous = service_image(read_config(client)) or "unknown"
+        previous = ", ".join(
+            str(container.get("image"))
+            for container in workbench_containers(client)
+            if is_running(container)
+        ) or "unknown"
         log(f"previous image: {previous}")
         apply_config(client)
         log(f"app '{APP}' exists; pulling {IMAGE} and redeploying")

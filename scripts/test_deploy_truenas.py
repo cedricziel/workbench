@@ -17,12 +17,43 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "deploy-truenas.sh")
 REPO = "registry.example/cedricziel/workbench"
 IMAGE = f"{REPO}:0123456789abcdef0123456789abcdef01234567"
-PREVIOUS_IMAGE = f"{REPO}:fedcba9876543210fedcba9876543210fedcba98"
+PREVIOUS_IMAGE = "code.58lab.org/cedricziel/workbench:latest"
 DIGEST = "sha256:" + "a" * 64
 OTHER_DIGEST = "sha256:" + "b" * 64
 API_KEY = "test-key"
 FORGEJO_TOKEN = "secret-token"
 MODEL_API_KEY = "model-secret"
+
+
+# `apps(op="containers")` as hive really answers it (captured 2026-12-03): an
+# object keyed by container ID, not a list.
+REAL_CONTAINERS_ANSWER = {
+    "op": "containers",
+    "result": {
+        "0468f354...": {
+            "id": "0468f354...",
+            "image": "code.58lab.org/cedricziel/workbench:latest",
+            "service_name": "workbench",
+            "state": "running",
+        },
+        "1ea3e013...": {
+            "id": "1ea3e013...",
+            "image": "postgres:17-alpine",
+            "service_name": "postgres",
+            "state": "running",
+        },
+    },
+}
+
+
+def containers_answer(*containers):
+    return {
+        "op": "containers",
+        "result": {
+            f"id{n}": {"id": f"id{n}", **container}
+            for n, container in enumerate(containers)
+        },
+    }
 
 
 class MockState:
@@ -33,7 +64,9 @@ class MockState:
         self.job_polls = {}
         self.requests = []
         self.container_image = IMAGE
+        self.previous_containers = REAL_CONTAINERS_ANSWER
         self.containers = None
+        self.deployed = False
         self.image_tags = [IMAGE]
         self.repo_digests = [f"{REPO}@{DIGEST}"]
         self.unrelated_images = 3
@@ -137,27 +170,13 @@ class Handler(BaseHTTPRequestHandler):
                         is_error=True,
                     )
                 )
-            if arguments.get("op") == "config":
-                return self._send_sse(
-                    self._text_result(
-                        request_id,
-                        {
-                            "revision": "rev-1",
-                            "result": {
-                                "services": {
-                                    "workbench": {
-                                        "image": PREVIOUS_IMAGE,
-                                        "environment": {},
-                                    }
-                                }
-                            },
-                        },
-                    )
-                )
             if arguments.get("op") == "containers":
-                containers = state.containers
-                if containers is None:
-                    containers = [
+                if not state.deployed:
+                    answer = state.previous_containers
+                elif state.containers is not None:
+                    answer = state.containers
+                else:
+                    answer = containers_answer(
                         {
                             "service_name": "postgres",
                             "state": "running",
@@ -168,10 +187,8 @@ class Handler(BaseHTTPRequestHandler):
                             "state": "running",
                             "image": state.container_image,
                         },
-                    ]
-                return self._send_sse(
-                    self._text_result(request_id, {"result": containers})
-                )
+                    )
+                return self._send_sse(self._text_result(request_id, answer))
             return self._send_sse(
                 self._text_result(
                     request_id,
@@ -213,6 +230,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_sse(self._text_result(request_id, images))
 
         if name == "call_method":
+            state.deployed = True
             state.created = True
             return self._send_sse(
                 self._text_result(request_id, {"job_id": 200, "method": "app.create"})
@@ -432,6 +450,38 @@ class DeployScriptTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"previous image: {PREVIOUS_IMAGE}", result.stderr)
 
+    def test_previous_image_comes_from_the_running_container(self):
+        def configure(state):
+            state.previous_containers = containers_answer(
+                {"service_name": "postgres", "state": "running", "image": "pg"},
+                {
+                    "service_name": "workbench",
+                    "state": "running",
+                    "image": f"{REPO}:feedface",
+                },
+            )
+
+        result, _ = run_script("existing", DIGEST, configure)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"previous image: {REPO}:feedface", result.stderr)
+
+    def test_previous_image_unknown_without_running_container(self):
+        def configure(state):
+            state.previous_containers = containers_answer()
+
+        result, _ = run_script("existing", configure=configure)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("previous image: unknown", result.stderr)
+
+    def test_real_containers_answer_yields_previous_image(self):
+        result, state = run_script("existing", DIGEST)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(state.previous_containers, REAL_CONTAINERS_ANSWER)
+        self.assertIn(
+            "previous image: code.58lab.org/cedricziel/workbench:latest",
+            result.stderr,
+        )
+
     def test_previous_image_read_before_update(self):
         _, state = run_script("existing")
         order = [
@@ -440,7 +490,9 @@ class DeployScriptTest(unittest.TestCase):
             if request["body"].get("method") == "tools/call"
         ]
         config = next(
-            i for i, (n, a) in enumerate(order) if n == "apps" and a.get("op") == "config"
+            i
+            for i, (n, a) in enumerate(order)
+            if n == "apps" and a.get("op") == "containers"
         )
         update = next(
             i
@@ -457,8 +509,10 @@ class DeployScriptTest(unittest.TestCase):
     def test_unset_digest_skips_verification(self):
         result, state = run_script("existing")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(
-            [c for c in tool_calls(state, "apps") if c.get("op") == "containers"]
+        # Only the pre-deploy read of the previous image, no verification read.
+        self.assertEqual(
+            len([c for c in tool_calls(state, "apps") if c.get("op") == "containers"]),
+            1,
         )
         self.assertFalse(
             [
@@ -516,9 +570,9 @@ class DeployScriptTest(unittest.TestCase):
 
     def test_missing_workbench_container_fails(self):
         def configure(state):
-            state.containers = [
+            state.containers = containers_answer(
                 {"service_name": "postgres", "state": "running", "image": "pg"}
-            ]
+            )
 
         result, _ = run_script("existing", DIGEST, configure)
         self.assertNotEqual(result.returncode, 0)
@@ -526,9 +580,9 @@ class DeployScriptTest(unittest.TestCase):
 
     def test_stopped_workbench_container_fails(self):
         def configure(state):
-            state.containers = [
+            state.containers = containers_answer(
                 {"service_name": "workbench", "state": "exited", "image": IMAGE}
-            ]
+            )
 
         result, _ = run_script("existing", DIGEST, configure)
         self.assertNotEqual(result.returncode, 0)
@@ -536,10 +590,10 @@ class DeployScriptTest(unittest.TestCase):
 
     def test_duplicate_workbench_containers_fail(self):
         def configure(state):
-            state.containers = [
+            state.containers = containers_answer(
                 {"service_name": "workbench", "state": "running", "image": IMAGE},
                 {"service_name": "workbench", "state": "running", "image": IMAGE},
-            ]
+            )
 
         result, _ = run_script("existing", DIGEST, configure)
         self.assertNotEqual(result.returncode, 0)
