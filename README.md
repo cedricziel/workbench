@@ -102,8 +102,8 @@ every request then carries its protocol version and client capabilities in
 `params._meta`. Tools are generated from the operation registry:
 `get_health`, project CRUD, attempts, the board, code workspaces
 (`open_workspace`, file tools, checks, and `publish_workspace`),
-agent/skill/trigger management, delivery and run reads, and the
-`wait_for_attempt` helper. `submit_attempt`
+agent/skill/trigger management, skill file reads (`read_skill_file`), delivery
+and run reads, and the `wait_for_attempt` helper. `submit_attempt`
 requires a `project_id` and a non-empty `prompt`. `get_project` accepts a UUID
 or a slug. Renaming changes only the display name; deleting is a soft delete
 that hides the project and its app URL while keeping its records, repository,
@@ -115,9 +115,11 @@ When authentication is enabled, `/.well-known/oauth-protected-resource` publishe
 
 When a client declares the `io.modelcontextprotocol/tasks` extension, `submit_attempt` and `start_work_item` return a task handle instead of blocking; poll it with `tasks/get` and cancel with `tasks/cancel`. `wait_for_attempt` stays for clients without the extension.
 
-Four prompts encode the factory's workflows: `ship_feature`, `fix_failed_attempt`, `triage_board`, and `review_deployment`.
+Four prompts encode the factory's workflows: `ship_feature`, `fix_failed_attempt`, `triage_board`, and `review_deployment`. Each names the built-in skill to load for that workflow.
 
-Factory state is also exposed as MCP resources: `workbench://projects`, per-project boards and attempts, attempts and their logs, deliveries, agents, skills, triggers, and runs. Templates describe the parameterized URIs, and unknown resources return `-32602`.
+Factory state is also exposed as MCP resources: `workbench://projects`, per-project boards and attempts, attempts and their logs, deliveries, agents, triggers, and runs. Templates describe the parameterized URIs, and unknown resources return `-32602`.
+
+The server also implements the Skills extension (`io.modelcontextprotocol/skills`). `skills/list` returns six built-in skills (`workbench-factory`, `shipping-attempts`, `working-the-board`, `changing-code`, `diagnosing-failures`, and `event-agents`) followed by stored skills, each at `skill://<name>/SKILL.md` with a manifest of file digests and sizes. Read a file with `resources/read` and browse a skill with `resources/directory/read`. The `instructions` that `server/discover` returns are the `workbench-factory` skill plus an index of the others, the same text the console operator starts from. Clients without the extension load skills with the `get_skill` and `read_skill_file` tools. Built-in skills are read-only.
 
 The HTTP API is described by OpenAPI 3.1 at `GET /openapi.json`. The MCP tool
 inventory and that document are generated from one operation registry in

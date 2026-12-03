@@ -1,6 +1,6 @@
 # MCP protocol assessment and proposals
 
-Status: P0–P3, P6, and P7 are implemented. P4, P5, P8, and P9 remain proposals.
+Status: P0–P3, P6, P7, and P9 are implemented. P4, P5, and P8 remain proposals.
 
 The factory's MCP server is a 2024-era tools-only server. The protocol has moved
 twice since then, and the current revision (`2026-07-28`) is a good match for a
@@ -81,11 +81,11 @@ specification recommends for modern-only servers.
 | P6  | `mcp-server-card`            | Extension (Beta)      | Pre-connection discovery of the factory                                | S      | P0         |
 | P7  | `mcp-authorization-metadata` | Core auth             | Standard client discovery of the OIDC issuer and scopes                | M      | P0         |
 | P8  | `mcp-apps-board`             | Extension (Stable)    | Interactive board and attempt progress inside the chat                 | L      | P0, P1     |
-| P9  | `mcp-skills`                 | Extension (Beta)      | Reuse prompts first; revisit only if skills add integrity and approval | S      | P2         |
+| P9  | `mcp-skills`                 | Extension (Beta)      | Built-in factory skills with digest manifests, shared with the console | M      | P2         |
 
 P0 was archived as `openspec/changes/archive/2026-12-03-mcp-protocol-2026-07-28/`.
-The P1–P3, P6, and P7 slices are implemented in the same surface; P4, P5, P8,
-and P9 remain proposals.
+The P1–P3, P6, P7, and P9 slices are implemented in the same surface; P4, P5,
+and P8 remain proposals.
 
 ## P0 — Protocol 2026-07-28 on `rmcp` (implemented)
 
@@ -329,14 +329,37 @@ depends on.
 **Fallback**: clients without the extension still get the JSON board from
 `get_board`.
 
-## P9 — Skills
+## P9 — Skills (implemented)
 
-**What**
+**What changes**
 
-Defer. The factory's workflows are better served by prompts in P2. Revisit only
-if the factory needs versioned, digest-verified playbooks that a host must
-approve as a unit. At that point expose one skill per workflow under
-`skill://workbench/...` with a manifest and `resources/read`.
+- The server declares `io.modelcontextprotocol/skills` with `directoryRead`.
+  `skills/list` and `skills/get` return each skill at `skill://<name>/SKILL.md`
+  with a manifest of every file (URI, `sha256:` digest, size).
+  `resources/read` serves the files and `resources/directory/read` lists a
+  skill's directories. All three carry `ttlMs` and `cacheScope: private`.
+- The factory ships six built-in skills, embedded in `workbench-core`:
+  `workbench-factory` (the entry point), `shipping-attempts`,
+  `working-the-board`, `changing-code`, `diagnosing-failures`, and
+  `event-agents`. Stored skills appear in the same catalog after them.
+  Built-ins are read-only.
+- The `server/discover` instructions are the shared factory guidance, the same
+  text the console operator receives. Prompts stay as slash-command entry
+  points and name the skill to load.
+- `read_skill_file` (`GET /api/skills/{name}/file`) gives clients without the
+  extension, and the console, the same files.
+- `workbench://skills` and `workbench://skills/{name}` are removed;
+  `skill://` replaces them.
+
+**Why**: the first version of this proposal deferred skills in favor of
+prompts. What changed is the guidance problem: an agent that connected over MCP
+got a one-line `instructions` string and no way to learn how to use the board,
+read a failure, or change code. Skills fit that: a short entry file, with
+references loaded on demand, and digests so a host can check what it loaded.
+Prompts alone cannot carry that.
+
+**Fallback**: clients without the extension call the `get_skill` and
+`read_skill_file` tools, and the instructions name both.
 
 ## Non-goals
 
