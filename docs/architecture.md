@@ -663,6 +663,39 @@ and `deploying`, one per stage.
 
 Both are histograms. `http.route` is omitted when no route matched.
 
+### Browser relay
+
+The console exports browser telemetry through the server so collector
+credentials stay server-side. `relay::Relay` is built from the same
+`TelemetryConfig` as backend export and installed by `Server::with_telemetry`.
+
+`POST /otlp/v1/traces` and `POST /otlp/v1/logs` forward the request body and its
+`Content-Type` (and `Content-Encoding`, if present) unchanged to that signal's
+collector endpoint, resolved as for backend export. The server adds its export
+headers, signal-specific or `OTEL_EXPORTER_OTLP_HEADERS`. Client cookies and
+`Authorization` are not forwarded. The response carries the collector's status,
+body, and content type.
+
+| Status | Cause                                                               |
+| ------ | ------------------------------------------------------------------- |
+| `404`  | Signal not exported: no endpoint, exporter `none`, or SDK disabled. |
+| `415`  | Content-Type is not `application/json` or `application/x-protobuf`. |
+| `413`  | Body over 1 MiB (`MAX_RELAY_BODY`).                                 |
+| `502`  | Collector unreachable, or no answer within 10 s.                    |
+
+Both routes are in `auth::is_public`, so they work with `WORKBENCH_AUTH=oidc`.
+The trade-off is deliberate: anyone who can reach the server can push up to
+1 MiB per request to the collector, and there is no rate limit yet.
+`instrument_request` skips `/otlp/`, so relayed exports are not server spans.
+
+**Console handoff.** When traces or logs are exported, `web::console_html`
+inserts `<script type="application/json" id="workbench-telemetry">` before
+`</head>`. `TelemetryConfig::browser_settings` supplies the JSON:
+`serviceName` (`<service name>-ui`), `serviceVersion`, `resourceAttributes`
+(`OTEL_RESOURCE_ATTRIBUTES` without `service.name`), and the booleans `traces`
+and `logs`. `<` is escaped as `\u003c`. No endpoint or header appears in the
+page.
+
 ## Deploying workbench itself
 
 Workbench is a container image built from the repository `Dockerfile`, served

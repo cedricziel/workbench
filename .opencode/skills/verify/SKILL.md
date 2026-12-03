@@ -528,6 +528,80 @@ print("webhooks OK")
 PY
 ```
 
+## 8. Telemetry relay smoke test
+
+Starts a throwaway mock collector, a throwaway Postgres container, and a server
+pointed at the collector, on ports the OS picks.
+
+```sh
+set -euo pipefail
+DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-relay.XXXXXX")
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
+COLLECTOR_PORT=$(free_port)
+PORT=$(free_port)
+DB=workbench-relay-$$
+docker run -d --name "$DB" -p 127.0.0.1::5432 \
+  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench \
+  -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
+DB_PORT=$(docker port "$DB" 5432/tcp | head -1 | sed 's/.*://')
+for _ in $(seq 1 60); do
+  docker exec "$DB" pg_isready -U workbench -d workbench >/dev/null 2>&1 && break
+  sleep 0.5
+done
+cat >"$DATA/collector.py" <<'PY'
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        print(self.path, "authorization=" + str(self.headers.get("authorization")), flush=True)
+        self.send_response(202)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, *args):
+        pass
+
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PY
+python3 "$DATA/collector.py" "$COLLECTOR_PORT" >>"$DATA/collector.log" 2>&1 &
+COLLECTOR_PID=$!
+cargo build -p workbench-server
+WORKBENCH_ADDR=127.0.0.1:$PORT WORKBENCH_DATA_DIR="$DATA" \
+WORKBENCH_DATABASE_URL="postgres://workbench:workbench@127.0.0.1:$DB_PORT/workbench" \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:$COLLECTOR_PORT \
+OTEL_EXPORTER_OTLP_HEADERS='authorization=Bearer%20verify' \
+  ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
+PID=$!
+trap 'kill $PID $COLLECTOR_PID 2>/dev/null || true; docker rm -f "$DB" >/dev/null 2>&1 || true; rm -rf "$DATA"' EXIT
+for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break; sleep 0.2; done
+
+# Backend export: the requests above produced spans; the batch processor
+# sends them after its default 5 s delay.
+sleep 7
+grep -q '^/v1/traces authorization=Bearer verify$' "$DATA/collector.log"
+: >"$DATA/collector.log"
+
+curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'id="workbench-telemetry"'
+
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/otlp/v1/traces" \
+  -H 'content-type: application/json' -d '{"resourceSpans":[]}')" = "202" ]
+grep -q '^/v1/traces authorization=Bearer verify$' "$DATA/collector.log"
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/otlp/v1/traces" \
+  -H 'content-type: text/plain' -d 'x')" = "415" ]
+```
+
+A request to the server must produce a backend export on the collector's
+`/v1/traces` within about 5 s. The console page must embed
+`workbench-telemetry`. The relay must return the collector's `202`, and the
+collector must log the server's `authorization` header, which the browser
+never sent. A `text/plain` body must return `415`.
+
 ## What this covers
 
 - Pipeline transitions, per-project ordering, and terminal state (unit tests).
@@ -567,3 +641,7 @@ PY
   shell, HTTP MCP, chat stream or `503` (steps 2-3).
 - Container image builds, contains git, becomes healthy, serves the API (step 4).
 - Deploy script request shapes and failure modes (step 5).
+- Telemetry relay: console settings handoff, injected `authorization` header on
+  forwarded exports, `415` for other content types, and backend export to the
+  collector (step 8). Other statuses and the size cap are covered by
+  `crates/workbench-server/tests/relay.rs`.
