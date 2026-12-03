@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod chat;
 pub mod mcp;
+pub mod relay;
 pub mod telemetry;
 pub mod web;
 
@@ -31,6 +32,8 @@ pub struct Server {
     auth: Option<Arc<AuthService>>,
     webhooks: Vec<Arc<dyn WebhookProvider>>,
     tasks: rmcp::task_manager::TaskManager,
+    relay: Arc<relay::Relay>,
+    console_html: Arc<str>,
 }
 
 impl Server {
@@ -197,7 +200,16 @@ impl Server {
             auth,
             webhooks,
             tasks: rmcp::task_manager::TaskManager::new(),
+            relay: Arc::new(relay::Relay::default()),
+            console_html: web::console_html(&telemetry::TelemetryConfig::default()).into(),
         })
+    }
+
+    /// Enables the browser telemetry relay and console handoff for `config`.
+    pub fn with_telemetry(mut self, config: &telemetry::TelemetryConfig) -> Self {
+        self.relay = Arc::new(relay::Relay::new(config));
+        self.console_html = web::console_html(config).into();
+        self
     }
 
     pub fn conversations(&self) -> Arc<dyn ConversationStore> {
@@ -213,6 +225,8 @@ impl Server {
             auth: self.auth.clone(),
             webhooks: self.webhooks.clone(),
             tasks: self.tasks.clone(),
+            relay: Arc::clone(&self.relay),
+            console_html: Arc::clone(&self.console_html),
         }
     }
 

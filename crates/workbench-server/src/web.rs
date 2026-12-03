@@ -47,6 +47,9 @@ pub struct AppState {
     pub auth: Option<Arc<AuthService>>,
     pub webhooks: Vec<Arc<dyn WebhookProvider>>,
     pub tasks: rmcp::task_manager::TaskManager,
+    pub relay: Arc<crate::relay::Relay>,
+    /// The console page, with the browser telemetry settings when active.
+    pub console_html: Arc<str>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -76,6 +79,8 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/logout", get(auth::logout))
         .route("/auth/me", get(auth::me))
         .route("/api/health", get(health))
+        .route("/otlp/v1/traces", post(crate::relay::traces))
+        .route("/otlp/v1/logs", post(crate::relay::logs))
         .route("/api/events", get(events))
         .route("/api/chat", post(chat_turn))
         .route("/api/projects", post(create_project).get(list_projects))
@@ -174,8 +179,24 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn index() -> impl IntoResponse {
-    ([(header::CACHE_CONTROL, REVALIDATE)], Html(INDEX_HTML))
+async fn index(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, REVALIDATE)],
+        Html(state.console_html.to_string()),
+    )
+}
+
+/// The console page; when a browser signal is active, the telemetry settings
+/// are embedded as `<script type="application/json" id="workbench-telemetry">`.
+pub fn console_html(config: &crate::telemetry::TelemetryConfig) -> String {
+    let Some(browser) = config.browser_settings() else {
+        return INDEX_HTML.to_string();
+    };
+    // `<` is escaped so no value can close the script element.
+    let json = browser.to_string().replace('<', "\\u003c");
+    let script =
+        format!(r#"<script type="application/json" id="workbench-telemetry">{json}</script>"#);
+    INDEX_HTML.replacen("</head>", &format!("{script}</head>"), 1)
 }
 
 async fn ui_asset(AxumPath(path): AxumPath<String>) -> Response {
