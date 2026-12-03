@@ -11,7 +11,7 @@ use workbench_core::{
 
 /// Eight model turns per request: enough for project lookup, creation,
 /// submission, and a wait or two, without letting a confused model spin.
-const MAX_TURNS: usize = 8;
+const MAX_TURNS: u32 = 8;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatRequest {
@@ -23,6 +23,14 @@ pub struct ChatRequest {
 pub struct ChatRequestMessage {
     pub role: ChatRole,
     pub content: Vec<ChatPart>,
+}
+
+#[derive(Default)]
+struct Resolution {
+    /// Tool calls this request decided, which the client still shows as open.
+    settled: Vec<String>,
+    /// Model turns already spent by the reply being resumed.
+    turns_used: u32,
 }
 
 /// Frames the HTTP layer turns into server-sent events.
@@ -84,26 +92,37 @@ impl ChatService {
             None => None,
         };
         self.maybe_title(&thread, &request.messages).await?;
-        let resolved = self.resolve_approvals(&mut request).await?;
+        let resolution = self.resolve_approvals(&mut request).await?;
+        let mut settled = resolution.settled;
+        let mut turns = resolution.turns_used;
 
         // A trailing assistant message is a paused reply the client resumes:
         // the run continues it instead of starting a new one.
-        let mut prior = request.messages.clone();
+        let mut prior = request.messages;
         let resumed = match prior.last() {
             Some(message) if message.role == ChatRole::Assistant => prior.pop(),
             _ => None,
         };
         let prior_messages = thread_messages(&prior);
+        let mut prior_history = vec![ChatMessage::system(system_prompt(project.as_ref()))];
+        prior_history.extend(convert_history(prior)?);
         let tools = self.toolset.definitions();
-        let mut history = vec![ChatMessage::system(system_prompt(project.as_ref()))];
-        history.extend(convert_history(request.messages)?);
 
         let mut transcript = ChatTranscript {
             content: resumed.map(|message| message.content).unwrap_or_default(),
             status: ChatStatus::Running,
         };
         let resumed_len = transcript.content.len();
-        let view = |transcript: &ChatTranscript| continuation(transcript, resumed_len, &resolved);
+        // Stored before any work, and again after each tool result, so a
+        // server that dies mid-run leaves an incomplete reply, never a lost
+        // turn or an unrecorded write.
+        self.persist_turn(
+            request.thread_id,
+            &prior_messages,
+            Some(&transcript),
+            MessageStatus::Incomplete,
+        )
+        .await?;
 
         // Every exit persists the turn: a disconnect keeps the partial reply
         // as `incomplete` instead of dropping the conversation.
@@ -120,10 +139,115 @@ impl ChatService {
             }};
         }
 
-        for _ in 0..MAX_TURNS {
+        loop {
+            // Settle the reply's open tool calls in order before asking the
+            // model again: reads run, and the first write pauses the run.
+            let open: Vec<(String, String, Value)> = transcript
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ChatPart::ToolCall {
+                        tool_call_id,
+                        tool_name,
+                        args,
+                        result: None,
+                        ..
+                    } => Some((tool_call_id.clone(), tool_name.clone(), args.clone())),
+                    _ => None,
+                })
+                .collect();
+            for (call_id, name, arguments) in open {
+                if frames.is_closed() {
+                    stop!(MessageStatus::Incomplete);
+                }
+                if requires_approval(&name) {
+                    let approval = self
+                        .conversations
+                        .create_approval(request.thread_id, &call_id, &name, arguments, turns)
+                        .await?;
+                    if let Some(ChatPart::ToolCall {
+                        approval: part_approval,
+                        ..
+                    }) = find_call(&mut transcript, &call_id)
+                    {
+                        *part_approval = Some(ChatApproval {
+                            id: approval.id.to_string(),
+                            approved: None,
+                        });
+                    }
+                    transcript.status = ChatStatus::RequiresAction;
+                    self.persist_turn(
+                        request.thread_id,
+                        &prior_messages,
+                        Some(&transcript),
+                        MessageStatus::Incomplete,
+                    )
+                    .await?;
+                    let _ = frames
+                        .send(ChatFrame::Content(continuation(
+                            &transcript,
+                            resumed_len,
+                            &settled,
+                        )))
+                        .await;
+                    return Ok(());
+                }
+                let (payload, is_error) = self.execute(request.thread_id, &name, &arguments).await;
+                if let Some(ChatPart::ToolCall {
+                    result,
+                    is_error: rendered_error,
+                    ..
+                }) = find_call(&mut transcript, &call_id)
+                {
+                    *result = Some(payload);
+                    *rendered_error = is_error;
+                }
+                settled.push(call_id);
+                self.persist_turn(
+                    request.thread_id,
+                    &prior_messages,
+                    Some(&transcript),
+                    MessageStatus::Incomplete,
+                )
+                .await?;
+                if frames
+                    .send(ChatFrame::Content(continuation(
+                        &transcript,
+                        resumed_len,
+                        &settled,
+                    )))
+                    .await
+                    .is_err()
+                {
+                    stop!(MessageStatus::Incomplete);
+                }
+            }
+
+            if turns >= MAX_TURNS {
+                push_text(
+                    &mut transcript,
+                    "\n\nStopped after eight model turns. The build may still be running; ask me to check the attempt.",
+                );
+                transcript.status = ChatStatus::Complete;
+                let _ = frames
+                    .send(ChatFrame::Content(continuation(
+                        &transcript,
+                        resumed_len,
+                        &settled,
+                    )))
+                    .await;
+                let _ = frames.send(ChatFrame::Done).await;
+                stop!(MessageStatus::Complete);
+            }
+            turns += 1;
+
+            let mut history_for_turn = prior_history.clone();
+            history_for_turn.extend(convert_history(vec![ChatRequestMessage {
+                role: ChatRole::Assistant,
+                content: transcript.content.clone(),
+            }])?);
             let (delta_tx, mut delta_rx) = mpsc::channel(64);
             let model = Arc::clone(&self.model);
-            let history_for_turn = history.clone();
             let tools_for_turn = tools.clone();
             let mut turn_future = tokio::spawn(async move {
                 model.chat(history_for_turn, tools_for_turn, delta_tx).await
@@ -158,7 +282,7 @@ impl ChatService {
                                         reasoning_index.get_or_insert(index);
                                     }
                                 }
-                                if frames.send(ChatFrame::Content(view(&transcript))).await.is_err() {
+                                if frames.send(ChatFrame::Content(continuation(&transcript, resumed_len, &settled))).await.is_err() {
                                     turn_future.abort();
                                     return Ok(());
                                 }
@@ -197,7 +321,11 @@ impl ChatService {
             if !streamed && !turn.text.is_empty() {
                 push_text(&mut transcript, &turn.text);
                 if frames
-                    .send(ChatFrame::Content(view(&transcript)))
+                    .send(ChatFrame::Content(continuation(
+                        &transcript,
+                        resumed_len,
+                        &settled,
+                    )))
                     .await
                     .is_err()
                 {
@@ -218,7 +346,11 @@ impl ChatService {
             if reasoning_index.is_none() && !turn.reasoning.is_empty() {
                 push_reasoning(&mut transcript, &turn.reasoning);
                 if frames
-                    .send(ChatFrame::Content(view(&transcript)))
+                    .send(ChatFrame::Content(continuation(
+                        &transcript,
+                        resumed_len,
+                        &settled,
+                    )))
                     .await
                     .is_err()
                 {
@@ -238,7 +370,13 @@ impl ChatService {
 
             if turn.tool_calls.is_empty() {
                 transcript.status = ChatStatus::Complete;
-                let _ = frames.send(ChatFrame::Content(view(&transcript))).await;
+                let _ = frames
+                    .send(ChatFrame::Content(continuation(
+                        &transcript,
+                        resumed_len,
+                        &settled,
+                    )))
+                    .await;
                 let _ = frames.send(ChatFrame::Done).await;
                 stop!(MessageStatus::Complete);
             }
@@ -254,112 +392,23 @@ impl ChatService {
                 });
             }
             if frames
-                .send(ChatFrame::Content(view(&transcript)))
+                .send(ChatFrame::Content(continuation(
+                    &transcript,
+                    resumed_len,
+                    &settled,
+                )))
                 .await
                 .is_err()
             {
                 stop!(MessageStatus::Incomplete);
             }
-
-            let mut results = Vec::new();
-            for call in &turn.tool_calls {
-                if frames.is_closed() {
-                    stop!(MessageStatus::Incomplete);
-                }
-                if requires_approval(&call.name) {
-                    let approval = self
-                        .conversations
-                        .create_approval(
-                            request.thread_id,
-                            &call.id,
-                            &call.name,
-                            call.arguments.clone(),
-                        )
-                        .await?;
-                    if let Some(ChatPart::ToolCall {
-                        approval: part_approval,
-                        ..
-                    }) = transcript.content.iter_mut().find(|part| {
-                        matches!(
-                            part,
-                            ChatPart::ToolCall { tool_call_id, .. } if tool_call_id == &call.id
-                        )
-                    }) {
-                        *part_approval = Some(ChatApproval {
-                            id: approval.id.to_string(),
-                            approved: None,
-                        });
-                    }
-                    transcript.status = ChatStatus::RequiresAction;
-                    self.persist_turn(
-                        request.thread_id,
-                        &prior_messages,
-                        Some(&transcript),
-                        MessageStatus::Incomplete,
-                    )
-                    .await?;
-                    let _ = frames.send(ChatFrame::Content(view(&transcript))).await;
-                    return Ok(());
-                }
-                let (payload, is_error) = self
-                    .execute(request.thread_id, &call.name, &call.arguments)
-                    .await;
-                if let Some(ChatPart::ToolCall {
-                    result,
-                    is_error: rendered_error,
-                    ..
-                }) = transcript.content.iter_mut().find(|part| {
-                    matches!(
-                        part,
-                        ChatPart::ToolCall { tool_call_id, .. } if tool_call_id == &call.id
-                    )
-                }) {
-                    *result = Some(payload.clone());
-                    *rendered_error = is_error;
-                }
-                results.push(ChatToolResult {
-                    call_id: call.id.clone(),
-                    result: payload,
-                    is_error,
-                });
-                if frames
-                    .send(ChatFrame::Content(view(&transcript)))
-                    .await
-                    .is_err()
-                {
-                    stop!(MessageStatus::Incomplete);
-                }
-            }
-
-            history.push(ChatMessage::assistant(
-                turn.text.clone(),
-                turn.tool_calls.clone(),
-            ));
-            history.push(ChatMessage::tool_results(results));
         }
-
-        push_text(
-            &mut transcript,
-            "\n\nStopped after eight model turns. The build may still be running; ask me to check the attempt.",
-        );
-        transcript.status = ChatStatus::Complete;
-        let _ = frames.send(ChatFrame::Content(view(&transcript))).await;
-        let _ = frames.send(ChatFrame::Done).await;
-        self.persist_turn(
-            request.thread_id,
-            &prior_messages,
-            Some(&transcript),
-            MessageStatus::Complete,
-        )
-        .await?;
-        Ok(())
     }
 
-    /// Applies approval decisions carried by the request and returns the tool
-    /// calls it settled. Unknown, mismatched, or already-decided approvals
-    /// become tool errors and never execute.
-    async fn resolve_approvals(&self, request: &mut ChatRequest) -> Result<Vec<String>> {
-        let mut settled = Vec::new();
+    /// Applies approval decisions carried by the request. Unknown, mismatched,
+    /// or already-decided approvals become tool errors and never execute.
+    async fn resolve_approvals(&self, request: &mut ChatRequest) -> Result<Resolution> {
+        let mut resolution = Resolution::default();
         for message in &mut request.messages {
             for part in &mut message.content {
                 let ChatPart::ToolCall {
@@ -379,11 +428,14 @@ impl ChatService {
                 if result.is_some() {
                     continue;
                 }
-                settled.push(tool_call_id.clone());
+                resolution.settled.push(tool_call_id.clone());
                 let stored = self
                     .conversations
                     .get_approval(request.thread_id, tool_call_id)
                     .await?;
+                if let Some(stored) = &stored {
+                    resolution.turns_used = resolution.turns_used.max(stored.turns_used);
+                }
                 let error = match &stored {
                     None => Some("unknown approval"),
                     Some(stored) if stored.tool_name != *tool_name || stored.arguments != *args => {
@@ -409,7 +461,7 @@ impl ChatService {
                 *is_error = failed;
             }
         }
-        Ok(settled)
+        Ok(resolution)
     }
 
     /// Titles a default-titled thread from its first user message.
@@ -538,13 +590,17 @@ fn convert_history(messages: Vec<ChatRequestMessage>) -> Result<Vec<ChatMessage>
                             name: tool_name,
                             arguments: args,
                         });
-                        if let Some(result) = result {
-                            results.push(ChatToolResult {
-                                call_id: tool_call_id,
-                                result,
-                                is_error,
-                            });
-                        }
+                        // A call left undecided when the conversation moved on
+                        // still needs a result, or the model API rejects it.
+                        let (result, is_error) = match result {
+                            Some(result) => (result, is_error),
+                            None => (json!({ "error": "this action was not run" }), true),
+                        };
+                        results.push(ChatToolResult {
+                            call_id: tool_call_id,
+                            result,
+                            is_error,
+                        });
                     }
                 }
                 history.push(ChatMessage::assistant(text, calls));
@@ -577,6 +633,12 @@ fn requires_approval(name: &str) -> bool {
     api::OPERATIONS
         .iter()
         .any(|operation| operation.mcp.name == name && !operation.mcp.read_only)
+}
+
+fn find_call<'a>(transcript: &'a mut ChatTranscript, call_id: &str) -> Option<&'a mut ChatPart> {
+    transcript.content.iter_mut().find(
+        |part| matches!(part, ChatPart::ToolCall { tool_call_id, .. } if tool_call_id == call_id),
+    )
 }
 
 fn thread_messages(messages: &[ChatRequestMessage]) -> Vec<NewThreadMessage> {

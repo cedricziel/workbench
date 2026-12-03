@@ -132,6 +132,14 @@ call SHALL render an error card instead of a success card. Empty prompts SHALL
 be disabled, endpoint or stream errors SHALL be shown in the thread, and a
 failing tool renderer SHALL NOT blank the rest of the thread.
 
+#### Scenario: Chat is a destination
+
+- **WHEN** a user opens the console root
+- **THEN** the Overview destination is active
+- **WHEN** the user activates Chat
+- **THEN** the conversation thread and composer are shown
+- **AND** the selected project is unchanged
+
 #### Scenario: Build from chat
 
 - **WHEN** a user sends "build a coffee shop" and the assistant creates a

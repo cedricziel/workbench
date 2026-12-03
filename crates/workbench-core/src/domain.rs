@@ -673,6 +673,8 @@ pub struct Approval {
     pub status: ApprovalStatus,
     pub created_at: DateTime<Utc>,
     pub decided_at: Option<DateTime<Utc>>,
+    /// Model turns the paused reply had used, so resumes share one bound.
+    pub turns_used: u32,
 }
 
 /// A message about to be written. The store assigns the id and timestamp.
