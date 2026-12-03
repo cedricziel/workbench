@@ -349,7 +349,17 @@ depends on.
 - `read_skill_file` (`GET /api/skills/{name}/file`) gives clients without the
   extension, and the console, the same files.
 - `workbench://skills` and `workbench://skills/{name}` are removed;
-  `skill://` replaces them.
+  `skill://` replaces them. This is the breaking MCP change in v0.2.0.
+
+**Migration from `workbench://skills`**
+
+| Removed                     | Replacement                                  |
+| --------------------------- | -------------------------------------------- |
+| `workbench://skills`        | `skill://` resources, from `skills/list`     |
+| `workbench://skills/{name}` | `skill://{name}/SKILL.md`, from `skills/get` |
+| a file inside a skill       | the `read_skill_file` tool                   |
+
+Clients without the extension call `get_skill` and `read_skill_file`.
 
 **Why**: the first version of this proposal deferred skills in favor of
 prompts. What changed is the guidance problem: an agent that connected over MCP

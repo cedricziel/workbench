@@ -150,6 +150,39 @@ class ReleaseNotesTest(unittest.TestCase):
             [l for l in out.splitlines() if l.startswith("### ")], ["### Features"]
         )
 
+    def commit_file(self, relative, text):
+        path = os.path.join(self.repo.path, relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        self.repo.git("add", relative)
+        self.repo.git("commit", "-q", "-m", f"docs: add {relative}")
+
+    def test_hand_written_notes_follow_the_intro_line(self):
+        self.repo.commit("feat: old thing")
+        self.repo.git("tag", "v0.1.0")
+        self.repo.commit("feat: new thing")
+        self.commit_file("docs/releases/v0.2.0.md", "### Breaking (MCP)\n\nMigrate.\n")
+        out = self.release("v0.2.0")
+        self.assertTrue(
+            out.startswith("Changes since v0.1.0.\n\n### Breaking (MCP)\n\nMigrate.\n\n### Features\n"),
+            out,
+        )
+
+    def test_notes_are_unchanged_without_a_hand_written_file(self):
+        self.repo.commit("feat: old thing")
+        self.repo.git("tag", "v0.1.0")
+        new = self.repo.commit("feat: new thing")
+        self.commit_file("docs/releases/v0.9.9.md", "Belongs to another tag.\n")
+        out = self.release("v0.2.0")
+        self.assertEqual(
+            out,
+            "Changes since v0.1.0.\n"
+            "\n### Features\n\n"
+            f"- new thing ({new})\n"
+            "\n1 maintenance commits (build, chore, ci, docs, refactor, style, test) are not listed.\n",
+        )
+
     def test_missing_tag_fails(self):
         self.repo.commit("feat: x")
         result = self.repo.notes("v9.9.9")
