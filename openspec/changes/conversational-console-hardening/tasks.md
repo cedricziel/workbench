@@ -42,12 +42,12 @@
 ## 8. Write-tool approvals
 
 - [x] 8.1 Add `requires_action` to the chat status and an `approval` field to tool-call parts; verify serialization and the streaming contract tests.
-- [ ] 8.2 Pause before any tool with `readOnlyHint:false`, persist the pending approval, and stream the approval part without executing; verify no project or attempt is created before a decision.
-- [ ] 8.3 Resume on allow by verifying the approval id against the thread, executing the tool, and continuing the model loop; verify the result and final reply.
-- [ ] 8.4 Resume on deny with a declined tool result and let the model respond; verify no write and a readable error card.
-- [ ] 8.5 Reject unknown, mismatched, or already-decided approvals without executing; verify tests.
-- [ ] 8.6 Render Allow/Deny in the write-tool card with `respondToApproval`, yield `requires-action` from the adapter, and resume the runtime; verify allow, deny, and reload-with-pending in component tests.
-- [ ] 8.7 Count approval resumptions toward the eight-turn bound; verify the bound still stops a looping run.
+- [x] 8.2 Pause before any tool with `readOnlyHint:false`, persist the pending approval, and stream the approval part without executing; verify no project or attempt is created before a decision.
+- [x] 8.3 Resume on allow by verifying the approval id against the thread, executing the tool, and continuing the model loop; verify the result and final reply.
+- [x] 8.4 Resume on deny with a declined tool result and let the model respond; verify no write and a readable error card.
+- [x] 8.5 Reject unknown, mismatched, or already-decided approvals without executing; verify tests.
+- [x] 8.6 Render Allow/Deny in the write-tool card with `respondToApproval`, yield `requires-action` from the adapter, and resume the runtime; verify allow, deny, and reload-with-pending in component tests.
+- [x] 8.7 Count approval resumptions toward the eight-turn bound; verify the bound still stops a looping run.
 
 ## 9. Verification and documentation
 
