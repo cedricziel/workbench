@@ -1,10 +1,10 @@
 use crate::agents::{AgentDefinition, Run, Skill, Trigger};
 use crate::domain::{
-    Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId, ChatDelta, ChatMessage,
-    ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId, Counts, Deployment,
-    GeneratedProject, GenerationRequest, NewPullRequest, NewThreadMessage, Overview, Project,
-    ProjectId, PullRequest, RepoDiff, Thread, ThreadDetail, ThreadId, ToolDefinition, WorkItem,
-    WorkItemDetail, WorkItemId,
+    Approval, Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId, ChatDelta,
+    ChatMessage, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId, Counts,
+    Deployment, GeneratedProject, GenerationRequest, NewPullRequest, NewThreadMessage, Overview,
+    Project, ProjectId, PullRequest, RepoDiff, Thread, ThreadDetail, ThreadId, ToolDefinition,
+    WorkItem, WorkItemDetail, WorkItemId,
 };
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
@@ -209,6 +209,28 @@ pub trait ConversationStore: Send + Sync {
     async fn delete_thread(&self, id: ThreadId) -> Result<bool>;
     /// Replaces the thread's active message path. Used after each chat turn.
     async fn replace_messages(&self, id: ThreadId, messages: Vec<NewThreadMessage>) -> Result<()>;
+
+    /// Records a pending approval for one tool call. Repeating the same call
+    /// returns the existing row instead of creating a second decision.
+    async fn create_approval(
+        &self,
+        thread_id: ThreadId,
+        tool_call_id: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<Approval>;
+    async fn get_approval(
+        &self,
+        thread_id: ThreadId,
+        tool_call_id: &str,
+    ) -> Result<Option<Approval>>;
+    /// Decides a pending approval. Returns `None` when it was already decided.
+    async fn decide_approval(
+        &self,
+        thread_id: ThreadId,
+        tool_call_id: &str,
+        approved: bool,
+    ) -> Result<Option<Approval>>;
 }
 
 /// Webhook deliveries, agent definitions, triggers, and runs. Implemented by
