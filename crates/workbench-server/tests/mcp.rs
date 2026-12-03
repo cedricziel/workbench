@@ -350,6 +350,9 @@ async fn discovery_reports_the_modern_revision_and_refuses_legacy_handshakes() {
     for tool in ["create_project", "submit_attempt", "wait_for_attempt"] {
         assert!(instructions.contains(tool), "instructions mention {tool}");
     }
+    let extension = &serde_json::to_value(&info.capabilities).unwrap()["extensions"]
+        ["io.modelcontextprotocol/skills"];
+    assert_eq!(extension, &json!({ "directoryRead": true }));
 
     let unknown = Toolset::new(server.factory.clone())
         .call("submit_request", json!({}))
@@ -1134,4 +1137,205 @@ async fn server_card_and_catalog_are_public_and_cacheable() {
         catalog["entries"][0]["url"],
         "https://workbench.local/mcp/server-card"
     );
+}
+
+async fn mcp_request(server: &Server, method: &str, params: Value) -> Value {
+    let mut params = params;
+    params["_meta"] = modern_meta();
+    let (status, body) = http_post(
+        server,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{method}: {body}");
+    body
+}
+
+fn skills_in(listed: &Value) -> Vec<rmcp::model::Skill> {
+    serde_json::from_value(listed["result"]["skills"].clone())
+        .unwrap_or_else(|err| panic!("skills parse: {err}: {listed}"))
+}
+
+fn manifest(skill: &rmcp::model::Skill) -> &[rmcp::model::SkillResource] {
+    match &skill.resources {
+        rmcp::model::SkillResources::Files(files) => files,
+        _ => panic!("{} has no static manifest", skill.uri),
+    }
+}
+
+#[tokio::test]
+async fn skills_list_starts_with_the_factory_skill_and_stored_skills_follow() {
+    let (server, _dir, _db) = test_server().await;
+    let created = tool_call(
+        &server,
+        "create_skill",
+        json!({ "name": "rust", "description": "Rust review: be strict", "body": "Prefer small functions." }),
+    )
+    .await;
+    assert_eq!(created["isError"], false);
+
+    let listed = mcp_request(&server, "skills/list", json!({})).await;
+    assert_eq!(listed["result"]["cacheScope"], "private");
+    assert!(listed["result"]["ttlMs"].is_u64(), "{listed}");
+
+    let skills = skills_in(&listed);
+    let uris: Vec<&str> = skills.iter().map(|skill| skill.uri.as_str()).collect();
+    assert_eq!(uris[0], "skill://workbench-factory/SKILL.md");
+    assert_eq!(uris.last(), Some(&"skill://rust/SKILL.md"), "{uris:?}");
+    assert_eq!(uris.len(), 7, "six built-ins and one stored skill");
+
+    let stored = skills.last().unwrap();
+    assert_eq!(stored.frontmatter.description, "Rust review: be strict");
+    let files = manifest(stored);
+    assert_eq!(files.len(), 1);
+    let md = server
+        .factory
+        .read_skill_file("rust", "SKILL.md")
+        .await
+        .unwrap();
+    files[0].verify(md.text.as_bytes()).unwrap();
+}
+
+#[tokio::test]
+async fn every_built_in_skill_passes_sep_2640_validation() {
+    for skill in workbench_core::skills::builtin_skills() {
+        let entry = rmcp::model::Skill::new(
+            format!("skill://{}/SKILL.md", skill.name),
+            rmcp::model::SkillFrontmatter::new(&skill.name, &skill.description),
+            rmcp::model::SkillResources::Files(
+                skill
+                    .files
+                    .iter()
+                    .map(|file| {
+                        rmcp::model::SkillResource::new(
+                            format!("skill://{}/{}", skill.name, file.path),
+                            &file.digest,
+                            file.size as u64,
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        entry
+            .validate()
+            .unwrap_or_else(|err| panic!("{}: {err}", skill.name));
+    }
+}
+
+#[tokio::test]
+async fn skills_get_and_reads_agree_with_the_manifest() {
+    let (server, _dir, _db) = test_server().await;
+
+    let got = mcp_request(
+        &server,
+        "skills/get",
+        json!({ "uri": "skill://workbench-factory/SKILL.md" }),
+    )
+    .await;
+    assert_eq!(got["result"]["cacheScope"], "private");
+    assert!(got["result"]["ttlMs"].is_u64(), "{got}");
+    let skill: rmcp::model::Skill =
+        serde_json::from_value(got["result"]["skill"].clone()).expect("skill");
+    skill.validate().expect("valid skill");
+    assert_eq!(skill.frontmatter.name, "workbench-factory");
+    let built_in = workbench_core::skills::builtin_skill("workbench-factory").unwrap();
+    assert_eq!(skill.frontmatter.description, built_in.description);
+
+    let files = manifest(&skill);
+    assert_eq!(files[0].uri, "skill://workbench-factory/SKILL.md");
+    for file in files {
+        let read = mcp_request(&server, "resources/read", json!({ "uri": file.uri })).await;
+        let content = &read["result"]["contents"][0];
+        let text = content["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{}: {read}", file.uri));
+        file.verify(text.as_bytes())
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(content["uri"], file.uri.as_str());
+        let path = file.uri.strip_prefix("skill://workbench-factory/").unwrap();
+        let expected = server
+            .factory
+            .read_skill_file("workbench-factory", path)
+            .await
+            .unwrap();
+        assert_eq!(content["mimeType"], expected.media_type, "{}", file.uri);
+        assert_eq!(text, expected.text);
+        assert_eq!(read["result"]["cacheScope"], "private");
+        assert!(read["result"]["ttlMs"].is_u64(), "{read}");
+    }
+    assert!(files
+        .iter()
+        .any(|file| file.uri == "skill://workbench-factory/references/tools.md"));
+}
+
+#[tokio::test]
+async fn skill_directories_list_files_and_subdirectories() {
+    let (server, _dir, _db) = test_server().await;
+
+    let listed = mcp_request(
+        &server,
+        "resources/directory/read",
+        json!({ "uri": "skill://workbench-factory/" }),
+    )
+    .await;
+    let children = listed["result"]["resources"].as_array().expect("resources");
+    let find = |uri: &str| children.iter().find(|child| child["uri"] == uri);
+    assert_eq!(
+        find("skill://workbench-factory/SKILL.md").unwrap()["mimeType"],
+        "text/markdown"
+    );
+    assert_eq!(
+        find("skill://workbench-factory/references/").unwrap()["mimeType"],
+        "inode/directory"
+    );
+    assert!(
+        find("skill://workbench-factory/references/tools.md").is_none(),
+        "only direct children: {children:?}"
+    );
+
+    let nested = mcp_request(
+        &server,
+        "resources/directory/read",
+        json!({ "uri": "skill://workbench-factory/references/" }),
+    )
+    .await;
+    let nested = nested["result"]["resources"].as_array().expect("resources");
+    let tools = nested
+        .iter()
+        .find(|child| child["uri"] == "skill://workbench-factory/references/tools.md")
+        .expect("generated tools.md is listed");
+    let file = workbench_core::skills::builtin_skill("workbench-factory")
+        .unwrap()
+        .files
+        .into_iter()
+        .find(|file| file.path == "references/tools.md")
+        .unwrap();
+    assert_eq!(tools["size"], file.size);
+
+    for uri in ["skill://missing/", "skill://workbench-factory/missing/"] {
+        let missing = mcp_request(&server, "resources/directory/read", json!({ "uri": uri })).await;
+        assert_eq!(missing["error"]["code"], -32602, "{uri}: {missing}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_skills_and_files_are_invalid_params() {
+    let (server, _dir, _db) = test_server().await;
+
+    let got = mcp_request(
+        &server,
+        "skills/get",
+        json!({ "uri": "skill://missing/SKILL.md" }),
+    )
+    .await;
+    assert_eq!(got["error"]["code"], -32602, "{got}");
+
+    for uri in [
+        "skill://missing/SKILL.md",
+        "skill://workbench-factory/missing.md",
+        "skill://workbench-factory/../changing-code/SKILL.md",
+    ] {
+        let read = mcp_request(&server, "resources/read", json!({ "uri": uri })).await;
+        assert_eq!(read["error"]["code"], -32602, "{uri}: {read}");
+    }
 }
