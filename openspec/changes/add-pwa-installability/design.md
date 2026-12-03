@@ -63,7 +63,7 @@ runtime fill below covers those files later.
 | Request | Strategy |
 | --- | --- |
 | Navigation (`mode: navigate`) to a console route | Network first. Store a `200`, same-origin, non-redirected HTML response as the shell. Offline: serve the stored shell, or else a built-in offline page. |
-| `GET /assets/*` | Cache first. Store a `200` response. |
+| `GET /assets/*` | Cache first, ignoring `Vary` (names are content-hashed, and a `Vary: Origin` from a dev server or proxy would otherwise miss module requests). Store a `200` response. |
 | Everything else, including `/api/*`, `/auth/*`, `/mcp*`, `/apps/*`, `/webhooks/*`, manifest, icons, and non-GET | Not intercepted. |
 
 Online behavior stays the same. Every navigation reaches the server, so auth

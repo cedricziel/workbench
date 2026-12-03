@@ -552,10 +552,9 @@ PY
   builds and serves the bundle with `vite preview`).
 - PWA: manifest, icons and a build-stamped `sw.js` in the build output; the
   worker's precache, cache replacement, offline shell and pass-through rules
-  (`pnpm test`); public install files and cache headers (step 3). To check
-  installability by hand, open the built console in Chromium, confirm the
-  install icon in the address bar, then go offline in DevTools and reload: the
-  console shell must load and show the offline banner.
+  (`pnpm test`); the production bundle registering the worker and reloading
+  offline into the cached shell with the offline banner (`pnpm test:e2e`);
+  public install files and cache headers (step 3).
 - UI sidebar: create, select, rename, and delete projects. Open `/` against the
   smoke-test server and confirm the sidebar updates without a reload. When a
   browser is unavailable, the project API calls above cover the same paths.
