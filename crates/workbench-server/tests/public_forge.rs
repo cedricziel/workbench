@@ -1,0 +1,164 @@
+//! The internal forge address never reaches a client.
+
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::*;
+use serde_json::json;
+use workbench_server::mcp::Toolset;
+
+const PUBLIC_CLONE_URL: &str = "https://code.example.test/workbench/workbench-demo.git";
+
+async fn get_text(router: &axum::Router, uri: &str) -> String {
+    let response = call(router, Method::GET, uri, None).await;
+    assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    text(response).await
+}
+
+#[tokio::test]
+async fn http_responses_show_the_public_repository_url() {
+    let (server, project, attempt, _dir, _db) = forge_server(Some(PUBLIC_FORGE)).await;
+    let router = server.router();
+    let id = project.id;
+
+    let listed = json(call(&router, Method::GET, "/api/projects", None).await).await;
+    assert_eq!(listed[0]["repository_url"], PUBLIC_CLONE_URL);
+    assert_eq!(listed[0]["repository_origin"], "managed");
+
+    let fetched =
+        json(call(&router, Method::GET, &format!("/api/projects/{id}"), None).await).await;
+    assert_eq!(fetched["repository_url"], PUBLIC_CLONE_URL);
+
+    let renamed = json(
+        call(
+            &router,
+            Method::PATCH,
+            &format!("/api/projects/{id}"),
+            Some(json!({ "name": "Renamed" })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(renamed["repository_url"], PUBLIC_CLONE_URL);
+
+    for uri in [
+        "/api/projects".to_string(),
+        format!("/api/projects/{id}"),
+        format!("/api/projects/{id}/attempts"),
+        format!("/api/attempts/{}", attempt.id),
+        format!("/api/projects/{id}/board"),
+        "/api/overview".to_string(),
+    ] {
+        assert_no_internal_forge(&uri, &get_text(&router, &uri).await);
+    }
+}
+
+#[tokio::test]
+async fn http_responses_without_a_public_host_are_host_free() {
+    let (server, project, attempt, _dir, _db) = forge_server(None).await;
+    let router = server.router();
+
+    let fetched = json(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{}", project.id),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(fetched["repository_url"], "workbench/workbench-demo");
+
+    let stored = json(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/attempts/{}", attempt.id),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let log = stored["logs"][1]["message"].as_str().unwrap();
+    assert_eq!(log, "committed and pushed to workbench/workbench-demo.git");
+    assert_no_internal_forge("attempt", &stored.to_string());
+}
+
+#[tokio::test]
+async fn attaching_a_repository_that_is_already_attached_does_not_leak_the_host() {
+    let (server, _project, _attempt, _dir, _db) = forge_server(Some(PUBLIC_FORGE)).await;
+    let router = server.router();
+
+    let response = call(
+        &router,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "repository_url": PUBLIC_CLONE_URL })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_no_internal_forge("conflict", &text(response).await);
+}
+
+#[tokio::test]
+async fn event_stream_frames_never_carry_the_internal_host() {
+    use tokio_stream::StreamExt;
+
+    let (server, project, _attempt, _dir, _db) = forge_server(Some(PUBLIC_FORGE)).await;
+    let router = server.router();
+
+    let response = call(&router, Method::GET, "/api/events", None).await;
+    let mut stream = response.into_body().into_data_stream();
+    // The resync frame is sent on connect, so the subscription exists now.
+    let _ = stream.next().await;
+
+    let renamed = call(
+        &router,
+        Method::PATCH,
+        &format!("/api/projects/{}", project.id),
+        Some(json!({ "name": "Renamed" })),
+    )
+    .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+
+    let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .expect("project.updated frame")
+        .expect("stream open")
+        .expect("chunk");
+    let frame = String::from_utf8_lossy(&chunk).to_string();
+    assert!(frame.starts_with("event: project.updated\n"), "{frame}");
+    assert!(frame.contains(PUBLIC_CLONE_URL), "{frame}");
+    assert_no_internal_forge("event frame", &frame);
+}
+
+#[tokio::test]
+async fn mcp_results_never_carry_the_internal_host() {
+    let (server, project, attempt, _dir, _db) = forge_server(Some(PUBLIC_FORGE)).await;
+    let toolset = Toolset::new(server.factory.clone());
+
+    let fetched = toolset
+        .call("get_project", json!({ "id": project.id }))
+        .await
+        .unwrap();
+    assert_eq!(
+        fetched["structuredContent"]["repository_url"],
+        PUBLIC_CLONE_URL
+    );
+
+    for (tool, arguments) in [
+        ("list_projects", json!({})),
+        ("get_project", json!({ "slug": "demo" })),
+        ("list_attempts", json!({ "project_id": project.id })),
+        ("get_attempt", json!({ "id": attempt.id })),
+        ("get_board", json!({ "project_id": project.id })),
+        (
+            "create_project",
+            json!({ "repository_url": PUBLIC_CLONE_URL }),
+        ),
+    ] {
+        let result = toolset.call(tool, arguments).await.unwrap();
+        assert_no_internal_forge(tool, &result.to_string());
+    }
+}

@@ -25,9 +25,9 @@ use workbench_core::{
     AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
     CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
     CodeWorkspaceWriteResult, ConversationStore, Delivery, Error, Factory, Forge, Manifest,
-    Priority, PublishedEvent, PublishedWorkspace, RepoDiff, Run, Skill, SkillFileContent,
-    SkillPatch, StagePatch, Thread, ThreadDetail, ThreadId, Trigger, TriggerPatch,
-    WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch,
+    Priority, PublicView, PublishedEvent, PublishedWorkspace, RepoDiff, Run, Skill,
+    SkillFileContent, SkillPatch, StagePatch, Thread, ThreadDetail, ThreadId, Trigger,
+    TriggerPatch, WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -55,6 +55,7 @@ pub struct AppState {
 
 pub fn router(state: AppState) -> Router {
     let middleware_state = state.clone();
+    let public = state.factory.public().clone();
     Router::new()
         .route("/", get(index))
         .route("/projects/{slug}", get(index))
@@ -165,6 +166,10 @@ pub fn router(state: AppState) -> Router {
         .route("/apps/projects/{slug}/", get(serve_app_index))
         .route("/apps/projects/{slug}/{*path}", get(serve_app_file))
         .layer(axum::middleware::from_fn(mcp_guard))
+        .layer(axum::middleware::from_fn_with_state(
+            public,
+            scrub_json_responses,
+        ))
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
             middleware_state,
@@ -181,6 +186,40 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
     tracing::info!("workbench listening on http://{addr}");
     axum::serve(listener, router(state)).await?;
     Ok(())
+}
+
+/// Last line of defense for the invariant that no response carries the
+/// internal forge address: JSON bodies are redacted on the way out, which also
+/// covers attempt logs and errors stored before the writer stopped emitting
+/// the address. Project repository URLs are derived earlier; see
+/// [`PublicView::project`].
+async fn scrub_json_responses(
+    State(public): State<PublicView>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let response = next.run(request).await;
+    if !public.hides_forge() {
+        return response;
+    }
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if !is_json {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let body = match std::str::from_utf8(&bytes) {
+        Ok(text) => Bytes::from(public.scrub(text)),
+        Err(_) => bytes,
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(body))
 }
 
 async fn index(State(state): State<AppState>) -> impl IntoResponse {
@@ -451,6 +490,7 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
     }
 
     let factory = Arc::clone(&state.factory);
+    let public = factory.public().clone();
     let receiver = factory.subscribe();
     let seq = factory.current_sequence();
 
@@ -459,8 +499,9 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
         seq,
         json!({ "seq": seq }),
     )));
-    let changes = BroadcastStream::new(receiver)
-        .map(move |item| Ok::<_, Infallible>(event_frame(item, factory.current_sequence())));
+    let changes = BroadcastStream::new(receiver).map(move |item| {
+        Ok::<_, Infallible>(event_frame(item, factory.current_sequence(), &public))
+    });
     let keepalive = IntervalStream::new(tokio::time::interval(Duration::from_secs(15)))
         .map(|_| Ok::<_, Infallible>(Bytes::from_static(b": keep-alive\n\n")));
 
@@ -475,9 +516,10 @@ async fn events(State(state): State<AppState>, headers: HeaderMap) -> Response {
 fn event_frame(
     item: Result<PublishedEvent, BroadcastStreamRecvError>,
     current_sequence: u64,
+    public: &PublicView,
 ) -> Bytes {
     match item {
-        Ok(event) => live_frame(event.name(), event.seq, event.payload()),
+        Ok(event) => live_frame(event.name(), event.seq, public.event_payload(&event.event)),
         Err(BroadcastStreamRecvError::Lagged(_)) => live_frame(
             "resync",
             current_sequence,
@@ -505,13 +547,17 @@ async fn create_project(
         }
         None => state.factory.create_project(Some(&name)).await?,
     };
-    Ok((StatusCode::CREATED, Json(project)))
+    Ok((
+        StatusCode::CREATED,
+        Json(state.factory.public().project(&project)),
+    ))
 }
 
 async fn list_projects(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<workbench_core::Project>>, ApiError> {
-    Ok(Json(state.factory.list_projects().await?))
+    let projects = state.factory.list_projects().await?;
+    Ok(Json(state.factory.public().projects(&projects)))
 }
 
 async fn get_project(
@@ -519,7 +565,8 @@ async fn get_project(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<workbench_core::Project>, ApiError> {
     let id = parse_uuid(&id, "project")?;
-    Ok(Json(state.factory.get_project(id).await?))
+    let project = state.factory.get_project(id).await?;
+    Ok(Json(state.factory.public().project(&project)))
 }
 
 async fn submit_attempt(
@@ -540,7 +587,8 @@ async fn rename_project(
 ) -> Result<Json<workbench_core::Project>, ApiError> {
     let project_id = parse_uuid(&id, "project")?;
     let name = parse_rename_body(extract_body(body)?)?;
-    Ok(Json(state.factory.rename_project(project_id, &name).await?))
+    let project = state.factory.rename_project(project_id, &name).await?;
+    Ok(Json(state.factory.public().project(&project)))
 }
 
 async fn delete_project(
@@ -548,7 +596,8 @@ async fn delete_project(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<workbench_core::Project>, ApiError> {
     let project_id = parse_uuid(&id, "project")?;
-    Ok(Json(state.factory.delete_project(project_id).await?))
+    let project = state.factory.delete_project(project_id).await?;
+    Ok(Json(state.factory.public().project(&project)))
 }
 
 async fn list_attempts(
@@ -2015,7 +2064,8 @@ mod tests {
         let item = stream.next().await.expect("a lag report");
         assert!(matches!(item, Err(BroadcastStreamRecvError::Lagged(_))));
 
-        let frame = String::from_utf8(event_frame(item, 2).to_vec()).unwrap();
+        let frame =
+            String::from_utf8(event_frame(item, 2, &PublicView::default()).to_vec()).unwrap();
         assert!(frame.starts_with("event: resync\nid: 2\n"), "{frame}");
         assert!(frame.contains(r#""seq":2"#), "{frame}");
     }

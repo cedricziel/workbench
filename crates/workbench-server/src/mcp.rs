@@ -53,6 +53,17 @@ impl Toolset {
     /// Dispatches one tool call. `Err` is a protocol-level error such as an
     /// unknown tool; invalid arguments are returned as `isError` results.
     pub async fn call(&self, name: &str, args: Value) -> ToolResult {
+        let public = self.factory.public();
+        match self.dispatch(name, args).await {
+            Ok(mut value) => {
+                public.scrub_value(&mut value);
+                Ok(value)
+            }
+            Err((code, message)) => Err((code, public.scrub(&message))),
+        }
+    }
+
+    async fn dispatch(&self, name: &str, args: Value) -> ToolResult {
         let Ok(object) = arguments(&args) else {
             return Ok(tool_error("arguments must be a JSON object"));
         };
@@ -81,7 +92,10 @@ impl Toolset {
                     None => self.factory.create_project(name.as_deref()).await,
                 };
                 match created {
-                    Ok(project) => Ok(tool_result(json!(project), false)),
+                    Ok(project) => Ok(tool_result(
+                        json!(self.factory.public().project(&project)),
+                        false,
+                    )),
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
@@ -90,7 +104,10 @@ impl Toolset {
                     return Ok(err);
                 }
                 match self.factory.list_projects().await {
-                    Ok(projects) => Ok(tool_result(json!(projects), false)),
+                    Ok(projects) => Ok(tool_result(
+                        json!(self.factory.public().projects(&projects)),
+                        false,
+                    )),
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
@@ -116,13 +133,19 @@ impl Toolset {
                             Err(err) => return Ok(err),
                         };
                         match self.factory.get_project(id).await {
-                            Ok(project) => Ok(tool_result(json!(project), false)),
+                            Ok(project) => Ok(tool_result(
+                                json!(self.factory.public().project(&project)),
+                                false,
+                            )),
                             Err(err) => Ok(tool_error(err.to_string())),
                         }
                     }
                     (None, Some(Value::String(slug))) => {
                         match self.factory.get_project_by_slug(slug).await {
-                            Ok(Some(project)) => Ok(tool_result(json!(project), false)),
+                            Ok(Some(project)) => Ok(tool_result(
+                                json!(self.factory.public().project(&project)),
+                                false,
+                            )),
                             Ok(None) => Ok(tool_error(format!("project not found: {slug}"))),
                             Err(err) => Ok(tool_error(err.to_string())),
                         }
@@ -147,7 +170,10 @@ impl Toolset {
                     return Ok(tool_error("`name` must be a non-empty string"));
                 };
                 match self.factory.rename_project(id, name).await {
-                    Ok(project) => Ok(tool_result(json!(project), false)),
+                    Ok(project) => Ok(tool_result(
+                        json!(self.factory.public().project(&project)),
+                        false,
+                    )),
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
@@ -160,7 +186,10 @@ impl Toolset {
                     Err(err) => return Ok(err),
                 };
                 match self.factory.delete_project(id).await {
-                    Ok(project) => Ok(tool_result(json!(project), false)),
+                    Ok(project) => Ok(tool_result(
+                        json!(self.factory.public().project(&project)),
+                        false,
+                    )),
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
@@ -1250,6 +1279,7 @@ impl ServerHandler for WorkbenchHandler {
             };
             if let Some(attempt_id) = attempt_id_of(&value) {
                 let factory = Arc::clone(&self.toolset.factory);
+                let public = factory.public().clone();
                 let task = self.tasks.spawn(
                     TaskOptions::new()
                         .with_ttl_ms(86_400_000)
@@ -1270,8 +1300,9 @@ impl ServerHandler for WorkbenchHandler {
                                     })?;
                                 context.set_status_message(attempt.stage.as_str());
                                 if attempt.stage.is_terminal() {
-                                    let value =
+                                    let mut value =
                                         serde_json::to_value(&attempt).unwrap_or(Value::Null);
+                                    public.scrub_value(&mut value);
                                     return Ok(CallToolResult::structured(value));
                                 }
                                 tokio::select! {
@@ -1638,7 +1669,12 @@ impl WorkbenchHandler {
             return Err(resource_not_found(uri));
         }
         match segments.as_slice() {
-            ["projects"] => self.json(self.toolset.factory.list_projects().await).await,
+            ["projects"] => {
+                let projects = self.toolset.factory.list_projects().await;
+                let public = self.toolset.factory.public();
+                self.json(projects.map(|projects| public.projects(&projects)))
+                    .await
+            }
             ["projects", slug] => {
                 let project = self
                     .toolset
@@ -1647,7 +1683,8 @@ impl WorkbenchHandler {
                     .await
                     .map_err(|err| ErrorData::internal_error(err.to_string(), None))?
                     .ok_or_else(|| resource_not_found(uri))?;
-                self.json(Ok(project)).await
+                self.json(Ok(self.toolset.factory.public().project(&project)))
+                    .await
             }
             ["projects", slug, "board"] => {
                 let project = self
@@ -1739,6 +1776,9 @@ impl WorkbenchHandler {
         value: workbench_core::Result<T>,
     ) -> std::result::Result<(&'static str, String), ErrorData> {
         let value = value.map_err(|_| ErrorData::internal_error("read failed", None))?;
+        let mut value = serde_json::to_value(&value)
+            .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
+        self.toolset.factory.public().scrub_value(&mut value);
         let text = serde_json::to_string_pretty(&value)
             .map_err(|err| ErrorData::internal_error(err.to_string(), None))?;
         Ok(("application/json", text))

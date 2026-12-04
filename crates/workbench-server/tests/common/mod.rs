@@ -267,3 +267,68 @@ pub async fn git_log_subjects(repo: &Path) -> Vec<String> {
         .map(str::to_string)
         .collect()
 }
+
+/// The address the workbench uses for Forgejo, and which clients must never see.
+pub const INTERNAL_FORGE: &str = "http://192.168.178.6:30142";
+pub const PUBLIC_FORGE: &str = "https://code.example.test";
+pub const INTERNAL_CLONE_URL: &str = "http://192.168.178.6:30142/workbench/workbench-demo.git";
+
+/// A server configured for Forgejo whose database already holds a managed
+/// project cloned from the internal host, an attempt whose log and error name
+/// that host (as rows written before the fix did), and nothing else.
+///
+/// Nothing calls Forgejo: the repository adapter is only constructed.
+pub async fn forge_server(
+    public_host: Option<&str>,
+) -> (
+    Server,
+    workbench_core::Project,
+    workbench_core::Attempt,
+    tempfile::TempDir,
+    TestDatabase,
+) {
+    use workbench_core::{PostgresStore, Project, Store};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = TestDatabase::start().await;
+
+    let project = Project::new("demo", "Demo", INTERNAL_CLONE_URL);
+    let mut attempt = Attempt::new(&project, "build it");
+    attempt.log(format!("committed and pushed to {INTERNAL_CLONE_URL}"));
+    attempt.error = Some(format!(
+        "repository failed: could not reach {INTERNAL_FORGE}/api/v1/repos"
+    ));
+    let store = PostgresStore::connect(db.url()).await.expect("store");
+    store
+        .insert_project(project.clone())
+        .await
+        .expect("seed project");
+    store
+        .insert_attempt(attempt.clone())
+        .await
+        .expect("seed attempt");
+
+    let values = std::collections::HashMap::from([
+        ("WORKBENCH_DATA_DIR", dir.path().to_str().unwrap()),
+        ("WORKBENCH_DATABASE_URL", db.url()),
+        ("WORKBENCH_FORGEJO_HOST", INTERNAL_FORGE),
+        ("WORKBENCH_FORGEJO_OWNER", "workbench"),
+        ("WORKBENCH_FORGEJO_TOKEN", "test-token"),
+    ]);
+    let config = Config::from_lookup(|key| {
+        if key == "WORKBENCH_FORGEJO_PUBLIC_HOST" {
+            return public_host.map(str::to_string);
+        }
+        values.get(key).map(|value| value.to_string())
+    })
+    .expect("forge config");
+    let server = Server::build_with_config(config).await.expect("server");
+    (server, project, attempt, dir, db)
+}
+
+/// Panics when `body` names the internal forge host or its port.
+pub fn assert_no_internal_forge(what: &str, body: &str) {
+    for needle in ["192.168.178.6", "30142"] {
+        assert!(!body.contains(needle), "{what} leaked {needle}: {body}");
+    }
+}

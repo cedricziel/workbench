@@ -230,6 +230,7 @@ credential. A session cookie or bearer token does not substitute for it.
 | `WORKBENCH_DATABASE_URL`                  | —                             | Postgres URL holding projects, attempts, threads, work items, deliveries, agents, triggers, and runs. Required. |
 | `WORKBENCH_DATA_DIR`                      | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                                  |
 | `WORKBENCH_FORGEJO_HOST`                  | unset                         | Forgejo base URL reachable for API and git; unset selects local bare repositories.                              |
+| `WORKBENCH_FORGEJO_PUBLIC_HOST`           | unset                         | Public Forgejo base URL shown to clients as the repository link; presentation only, never used for git or API.  |
 | `WORKBENCH_FORGEJO_OWNER`                 | —                             | Organization that owns generated repositories; it must already exist. Required with host.                       |
 | `WORKBENCH_FORGEJO_REPO_PREFIX`           | `workbench-`                  | Repository name prefix; the final name is `<prefix><slug>`.                                                     |
 | `WORKBENCH_FORGEJO_TOKEN`                 | —                             | Forgejo API and push token. Required with host; never logged.                                                   |

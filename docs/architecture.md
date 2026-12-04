@@ -70,7 +70,7 @@ surface cannot skip stages.
 
 | Type                | Meaning                                                                                                  |
 | ------------------- | -------------------------------------------------------------------------------------------------------- |
-| `Project`           | Stable UUID, unique slug, repository URL and origin, deployment URL, timestamps, and soft-delete marker. |
+| `Project`           | Stable UUID, unique slug, repository URL and origin, deployment URL, timestamps, and soft-delete marker. The stored repository URL is the internal clone URL; clients are shown a derived reference (see below). |
 | `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment, optional work item.              |
 | `BoardStage`        | Ordered project column: name, position, auto-start, success target, retry budget.                        |
 | `WorkItem`          | Durable board card: title, description, priority, labels, assignee, stage, retry count.                  |
@@ -234,6 +234,21 @@ must already exist; a missing organization or a token without
 `write:organization` fails project creation with a repository error rather than
 falling back.
 
+The stored `Project.repository_url` is the clone URL built from
+`WORKBENCH_FORGEJO_HOST`, an address only the workbench needs. Clients never
+see it. `PublicView` (`workbench-core`) is the one derivation: where a project
+is serialized toward a client (HTTP project responses, MCP project payloads,
+`project.*` event frames) `repository_url` carries
+`<WORKBENCH_FORGEJO_PUBLIC_HOST>/<owner>/<repo>.git` when that optional host is
+set, and the host-free `<owner>/<repo>` otherwise. `file://` URLs in local mode
+pass through. The attempt log line is `committed and pushed to <owner>/<repo>`.
+As a last line of defense every HTTP JSON body, MCP result, and event payload
+is redacted, so log lines and errors stored before this rule also lose the
+internal host and port. The domain `Project` is never rewritten, so the store
+keeps the clone URL. `POST /api/projects` still accepts `repository_url`; the
+Forgejo adapter takes either the internal or the public host and stores the
+internal form.
+
 Wiring lives in `workbench_server::Server::build`, the composition root. It
 creates the data directories, opens the store, runs startup recovery and
 pointer reconciliation, selects the repository adapter from configuration, and
@@ -337,7 +352,7 @@ and write every project. That remains on the roadmap.
 | DELETE | `/api/threads/:id`                                                 | Delete a thread and its messages.                    |
 | GET    | `/api/events`                                                      | Factory changes as an SSE stream.                    |
 | GET    | `/openapi.json`                                                    | OpenAPI 3.1 document for the API.                    |
-| POST   | `/api/projects`                                                    | `{ "name", "repository_url"? }` → `201` project.     |
+| POST   | `/api/projects`                                                    | `{ "name", "repository_url"? }` → `201` project; `repository_url` is the public reference. |
 | GET    | `/api/projects`                                                    | Live projects, newest first.                         |
 | GET    | `/api/projects/:id`                                                | One live project.                                    |
 | PATCH  | `/api/projects/:id`                                                | `{ "name" }` → renamed project.                      |
@@ -819,7 +834,8 @@ still assumes trusted local use. Before exposing it:
 - Turn on OIDC and add per-project authorization; every authenticated user can
   currently see and act on every project.
 - Protect the Forgejo token; it grants repository write access and is kept out
-  of logs, URLs, and argv.
+  of logs, URLs, and argv. The internal Forgejo address is kept out of every
+  client response.
 - Protect the model API key; it is read from the environment, redacted from
   `Debug`, and never sent to the browser. `/api/chat` spends money and triggers
   builds.

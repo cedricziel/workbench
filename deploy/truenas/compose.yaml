@@ -43,6 +43,8 @@ services:
       # The owner is the organization that owns generated repositories; it must
       # already exist on the configured host.
       WORKBENCH_FORGEJO_HOST: "__FORGEJO_HOST__"
+      # Optional public base URL shown to clients; never used for git or API.
+      WORKBENCH_FORGEJO_PUBLIC_HOST: "__FORGEJO_PUBLIC_HOST__"
       WORKBENCH_FORGEJO_OWNER: "__FORGEJO_OWNER__"
       WORKBENCH_FORGEJO_REPO_PREFIX: "__FORGEJO_REPO_PREFIX__"
       WORKBENCH_FORGEJO_TOKEN: "__FORGEJO_TOKEN__"

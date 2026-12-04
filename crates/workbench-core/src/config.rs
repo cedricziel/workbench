@@ -13,6 +13,7 @@ pub const DATABASE_URL_ENV: &str = "WORKBENCH_DATABASE_URL";
 pub const CONCURRENCY_ENV: &str = "WORKBENCH_CONCURRENCY";
 pub const DEFAULT_CONCURRENCY: usize = 4;
 pub const FORGEJO_HOST_ENV: &str = "WORKBENCH_FORGEJO_HOST";
+pub const FORGEJO_PUBLIC_HOST_ENV: &str = "WORKBENCH_FORGEJO_PUBLIC_HOST";
 pub const FORGEJO_OWNER_ENV: &str = "WORKBENCH_FORGEJO_OWNER";
 pub const FORGEJO_PREFIX_ENV: &str = "WORKBENCH_FORGEJO_REPO_PREFIX";
 pub const FORGEJO_TOKEN_ENV: &str = "WORKBENCH_FORGEJO_TOKEN";
@@ -47,9 +48,14 @@ pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 600;
 /// Forgejo settings. `owner` is the organization that owns generated
 /// repositories; the token is deliberately unreadable through `Debug` so a
 /// logged config cannot leak it.
+///
+/// `host` is the address the workbench itself uses for the API and git.
+/// `public_host` is only how clients are shown repositories; it never carries
+/// traffic.
 #[derive(Clone)]
 pub struct ForgejoConfig {
     host: String,
+    public_host: Option<String>,
     owner: String,
     repo_prefix: String,
     token: String,
@@ -64,14 +70,26 @@ impl ForgejoConfig {
     ) -> Self {
         Self {
             host: host.into().trim_end_matches('/').to_string(),
+            public_host: None,
             owner: owner.into(),
             repo_prefix: repo_prefix.into(),
             token: token.into(),
         }
     }
 
+    /// Sets the base URL clients are shown for repositories.
+    pub fn with_public_host(mut self, public_host: impl Into<String>) -> Self {
+        self.public_host = Some(public_host.into().trim_end_matches('/').to_string());
+        self
+    }
+
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// Base URL for user-visible repository references, if configured.
+    pub fn public_host(&self) -> Option<&str> {
+        self.public_host.as_deref()
     }
 
     pub fn owner(&self) -> &str {
@@ -91,6 +109,7 @@ impl fmt::Debug for ForgejoConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ForgejoConfig")
             .field("host", &self.host)
+            .field("public_host", &self.public_host)
             .field("owner", &self.owner)
             .field("repo_prefix", &self.repo_prefix)
             .field("token", &"<redacted>")
@@ -703,6 +722,9 @@ impl Config {
                 run_timeout,
             });
         };
+        let public_host = non_empty(FORGEJO_PUBLIC_HOST_ENV)
+            .map(|value| http_url(&value, FORGEJO_PUBLIC_HOST_ENV))
+            .transpose()?;
         let owner = non_empty(FORGEJO_OWNER_ENV).ok_or_else(|| {
             Error::Config(format!(
                 "{FORGEJO_OWNER_ENV} must be set when {FORGEJO_HOST_ENV} is set"
@@ -714,11 +736,16 @@ impl Config {
             ))
         })?;
 
+        let mut forgejo = ForgejoConfig::new(host, owner, repo_prefix, token);
+        if let Some(public_host) = public_host {
+            forgejo = forgejo.with_public_host(public_host);
+        }
+
         Ok(Self {
             data_dir: PathBuf::from(data_dir),
             database_url,
             concurrency,
-            forgejo: Some(ForgejoConfig::new(host, owner, repo_prefix, token)),
+            forgejo: Some(forgejo),
             model,
             auth,
             webhooks,
@@ -956,6 +983,36 @@ mod tests {
         assert_eq!(forgejo.host(), "https://code.example.test");
         assert_eq!(forgejo.owner(), "acme");
         assert_eq!(forgejo.repo_prefix(), DEFAULT_REPO_PREFIX);
+    }
+
+    #[test]
+    fn public_host_is_optional_and_trimmed() {
+        let base = [
+            (FORGEJO_HOST_ENV, "http://192.168.178.6:30142"),
+            (FORGEJO_OWNER_ENV, "acme"),
+            (FORGEJO_TOKEN_ENV, "secret"),
+        ];
+        let config = config_with(&base).unwrap();
+        assert_eq!(config.forgejo().unwrap().public_host(), None);
+
+        let mut with_public = base.to_vec();
+        with_public.push((FORGEJO_PUBLIC_HOST_ENV, " https://code.example.test/ "));
+        let config = config_with(&with_public).unwrap();
+        let forgejo = config.forgejo().unwrap();
+        assert_eq!(forgejo.public_host(), Some("https://code.example.test"));
+        assert_eq!(forgejo.host(), "http://192.168.178.6:30142");
+    }
+
+    #[test]
+    fn public_host_must_be_an_http_url() {
+        let err = config_with(&[
+            (FORGEJO_HOST_ENV, "https://code.example.test"),
+            (FORGEJO_OWNER_ENV, "acme"),
+            (FORGEJO_TOKEN_ENV, "secret"),
+            (FORGEJO_PUBLIC_HOST_ENV, "code.example.test"),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains(FORGEJO_PUBLIC_HOST_ENV), "{err}");
     }
 
     #[test]

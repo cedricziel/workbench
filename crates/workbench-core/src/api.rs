@@ -1173,7 +1173,10 @@ fn component_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "slug": { "type": "string" },
                 "name": { "type": "string" },
-                "repository_url": { "type": "string" },
+                "repository_url": {
+                    "type": "string",
+                    "description": "Repository reference for display: the public git URL when one is configured, otherwise owner/repo. Never the internal forge address."
+                },
                 "repository_origin": {
                     "type": "string",
                     "enum": ["managed", "attached"]

@@ -25,6 +25,8 @@
 #                         EXPECTED_COMMIT, the commit it reports is checked
 #   DEPLOY_TIMEOUT        seconds per wait phase, default: 300
 #   WORKBENCH_FORGEJO_HOST        Forgejo base URL, empty selects local repositories
+#   WORKBENCH_FORGEJO_PUBLIC_HOST optional public Forgejo base URL shown to clients
+#                                 instead of the internal host, e.g. https://code.58lab.org
 #   WORKBENCH_FORGEJO_OWNER       organization that owns generated repositories
 #   WORKBENCH_FORGEJO_REPO_PREFIX repository name prefix, default: workbench-
 #   WORKBENCH_FORGEJO_TOKEN       Forgejo API/push token, never printed
@@ -95,6 +97,7 @@ export WB_EXPECTED_COMMIT="${EXPECTED_COMMIT:-}"
 export WB_TIMEOUT="$DEPLOY_TIMEOUT"
 export WB_PUBLIC_URL="${WORKBENCH_PUBLIC_URL:-}"
 export WORKBENCH_FORGEJO_HOST="${WORKBENCH_FORGEJO_HOST:-}"
+export WORKBENCH_FORGEJO_PUBLIC_HOST="${WORKBENCH_FORGEJO_PUBLIC_HOST:-}"
 export WORKBENCH_FORGEJO_OWNER="${WORKBENCH_FORGEJO_OWNER:-}"
 export WORKBENCH_FORGEJO_REPO_PREFIX="${WORKBENCH_FORGEJO_REPO_PREFIX:-}"
 export WORKBENCH_FORGEJO_TOKEN="${WORKBENCH_FORGEJO_TOKEN:-}"
@@ -135,6 +138,7 @@ SERVICE = "workbench"
 TIMEOUT = int(os.environ["WB_TIMEOUT"])
 PUBLIC_URL = os.environ.get("WB_PUBLIC_URL", "").rstrip("/")
 FORGEJO_HOST = os.environ.get("WORKBENCH_FORGEJO_HOST", "")
+FORGEJO_PUBLIC_HOST = os.environ.get("WORKBENCH_FORGEJO_PUBLIC_HOST", "")
 FORGEJO_OWNER = os.environ.get("WORKBENCH_FORGEJO_OWNER", "")
 FORGEJO_PREFIX = os.environ.get("WORKBENCH_FORGEJO_REPO_PREFIX", "")
 FORGEJO_TOKEN = os.environ.get("WORKBENCH_FORGEJO_TOKEN", "")
@@ -323,6 +327,7 @@ def compose_config():
                     "WORKBENCH_DATABASE_URL": DATABASE_URL,
                     "RUST_LOG": "info",
                     "WORKBENCH_FORGEJO_HOST": FORGEJO_HOST,
+                    "WORKBENCH_FORGEJO_PUBLIC_HOST": FORGEJO_PUBLIC_HOST,
                     "WORKBENCH_FORGEJO_OWNER": FORGEJO_OWNER,
                     "WORKBENCH_FORGEJO_REPO_PREFIX": FORGEJO_PREFIX,
                     "WORKBENCH_FORGEJO_TOKEN": FORGEJO_TOKEN,
