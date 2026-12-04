@@ -1,0 +1,116 @@
+/* Status badge, buttons and focus ring shared by the redesigned screens. */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 20px;
+  padding: 0 var(--sp-3);
+  border-radius: var(--r-pill);
+  font-size: var(--fs-label);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.badge.queued {
+  color: var(--st-queued);
+  background: var(--st-queued-bg);
+}
+
+.badge.running {
+  color: var(--st-running);
+  background: var(--st-running-bg);
+}
+
+.badge.failed {
+  color: var(--st-failed);
+  background: var(--st-failed-bg);
+}
+
+.badge.deployed {
+  color: var(--st-deployed);
+  background: var(--st-deployed-bg);
+}
+
+.badge.running::before {
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .badge.running::before {
+    animation: none;
+  }
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-3) 14px;
+  border-radius: var(--r-control);
+  border: 1px solid transparent;
+  background: none;
+  font: inherit;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.btn.primary {
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+.btn.secondary {
+  border-color: var(--line);
+  color: var(--fg);
+}
+
+.btn.secondary:hover {
+  border-color: var(--muted);
+}
+
+.btn.ghost {
+  border: 0;
+  padding: var(--sp-2) var(--sp-2);
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.btn.ghost:hover {
+  color: var(--fg);
+  text-decoration: underline;
+}
+
+.btn[aria-disabled="true"] {
+  background: var(--panel-2);
+  color: var(--muted);
+  cursor: not-allowed;
+  border-color: var(--line);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

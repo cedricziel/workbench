@@ -1,36 +1,13 @@
+@import "./styles/tokens.css";
+@import "./styles/controls.css";
+
 :root {
-  color-scheme: light dark;
-  --bg: #0d1117;
-  --panel: #161b22;
-  --panel-2: #1c2128;
-  --line: #30363d;
-  --fg: #e6edf3;
-  --muted: #8b949e;
-  --accent: #3fb950;
-  --accent-soft: rgba(63, 185, 80, 0.12);
-  --danger: #f85149;
-  --warning: #d29922;
   font-family:
     ui-sans-serif,
     system-ui,
     -apple-system,
     "Segoe UI",
     sans-serif;
-}
-
-@media (prefers-color-scheme: light) {
-  :root {
-    --bg: #f6f8fa;
-    --panel: #ffffff;
-    --panel-2: #f0f3f6;
-    --line: #d0d7de;
-    --fg: #1f2328;
-    --muted: #656d76;
-    --accent: #1a7f37;
-    --accent-soft: rgba(26, 127, 55, 0.08);
-    --danger: #cf222e;
-    --warning: #9a6700;
-  }
 }
 
 * {
@@ -1036,6 +1013,7 @@ pre {
   text-align: left;
   background: transparent;
   border: 1px solid transparent;
+  border-left: 2px solid transparent;
   border-radius: 0.45rem;
   padding: 0.45rem 0.55rem;
   color: var(--muted);
@@ -1049,8 +1027,9 @@ pre {
 
 .rail button.active {
   color: var(--fg);
+  font-weight: 600;
   background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  border-left-color: var(--accent);
 }
 
 .board-main,
@@ -1629,18 +1608,20 @@ button:disabled {
 
 @media (max-width: 720px) {
   .rail {
-    flex-basis: 3.2rem;
-    padding: 0.5rem 0.25rem;
+    flex: 0 0 auto;
+    flex-direction: row;
+    width: 100%;
+    padding: 0.5rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
   }
 
   .rail button {
-    font-size: 0;
-    padding: 0.45rem 0;
+    flex: 1 0 auto;
+    padding: 0.45rem 0.75rem;
+    font-size: var(--fs-small);
     text-align: center;
-  }
-
-  .rail button::first-letter {
-    font-size: 0.8rem;
   }
 
   .projects {

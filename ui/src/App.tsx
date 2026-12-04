@@ -281,6 +281,7 @@ export default function App() {
             <button
               type="button"
               className={destination === "overview" ? "active" : ""}
+              aria-current={destination === "overview" ? "page" : undefined}
               onClick={() => navigate("overview")}
             >
               Overview
@@ -288,6 +289,7 @@ export default function App() {
             <button
               type="button"
               className={destination === "board" ? "active" : ""}
+              aria-current={destination === "board" ? "page" : undefined}
               onClick={() => navigate("board")}
             >
               Board
@@ -295,6 +297,7 @@ export default function App() {
             <button
               type="button"
               className={destination === "chat" ? "active" : ""}
+              aria-current={destination === "chat" ? "page" : undefined}
               onClick={() => navigate("chat")}
             >
               Chat
@@ -302,6 +305,7 @@ export default function App() {
             <button
               type="button"
               className={destination === "attempts" ? "active" : ""}
+              aria-current={destination === "attempts" ? "page" : undefined}
               onClick={() => navigate("attempts")}
             >
               Attempts
