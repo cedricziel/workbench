@@ -188,10 +188,10 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Last line of defense for the invariant that no response carries the
-/// internal forge address: JSON bodies are redacted on the way out, which also
-/// covers attempt logs and errors stored before the writer stopped emitting
-/// the address. Project repository URLs are derived earlier; see
+/// Last line of defense for the invariant that no response whose content type
+/// starts with `application/json` carries the internal forge address: JSON
+/// bodies are redacted on the way out, which also covers attempt logs and
+/// errors stored before the writer stopped emitting the address. Project repository URLs are derived earlier; see
 /// [`PublicView::project`]. The scrub runs over serialized text, so a JSON
 /// string escape (`\n`, `\t`, `\uXXXX`) before the address counts as a
 /// boundary: a log line or error that stores the address at the start of a
