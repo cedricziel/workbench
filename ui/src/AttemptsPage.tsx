@@ -201,13 +201,23 @@ function AttemptsOverview({ project }: { project: Project }) {
   );
 }
 
+/** Credential-shaped tokens: vendor-prefixed keys, bearer tokens, long opaque secrets. */
+const CREDENTIAL =
+  /\b(?:[Bb]earer\s+\S+|(?:sk|pk|rk)-[\w-]{6,}|gh[pousr]_\w{10,}|xox[a-z]-[\w-]{6,}|AKIA[0-9A-Z]{12,})|(?<![\w+/=-])(?=[\w+/=-]*\d)(?=[\w+/=-]*[a-z])(?=[\w+/=-]*[A-Z])[\w+/=-]{24,}/g;
+
 /**
  * One short line of an attempt error for the headline. The raw text can carry
- * a provider response body, so URLs are removed and the rest is capped.
+ * a provider response body, so external URLs and credential-shaped tokens are
+ * removed, everything from the first JSON object, array or key onward is
+ * dropped, and the prose that precedes them is capped.
  */
 function headlineOf(error: string, max = 140): string {
-  const line = (error.trim().split("\n")[0] ?? "")
-    .replace(/https?:\/\/\S*/gi, "")
+  const scrubbed = (error.trim().split("\n")[0] ?? "")
+    .replace(/(?:https?:\/\/|www\.)\S*/gi, "")
+    .replace(CREDENTIAL, "");
+  const body = scrubbed.search(/[{[]|"[^"\s]*"\s*:/);
+  const line = (body < 0 ? scrubbed : scrubbed.slice(0, body))
+    .replace(/[{}[\]]/g, "")
     .replace(/\s+/g, " ")
     .trim();
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;

@@ -366,18 +366,60 @@ describe("AttemptsPage", () => {
     expect(screen.queryByText("open app")).not.toBeInTheDocument();
   });
 
-  it("keeps URLs and the raw error out of the failure headline", async () => {
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  it("keeps URLs, JSON bodies, credentials and the raw error out of the failure headline", async () => {
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
     const raw =
-      "generation failed:   provider 502 from https://api.example.com/v1/messages?key=abc {\"error\":\"overloaded\"}\nsecond line";
-    attempts = [{ ...failed, error: raw, logs: [{ at: "2026-01-01T10:00:00Z", message: "attempt queued" }] }];
+      'generation failed:   provider 502 from https://api.example.com/v1/messages?key=abc {"error":"overloaded"} sk-ant-api03-AbCdEf123456_ghiJKL www.example.org/x\nsecond line';
+    attempts = [
+      {
+        ...failed,
+        error: raw,
+        logs: [{ at: "2026-01-01T10:00:00Z", message: "attempt queued" }],
+      },
+    ];
     const { container } = renderPage("attempt-1");
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/^Build failed: generation failed: provider 502 from/);
-    expect(container.textContent).not.toMatch(/https?:|example\.com/);
+    const headline = alert.querySelector(".headline")?.textContent ?? "";
+    expect(headline).toMatch(/^Build failed: generation failed: provider 502 from/);
+    expect(headline).not.toMatch(/\n/);
+    expect(headline.length).toBeLessThanOrEqual("Build failed: ".length + 140);
+    for (const forbidden of [
+      "{",
+      "}",
+      '"error"',
+      "overloaded",
+      "sk-ant",
+      "AbCdEf",
+      "second line",
+    ]) {
+      expect(container.textContent).not.toContain(forbidden);
+    }
+    expect(container.textContent).not.toMatch(/https?|www|example\.(com|org)/i);
     expect(container.textContent).not.toContain(raw);
-    expect(container.textContent).not.toContain("second line");
     expect(consoleError).toHaveBeenCalledWith("attempts: attempt failed", raw);
+    consoleError.mockRestore();
+  });
+
+  it("caps a long failure headline to one line", async () => {
+    const consoleError = vi
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    attempts = [
+      {
+        ...failed,
+        error: `generation failed: ${"very long reason ".repeat(30)}\nsecond line`,
+        logs: [],
+      },
+    ];
+    renderPage("attempt-1");
+    const alert = await screen.findByRole("alert");
+    const headline = alert.querySelector(".headline")?.textContent ?? "";
+    expect(headline).toMatch(/^Build failed: generation failed: very long reason/);
+    expect(headline).toMatch(/…$/);
+    expect(headline).not.toContain("second line");
+    expect(headline.length).toBeLessThanOrEqual("Build failed: ".length + 140);
     consoleError.mockRestore();
   });
 
