@@ -46,17 +46,20 @@ function Harness({
 }
 
 const input = () => screen.getByLabelText("New project name");
-const slugLine = () => document.querySelector(".create-project-slug code");
+const helper = () => document.getElementById("create-project-help");
 const create = () => screen.getByRole("button", { name: "create" });
 
 describe("ProjectSidebar create form", () => {
-  it("disables create for an empty or whitespace-only name", () => {
+  it("explains the disabled create under the field for an empty or blank name", () => {
     render(<Harness onCreate={async () => null} />);
     expect(create()).toBeDisabled();
+    expect(helper()).toHaveTextContent("Enter a name to create the project.");
+    expect(input()).toHaveAttribute("aria-describedby", "create-project-help");
+    expect(input()).not.toHaveAttribute("aria-invalid");
 
     fireEvent.change(input(), { target: { value: "   " } });
     expect(create()).toBeDisabled();
-    expect(slugLine()).toBeNull();
+    expect(helper()).toHaveTextContent("Enter a name to create the project.");
   });
 
   it("does not submit an empty name even on form submit", () => {
@@ -66,18 +69,27 @@ describe("ProjectSidebar create form", () => {
     expect(onCreate).not.toHaveBeenCalled();
   });
 
-  it("enables create once the name is non-empty and shows the slug as typed", () => {
+  it("enables create once the name is non-empty and shows the slug and URL as typed", () => {
     render(<Harness onCreate={async () => null} />);
     fireEvent.change(input(), { target: { value: "Coffee" } });
     expect(create()).toBeEnabled();
-    expect(slugLine()).toHaveTextContent("coffee");
+    expect(helper()).toHaveTextContent(
+      "slug: coffee — the app will live at /apps/projects/coffee/",
+    );
 
     fireEvent.change(input(), { target: { value: "Coffee Shop!" } });
-    expect(slugLine()).toHaveTextContent("coffee-shop");
+    expect(helper()?.textContent).toBe(
+      "slug: coffee-shop — the app will live at /apps/projects/coffee-shop/",
+    );
+  });
 
+  it("previews the default slug for a name with no letters or digits", () => {
+    render(<Harness onCreate={async () => null} />);
     fireEvent.change(input(), { target: { value: "!!!" } });
     expect(create()).toBeEnabled();
-    expect(slugLine()).toBeNull();
+    expect(helper()?.textContent).toBe(
+      "slug: project — the app will live at /apps/projects/project/",
+    );
   });
 
   it("clears the draft after a successful create", async () => {
@@ -100,6 +112,8 @@ describe("ProjectSidebar create form", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("project name must not be empty");
+    expect(alert).toBe(helper());
+    expect(create()).toBeEnabled();
     expect(input()).toHaveValue("Bakery");
     expect(input()).toHaveAttribute("aria-invalid", "true");
     expect(screen.queryByText("Bakery", { selector: ".project-name" })).toBeNull();
@@ -107,5 +121,6 @@ describe("ProjectSidebar create form", () => {
 
     fireEvent.change(input(), { target: { value: "Bakery 2" } });
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(input()).not.toHaveAttribute("aria-invalid");
   });
 });

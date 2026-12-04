@@ -2,6 +2,8 @@ import { useState, type FormEvent } from "react";
 import { AppLink } from "./applink";
 import { slugPreview, type Project } from "./projects";
 
+const DEFAULT_SLUG = "project";
+
 type Props = {
   projects: Project[];
   activeId: string;
@@ -35,7 +37,12 @@ export function ProjectSidebar({
   const active = projects.find((project) => project.id === activeId);
 
   const canCreate = draft.trim() !== "";
-  const slug = slugPreview(draft);
+  const slug = slugPreview(draft) || DEFAULT_SLUG;
+  const helper =
+    createError ??
+    (canCreate
+      ? `slug: ${slug} — the app will live at /apps/projects/${slug}/`
+      : "Enter a name to create the project.");
 
   async function create(event: FormEvent) {
     event.preventDefault();
@@ -175,38 +182,32 @@ export function ProjectSidebar({
       </div>
 
       <form className="create-project" onSubmit={(event) => void create(event)}>
-        <div className="create-project-row">
-          <input
-            aria-label="New project name"
-            aria-describedby="create-project-help"
-            aria-invalid={createError ? true : undefined}
-            placeholder="New project name"
-            value={draft}
-            onChange={(event) => {
-              setDraft(event.target.value);
-              setCreateError(null);
-            }}
-            disabled={busy}
-          />
-          <button
-            type="submit"
-            className="primary"
-            disabled={busy || !canCreate}
-          >
-            {busy ? "working…" : "create"}
-          </button>
-        </div>
-        <div id="create-project-help" className="create-project-help">
-          {createError ? (
-            <p className="create-project-error" role="alert">
-              {createError}
-            </p>
-          ) : slug ? (
-            <p className="create-project-slug">
-              Slug: <code>{slug}</code>
-            </p>
-          ) : null}
-        </div>
+        <input
+          aria-label="New project name"
+          aria-describedby="create-project-help"
+          aria-invalid={createError ? true : undefined}
+          placeholder="New project name"
+          value={draft}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setCreateError(null);
+          }}
+          disabled={busy}
+        />
+        <p
+          id="create-project-help"
+          className={`create-project-help ${createError ? "invalid" : ""}`}
+          role={createError ? "alert" : undefined}
+        >
+          {helper}
+        </p>
+        <button
+          type="submit"
+          className="primary"
+          disabled={busy || !canCreate}
+        >
+          {busy ? "working…" : "create"}
+        </button>
       </form>
 
       {error ? (
