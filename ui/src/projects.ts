@@ -61,12 +61,24 @@ export function listProjectAttempts(projectId: string): Promise<Attempt[]> {
   return request<Attempt[]>(`/api/projects/${projectId}/attempts`);
 }
 
+const MAX_SLUG_LEN = 48;
+
+/** Mirrors `slugify` in workbench-core so the preview matches the server. */
+export function slugPreview(name: string): string {
+  return name
+    .replace(/[^A-Za-z0-9]+/g, "-")
+    .toLowerCase()
+    .replace(/^-+/, "")
+    .slice(0, MAX_SLUG_LEN)
+    .replace(/-+$/, "");
+}
+
 export function createProject(name: string): Promise<Project> {
   const trimmed = name.trim();
-  return request<Project>(
-    "/api/projects",
-    jsonInit("POST", trimmed ? { name: trimmed } : {}),
-  );
+  if (!trimmed) {
+    return Promise.reject(new Error("project name must not be empty"));
+  }
+  return request<Project>("/api/projects", jsonInit("POST", { name: trimmed }));
 }
 
 export function renameProject(id: string, name: string): Promise<Project> {

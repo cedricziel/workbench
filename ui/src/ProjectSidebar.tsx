@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { AppLink } from "./applink";
-import type { Project } from "./projects";
+import { slugPreview, type Project } from "./projects";
 
 type Props = {
   projects: Project[];
@@ -8,7 +8,8 @@ type Props = {
   busy: boolean;
   error: string | null;
   onSelect: (id: string) => void;
-  onCreate: (name: string) => Promise<void>;
+  /** Resolves to an error message when the create was rejected, else null. */
+  onCreate: (name: string) => Promise<string | null>;
   onRename: (id: string, name: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onDismissError: () => void;
@@ -26,16 +27,22 @@ export function ProjectSidebar({
   onDismissError,
 }: Props) {
   const [draft, setDraft] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [confirmId, setConfirmId] = useState<string | null>(null);
 
   const active = projects.find((project) => project.id === activeId);
 
+  const canCreate = draft.trim() !== "";
+  const slug = slugPreview(draft);
+
   async function create(event: FormEvent) {
     event.preventDefault();
-    await onCreate(draft);
-    setDraft("");
+    if (!canCreate) return;
+    const failure = await onCreate(draft);
+    setCreateError(failure);
+    if (failure === null) setDraft("");
   }
 
   function startRename(project: Project) {
@@ -168,16 +175,38 @@ export function ProjectSidebar({
       </div>
 
       <form className="create-project" onSubmit={(event) => void create(event)}>
-        <input
-          aria-label="New project name"
-          placeholder="New project name"
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          disabled={busy}
-        />
-        <button type="submit" className="ghost" disabled={busy}>
-          {busy ? "working…" : "create"}
-        </button>
+        <div className="create-project-row">
+          <input
+            aria-label="New project name"
+            aria-describedby="create-project-help"
+            aria-invalid={createError ? true : undefined}
+            placeholder="New project name"
+            value={draft}
+            onChange={(event) => {
+              setDraft(event.target.value);
+              setCreateError(null);
+            }}
+            disabled={busy}
+          />
+          <button
+            type="submit"
+            className="primary"
+            disabled={busy || !canCreate}
+          >
+            {busy ? "working…" : "create"}
+          </button>
+        </div>
+        <div id="create-project-help" className="create-project-help">
+          {createError ? (
+            <p className="create-project-error" role="alert">
+              {createError}
+            </p>
+          ) : slug ? (
+            <p className="create-project-slug">
+              Slug: <code>{slug}</code>
+            </p>
+          ) : null}
+        </div>
       </form>
 
       {error ? (

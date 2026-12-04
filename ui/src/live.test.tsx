@@ -97,7 +97,7 @@ function SidebarHarness() {
       busy={false}
       error={null}
       onSelect={() => {}}
-      onCreate={async () => {}}
+      onCreate={async () => null}
       onRename={async () => {}}
       onDelete={async () => {}}
       onDismissError={() => {}}

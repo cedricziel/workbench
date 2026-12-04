@@ -4,6 +4,7 @@ import {
   deleteProject,
   listProjects,
   renameProject,
+  slugPreview,
   type Project,
 } from "./projects";
 
@@ -37,8 +38,8 @@ describe("project API", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/projects", undefined);
   });
 
-  it("posts a trimmed name, or an empty object for the default", async () => {
-    let fetchMock = stubFetch(
+  it("posts a trimmed name", async () => {
+    const fetchMock = stubFetch(
       new Response(JSON.stringify(project), { status: 201 }),
     );
     await createProject("  Coffee Shop  ");
@@ -47,12 +48,19 @@ describe("project API", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name: "Coffee Shop" }),
     });
+  });
 
-    fetchMock = stubFetch(
+  it("never sends a create with an empty or whitespace-only name", async () => {
+    const fetchMock = stubFetch(
       new Response(JSON.stringify(project), { status: 201 }),
     );
-    await createProject("   ");
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({});
+    await expect(createProject("")).rejects.toThrow(
+      "project name must not be empty",
+    );
+    await expect(createProject("  \t ")).rejects.toThrow(
+      "project name must not be empty",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("patches a rename and deletes a project", async () => {
@@ -89,5 +97,20 @@ describe("project API", () => {
   it("falls back to the status when the body is not JSON", async () => {
     stubFetch(new Response("boom", { status: 502 }));
     await expect(listProjects()).rejects.toThrow("request failed (502)");
+  });
+});
+
+describe("slugPreview", () => {
+  it("mirrors the server slugify", () => {
+    expect(slugPreview("Coffee Shop")).toBe("coffee-shop");
+    expect(slugPreview("  --Hello,   World!!  ")).toBe("hello-world");
+    expect(slugPreview("Café Ünï")).toBe("caf-n");
+    expect(slugPreview("!!!")).toBe("");
+    expect(slugPreview("")).toBe("");
+  });
+
+  it("caps the slug at 48 characters without a trailing dash", () => {
+    expect(slugPreview("a".repeat(60))).toBe("a".repeat(48));
+    expect(slugPreview(`${"a".repeat(47)} b`)).toBe("a".repeat(47));
   });
 });

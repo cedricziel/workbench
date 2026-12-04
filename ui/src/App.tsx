@@ -202,8 +202,10 @@ export default function App() {
     [destination, projects],
   );
 
-  const handleCreate = (name: string) =>
-    run(async () => {
+  const handleCreate = async (name: string): Promise<string | null> => {
+    setBusy(true);
+    setActionError(null);
+    try {
       const project = await createProject(name);
       await refreshProjects();
       rememberProject(project);
@@ -216,7 +218,13 @@ export default function App() {
           `/projects/${project.slug}/${destination}`,
         );
       }
-    });
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : "the request failed";
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleRename = (id: string, name: string) =>
     run(async () => {
