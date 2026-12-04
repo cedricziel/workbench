@@ -132,6 +132,13 @@ for _ in $(seq 1 100); do
 done
 [ "$STAGE" = "deployed" ]
 
+# The attempt pushed attempt/<id> and left the default branch alone; the
+# workspace below needs a default branch, so merge the way a person would.
+BARE="$DATA/repos/$SLUG.git"
+git -C "$BARE" show-ref --verify --quiet "refs/heads/attempt/$ATTEMPT_ID"
+! git -C "$BARE" show-ref --verify --quiet refs/heads/main
+git -C "$BARE" update-ref refs/heads/main "refs/heads/attempt/$ATTEMPT_ID"
+
 THREAD=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/threads" \
   -H 'content-type: application/json' \
   -d "{\"title\":\"Workspace smoke\",\"project_id\":\"$PROJECT_ID\"}")
@@ -229,7 +236,8 @@ else
 fi
 ```
 
-`/api/health` must report `status: ok` with one project and one attempt.
+`/api/health` must report `status: ok` with one project and one attempt. The
+attempt must leave `main` unborn and push only `attempt/<id>`.
 `GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
 built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
 `POST /mcp` must answer `server/discover`, expose the same fifty tools, and read a project resource, and `/api/chat` must stream `[DONE]`

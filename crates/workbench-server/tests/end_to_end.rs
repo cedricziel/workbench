@@ -3,8 +3,8 @@ mod common;
 use axum::http::{Method, StatusCode};
 use common::*;
 
-/// Offline end-to-end: two attempts on one project produce two commits in the
-/// local bare repository, and the stable URL serves the newer prompt.
+/// Offline end-to-end: two attempts on one project produce two commits on two
+/// `attempt/<id>` branches in the local bare repository, and the stable URL serves the newer prompt.
 #[tokio::test]
 async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
     let (server, dir, _db) = test_server().await;
@@ -29,6 +29,17 @@ async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
     let subjects = git_log_subjects(&bare).await;
     let first_id = first["id"].as_str().unwrap();
     let second_id = second.id.to_string();
+    let mut branches = git_branches(&bare).await;
+    branches.sort();
+    let mut expected = vec![
+        format!("refs/heads/attempt/{first_id}"),
+        format!("refs/heads/attempt/{second_id}"),
+    ];
+    expected.sort();
+    assert_eq!(
+        branches, expected,
+        "attempts push only attempt/<id> branches"
+    );
     assert!(
         subjects.iter().any(|subject| subject.contains(first_id)),
         "commit messages should name the first attempt: {subjects:?}"

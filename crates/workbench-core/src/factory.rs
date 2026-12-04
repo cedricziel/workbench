@@ -1546,7 +1546,8 @@ impl Factory {
                 .commit_and_push(project, attempt.id, &worktree, summary)
                 .await?;
             attempt.log(format!(
-                "committed and pushed to {}",
+                "committed and pushed {} to {}",
+                crate::domain::attempt_branch(attempt.id),
                 self.public.repository_name(&project.repository_url)
             ));
             self.persist_attempt(attempt).await?;

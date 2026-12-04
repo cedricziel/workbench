@@ -6,6 +6,12 @@ use uuid::Uuid;
 
 pub type ProjectId = Uuid;
 pub type AttemptId = Uuid;
+
+/// Branch an attempt's commit is pushed to. Attempts never write to a
+/// repository's default branch; integration is a human or merge step.
+pub fn attempt_branch(attempt: AttemptId) -> String {
+    format!("attempt/{attempt}")
+}
 pub type ThreadId = Uuid;
 pub type CodeWorkspaceId = Uuid;
 

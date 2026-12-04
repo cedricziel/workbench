@@ -243,14 +243,44 @@ pub(crate) async fn publish_branch(
     Ok(())
 }
 
+/// Namespace every attempt push lands in. No other ref is ever a push target
+/// of `commit_and_push`, whatever the repository calls its default branch.
+const ATTEMPT_REF_PREFIX: &str = "refs/heads/attempt/";
+
+/// The only place a push refspec for an attempt is built. A target outside
+/// `refs/heads/attempt/` is refused, so an attempt cannot reach `main`,
+/// `trunk`, or any other branch.
+fn attempt_refspec(target_ref: &str) -> Result<String> {
+    let name = target_ref
+        .strip_prefix(ATTEMPT_REF_PREFIX)
+        .unwrap_or_default();
+    let well_formed = !name.is_empty()
+        && !name.contains("..")
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.chars().any(|c| c.is_whitespace() || c == ':');
+    if !well_formed {
+        return Err(workbench_core::Error::InvalidRequest(format!(
+            "refusing to push an attempt to {target_ref:?}; \
+             attempts only push under {ATTEMPT_REF_PREFIX}"
+        )));
+    }
+    Ok(format!("HEAD:{target_ref}"))
+}
+
 /// Commits the whole working tree once (even when nothing changed) and pushes
-/// it to the repository's `main`.
+/// it to `attempt/<id>`. The repository's default branch is never written and
+/// nothing is forced.
 pub(crate) async fn commit_and_push(
     runner: &GitRunner,
     dir: &Path,
     attempt: workbench_core::AttemptId,
     summary: &str,
 ) -> Result<()> {
+    let refspec = attempt_refspec(&format!(
+        "refs/heads/{}",
+        workbench_core::attempt_branch(attempt)
+    ))?;
     let summary = summary.lines().next().unwrap_or_default().trim();
     let message = if summary.is_empty() {
         format!("attempt {attempt}")
@@ -275,11 +305,7 @@ pub(crate) async fn commit_and_push(
         )
         .await?;
     runner
-        .run(
-            Some(dir),
-            &["push", "origin", "HEAD:refs/heads/main"],
-            "push",
-        )
+        .run(Some(dir), &["push", "origin", &refspec], "push")
         .await?;
     Ok(())
 }
@@ -316,6 +342,41 @@ mod tests {
             "GIT_TRACE2_EVENT",
         ] {
             assert!(REMOVED_GIT_ENV.contains(&key), "{key} is not removed");
+        }
+    }
+
+    #[test]
+    fn attempt_refspec_targets_the_attempt_branch() {
+        let attempt = workbench_core::AttemptId::new_v4();
+        let target = format!("refs/heads/{}", workbench_core::attempt_branch(attempt));
+        assert_eq!(
+            attempt_refspec(&target).unwrap(),
+            format!("HEAD:refs/heads/attempt/{attempt}")
+        );
+    }
+
+    #[test]
+    fn attempt_refspec_refuses_any_target_outside_the_attempt_namespace() {
+        for target in [
+            "refs/heads/main",
+            "refs/heads/master",
+            "refs/heads/trunk",
+            "refs/heads/attempt",
+            "refs/heads/attempt/",
+            "refs/heads/attempts/x",
+            "refs/heads/feature/attempt/x",
+            "refs/tags/attempt/x",
+            "attempt/x",
+            "+refs/heads/main",
+            "refs/heads/attempt/../main",
+            "refs/heads/attempt/x:refs/heads/main",
+            "",
+        ] {
+            let err = attempt_refspec(target).unwrap_err();
+            assert!(
+                matches!(err, workbench_core::Error::InvalidRequest(_)),
+                "{target:?}: {err:?}"
+            );
         }
     }
 

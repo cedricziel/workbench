@@ -48,17 +48,17 @@ pub use config::{
     MODEL_API_KEY_ENV, MODEL_BASE_URL_ENV, MODEL_NAME_ENV, MODEL_TIMEOUT_ENV, RUN_TIMEOUT_ENV,
 };
 pub use domain::{
-    allocate_slug, app_url, default_board_stages, normalize_labels, slugify, AppKind, Approval,
-    ApprovalStatus, Artifact, Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn,
-    BoardStageId, ChatApproval, ChatDelta, ChatMessage, ChatPart, ChatRole, ChatStatus,
-    ChatToolCall, ChatToolResult, ChatTranscript, ChatTurn, CheckKind, CheckResult, CodeWorkspace,
-    CodeWorkspaceDeletion, CodeWorkspaceEntry, CodeWorkspaceEntryKind, CodeWorkspaceFile,
-    CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts,
-    Deployment, GeneratedProject, GenerationRequest, LogLine, Manifest, MessageStatus,
-    NewPullRequest, NewThreadMessage, Overview, Priority, Project, ProjectId, ProjectOverview,
-    PublishedWorkspace, PullRequest, RepoDiff, RepositoryOrigin, Stage, StageCount, StagePatch,
-    Thread, ThreadDetail, ThreadId, ThreadMessage, ToolDefinition, WorkItem, WorkItemDetail,
-    WorkItemId, WorkItemInput, WorkItemPatch, MAX_SLUG_LEN,
+    allocate_slug, app_url, attempt_branch, default_board_stages, normalize_labels, slugify,
+    AppKind, Approval, ApprovalStatus, Artifact, Attempt, AttemptId, Board, BoardItem, BoardStage,
+    BoardStageColumn, BoardStageId, ChatApproval, ChatDelta, ChatMessage, ChatPart, ChatRole,
+    ChatStatus, ChatToolCall, ChatToolResult, ChatTranscript, ChatTurn, CheckKind, CheckResult,
+    CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceEntry, CodeWorkspaceEntryKind,
+    CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceStatus,
+    CodeWorkspaceWriteResult, Counts, Deployment, GeneratedProject, GenerationRequest, LogLine,
+    Manifest, MessageStatus, NewPullRequest, NewThreadMessage, Overview, Priority, Project,
+    ProjectId, ProjectOverview, PublishedWorkspace, PullRequest, RepoDiff, RepositoryOrigin, Stage,
+    StageCount, StagePatch, Thread, ThreadDetail, ThreadId, ThreadMessage, ToolDefinition,
+    WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, MAX_SLUG_LEN,
 };
 pub use error::{Error, Result};
 pub use event::{Event, PublishedEvent};

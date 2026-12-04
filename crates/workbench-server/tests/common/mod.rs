@@ -228,11 +228,13 @@ pub async fn wait_for_deployed_and_live(server: &Server, id: Uuid) -> Attempt {
     attempt
 }
 
+/// Commits reachable from any branch. Attempts push `attempt/<id>` branches,
+/// so no single branch holds the history.
 pub async fn git_rev_list_count(repo: &Path) -> usize {
     let output = tokio::process::Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["rev-list", "--count", "main"])
+        .args(["rev-list", "--count", "--branches"])
         .output()
         .await
         .expect("git should run");
@@ -252,7 +254,7 @@ pub async fn git_log_subjects(repo: &Path) -> Vec<String> {
     let output = tokio::process::Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["log", "--format=%s", "main"])
+        .args(["log", "--format=%s", "--branches"])
         .output()
         .await
         .expect("git should run");
@@ -331,4 +333,24 @@ pub fn assert_no_internal_forge(what: &str, body: &str) {
     for needle in ["192.168.178.6", "30142"] {
         assert!(!body.contains(needle), "{what} leaked {needle}: {body}");
     }
+}
+
+pub async fn git_branches(repo: &Path) -> Vec<String> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["for-each-ref", "--format=%(refname)", "refs/heads"])
+        .output()
+        .await
+        .expect("git should run");
+    assert!(
+        output.status.success(),
+        "git for-each-ref failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .lines()
+        .map(str::to_string)
+        .collect()
 }
