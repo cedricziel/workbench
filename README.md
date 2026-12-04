@@ -109,7 +109,7 @@ or a slug. Renaming changes only the display name; deleting is a soft delete
 that hides the project and its app URL while keeping its records, repository,
 and deployments.
 
-When authentication is enabled, `/.well-known/oauth-protected-resource` publishes the MCP resource and OIDC issuer for RFC 9728 clients.
+`/.well-known/oauth-protected-resource` is public and always returns `404`: the server does not publish RFC 9728 metadata, and MCP `401` responses carry a plain `WWW-Authenticate: Bearer`.
 
 `GET /mcp/server-card` publishes a Server Card (and `/.well-known/ai-catalog.json` an AI Catalog entry) so clients can discover the endpoint, protocol version, and repository before connecting.
 
@@ -331,9 +331,11 @@ requests do not, and `/otlp/` requests are not traced. Resource attributes are
 `service.version`, and `OTEL_RESOURCE_ATTRIBUTES` without `service.name`. The
 browser SDK has no metrics support, so browser metrics are not exported.
 
-These two routes are public even with `WORKBENCH_AUTH=oidc`, so the browser can
-export without a session. Anyone who can reach the server can push up to 1 MiB
-per request to your collector. There is no rate limit.
+With `WORKBENCH_AUTH=oidc`, these two routes require a credential. The browser's
+same-origin export carries the session cookie, so a signed-in console exports
+without extra setup. An unauthenticated POST gets `401` with a plain
+`WWW-Authenticate: Bearer`, not a redirect to a login page. Each request may
+carry up to 1 MiB, and there is no rate limit.
 
 ## Deployment
 

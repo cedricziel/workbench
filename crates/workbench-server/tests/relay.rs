@@ -7,13 +7,17 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::routing::post;
 use axum::Router;
+use chrono::Utc;
 use common::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tower::ServiceExt;
 use workbench_core::testing::{MemorySessionStore, ScriptedAuthProvider};
-use workbench_core::{AuthService, Identity, SessionAuthenticator};
+use workbench_core::{
+    hash_session_token, ApiToken, AuthService, BearerAuthenticator, Identity, Session,
+    SessionAuthenticator, SessionStore, SESSION_COOKIE,
+};
 use workbench_server::telemetry::TelemetryConfig;
 use workbench_server::web;
 
@@ -184,12 +188,24 @@ async fn unreachable_collector_is_a_bad_gateway() {
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
 }
 
-#[tokio::test]
-async fn relay_is_public_when_oidc_is_enabled() {
+struct OidcRelay {
+    router: Router,
+    sessions: Arc<MemorySessionStore>,
+    collector: Collector,
+    _dir: tempfile::TempDir,
+    _db: workbench_core::test_support::TestDatabase,
+}
+
+async fn oidc_relay() -> OidcRelay {
     let (endpoint, collector) = collector().await;
-    let (server, _dir, _db) = test_server().await;
+    let (server, dir, db) = test_server().await;
     let server = server.with_telemetry(&config(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint)]));
     let sessions = MemorySessionStore::new();
+    let bearer = Arc::new(BearerAuthenticator::new(vec![ApiToken::new(
+        "ci",
+        "test-token",
+    )]));
+    let session = Arc::new(SessionAuthenticator::new(sessions.clone()));
     let mut state = server.state();
     state.auth = Some(Arc::new(AuthService::new(
         ScriptedAuthProvider::new(Identity {
@@ -200,21 +216,52 @@ async fn relay_is_public_when_oidc_is_enabled() {
             groups: vec![],
         }),
         sessions.clone(),
-        vec![Arc::new(SessionAuthenticator::new(sessions))],
+        vec![bearer, session],
         Duration::from_secs(3600),
         true,
     )));
-    let router = web::router(state);
+    OidcRelay {
+        router: web::router(state),
+        sessions,
+        collector,
+        _dir: dir,
+        _db: db,
+    }
+}
 
-    let response = router
-        .clone()
-        .oneshot(export("/otlp/v1/traces", "application/json", "{}"))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    assert_eq!(collector.received.lock().unwrap().len(), 1);
+fn post_export(path: &str, credential: Option<(&str, &str)>) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json");
+    if let Some((name, value)) = credential {
+        builder = builder.header(name, value);
+    }
+    builder.body(Body::from("{}")).unwrap()
+}
 
-    let protected = router
+#[tokio::test]
+async fn relay_needs_a_session_when_oidc_is_enabled() {
+    let relay = oidc_relay().await;
+
+    for path in ["/otlp/v1/traces", "/otlp/v1/logs"] {
+        let response = relay
+            .router
+            .clone()
+            .oneshot(post_export(path, None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(response.headers()["www-authenticate"], "Bearer", "{path}");
+        assert!(response.headers().get("location").is_none(), "{path}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["error"].is_string(), "{path}");
+    }
+    assert!(relay.collector.received.lock().unwrap().is_empty());
+
+    let protected = relay
+        .router
         .oneshot(
             Request::builder()
                 .uri("/api/projects")
@@ -224,6 +271,47 @@ async fn relay_is_public_when_oidc_is_enabled() {
         .await
         .unwrap();
     assert_eq!(protected.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn authenticated_exports_reach_the_collector_when_oidc_is_enabled() {
+    let relay = oidc_relay().await;
+    let token = "browser-session";
+    relay
+        .sessions
+        .insert_session(Session {
+            token_hash: hash_session_token(token),
+            identity: Identity::api("alice"),
+            id_token: None,
+            created_at: Utc::now(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        })
+        .await
+        .unwrap();
+    let cookie = format!("{SESSION_COOKIE}={token}");
+
+    let credentials = [
+        ("/otlp/v1/traces", ("cookie", cookie.as_str())),
+        ("/otlp/v1/logs", ("cookie", cookie.as_str())),
+        ("/otlp/v1/traces", ("authorization", "Bearer test-token")),
+    ];
+    for (index, (path, credential)) in credentials.into_iter().enumerate() {
+        let response = relay
+            .router
+            .clone()
+            .oneshot(post_export(path, Some(credential)))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::ACCEPTED,
+            "{path} {credential:?}"
+        );
+        let received = relay.collector.received.lock().unwrap();
+        assert_eq!(received.len(), index + 1, "{path} {credential:?}");
+        assert_eq!(received[index].0, path.trim_start_matches("/otlp"));
+        assert_eq!(&received[index].2[..], b"{}");
+    }
 }
 
 fn telemetry_json(html: &str) -> Option<serde_json::Value> {

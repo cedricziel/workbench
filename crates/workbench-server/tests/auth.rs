@@ -426,20 +426,16 @@ async fn disabled_auth_keeps_the_surfaces_open() {
 }
 
 #[tokio::test]
-async fn protected_resource_metadata_names_the_issuer() {
+async fn protected_resource_metadata_is_not_published() {
+    let headers = [("host", "workbench.local"), ("x-forwarded-proto", "https")];
+    let uri = "/.well-known/oauth-protected-resource";
+
+    let (server, _dir, _db) = test_server().await;
+    let disabled = get(&server.router(), uri, &headers).await;
+    assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+
     let fixture = auth_fixture().await;
-    let response = get(
-        &fixture.router,
-        "/.well-known/oauth-protected-resource",
-        &[("host", "workbench.local"), ("x-forwarded-proto", "https")],
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let document = json(response).await;
-    assert_eq!(document["resource"], "https://workbench.local/mcp");
-    assert_eq!(
-        document["authorization_servers"],
-        json!(["https://idp.example.test"])
-    );
-    assert_eq!(document["bearer_methods_supported"], json!(["header"]));
+    let oidc = get(&fixture.router, uri, &headers).await;
+    assert_eq!(oidc.status(), StatusCode::NOT_FOUND);
+    assert!(oidc.headers().get(header::LOCATION).is_none());
 }

@@ -28,7 +28,7 @@ already documents.
   browser's OTLP/HTTP payloads and forward them unchanged to the configured
   OTLP endpoint, adding the configured export headers. Collector credentials
   never reach the browser, and the browser needs no CORS access to the
-  collector. The relay is public and size-capped.
+  collector. The relay requires a credential and is size-capped.
 - **Configuration handoff.** The server injects the browser's telemetry
   settings into the console HTML; when telemetry is off, the console loads no
   SDK code.
@@ -42,7 +42,8 @@ already documents.
 
 ### Modified Capabilities
 
-- `authentication`: the relay routes join the public route list.
+- `authentication`: the relay routes are not public; they require a credential
+  like any other route.
 
 ## Impact
 

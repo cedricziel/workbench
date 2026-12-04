@@ -102,11 +102,12 @@ Limits: bodies over 1 MiB return `413`; content types other than
 returns `404`. The relay accepts only what the browser SDK sends, and never
 reads or rewrites the payload.
 
-The relay is public, as chosen during planning. The console itself still
-requires a session in OIDC mode, so in practice only signed-in browsers load the
-SDK; the open relay means anyone who can reach the server can push OTLP data to
-the collector up to the size cap. That is the accepted trade-off; a later
-change can add a rate limit.
+The relay requires a credential, like every route outside the login flow. The
+browser's same-origin export carries the session cookie, so signed-in consoles
+export without extra setup. An unauthenticated request gets `401` with a plain
+`WWW-Authenticate: Bearer`, not a redirect. A credentialed caller can still push
+OTLP data to the collector up to the size cap; a later change can add a rate
+limit.
 
 Alternative: decode OTLP JSON and re-export through the backend SDK. Works with
 gRPC, but needs the full OTLP message model in the server. Rejected.
