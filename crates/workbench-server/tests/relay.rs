@@ -219,7 +219,9 @@ async fn relay_needs_a_session_when_oidc_is_enabled() {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::FOUND, "{path}");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(response.headers()["www-authenticate"], "Bearer", "{path}");
+        assert!(response.headers().get("location").is_none(), "{path}");
     }
     assert!(collector.received.lock().unwrap().is_empty());
 

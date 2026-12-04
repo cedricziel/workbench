@@ -1,0 +1,5 @@
+schema: spec-driven
+created: 2026-12-04
+goal: "Stop publishing RFC 9728 protected-resource metadata: the server cannot
+  validate an IdP access token, so advertising an authorization server would
+  send MCP clients down a flow that ends in 401."

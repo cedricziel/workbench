@@ -205,6 +205,7 @@ fn wants_json(path: &str) -> bool {
         || path.starts_with("/api/")
         || path == "/mcp"
         || path.starts_with("/mcp/")
+        || path.starts_with("/otlp/")
         || path == "/auth/me"
 }
 
@@ -308,6 +309,8 @@ mod tests {
     fn api_and_mcp_want_json_errors() {
         assert!(wants_json("/api/projects"));
         assert!(wants_json("/mcp"));
+        assert!(wants_json("/otlp/v1/traces"));
+        assert!(wants_json("/otlp/v1/logs"));
         assert!(!wants_json("/"));
         assert!(!wants_json("/apps/projects/x/"));
     }
