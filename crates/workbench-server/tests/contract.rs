@@ -179,7 +179,7 @@ async fn every_registry_operation_answers_over_http() {
         operation("get_attempt"),
     );
 
-    let disposable = create_project(&router, Some("Disposable")).await;
+    let disposable = create_project(&router, "Disposable").await;
     assert_status(
         call(
             &router,

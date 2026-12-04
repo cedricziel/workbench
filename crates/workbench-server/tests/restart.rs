@@ -16,7 +16,7 @@ async fn restart_preserves_projects_attempts_and_the_served_page() {
         .expect("initial build");
     let router = server.router();
 
-    let project = create_project(&router, Some("coffee-shop")).await;
+    let project = create_project(&router, "coffee-shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
     let attempt = submit_attempt(&router, &project_id, "first prompt survives restart").await;
     let attempt_id = uuid(&attempt["id"]);

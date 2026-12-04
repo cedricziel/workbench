@@ -8,7 +8,7 @@ use serde_json::json;
 async fn a_new_project_starts_with_the_default_board() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
-    let project = create_project(&router, Some("Board Shop")).await;
+    let project = create_project(&router, "Board Shop").await;
     let project_id = project["id"].as_str().unwrap();
 
     let response = call(
@@ -34,7 +34,7 @@ async fn a_new_project_starts_with_the_default_board() {
 async fn a_card_moves_through_the_board_and_auto_starts() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
-    let project = create_project(&router, Some("Flow Shop")).await;
+    let project = create_project(&router, "Flow Shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
 
     let board = json(
@@ -136,7 +136,7 @@ async fn a_card_moves_through_the_board_and_auto_starts() {
 async fn stage_edits_reject_cycles_and_non_empty_deletes() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
-    let project = create_project(&router, Some("Rules Shop")).await;
+    let project = create_project(&router, "Rules Shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
     let board = json(
         call(
@@ -196,7 +196,7 @@ async fn stage_edits_reject_cycles_and_non_empty_deletes() {
 async fn overview_reports_running_and_live_projects() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
-    create_project(&router, Some("Overview Shop")).await;
+    create_project(&router, "Overview Shop").await;
 
     let response = call(&router, Method::GET, "/api/overview", None).await;
     assert_eq!(response.status(), StatusCode::OK);

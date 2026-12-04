@@ -15,7 +15,7 @@ async fn deployed_project() -> (
 ) {
     let (server, dir, db) = test_server().await;
     let router = server.router();
-    let project = create_project(&router, Some("coffee-shop")).await;
+    let project = create_project(&router, "coffee-shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
     assert_eq!(project["url"], "/apps/projects/coffee-shop/");
 
@@ -153,7 +153,7 @@ async fn unknown_slugs_and_missing_pointers_are_not_found() {
     assert_eq!(unknown_asset.status(), StatusCode::NOT_FOUND);
 
     // A project exists but has no deployed attempt yet.
-    let project = create_project(&router, Some("draft")).await;
+    let project = create_project(&router, "draft").await;
     assert_eq!(project["url"], "/apps/projects/draft/");
     let not_deployed = call(&router, Method::GET, "/apps/projects/draft/", None).await;
     assert_eq!(not_deployed.status(), StatusCode::NOT_FOUND);
@@ -182,7 +182,7 @@ async fn deleting_a_project_stops_serving_it_but_not_siblings() {
         StatusCode::OK
     );
 
-    let tea = create_project(&router, Some("tea-shop")).await;
+    let tea = create_project(&router, "tea-shop").await;
     let tea_id = tea["id"].as_str().unwrap().to_string();
     let attempt = submit_attempt(&router, &tea_id, "a landing page for a tea shop").await;
     wait_for_deployed_and_live(&server, uuid(&attempt["id"])).await;

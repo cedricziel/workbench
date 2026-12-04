@@ -500,10 +500,10 @@ async fn create_project(
         Some(url) => {
             state
                 .factory
-                .create_project_from_repository(name.as_deref(), url)
+                .create_project_from_repository(Some(&name), url)
                 .await?
         }
-        None => state.factory.create_project(name.as_deref()).await?,
+        None => state.factory.create_project(Some(&name)).await?,
     };
     Ok((StatusCode::CREATED, Json(project)))
 }
@@ -1500,9 +1500,11 @@ fn extract_json<T: serde::de::DeserializeOwned>(
         .map_err(|rejection| ApiError::BadRequest(format!("invalid JSON body: {rejection}")))
 }
 
-/// Parses `{"name": "..."}`; the name must be a string when present and no
-/// other fields are accepted.
-fn parse_project_body(value: Value) -> Result<(Option<String>, Option<String>), ApiError> {
+/// Parses a project create body: `name` is required and must be a string with
+/// visible characters, `repository_url` is optional, and no other fields are
+/// accepted. Rejecting here keeps the factory, and so repository provisioning,
+/// out of reach of an invalid request.
+fn parse_project_body(value: Value) -> Result<(String, Option<String>), ApiError> {
     let Value::Object(object) = value else {
         return Err(ApiError::BadRequest(
             "request body must be a JSON object".into(),
@@ -1529,7 +1531,12 @@ fn parse_project_body(value: Value) -> Result<(Option<String>, Option<String>), 
             }
         }
     }
-    Ok((name, repository_url))
+    match name {
+        Some(text) if !text.trim().is_empty() => Ok((text, repository_url)),
+        _ => Err(ApiError::BadRequest(
+            "project name must not be empty".into(),
+        )),
+    }
 }
 
 /// Parses `{"name": "..."}` for a rename; the name must be a non-empty string

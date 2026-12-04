@@ -120,7 +120,7 @@ async fn projects_can_attach_an_existing_repository() {
     .await;
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 
-    let managed = create_project(&router, Some("Coffee Shop")).await;
+    let managed = create_project(&router, "Coffee Shop").await;
     assert_eq!(managed["repository_origin"], "managed");
 }
 
@@ -347,7 +347,7 @@ async fn route_status_matrix() {
         StatusCode::OK
     );
 
-    let project = create_project(&router, Some("Coffee Shop")).await;
+    let project = create_project(&router, "Coffee Shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
     assert_eq!(project["slug"], "coffee-shop");
     assert_eq!(project["url"], "/apps/projects/coffee-shop/");
@@ -477,7 +477,7 @@ async fn route_status_matrix() {
 async fn app_url_explains_why_it_is_not_serving() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
-    create_project(&router, Some("coffee-shop")).await;
+    create_project(&router, "coffee-shop").await;
 
     let undeployed = call(&router, Method::GET, "/apps/projects/coffee-shop/", None).await;
     assert_eq!(undeployed.status(), StatusCode::NOT_FOUND);
@@ -535,7 +535,7 @@ async fn app_url_error_pages_escape_the_slug() {
 async fn removed_routes_are_gone() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
-    let project = create_project(&router, Some("notes")).await;
+    let project = create_project(&router, "notes").await;
     let project_id = project["id"].as_str().unwrap();
     let attempt_id = submit_attempt(&router, project_id, "hello").await["id"]
         .as_str()
@@ -564,11 +564,7 @@ async fn project_creation_parses_and_validates_the_body() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
 
-    let default = create_project(&router, None).await;
-    assert_eq!(default["slug"], "project");
-    assert_eq!(default["url"], "/apps/projects/project/");
-
-    let named = create_project(&router, Some("Coffee Shop")).await;
+    let named = create_project(&router, "Coffee Shop").await;
     assert_eq!(named["slug"], "coffee-shop");
     assert_eq!(named["name"], "Coffee Shop");
     assert_eq!(named["url"], "/apps/projects/coffee-shop/");
@@ -601,9 +597,75 @@ async fn project_creation_parses_and_validates_the_body() {
     assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
     assert!(json(malformed).await["error"].is_string());
 
-    // Nothing above created a project besides the two valid ones.
+    // Nothing above created a project besides the valid one.
     let list = json(call(&router, Method::GET, "/api/projects", None).await).await;
-    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+}
+
+/// Every path under `root`, so a test can prove a request wrote nothing.
+fn tree(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            out.push(path.clone());
+            if path.is_dir() {
+                walk(&path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn project_creation_rejects_a_missing_empty_or_blank_name() {
+    let (server, dir, _db) = common::test_server().await;
+    let router = server.router();
+    let bare = dir.path().join("attached.git");
+    let status = std::process::Command::new("git")
+        .args([
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            bare.to_str().expect("utf-8 path"),
+        ])
+        .status()
+        .expect("git init");
+    assert!(status.success());
+
+    let before = tree(dir.path());
+
+    for body in [
+        json!({}),
+        json!({ "name": "" }),
+        json!({ "name": "   " }),
+        json!({ "name": " \t\n " }),
+        json!({ "repository_url": bare.to_str().unwrap() }),
+        json!({ "name": "", "repository_url": bare.to_str().unwrap() }),
+        json!({ "name": "  ", "repository_url": bare.to_str().unwrap() }),
+    ] {
+        let response = call(&router, Method::POST, "/api/projects", Some(body.clone())).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "body {body} should be rejected"
+        );
+        assert_eq!(
+            json(response).await["error"],
+            "project name must not be empty",
+            "body {body}"
+        );
+    }
+
+    let list = json(call(&router, Method::GET, "/api/projects", None).await).await;
+    assert!(list.as_array().unwrap().is_empty(), "{list}");
+    assert_eq!(tree(dir.path()), before, "a rejected create wrote to disk");
+    assert!(!repo_path(dir.path(), "project").exists());
 }
 
 #[tokio::test]
@@ -611,8 +673,8 @@ async fn duplicate_names_receive_distinct_slugs_and_identities() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
 
-    let first = create_project(&router, Some("notes")).await;
-    let second = create_project(&router, Some("notes")).await;
+    let first = create_project(&router, "notes").await;
+    let second = create_project(&router, "notes").await;
 
     assert_eq!(first["slug"], "notes");
     assert_eq!(second["slug"], "notes-2");
@@ -631,7 +693,7 @@ async fn duplicate_names_receive_distinct_slugs_and_identities() {
 async fn attempt_submission_validates_prompt_and_project() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
-    let project = create_project(&router, Some("notes")).await;
+    let project = create_project(&router, "notes").await;
     let project_id = project["id"].as_str().unwrap();
 
     for body in [
@@ -683,8 +745,8 @@ async fn attempts_are_scoped_and_listed_newest_first() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
 
-    let alpha = create_project(&router, Some("alpha")).await;
-    let beta = create_project(&router, Some("beta")).await;
+    let alpha = create_project(&router, "alpha").await;
+    let beta = create_project(&router, "beta").await;
     let alpha_id = alpha["id"].as_str().unwrap();
     let beta_id = beta["id"].as_str().unwrap();
 
@@ -776,7 +838,7 @@ async fn openapi_describes_every_registered_operation() {
 async fn project_management_renames_and_soft_deletes() {
     let (server, _dir, _db) = test_server().await;
     let router = server.router();
-    let project = create_project(&router, Some("Coffee Shop")).await;
+    let project = create_project(&router, "Coffee Shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
     assert!(project["deleted_at"].is_null());
 
@@ -946,7 +1008,7 @@ async fn health_counts_projects_and_attempts() {
     assert_eq!(empty["projects"], 0);
     assert_eq!(empty["attempts"], 0);
 
-    let project = create_project(&router, Some("notes")).await;
+    let project = create_project(&router, "notes").await;
     submit_attempt(&router, project["id"].as_str().unwrap(), "hello").await;
 
     let health = json(call(&router, Method::GET, "/api/health", None).await).await;

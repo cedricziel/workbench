@@ -1504,8 +1504,9 @@ fn component_schemas() -> Value {
         },
         "CreateProject": {
             "type": "object",
+            "required": ["name"],
             "properties": {
-                "name": { "type": "string" },
+                "name": { "type": "string", "minLength": 1 },
                 "repository_url": { "type": "string" }
             },
             "additionalProperties": false
@@ -1889,8 +1890,9 @@ fn component_schemas() -> Value {
         },
         "CreateProject": {
             "type": "object",
+            "required": ["name"],
             "properties": {
-                "name": { "type": "string" }
+                "name": { "type": "string", "minLength": 1 }
             },
             "additionalProperties": false
         },

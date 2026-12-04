@@ -78,7 +78,7 @@ async fn event_stream_starts_with_resync_and_forwards_project_events() {
     assert!(resync.contains("id: 0\n"), "{resync}");
     assert_eq!(data(&resync)["seq"], 0);
 
-    let project = create_project(&router, Some("Live Shop")).await;
+    let project = create_project(&router, "Live Shop").await;
     let created = frames.next_event("project.created").await;
     assert!(created.contains("id: 1\n"), "{created}");
     let payload = data(&created);
@@ -112,7 +112,7 @@ async fn dropping_a_subscriber_leaves_the_factory_and_other_subscribers_running(
     let mut frames = Frames::new(response.into_body());
     let _ = frames.next_block().await;
 
-    let project = create_project(&router, Some("Survivor")).await;
+    let project = create_project(&router, "Survivor").await;
     frames.next_event("project.created").await;
 
     let attempt = submit_attempt(&router, project["id"].as_str().unwrap(), "make a page").await;

@@ -1,6 +1,12 @@
 import { useState, type FormEvent } from "react";
 import { AppLink } from "./applink";
-import type { Project } from "./projects";
+import {
+  slugAllocationPreview,
+  slugPreview,
+  type Project,
+} from "./projects";
+
+const DEFAULT_SLUG = "project";
 
 type Props = {
   projects: Project[];
@@ -8,7 +14,8 @@ type Props = {
   busy: boolean;
   error: string | null;
   onSelect: (id: string) => void;
-  onCreate: (name: string) => Promise<void>;
+  /** Resolves to an error message when the create was rejected, else null. */
+  onCreate: (name: string) => Promise<string | null>;
   onRename: (id: string, name: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
   onDismissError: () => void;
@@ -26,16 +33,32 @@ export function ProjectSidebar({
   onDismissError,
 }: Props) {
   const [draft, setDraft] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState("");
   const [confirmId, setConfirmId] = useState<string | null>(null);
 
   const active = projects.find((project) => project.id === activeId);
 
+  const canCreate = draft.trim() !== "";
+  const base = slugPreview(draft) || DEFAULT_SLUG;
+  const slug = slugAllocationPreview(
+    draft,
+    projects.map((project) => project.slug),
+  );
+  const slugHint = slug === base ? slug : `${slug} (${base} is taken)`;
+  const helper =
+    createError ??
+    (canCreate
+      ? `slug: ${slugHint} — the app will live at /apps/projects/${slug}/`
+      : "Enter a name to create the project.");
+
   async function create(event: FormEvent) {
     event.preventDefault();
-    await onCreate(draft);
-    setDraft("");
+    if (!canCreate) return;
+    const failure = await onCreate(draft);
+    setCreateError(failure);
+    if (failure === null) setDraft("");
   }
 
   function startRename(project: Project) {
@@ -170,12 +193,28 @@ export function ProjectSidebar({
       <form className="create-project" onSubmit={(event) => void create(event)}>
         <input
           aria-label="New project name"
+          aria-describedby="create-project-help"
+          aria-invalid={createError ? true : undefined}
           placeholder="New project name"
           value={draft}
-          onChange={(event) => setDraft(event.target.value)}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setCreateError(null);
+          }}
           disabled={busy}
         />
-        <button type="submit" className="ghost" disabled={busy}>
+        <p
+          id="create-project-help"
+          className={`create-project-help ${createError ? "invalid" : ""}`}
+          role={createError ? "alert" : undefined}
+        >
+          {helper}
+        </p>
+        <button
+          type="submit"
+          className="primary"
+          disabled={busy || !canCreate}
+        >
           {busy ? "working…" : "create"}
         </button>
       </form>
