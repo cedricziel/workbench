@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use std::path::{Component, Path, PathBuf};
-use workbench_core::util::copy_dir;
+use workbench_core::util::{copy_dir, copy_dir_excluding};
 use workbench_core::{
     Artifact, AttemptId, Builder, Deployer, Deployment, Error, GeneratedProject, Project, Result,
 };
@@ -53,18 +53,11 @@ impl Builder for StaticBuilder {
                 .await
                 .map_err(|err| Error::Build(err.to_string()))?;
         }
-        copy_dir(&project.dir, &build_dir)
+        // The agent writes into a git checkout; the top-level `.git` entry is
+        // never part of the artifact, so it is not copied in the first place.
+        copy_dir_excluding(&project.dir, &build_dir, Some(".git"))
             .await
             .map_err(|err| Error::Build(err.to_string()))?;
-
-        // The agent writes into a git checkout; repository metadata is never
-        // part of the artifact.
-        let git_dir = build_dir.join(".git");
-        if git_dir.exists() {
-            tokio::fs::remove_dir_all(&git_dir)
-                .await
-                .map_err(|err| Error::Build(err.to_string()))?;
-        }
 
         Ok(Artifact {
             dir: build_dir,
@@ -377,5 +370,53 @@ mod tests {
         deployer.deactivate(&project).await.unwrap();
         assert!(!deployer.pointer_path(&project).exists());
         deployer.deactivate(&project).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn build_fails_loudly_when_the_entry_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempt_dir = dir.path().join("attempt");
+        tokio::fs::create_dir_all(&attempt_dir).await.unwrap();
+        tokio::fs::write(attempt_dir.join("README.md"), "no entry here")
+            .await
+            .unwrap();
+        let builds = dir.path().join("builds");
+
+        let err = StaticBuilder::new(&builds)
+            .build(&generated(&attempt_dir))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Build(message) if message.contains("index.html not found")),
+            "unexpected error: {err}"
+        );
+        assert!(!builds.join("attempt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_never_reads_the_git_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let attempt_dir = dir.path().join("attempt");
+        let objects = attempt_dir.join(".git/objects");
+        tokio::fs::create_dir_all(&objects).await.unwrap();
+        tokio::fs::write(attempt_dir.join("index.html"), "hi")
+            .await
+            .unwrap();
+        tokio::fs::write(objects.join("pack"), "data")
+            .await
+            .unwrap();
+        std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let built = StaticBuilder::new(dir.path().join("builds"))
+            .build(&generated(&attempt_dir))
+            .await;
+        std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let artifact = built.expect("an unreadable .git must not be touched");
+        assert!(artifact.dir.join("index.html").is_file());
+        assert!(!artifact.dir.join(".git").exists());
     }
 }
