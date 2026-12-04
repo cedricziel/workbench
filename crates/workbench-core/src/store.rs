@@ -24,10 +24,30 @@ use uuid::Uuid;
 /// Serializes schema creation across processes starting at the same time.
 const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
+/// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
+/// lacks this version re-runs the batch; one that has it runs no DDL at all.
+const SCHEMA_VERSION: i32 = 1;
+
+/// Postgres SQLSTATE for a detected deadlock.
+const DEADLOCK_DETECTED: &str = "40P01";
+
 /// Tables are created in dependency order: a foreign key can only reference a
 /// table that already exists. Everything the factory and the feature surfaces
 /// need lives in this one statement, so there is exactly one DDL site.
+///
+/// The batch is idempotent but not lock-free: `ALTER TABLE ... ADD COLUMN IF
+/// NOT EXISTS` takes ACCESS EXCLUSIVE on the table even when the column is
+/// already there, and holds it until the transaction ends. It therefore runs
+/// only when the version marker says the schema is not current; see
+/// `ensure_schema`. The marker row is written by `apply_schema`, in the same
+/// transaction, so a database either has the whole schema and its marker or
+/// neither.
 const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS workbench_schema (
+  version    integer PRIMARY KEY,
+  applied_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS projects (
   seq            bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
   id             uuid PRIMARY KEY,
@@ -314,8 +334,7 @@ impl fmt::Debug for PostgresStore {
 }
 
 impl PostgresStore {
-    /// Connects, then creates any missing tables. The advisory lock keeps
-    /// several processes from running the DDL at the same time.
+    /// Connects, then brings the schema up to date if it is not already.
     pub async fn connect(database_url: &str) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(10)
@@ -326,13 +345,7 @@ impl PostgresStore {
     }
 
     async fn from_pool(pool: PgPool, database_url: &str) -> Result<Self> {
-        let mut tx = pool.begin().await.map_err(db_err)?;
-        lock_schema(&mut tx).await?;
-        sqlx::raw_sql(SCHEMA)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+        ensure_schema(&pool).await?;
 
         // Without a listener the store still works; dispatch just polls.
         let (wakeup, listener) = match listen_for_queued_attempts(database_url).await {
@@ -361,12 +374,85 @@ impl PostgresStore {
     }
 }
 
-async fn lock_schema(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+/// Runs the DDL only when the version marker is missing or stale.
+///
+/// Why concurrent `connect` calls are safe:
+///
+/// - On a current schema nothing here takes a lock on an application table: the
+///   check is one plain read of `workbench_schema`. A process connecting to a
+///   live database therefore cannot queue an ACCESS EXCLUSIVE lock behind, or
+///   in front of, another session's ordinary work. That collision, between the
+///   DDL batch and the dispatch poller, was the 40P01 deadlock behind RAK-48.
+///   The advisory lock below only serializes DDL against other DDL and could
+///   never have prevented it.
+/// - When the schema is missing or stale, the advisory lock makes processes
+///   take turns and the marker is re-checked under it, so the loser of a race
+///   finds the work done and skips it. A fresh database has no data session to
+///   collide with. An upgrade of a database that has live sessions can still
+///   lose a lock cycle to one; that path alone retries once, loudly.
+async fn ensure_schema(pool: &PgPool) -> Result<()> {
+    {
+        let mut conn = pool.acquire().await.map_err(db_err)?;
+        if schema_is_current(&mut conn).await.map_err(db_err)? {
+            return Ok(());
+        }
+    }
+    match apply_schema(pool).await {
+        Err(err) if is_deadlock(&err) => {
+            tracing::error!(
+                sqlstate = DEADLOCK_DETECTED,
+                error = %err,
+                "schema upgrade deadlocked with another session; retrying once"
+            );
+            apply_schema(pool).await.map_err(db_err)
+        }
+        other => other.map_err(db_err),
+    }
+}
+
+/// Takes the advisory lock, re-checks the marker, and only then runs the batch
+/// and records the version, all in one transaction.
+async fn apply_schema(pool: &PgPool) -> std::result::Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_schema(&mut tx).await?;
+    if schema_is_current(&mut tx).await? {
+        return tx.commit().await;
+    }
+    sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO workbench_schema (version) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(SCHEMA_VERSION)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+/// A missing marker table is checked by name first: querying it directly would
+/// fail, and a failed statement aborts the transaction it ran in.
+async fn schema_is_current(
+    conn: &mut sqlx::PgConnection,
+) -> std::result::Result<bool, sqlx::Error> {
+    let marker_table_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('workbench_schema') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await?;
+    if !marker_table_exists {
+        return Ok(false);
+    }
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workbench_schema WHERE version = $1)")
+        .bind(SCHEMA_VERSION)
+        .fetch_one(&mut *conn)
+        .await
+}
+
+fn is_deadlock(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some(DEADLOCK_DETECTED))
+}
+
+async fn lock_schema(tx: &mut Transaction<'_, Postgres>) -> std::result::Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(SCHEMA_LOCK_KEY)
         .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+        .await?;
     Ok(())
 }
 
@@ -1946,6 +2032,7 @@ mod tests {
     use super::*;
     use crate::domain::{AppKind, Manifest};
     use crate::test_support::TestDatabase;
+    use sqlx::Connection;
     use std::time::Duration;
     use uuid::Uuid;
 
@@ -2084,6 +2171,11 @@ mod tests {
         let project = new_project("legacy");
         store.insert_project(project.clone()).await.unwrap();
         sqlx::query("ALTER TABLE projects DROP COLUMN repository_origin")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        // A database that needs this upgrade predates the version marker.
+        sqlx::query("DELETE FROM workbench_schema")
             .execute(store.pool())
             .await
             .unwrap();
@@ -2885,6 +2977,107 @@ mod tests {
                 attempts: 1
             }
         );
+    }
+
+    /// A session doing ordinary work holds a lock on an application table. A
+    /// second `connect` on a current schema must not wait for it: before the
+    /// schema was versioned, the DDL batch queued an ACCESS EXCLUSIVE `ALTER
+    /// TABLE` behind that lock and, with the dispatch poller on the other side,
+    /// deadlocked (SQLSTATE 40P01).
+    #[tokio::test]
+    async fn connect_on_a_current_schema_does_not_wait_for_table_locks() {
+        let (db, _first) = store().await;
+
+        let mut holder = sqlx::PgConnection::connect(db.url()).await.unwrap();
+        sqlx::query("BEGIN").execute(&mut holder).await.unwrap();
+        sqlx::query("LOCK TABLE projects IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+
+        let second = tokio::time::timeout(Duration::from_secs(5), PostgresStore::connect(db.url()))
+            .await
+            .expect("connect should not queue behind a lock held on an application table");
+        second.unwrap();
+
+        sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+    }
+
+    async fn table_exists(pool: &PgPool, table: &str) -> bool {
+        sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn marker_versions(pool: &PgPool) -> Vec<i32> {
+        sqlx::query_scalar("SELECT version FROM workbench_schema ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_connects_on_a_fresh_database_create_the_schema_once() {
+        let db = TestDatabase::start().await;
+
+        let connects: Vec<_> = (0..8)
+            .map(|_| {
+                let url = db.url().to_string();
+                tokio::spawn(async move { PostgresStore::connect(&url).await })
+            })
+            .collect();
+        let mut stores = Vec::new();
+        for connect in connects {
+            stores.push(
+                connect
+                    .await
+                    .unwrap()
+                    .expect("every connect should succeed"),
+            );
+        }
+
+        let pool = stores[0].pool();
+        assert!(table_exists(pool, "projects").await);
+        assert_eq!(marker_versions(pool).await, vec![SCHEMA_VERSION]);
+    }
+
+    /// A database that predates the marker, or one written by an older schema
+    /// version, gets the batch again and ends up current.
+    #[tokio::test]
+    async fn connect_reapplies_the_schema_when_the_marker_is_missing_or_stale() {
+        let (db, store) = store().await;
+        let pool = store.pool().clone();
+
+        sqlx::query("DROP TABLE skills")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM workbench_schema")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let reconnected = PostgresStore::connect(db.url()).await.unwrap();
+        assert!(table_exists(reconnected.pool(), "skills").await);
+        assert_eq!(
+            marker_versions(reconnected.pool()).await,
+            vec![SCHEMA_VERSION]
+        );
+
+        sqlx::query("DROP TABLE skills")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workbench_schema SET version = version - 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let upgraded = PostgresStore::connect(db.url()).await.unwrap();
+        assert!(table_exists(upgraded.pool(), "skills").await);
+        assert!(marker_versions(upgraded.pool())
+            .await
+            .contains(&SCHEMA_VERSION));
     }
 
     #[tokio::test]
