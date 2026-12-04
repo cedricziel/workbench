@@ -493,6 +493,17 @@ async fn app_url_explains_why_it_is_not_serving() {
         body.contains(r#"href="/projects/coffee-shop/attempts""#),
         "{body}"
     );
+    for styled in [
+        "color-scheme:light dark",
+        "--bg:#f6f8fa",
+        "--bg:#0d1117",
+        "--accent:#1a7f37",
+        "--accent:#3fb950",
+        "prefers-color-scheme:dark",
+        "h1{font-size:24px;font-weight:600;line-height:1.25",
+    ] {
+        assert!(body.contains(styled), "missing `{styled}` in {body}");
+    }
 
     let unknown = call(&router, Method::GET, "/apps/projects/nope/", None).await;
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);

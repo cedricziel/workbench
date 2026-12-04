@@ -1490,14 +1490,32 @@ impl IntoResponse for AppMissing {
     }
 }
 
+/// The console's design tokens (`ui/src/styles/tokens.css`), inlined because
+/// no stylesheet is served as a separate file.
+const ERROR_PAGE_CSS: &str = "\
+:root{color-scheme:light dark;--bg:#f6f8fa;--fg:#1f2328;--accent:#1a7f37;--panel-2:#f0f3f6;--fs-body:14px}\
+@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--fg:#e6edf3;--accent:#3fb950;--panel-2:#1c2128}}\
+body{margin:0;padding:0 24px;background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;font-size:var(--fs-body);line-height:1.5}\
+.error-page{max-width:36rem;margin:96px auto 0}\
+.error-page p{margin:0}\
+.error-page p+p{margin-top:8px}\
+h1{font-size:24px;font-weight:600;line-height:1.25;margin:0 0 8px;color:var(--fg)}\
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;background:var(--panel-2);padding:4px;border-radius:6px}\
+.link{display:inline-flex;align-items:center;min-height:32px;color:var(--accent);text-decoration:underline}\
+.link:hover{color:var(--fg)}\
+.link:focus-visible{outline:2px solid var(--accent);outline-offset:2px}\
+@media (max-width:720px){.error-page{margin-top:48px}}";
+
 /// `body` and `link` must already be escaped.
 fn error_page(title: &str, body: &str, link: &str, link_text: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>{title}</title></head>\
-         <body style=\"font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1rem\">\
-         <h1>{title}</h1><p>{body}</p><p><a href=\"{link}\">{link_text}</a></p></body></html>"
+         <title>{title}</title><style>{ERROR_PAGE_CSS}</style></head>\
+         <body><main class=\"error-page\">\
+         <h1>{title}</h1><p>{body}</p>\
+         <p><a class=\"link\" href=\"{link}\">{link_text}</a></p>\
+         </main></body></html>"
     )
 }
 
