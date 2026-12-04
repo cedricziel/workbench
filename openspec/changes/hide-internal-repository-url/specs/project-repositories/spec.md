@@ -80,6 +80,12 @@ on the Forgejo host, such as a `file://` path in local mode, SHALL be returned
 unchanged. The attempt log line written after a push SHALL read
 `committed and pushed to <owner>/<repo>`.
 
+Redaction of free text SHALL replace the internal host, base URL, and
+`host:port` only where they stand alone as a token. Text that merely starts with
+the internal host, such as `192.168.178.60` for an internal host of
+`192.168.178.6`, SHALL be left unchanged. Redaction SHALL be idempotent, so a
+client that reads a redacted value and writes it back stores no further change.
+
 `POST /api/projects` SHALL accept a `repository_url` on the configured host or
 on the public host, and SHALL store the configured-host form.
 
@@ -102,6 +108,13 @@ on the public host, and SHALL store the configured-host form.
   naming the internal host
 - **THEN** reading it over HTTP, MCP, or the event stream shows neither the host
   nor its port
+
+#### Scenario: Unrelated text near the internal host is left alone
+
+- **WHEN** the internal host is `192.168.178.6` and a log line contains both
+  `http://192.168.178.6:30142/acme/shop.git` and `192.168.178.60`
+- **THEN** reading it shows `acme/shop.git` and the unchanged `192.168.178.60`
+- **AND** redacting the result again changes nothing
 
 #### Scenario: A project read from the API can be attached again
 

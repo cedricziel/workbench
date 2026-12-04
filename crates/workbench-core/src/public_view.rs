@@ -136,6 +136,10 @@ impl PublicView {
     /// lines and error messages, including ones stored before this view
     /// existed. The internal base URL becomes the public host or disappears
     /// so that `http://host:port/owner/repo.git` reads `owner/repo.git`.
+    ///
+    /// Only whole tokens are replaced, so `192.168.178.60` is not mistaken for
+    /// the forge `192.168.178.6`. The output holds no new match, so scrubbing
+    /// twice equals scrubbing once and a read-then-write round trip is stable.
     pub fn scrub(&self, text: &str) -> String {
         let Some(internal) = &self.internal else {
             return text.to_string();
@@ -147,11 +151,12 @@ impl PublicView {
             Some(public) => (format!("{public}/"), public),
             None => (String::new(), REDACTED_FORGE),
         };
-        let mut out = text.replace(&format!("{}/", internal.base), &prefix);
-        out = out.replace(&internal.base, bare);
-        out = out.replace(&internal.authority, REDACTED_FORGE);
+        let mut out = replace_whole(text, &format!("{}/", internal.base), &prefix, false);
+        out = replace_whole(&out, &internal.base, bare, true);
+        out = replace_whole(&out, &internal.authority, REDACTED_FORGE, true);
         if let Some(port) = &internal.port {
-            out = out.replace(&format!("{} port {port}", internal.host), REDACTED_FORGE);
+            let phrase = format!("{} port {port}", internal.host);
+            out = replace_whole(&out, &phrase, REDACTED_FORGE, true);
         }
         // A single-label host such as `forgejo` is an ordinary word, so only
         // dotted names and addresses are redacted when they stand alone.
@@ -161,7 +166,7 @@ impl PublicView {
             .as_deref()
             .is_some_and(|public| public.contains(&internal.host));
         if distinctive && !inside_public {
-            out = out.replace(&internal.host, REDACTED_FORGE);
+            out = replace_whole(&out, &internal.host, REDACTED_FORGE, true);
         }
         out
     }
@@ -191,6 +196,43 @@ impl PublicView {
         self.scrub_value(&mut payload);
         payload
     }
+}
+
+/// Whether `c` can continue a host name or dotted address.
+fn is_host_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '.' || c == '-'
+}
+
+/// Replaces `needle` in `text` where it stands alone: the character before it
+/// is not a host character, and, when `check_end` is set, neither is the one
+/// after it. A `.` after the needle ends a sentence unless a label follows it
+/// (`192.168.178.6.example.com`).
+fn replace_whole(text: &str, needle: &str, with: &str, check_end: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, _) in text.match_indices(needle) {
+        let end = start + needle.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_host_char(c));
+        let mut after = text[end..].chars();
+        let after_ok = !check_end
+            || match after.next() {
+                None => true,
+                Some('.') => after
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-')),
+                Some(c) => !is_host_char(c),
+            };
+        if before_ok && after_ok && start >= copied {
+            out.push_str(&text[copied..start]);
+            out.push_str(with);
+            copied = end;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 fn strip_git_suffix(path: &str) -> &str {
@@ -299,5 +341,115 @@ mod tests {
         attempt.error = Some(format!("clone failed at {INTERNAL}"));
         let payload = view.event_payload(&Event::AttemptUpdated(attempt));
         assert_no_internal(&payload.to_string());
+    }
+
+    const FIXTURE: &str = "http://192.168.178.6:30142/workbench/workbench-rak46-fixture.git";
+
+    #[test]
+    fn scrub_rewrites_the_fixture_url_with_and_without_a_public_host() {
+        let host_free = PublicView::forgejo(INTERNAL, None);
+        assert_eq!(
+            host_free.scrub(FIXTURE),
+            "workbench/workbench-rak46-fixture.git"
+        );
+        let public =
+            PublicView::forgejo("http://192.168.178.6:30142", Some("https://code.58lab.org"));
+        assert_eq!(
+            public.scrub(FIXTURE),
+            "https://code.58lab.org/workbench/workbench-rak46-fixture.git"
+        );
+    }
+
+    #[test]
+    fn scrub_leaves_longer_hosts_that_start_with_the_internal_host_alone() {
+        for view in [
+            PublicView::forgejo(INTERNAL, None),
+            PublicView::forgejo(INTERNAL, Some(PUBLIC)),
+        ] {
+            for text in [
+                "192.168.178.60",
+                "192.168.178.61",
+                "192.168.178.6.example.com",
+                "x192.168.178.6",
+                "10.192.168.178.6",
+                "192.168.178.6-backup",
+                "http://192.168.178.60:30142/a/b.git",
+                "192.168.178.6:301420",
+            ] {
+                let scrubbed = view.scrub(text);
+                if text == "192.168.178.6:301420" {
+                    // The port is not ours, but the host standing alone is.
+                    assert_eq!(scrubbed, "[forge]:301420");
+                } else {
+                    assert_eq!(scrubbed, text);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scrub_rewrites_only_the_real_url_in_a_mixed_log_line() {
+        let view = PublicView::forgejo(INTERNAL, None);
+        assert_eq!(
+            view.scrub(&format!("pushed to {FIXTURE} after pinging 192.168.178.60")),
+            "pushed to workbench/workbench-rak46-fixture.git after pinging 192.168.178.60"
+        );
+    }
+
+    #[test]
+    fn scrub_redacts_the_host_at_the_end_of_a_sentence() {
+        let view = PublicView::forgejo(INTERNAL, None);
+        assert_eq!(
+            view.scrub("could not reach 192.168.178.6."),
+            "could not reach [forge]."
+        );
+        assert_eq!(
+            view.scrub("Failed to connect to 192.168.178.6 port 30142: refused"),
+            "Failed to connect to [forge]: refused"
+        );
+    }
+
+    #[test]
+    fn scrub_is_idempotent_so_a_get_put_round_trip_is_stable() {
+        let samples = [
+            FIXTURE.to_string(),
+            format!("pushed to {FIXTURE} after pinging 192.168.178.60"),
+            "192.168.178.60 and 192.168.178.6.example.com".to_string(),
+            format!("clone failed at {INTERNAL}"),
+            "Failed to connect to 192.168.178.6 port 30142".to_string(),
+            "192.168.178.6:30142 192.168.178.6 [forge] [forge]0".to_string(),
+            format!("{INTERNAL}/{INTERNAL}/a.git"),
+        ];
+        for view in [
+            PublicView::forgejo(INTERNAL, None),
+            PublicView::forgejo(INTERNAL, Some(PUBLIC)),
+            PublicView::forgejo(INTERNAL, Some("https://code.58lab.org/")),
+        ] {
+            for text in &samples {
+                let once = view.scrub(text);
+                assert_eq!(view.scrub(&once), once, "not idempotent for {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn replace_whole_checks_both_edges() {
+        assert_eq!(replace_whole("a.b.c.d", "a.b.c.d", "X", true), "X");
+        assert_eq!(replace_whole("1.2.3.40", "1.2.3.4", "X", true), "1.2.3.40");
+        assert_eq!(replace_whole("01.2.3.4", "1.2.3.4", "X", true), "01.2.3.4");
+        assert_eq!(replace_whole("(1.2.3.4)", "1.2.3.4", "X", true), "(X)");
+        assert_eq!(
+            replace_whole("1.2.3.4. Next", "1.2.3.4", "X", true),
+            "X. Next"
+        );
+        assert_eq!(
+            replace_whole("1.2.3.4.5", "1.2.3.4", "X", true),
+            "1.2.3.4.5"
+        );
+        assert_eq!(
+            replace_whole("1.2.3.4 1.2.3.4", "1.2.3.4", "X", true),
+            "X X"
+        );
+        assert_eq!(replace_whole("http://h/a", "http://h/", "", false), "a");
     }
 }
