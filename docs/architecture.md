@@ -243,7 +243,8 @@ change there; no surface or pipeline code moves.
 ### Startup and recovery
 
 1. Create `$WORKBENCH_DATA_DIR`, connect to `$WORKBENCH_DATABASE_URL`, create
-   any missing tables under an advisory lock, and subscribe to the queue's
+   the schema under an advisory lock unless the `workbench_schema` version
+   marker is already current (then no DDL runs), and subscribe to the queue's
    notification channel.
 2. Mark every attempt in `generating`, `building`, or `deploying` `failed` with
    "attempt interrupted by restart" and append a log line; `queued` attempts
