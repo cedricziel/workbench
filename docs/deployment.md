@@ -132,6 +132,12 @@ The token is passed to the container through the generated app configuration
 and used by workbench's repository adapter for the Forgejo API and git push. It
 is never serialized into project or attempt responses.
 
+`WORKBENCH_FACTORY_REPOSITORY` is optional: the `owner/repo` (or URL) of the
+repository workbench is built from. The app refuses to attach that repository
+to a project, so an attempt cannot be pointed at workbench's own source. The
+deploy job sets it to `${{ github.repository }}`; export it yourself when you
+run the deploy script by hand. Unset, no repository is refused.
+
 ### 4. Model access
 
 The console's conversation needs an OpenAI-compatible endpoint that supports
@@ -245,7 +251,7 @@ scripts/deploy-truenas.sh
 Useful optional variables: `WORKBENCH_DEPLOY_URL` (default
 `https://hive-mcp.58lab.org/mcp`), `APP_NAME` (default `workbench`),
 `WORKBENCH_PORT` (default `30087`), `WORKBENCH_FORGEJO_REPO_PREFIX` (default
-`workbench-`), `WORKBENCH_PUBLIC_URL`, and `DEPLOY_TIMEOUT` (default 300s per
+`workbench-`), `WORKBENCH_FACTORY_REPOSITORY`, `WORKBENCH_PUBLIC_URL`, and `DEPLOY_TIMEOUT` (default 300s per
 wait phase).
 
 `EXPECTED_DIGEST` (`sha256:<64 hex>`) turns on release verification: after the
