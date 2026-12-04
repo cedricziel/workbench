@@ -42,6 +42,9 @@ pub const GITHUB_API_URL_ENV: &str = "WORKBENCH_GITHUB_API_URL";
 pub const GITHUB_CLONE_URL_ENV: &str = "WORKBENCH_GITHUB_CLONE_URL";
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
 pub const DEFAULT_GITHUB_CLONE_URL: &str = "https://github.com";
+/// Optional `owner/repo` or URL of the repository workbench is built from.
+/// When set, attaching that repository to a project is refused.
+pub const FACTORY_REPOSITORY_ENV: &str = "WORKBENCH_FACTORY_REPOSITORY";
 pub const RUN_TIMEOUT_ENV: &str = "WORKBENCH_RUN_TIMEOUT";
 pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 600;
 
@@ -408,7 +411,43 @@ pub struct Config {
     model: Option<ModelConfig>,
     auth: Option<AuthConfig>,
     webhooks: Option<WebhooksConfig>,
+    factory_repository: Option<String>,
     run_timeout: Duration,
+}
+
+/// Reduces a repository reference to `owner/repo`: the scheme, host, and any
+/// credentials are dropped, as are a query, a fragment, trailing slashes, and
+/// a trailing `.git`; the result is lowercased. `owner/repo` is already in
+/// that form, so one function compares a configured value with a candidate URL.
+pub fn normalize_repository_ref(value: &str) -> String {
+    let value = value.trim();
+    let path = match value.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => value,
+    };
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    path.trim_matches('/').to_lowercase()
+}
+
+/// Reads the optional factory repository. A value that does not reduce to
+/// `owner/repo` is a startup error: a guard that can never match is worse than
+/// none.
+fn factory_repository(non_empty: &impl Fn(&str) -> Option<String>) -> Result<Option<String>> {
+    let Some(value) = non_empty(FACTORY_REPOSITORY_ENV) else {
+        return Ok(None);
+    };
+    let normalized = normalize_repository_ref(&value);
+    let mut segments = normalized.split('/');
+    match (segments.next(), segments.next(), segments.next()) {
+        (Some(owner), Some(repo), None) if !owner.is_empty() && !repo.is_empty() => {
+            Ok(Some(normalized))
+        }
+        _ => Err(Error::Config(format!(
+            "{FACTORY_REPOSITORY_ENV} must be `owner/repo` or a repository URL"
+        ))),
+    }
 }
 
 /// Reads the model settings. All three required variables must be present or
@@ -702,6 +741,7 @@ impl Config {
             }
         };
         let webhooks = webhooks_config(&non_empty)?;
+        let factory_repository = factory_repository(&non_empty)?;
         let run_timeout = positive_seconds(&non_empty, RUN_TIMEOUT_ENV, DEFAULT_RUN_TIMEOUT_SECS)?;
         let database_url = non_empty(DATABASE_URL_ENV).ok_or_else(|| {
             Error::Config(format!(
@@ -719,6 +759,7 @@ impl Config {
                 model,
                 auth,
                 webhooks,
+                factory_repository,
                 run_timeout,
             });
         };
@@ -749,6 +790,7 @@ impl Config {
             model,
             auth,
             webhooks,
+            factory_repository,
             run_timeout,
         })
     }
@@ -764,6 +806,7 @@ impl Config {
             model: None,
             auth: None,
             webhooks: None,
+            factory_repository: None,
             run_timeout: Duration::from_secs(DEFAULT_RUN_TIMEOUT_SECS),
         }
     }
@@ -802,6 +845,12 @@ impl Config {
 
     pub fn webhooks(&self) -> Option<&WebhooksConfig> {
         self.webhooks.as_ref()
+    }
+
+    /// Normalised `owner/repo` of the repository workbench is built from, when
+    /// configured. Unset means no repository is refused.
+    pub fn factory_repository(&self) -> Option<&str> {
+        self.factory_repository.as_deref()
     }
 
     pub fn run_timeout(&self) -> Duration {
@@ -927,6 +976,50 @@ mod tests {
         map.entry(DATABASE_URL_ENV.to_string())
             .or_insert_with(|| "postgres://localhost/workbench".to_string());
         Config::from_lookup(|key| map.get(key).cloned())
+    }
+
+    #[test]
+    fn repository_refs_reduce_to_a_lowercase_owner_and_repo() {
+        for value in [
+            "cedricziel/workbench",
+            "CedricZiel/Workbench",
+            "https://github.com/cedricziel/workbench",
+            "https://github.com/cedricziel/workbench.git",
+            "https://github.com/cedricziel/workbench.git/",
+            "https://token@code.example:3000/CedricZiel/workbench/",
+            "http://code.example/cedricziel/workbench.git?x=1#frag",
+            "  cedricziel/workbench/  ",
+        ] {
+            assert_eq!(
+                normalize_repository_ref(value),
+                "cedricziel/workbench",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn factory_repository_is_optional_and_normalised() {
+        let unset = config_with(&[]).unwrap();
+        assert_eq!(unset.factory_repository(), None);
+        let blank = config_with(&[(FACTORY_REPOSITORY_ENV, "  ")]).unwrap();
+        assert_eq!(blank.factory_repository(), None);
+
+        let set = config_with(&[(
+            FACTORY_REPOSITORY_ENV,
+            "https://github.com/CedricZiel/Workbench.git",
+        )])
+        .unwrap();
+        assert_eq!(set.factory_repository(), Some("cedricziel/workbench"));
+    }
+
+    #[test]
+    fn factory_repository_must_name_an_owner_and_a_repo() {
+        for value in ["workbench", "a/b/c", "https://github.com/", "/"] {
+            let err = config_with(&[(FACTORY_REPOSITORY_ENV, value)]).unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{value}: {err:?}");
+            assert!(err.to_string().contains(FACTORY_REPOSITORY_ENV), "{err}");
+        }
     }
 
     #[test]

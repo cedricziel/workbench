@@ -282,6 +282,7 @@ def run_script(
     expected_commit=None,
     public_url=False,
     timeout="10",
+    factory_repository="cedricziel/workbench",
 ):
     state = MockState(mode)
     if configure:
@@ -310,6 +311,9 @@ def run_script(
                 "WORKBENCH_MODEL_TIMEOUT": "45",
             }
         )
+        env.pop("WORKBENCH_FACTORY_REPOSITORY", None)
+        if factory_repository is not None:
+            env["WORKBENCH_FACTORY_REPOSITORY"] = factory_repository
         env.pop("WORKBENCH_PUBLIC_URL", None)
         env.pop("EXPECTED_DIGEST", None)
         env.pop("EXPECTED_COMMIT", None)
@@ -393,6 +397,10 @@ class DeployScriptTest(unittest.TestCase):
             service["environment"]["WORKBENCH_MODEL_API_KEY"], MODEL_API_KEY
         )
         self.assertEqual(service["environment"]["WORKBENCH_MODEL_TIMEOUT"], "45")
+        self.assertEqual(
+            service["environment"]["WORKBENCH_FACTORY_REPOSITORY"],
+            "cedricziel/workbench",
+        )
         self.assertIn("/api/health", " ".join(service["healthcheck"]["test"]))
         self.assertIn("workbench-data", config["volumes"])
         self.assertIn("workbench-db", config["volumes"])
@@ -414,6 +422,15 @@ class DeployScriptTest(unittest.TestCase):
         self.assertNotIn(API_KEY, result.stdout + result.stderr)
         self.assertNotIn(FORGEJO_TOKEN, result.stdout + result.stderr)
         self.assertNotIn(MODEL_API_KEY, result.stdout + result.stderr)
+
+    def test_factory_repository_is_empty_when_unset(self):
+        result, state = run_script("missing", factory_repository=None)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = tool_calls(state, "call_method")[0]["params"][0]
+        environment = payload["custom_compose_config"]["services"]["workbench"][
+            "environment"
+        ]
+        self.assertEqual(environment["WORKBENCH_FACTORY_REPOSITORY"], "")
 
     def test_redeploys_existing_app(self):
         result, state = run_script("existing")
