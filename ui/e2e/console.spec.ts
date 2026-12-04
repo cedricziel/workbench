@@ -523,15 +523,14 @@ test("browses a project's attempts and reads an attempt's log", async ({
   await page.goto("/projects/coffee-shop/attempts");
 
   const row = page.getByRole("listitem").filter({ hasText: "failed" });
-  await expect(row).toContainText("took 2m 5s");
-  await expect(row.locator("p.failure")).toHaveText("build exploded in step two");
-  await expect(page.getByText("no deployment yet").first()).toBeVisible();
+  await expect(row).toContainText("add a menu page");
+  await expect(page.getByText("not deployed yet").first()).toBeVisible();
 
-  await row.getByRole("link", { name: "details" }).click();
+  await row.getByRole("link").click();
 
   await expect(page).toHaveURL(/\/projects\/coffee-shop\/attempts\/attempt-1$/);
   await expect(page.getByText("add a menu page")).toBeVisible();
-  await expect(page.locator("pre.attempt-log")).toContainText(
+  await expect(page.locator("pre.log")).toContainText(
     "build exploded in step two",
   );
 

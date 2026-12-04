@@ -88,3 +88,36 @@ export function AppLink({
     </a>
   );
 }
+
+const NOT_DEPLOYED_REASON =
+  "The app is served after the project's first successful deployment.";
+
+/**
+ * The attempts screen's `open app` control: visibly unavailable, with its
+ * reason, until an attempt has deployed; then a plain secondary link.
+ */
+export function AppButton({
+  url,
+  deployed,
+}: {
+  url: string;
+  deployed: boolean;
+}) {
+  const status = useAppStatus(url);
+  if (!deployed || status === "missing") {
+    return (
+      <span
+        className="btn secondary"
+        aria-disabled="true"
+        title={NOT_DEPLOYED_REASON}
+      >
+        not deployed yet
+      </span>
+    );
+  }
+  return (
+    <a className="btn secondary" href={url} target="_blank" rel="noreferrer">
+      open app
+    </a>
+  );
+}

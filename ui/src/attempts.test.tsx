@@ -1,4 +1,11 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetAppStatus } from "./applink";
 import { AttemptsPage } from "./AttemptsPage";
@@ -78,6 +85,8 @@ function renderPage(attemptId: string | null) {
   );
 }
 
+const userClick = (element: HTMLElement) => act(async () => { fireEvent.click(element); });
+
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
     status,
@@ -104,18 +113,15 @@ describe("AttemptsPage", () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  it("lists attempts newest first with stage, time, duration and error", async () => {
+  it("lists attempts newest first as rows that link to their page", async () => {
     renderPage(null);
     const rows = await screen.findAllByRole("listitem");
     expect(rows).toHaveLength(2);
     expect(within(rows[0]).getByText("building")).toBeInTheDocument();
-    expect(within(rows[0]).getByText("elapsed 10s")).toBeInTheDocument();
+    expect(within(rows[0]).getByText("add opening hours")).toBeInTheDocument();
+    expect(within(rows[0]).getByText("#attempt-")).toBeInTheDocument();
     expect(within(rows[1]).getByText("failed")).toBeInTheDocument();
-    expect(within(rows[1]).getByText("took 2m 5s")).toBeInTheDocument();
-    expect(
-      within(rows[1]).getByText("build exploded", { selector: "p.failure" }),
-    ).toBeInTheDocument();
-    expect(within(rows[1]).getByText("details")).toHaveAttribute(
+    expect(within(rows[1]).getByRole("link")).toHaveAttribute(
       "href",
       "/projects/coffee-shop/attempts/attempt-1",
     );
@@ -144,8 +150,7 @@ describe("AttemptsPage", () => {
 
     const row = (await screen.findAllByRole("listitem"))[0];
     expect(within(row).getByText("deployed")).toBeInTheDocument();
-    expect(within(row).getByText("took 40s")).toBeInTheDocument();
-    expect(within(row).getByText("open deployment")).toBeInTheDocument();
+    expect(within(row).getByText("#attempt- · local")).toBeInTheDocument();
     expect(fetchMock.mock.calls).toHaveLength(before);
   });
 
@@ -169,36 +174,84 @@ describe("AttemptsPage", () => {
     expect(within(rows[0]).getByText("queued")).toBeInTheDocument();
   });
 
-  it("says plainly when the project has no attempts", async () => {
+  it("says plainly when the project has no attempts and offers chat", async () => {
     attempts = [];
     renderPage(null);
-    expect(await screen.findByText("No attempts yet")).toBeInTheDocument();
-    expect(screen.getByText("Start one from the board")).toHaveAttribute(
+    expect(await screen.findByText("No attempts yet.")).toBeInTheDocument();
+    expect(
+      screen.getByText("Send a prompt in Chat, or call submit_attempt over MCP."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open Chat" })).toHaveAttribute(
       "href",
-      "/projects/coffee-shop/board",
+      "/projects/coffee-shop/chat",
     );
   });
 
-  it("shows the error when the list cannot be fetched", async () => {
-    fetchMock.mockImplementation(async (_url: string, init?: RequestInit) =>
+  it("shows three skeleton rows while the list loads", async () => {
+    let release: (response: Response) => void = () => {};
+    fetchMock.mockImplementation((url: string, init?: RequestInit) =>
       init?.method === "HEAD"
-        ? new Response(null, { status: 200 })
-        : json({ error: "database is locked" }, 500),
+        ? Promise.resolve(new Response(null, { status: 200 }))
+        : new Promise<Response>((resolve) => {
+            release = resolve;
+          }),
     );
-    renderPage(null);
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "database is locked",
-    );
-    expect(screen.queryByText("No attempts yet")).not.toBeInTheDocument();
+    const { container } = renderPage(null);
+    const loading = await screen.findByRole("status", {
+      name: "Loading attempts",
+    });
+    expect(loading.querySelectorAll(".skeleton-row")).toHaveLength(3);
+    expect(screen.queryByText("No attempts yet.")).not.toBeInTheDocument();
+
+    await act(async () => release(json(attempts)));
+    expect(container.querySelector(".skeleton")).toBeNull();
+    expect(await screen.findAllByRole("listitem")).toHaveLength(2);
+  });
+
+  it("names the failure and retries without leaking the raw error", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    let failing = true;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "HEAD") return new Response(null, { status: 200 });
+      return failing
+        ? json(
+            { error: 'provider said {"code":500} at https://api.example.com/v1' },
+            500,
+          )
+        : json(attempts);
+    });
+    const { container } = renderPage(null);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't load attempts.");
+    expect(container.textContent).not.toMatch(/provider said|example\.com|https?:|\{/);
+    expect(consoleError).toHaveBeenCalled();
+    expect(screen.queryByText("No attempts yet.")).not.toBeInTheDocument();
+
+    failing = false;
+    const listCalls = () =>
+      fetchMock.mock.calls.filter(
+        ([url]) => url === `/api/projects/${project.id}/attempts`,
+      ).length;
+    const before = listCalls();
+    await userClick(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findAllByRole("listitem")).toHaveLength(2);
+    expect(listCalls()).toBe(before + 1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    consoleError.mockRestore();
   });
 
   it("renders the detail with prompt, error and the full log", async () => {
     renderPage("attempt-1");
     expect(await screen.findByText("add a menu page")).toBeInTheDocument();
+    expect(screen.getByText("ATTEMPT #attempt- · FAILED")).toBeInTheDocument();
     expect(screen.getByText("Coffee Shop")).toBeInTheDocument();
     expect(screen.getByText("took 2m 5s")).toBeInTheDocument();
-    expect(screen.getByRole("alert")).toHaveTextContent("build exploded");
-    const log = document.querySelector("pre.attempt-log");
+    expect(screen.getByRole("alert")).toHaveTextContent("Build failed: build exploded");
+    expect(
+      screen.getByRole("button", { name: "Retry attempt" }),
+    ).toBeInTheDocument();
+    const log = document.querySelector("pre.log");
     expect(log?.textContent).toMatch(/\d{1,2}:\d{2}:\d{2}.*  attempt queued\n/);
     expect(log?.textContent).toMatch(/  build exploded$/);
     expect(screen.getByText("← all attempts")).toHaveAttribute(
@@ -234,10 +287,74 @@ describe("AttemptsPage", () => {
     expect(fetchMock.mock.calls).toHaveLength(before);
   });
 
-  it("labels the app 'no deployment yet' while its URL answers 404", async () => {
-    appStatus = 404;
+  it("shows the stage timeline with the current stage marked", async () => {
+    renderPage("attempt-2");
+    await screen.findByText("add opening hours");
+    const steps = within(
+      screen.getByRole("list", { name: "Stage timeline" }),
+    ).getAllByRole("listitem");
+    expect(steps.map((step) => step.textContent)).toEqual([
+      "queued",
+      "generating",
+      "building",
+      "deploying",
+      "deployed",
+    ]);
+    expect(steps[0]).toHaveClass("done");
+    expect(steps[1]).toHaveClass("done");
+    expect(steps[2]).toHaveClass("current");
+    expect(steps[3]).not.toHaveClass("done");
+  });
+
+  it("links to the deployment on the detail once there is one", async () => {
+    attempts = [
+      {
+        ...running,
+        stage: "deployed",
+        deployment: { url: "/apps/x/", adapter: "local", target: "/d" },
+      },
+    ];
+    renderPage("attempt-2");
+    expect(
+      await screen.findByRole("link", { name: "open deployment" }),
+    ).toHaveAttribute("href", "/apps/x/");
+  });
+
+  it("disables 'open app' with a reason until an attempt has deployed", async () => {
     renderPage(null);
-    expect(await screen.findByText("no deployment yet")).toBeInTheDocument();
+    await screen.findAllByRole("listitem");
+    const control = screen.getByText("not deployed yet");
+    expect(control).toHaveAttribute("aria-disabled", "true");
+    expect(control).toHaveAttribute("title", expect.stringMatching(/first successful deployment/));
+    expect(control.closest("a")).toBeNull();
+    expect(screen.queryByText("open app")).not.toBeInTheDocument();
+
+    act(() =>
+      emit({
+        type: "attempt.updated",
+        attempt: {
+          ...running,
+          stage: "deployed",
+          updated_at: "2026-01-01T11:00:40Z",
+          deployment: { url: project.url, adapter: "local", target: "/d" },
+        },
+      }),
+    );
+    expect(await screen.findByText("open app")).toHaveAttribute(
+      "href",
+      project.url,
+    );
+    expect(screen.queryByText("not deployed yet")).not.toBeInTheDocument();
+  });
+
+  it("keeps 'open app' disabled while a deployed app still answers 404", async () => {
+    appStatus = 404;
+    attempts = [{ ...running, stage: "deployed" }];
+    renderPage(null);
+    expect(await screen.findByText("not deployed yet")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
     expect(screen.queryByText("open app")).not.toBeInTheDocument();
   });
 });
