@@ -103,6 +103,8 @@ event frames, and attempt logs and errors show repositories as
 otherwise. The public host is presentation only: cloning and the API keep using
 `WORKBENCH_FORGEJO_HOST`, so a public URL that redirects git to SSO does no
 harm. It is optional and not a secret; set it as a repository variable.
+The redaction is a last line of defence over HTTP JSON bodies; responses with
+another content type pass through untouched.
 The organization must already exist — the `workbench` organization on
 `code.58lab.org` is provisioned for this. Workbench always creates repositories
 in that organization; there is no fallback to a personal namespace.
