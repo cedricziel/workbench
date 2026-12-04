@@ -754,6 +754,7 @@ body, and content type.
 | `415`  | Content-Type is not `application/json` or `application/x-protobuf`. |
 | `413`  | Body over 1 MiB (`MAX_RELAY_BODY`).                                 |
 | `502`  | Collector unreachable, or no answer within 10 s.                    |
+| `401`  | No session cookie or bearer token on the request.                   |
 
 Neither route is in `auth::is_public`: with `WORKBENCH_AUTH=oidc` the browser's
 same-origin export carries the session cookie. An unauthenticated request gets

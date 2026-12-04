@@ -254,6 +254,9 @@ async fn relay_needs_a_session_when_oidc_is_enabled() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
         assert_eq!(response.headers()["www-authenticate"], "Bearer", "{path}");
         assert!(response.headers().get("location").is_none(), "{path}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["error"].is_string(), "{path}");
     }
     assert!(relay.collector.received.lock().unwrap().is_empty());
 
