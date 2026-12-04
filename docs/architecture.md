@@ -242,12 +242,14 @@ is serialized toward a client (HTTP project responses, MCP project payloads,
 `<WORKBENCH_FORGEJO_PUBLIC_HOST>/<owner>/<repo>.git` when that optional host is
 set, and the host-free `<owner>/<repo>` otherwise. `file://` URLs in local mode
 pass through. The attempt log line is `committed and pushed to <owner>/<repo>`.
-As a last line of defense every HTTP JSON body, MCP result, and event payload
-is redacted, so log lines and errors stored before this rule also lose the
-internal host and port. The domain `Project` is never rewritten, so the store
-keeps the clone URL. `POST /api/projects` still accepts `repository_url`; the
-Forgejo adapter takes either the internal or the public host and stores the
-internal form.
+As a last line of defense, log lines and errors stored before this rule also
+lose the internal host and port: MCP results and `project.*` event frames are
+redacted at the source by `PublicView` (`scrub_value`, `event_payload`), and an
+HTTP middleware redacts every response whose content type starts with
+`application/json`, so a `+json` type passes through untouched. The domain
+`Project` is never rewritten, so the store keeps the clone URL.
+`POST /api/projects` still accepts `repository_url`; the Forgejo adapter takes
+either the internal or the public host and stores the internal form.
 
 Wiring lives in `workbench_server::Server::build`, the composition root. It
 creates the data directories, opens the store, runs startup recovery and

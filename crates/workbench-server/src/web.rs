@@ -192,7 +192,10 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
 /// internal forge address: JSON bodies are redacted on the way out, which also
 /// covers attempt logs and errors stored before the writer stopped emitting
 /// the address. Project repository URLs are derived earlier; see
-/// [`PublicView::project`].
+/// [`PublicView::project`]. The scrub runs over serialized text, so a JSON
+/// string escape (`\n`, `\t`, `\uXXXX`) before the address counts as a
+/// boundary: a log line or error that stores the address at the start of a
+/// line is covered too.
 async fn scrub_json_responses(
     State(public): State<PublicView>,
     request: axum::extract::Request,
