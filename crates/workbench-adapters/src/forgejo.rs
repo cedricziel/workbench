@@ -17,6 +17,7 @@ const MAX_ERROR_BODY: usize = 400;
 pub struct ForgejoRepository {
     client: reqwest::Client,
     host: String,
+    public_host: Option<String>,
     owner: String,
     repo_prefix: String,
     token: String,
@@ -34,6 +35,7 @@ impl ForgejoRepository {
         Ok(Self {
             client,
             host: config.host().trim_end_matches('/').to_string(),
+            public_host: config.public_host().map(str::to_string),
             owner: config.owner().to_string(),
             repo_prefix: config.repo_prefix().to_string(),
             token: config.token().to_string(),
@@ -166,14 +168,22 @@ impl Repository for ForgejoRepository {
         let candidate = reqwest::Url::parse(url).map_err(|err| {
             Error::InvalidRequest(format!("attached repository URL is invalid: {err}"))
         })?;
-        let same_origin = candidate.scheme() == base.scheme()
-            && candidate.host_str() == base.host_str()
-            && candidate.port_or_known_default() == base.port_or_known_default();
-        if !same_origin {
-            return Err(Error::InvalidRequest(format!(
-                "attached repository must be on the configured forge host {}",
-                self.host
-            )));
+        let same_origin = |other: &reqwest::Url| {
+            candidate.scheme() == other.scheme()
+                && candidate.host_str() == other.host_str()
+                && candidate.port_or_known_default() == other.port_or_known_default()
+        };
+        // Clients are shown the public host, so a project read from the API
+        // can be attached again. The stored form stays the internal one.
+        let on_public_host = self
+            .public_host
+            .as_deref()
+            .and_then(|public| reqwest::Url::parse(public).ok())
+            .is_some_and(|public| same_origin(&public));
+        if !same_origin(&base) && !on_public_host {
+            return Err(Error::InvalidRequest(
+                "attached repository must be on the configured forge host".into(),
+            ));
         }
         if !candidate.username().is_empty() || candidate.password().is_some() {
             return Err(Error::InvalidRequest(
@@ -184,6 +194,9 @@ impl Repository for ForgejoRepository {
             return Err(Error::InvalidRequest(
                 "attached repository URL must name a repository".into(),
             ));
+        }
+        if on_public_host && !same_origin(&base) {
+            return Ok(format!("{}{}", self.host, candidate.path()));
         }
         Ok(candidate.to_string())
     }
@@ -373,6 +386,29 @@ pub(crate) mod tests {
             .is_err());
         assert!(repository
             .validate_attached(&format!("{}/", mock.host))
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn validate_attached_accepts_the_public_host_and_stores_the_internal_form() {
+        let mock = MockForgejo::start(vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = ForgejoConfig::new(&mock.host, "acme", "workbench-", "secret-token")
+            .with_public_host("https://code.example.test");
+        let repository =
+            ForgejoRepository::new(&config, dir.path().join("git-askpass.sh")).unwrap();
+
+        assert_eq!(
+            repository
+                .validate_attached("https://code.example.test/acme/existing.git")
+                .unwrap(),
+            format!("{}/acme/existing.git", mock.host)
+        );
+        assert!(repository
+            .validate_attached("https://code.example.test/")
+            .is_err());
+        assert!(repository
+            .validate_attached("https://other.example.test/acme/existing.git")
             .is_err());
     }
 

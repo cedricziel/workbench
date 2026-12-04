@@ -95,6 +95,16 @@ Generated projects are repositories in the organization named by
 container. A public Forgejo URL can work for API calls but still redirect git
 requests to an SSO page; in that case use the instance's internal URL. On hive
 that is `http://192.168.178.6:30142`.
+
+That internal address is never shown to clients. Project JSON, MCP results,
+event frames, and attempt logs and errors show repositories as
+`<public host>/<owner>/<repo>.git` when `WORKBENCH_FORGEJO_PUBLIC_HOST` is set
+(on hive `https://code.58lab.org`) and as the host-free `<owner>/<repo>`
+otherwise. The public host is presentation only: cloning and the API keep using
+`WORKBENCH_FORGEJO_HOST`, so a public URL that redirects git to SSO does no
+harm. It is optional and not a secret; set it as a repository variable.
+The redaction is a last line of defence over HTTP JSON bodies; responses with
+another content type pass through untouched.
 The organization must already exist — the `workbench` organization on
 `code.58lab.org` is provisioned for this. Workbench always creates repositories
 in that organization; there is no fallback to a personal namespace.

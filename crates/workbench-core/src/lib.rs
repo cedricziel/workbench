@@ -10,6 +10,7 @@ pub mod event;
 mod event_store;
 mod factory;
 pub mod ports;
+mod public_view;
 pub mod recovery;
 pub mod runner;
 pub mod skills;
@@ -67,6 +68,7 @@ pub use ports::{
     ConversationStore, Deployer, EventStore, ForgeClient, PullRequests, Repository, Store,
     Workspace,
 };
+pub use public_view::PublicView;
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
 pub use runner::{AgentRunner, RunInput};
 pub use skills::SkillFileContent;

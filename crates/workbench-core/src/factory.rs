@@ -16,6 +16,7 @@ use crate::ports::{
     Agent, BoardStore, Builder, CheckRunner, ConversationStore, Deployer, EventStore, PullRequests,
     Repository, Store,
 };
+use crate::public_view::PublicView;
 use crate::runner::{AgentRunner, RunInput};
 use crate::skills::{self, SkillFileContent};
 use crate::webhook::{Delivery, DeliveryStatus, WebhookEvent, WebhookReceipt};
@@ -48,6 +49,7 @@ pub struct Factory {
     checker: Arc<dyn CheckRunner>,
     pull_requests: Option<Arc<dyn PullRequests>>,
     paths: Paths,
+    public: PublicView,
     creation: tokio::sync::Mutex<()>,
     /// Wakes idle workers after an in-process enqueue.
     notify: Arc<Notify>,
@@ -91,6 +93,7 @@ impl Factory {
             checker,
             pull_requests,
             paths,
+            public: PublicView::default(),
             creation: tokio::sync::Mutex::new(()),
             notify: Arc::new(Notify::new()),
             in_flight: AtomicUsize::new(0),
@@ -120,6 +123,18 @@ impl Factory {
         self.event_store = Some(event_store);
         self.agent_runner = runner;
         self
+    }
+
+    /// Sets how repositories are shown to clients. The default shows stored
+    /// repository URLs unchanged, which is right when there is no forge.
+    pub fn set_public_view(&mut self, public: PublicView) {
+        self.public = public;
+    }
+
+    /// What clients may see of the forge. Surfaces apply it to everything
+    /// they serialize.
+    pub fn public(&self) -> &PublicView {
+        &self.public
     }
 
     fn event_store(&self) -> Result<&Arc<dyn EventStore>> {
@@ -1532,7 +1547,7 @@ impl Factory {
                 .await?;
             attempt.log(format!(
                 "committed and pushed to {}",
-                project.repository_url
+                self.public.repository_name(&project.repository_url)
             ));
             self.persist_attempt(attempt).await?;
             Ok::<_, Error>(generated)
@@ -2321,6 +2336,44 @@ mod tests {
         assert!(attempt.error.as_deref().unwrap().contains("push"));
         assert_eq!(h.builder.calls(), 0);
         assert!(h.deployer.staged().is_empty());
+    }
+
+    #[tokio::test]
+    async fn push_log_names_the_repository_without_the_forge_host() {
+        let mut h = harness().await;
+        Arc::get_mut(&mut h.factory)
+            .expect("factory is not shared yet")
+            .set_public_view(PublicView::forgejo(
+                "http://192.168.178.6:30142",
+                Some("https://code.example.test"),
+            ));
+        let project = Project::new(
+            "notes",
+            "Notes",
+            "http://192.168.178.6:30142/workbench/workbench-notes.git",
+        );
+        h.store.insert_project(project.clone()).await.unwrap();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let attempt = wait_terminal(h.store.as_ref(), submitted.id).await;
+
+        let pushed = attempt
+            .logs
+            .iter()
+            .find(|line| line.message.starts_with("committed and pushed to"))
+            .expect("push log line");
+        assert_eq!(
+            pushed.message,
+            "committed and pushed to workbench/workbench-notes"
+        );
+        let stored = h.store.get_project(project.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.repository_url,
+            "http://192.168.178.6:30142/workbench/workbench-notes.git"
+        );
     }
 
     #[tokio::test]

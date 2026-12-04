@@ -27,6 +27,7 @@ import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { isAttempt, type Attempt } from "./attempts";
 import { useLiveAttempt, useLiveProject, useProjectDeleted } from "./live";
 import { isProject, type Project } from "./projects";
+import { RepositoryLink } from "./repositorylink";
 import { useFactoryRuntime } from "./runtime";
 import { useShell } from "./shell";
 import { useThreadListAdapter } from "./threads";
@@ -160,14 +161,7 @@ function ProjectCard({ project }: { project: Project }) {
         <span>{current.name}</span>
         <ProjectLink project={current} />
       </div>
-      <a
-        className="subtle"
-        href={current.repository_url}
-        target="_blank"
-        rel="noreferrer"
-      >
-        repository
-      </a>
+      <RepositoryLink className="subtle" reference={current.repository_url} />
     </Card>
   );
 }

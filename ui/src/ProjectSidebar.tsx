@@ -5,6 +5,7 @@ import {
   slugPreview,
   type Project,
 } from "./projects";
+import { RepositoryLink } from "./repositorylink";
 
 const DEFAULT_SLUG = "project";
 
@@ -231,9 +232,7 @@ export function ProjectSidebar({
       {active ? (
         <div className="projects-links">
           <AppLink url={active.url} />
-          <a href={active.repository_url} target="_blank" rel="noreferrer">
-            repository
-          </a>
+          <RepositoryLink reference={active.repository_url} />
         </div>
       ) : null}
     </aside>

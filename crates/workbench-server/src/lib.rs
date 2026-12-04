@@ -17,8 +17,8 @@ use workbench_adapters::{
 };
 use workbench_core::{
     AgentRunner, AuthService, BearerAuthenticator, BoardStore, ChatModel, Config,
-    ConversationStore, EventStore, Factory, Forge, ForgeClient, PostgresStore, PullRequests,
-    Repository, SessionAuthenticator, SessionStore, Store, WebhookProvider,
+    ConversationStore, EventStore, Factory, Forge, ForgeClient, PostgresStore, PublicView,
+    PullRequests, Repository, SessionAuthenticator, SessionStore, Store, WebhookProvider,
 };
 
 /// Composition root: everything the surfaces need, built once at startup.
@@ -173,6 +173,7 @@ impl Server {
             paths,
         )
         .with_events(event_store, runner);
+        factory.set_public_view(PublicView::new(config.forgejo()));
         factory.set_concurrency(config.concurrency());
         let factory = Arc::new(factory);
         factory.recover().await?;
