@@ -94,7 +94,7 @@ async fn attaching_a_repository_that_is_already_attached_does_not_leak_the_host(
         &router,
         Method::POST,
         "/api/projects",
-        Some(json!({ "repository_url": PUBLIC_CLONE_URL })),
+        Some(json!({ "name": "Attached", "repository_url": PUBLIC_CLONE_URL })),
     )
     .await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
