@@ -1,0 +1,6 @@
+{
+  "name": "workbench",
+  "kind": "static",
+  "entry": "index.html",
+  "description": "Build a 3-file static site: index.html, style.css, script.js that shows the current time."
+}
