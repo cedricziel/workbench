@@ -333,7 +333,7 @@ async fn attempts_are_listed_per_project_and_readable_by_id() {
 }
 
 #[tokio::test]
-async fn discovery_reports_the_modern_revision_and_refuses_legacy_handshakes() {
+async fn discovery_reports_the_modern_revision_and_supported_versions() {
     let (server, _dir, _db) = test_server().await;
     let handler = WorkbenchHandler::new(server.factory.clone());
 
