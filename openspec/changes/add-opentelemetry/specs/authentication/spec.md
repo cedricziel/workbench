@@ -6,9 +6,9 @@
 
 When OIDC mode is enabled, every HTTP route SHALL require authentication except
 `GET /api/health`, `GET /auth/login`, `GET /auth/callback`,
-`GET /auth/logout`, `POST /otlp/v1/traces`, and `POST /otlp/v1/logs`. This
-includes `/`, `/api/*`, `/mcp`, static assets, and `/apps/projects/*`.
-Unauthenticated API and MCP requests SHALL return `401` with a JSON `error` and
+and `GET /auth/logout`. This includes `/`, `/api/*`, `/mcp`, `/otlp/*`, static
+assets, and `/apps/projects/*`. Unauthenticated API, MCP, and `/otlp/*`
+requests SHALL return `401` with a JSON `error` and
 `WWW-Authenticate: Bearer`; unauthenticated browser navigation SHALL redirect to
 `/auth/login` with a local return path. No protected response body SHALL be
 served before authentication succeeds.
@@ -36,11 +36,13 @@ Bearer`
 - **WHEN** a client calls `GET /api/health` without a credential
 - **THEN** the response is `200` with status `ok`
 
-#### Scenario: Telemetry relay is public
+#### Scenario: Telemetry relay requires a credential
 
-- **WHEN** OIDC is enabled and a client posts to `/otlp/v1/traces` without a
-  credential
-- **THEN** the request reaches the relay instead of returning `401`
+- **WHEN** OIDC is enabled and a client posts to `/otlp/v1/traces` or
+  `/otlp/v1/logs` without a credential
+- **THEN** the response is `401` with a JSON `error` and `WWW-Authenticate:
+Bearer`
+- **AND** the request does not reach the collector
 
 #### Scenario: Authenticated request reaches the surface
 

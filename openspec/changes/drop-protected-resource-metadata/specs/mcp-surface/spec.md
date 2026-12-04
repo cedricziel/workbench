@@ -16,3 +16,32 @@ HTML login page, and `WWW-Authenticate` stays plain `Bearer` with no
 **Migration**: An MCP client authenticates with a static bearer token or a
 session cookie. Discovery metadata returns when a mode exists that can validate
 IdP tokens.
+
+## ADDED Requirements
+
+### Requirement: No protected-resource metadata
+
+`GET /.well-known/oauth-protected-resource` SHALL answer `404` in every auth
+mode (disabled, local, and OIDC). The route SHALL stay registered and public, so
+an unauthenticated discovery probe receives `404` and not a redirect to the
+login page. The `WWW-Authenticate` challenge SHALL stay a plain `Bearer`, with
+no `resource_metadata` parameter.
+
+#### Scenario: Discovery probe without a credential
+
+- **WHEN** OIDC is enabled and a client calls
+  `GET /.well-known/oauth-protected-resource` without a credential
+- **THEN** the response is `404`
+- **AND** it is not a redirect to `/auth/login`
+
+#### Scenario: Auth disabled
+
+- **WHEN** auth is disabled and a client calls
+  `GET /.well-known/oauth-protected-resource`
+- **THEN** the response is `404`
+
+#### Scenario: Challenge carries no metadata pointer
+
+- **WHEN** an unauthenticated client calls `/mcp` with OIDC enabled
+- **THEN** the response is `401` with `WWW-Authenticate: Bearer`
+- **AND** the header has no `resource_metadata` parameter

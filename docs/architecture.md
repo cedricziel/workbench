@@ -293,8 +293,9 @@ GET /auth/me        identity JSON (401 when anonymous)
 ```
 
 Everything else requires a credential except `/api/health` and the login
-routes. Browser navigation redirects to `/auth/login?return_to=<path>`; API and
-MCP requests get `401` with `WWW-Authenticate: Bearer`. Both credential types
+routes. Browser navigation redirects to `/auth/login?return_to=<path>`; API,
+MCP, and `/otlp/` requests get `401` with `WWW-Authenticate: Bearer` and a JSON
+error. Both credential types
 run through the same middleware; handlers only see an `Identity` extension.
 Deployed apps under `/apps/projects/*` are behind the same check.
 
@@ -755,8 +756,8 @@ body, and content type.
 | `502`  | Collector unreachable, or no answer within 10 s.                    |
 
 Neither route is in `auth::is_public`: with `WORKBENCH_AUTH=oidc` the browser's
-same-origin export carries the session cookie, and an unauthenticated request
-is redirected to login.
+same-origin export carries the session cookie. An unauthenticated request gets
+`401` with a plain `WWW-Authenticate: Bearer`, not a redirect to login.
 `instrument_request` skips `/otlp/`, so relayed exports are not server spans.
 
 **Console handoff.** When traces or logs are exported, `web::console_html`

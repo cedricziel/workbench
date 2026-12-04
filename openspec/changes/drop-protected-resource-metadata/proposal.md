@@ -29,11 +29,19 @@ No backwards compatibility: clients that read the metadata get `404`.
 
 ### Modified Capabilities
 
-- `mcp-surface`: removes the "Protected-resource metadata" requirement.
+- `mcp-surface`: removes the "Protected-resource metadata" requirement and
+  adds the `404`-in-every-mode behavior.
+- `authentication`: "Protected HTTP surfaces" answers `401` for the OTLP relay.
+
+## Dependencies
+
+- `add-opentelemetry` (unarchived) also modifies the `authentication`
+  requirement "Protected HTTP surfaces". Whichever change archives second
+  rebases its copy of that requirement.
 
 ## Impact
 
-- Specs: `mcp-surface`.
+- Specs: `mcp-surface`, `authentication`.
 - Code: `workbench-server` (`auth`, `web`) and its relay tests.
 
 ## Non-goals
