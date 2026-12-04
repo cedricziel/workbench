@@ -109,7 +109,7 @@ or a slug. Renaming changes only the display name; deleting is a soft delete
 that hides the project and its app URL while keeping its records, repository,
 and deployments.
 
-When authentication is enabled, `/.well-known/oauth-protected-resource` publishes the MCP resource and OIDC issuer for RFC 9728 clients.
+`/.well-known/oauth-protected-resource` is public and always returns `404`: the server does not publish RFC 9728 metadata, and MCP `401` responses carry a plain `WWW-Authenticate: Bearer`.
 
 `GET /mcp/server-card` publishes a Server Card (and `/.well-known/ai-catalog.json` an AI Catalog entry) so clients can discover the endpoint, protocol version, and repository before connecting.
 

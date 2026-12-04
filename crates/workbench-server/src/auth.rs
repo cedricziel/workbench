@@ -192,8 +192,6 @@ fn is_public(path: &str) -> bool {
                 | "/auth/logout"
                 | "/webhooks/forgejo"
                 | "/webhooks/github"
-                | "/otlp/v1/traces"
-                | "/otlp/v1/logs"
                 | "/mcp/server-card"
                 | "/.well-known/ai-catalog.json"
                 | "/.well-known/oauth-protected-resource"
@@ -283,6 +281,7 @@ mod tests {
             "/auth/logout",
             "/webhooks/forgejo",
             "/webhooks/github",
+            "/.well-known/oauth-protected-resource",
             "/manifest.webmanifest",
             "/sw.js",
             "/icons/icon-192.png",
@@ -298,6 +297,8 @@ mod tests {
             "/webhooks/gitlab",
             "/assets/index.js",
             "/icons",
+            "/otlp/v1/traces",
+            "/otlp/v1/logs",
         ] {
             assert!(!is_public(path), "{path}");
         }

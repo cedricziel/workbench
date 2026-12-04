@@ -231,20 +231,10 @@ fn embedded_file(dir: &Dir<'static>, path: &str, cache_control: &'static str) ->
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// RFC 9728 protected-resource metadata for MCP authorization discovery.
-async fn oauth_protected_resource(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let Some(base) = public_base(&headers) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(issuer) = state.auth.as_ref().and_then(|auth| auth.issuer()) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let document = json!({
-        "resource": format!("{base}/mcp"),
-        "authorization_servers": [issuer],
-        "bearer_methods_supported": ["header"]
-    });
-    public_json(&headers, "application/json", document)
+/// Not published: the route stays so discovery probes get a clean 404 instead
+/// of falling through the auth middleware to the HTML login redirect.
+async fn oauth_protected_resource() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
 /// Public, cacheable identity and connection metadata for this server.

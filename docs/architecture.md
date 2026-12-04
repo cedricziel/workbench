@@ -564,7 +564,7 @@ Agent, skill, and trigger management (`list`, `create`, `get`, `update`,
 (`list_deliveries`, `get_delivery`, `list_runs`, `get_run`) are generated from
 the same registry. Webhook ingress has no MCP tool.
 
-With authentication enabled, `GET /.well-known/oauth-protected-resource` names the MCP resource and OIDC issuer. `GET /mcp/server-card` publishes the Server Card and `/.well-known/ai-catalog.json` points at it; both are public, cacheable, and derived from the request host. When a client declares `io.modelcontextprotocol/tasks`, `submit_attempt` and `start_work_item` materialize an in-process task backed by the durable attempt; `tasks/get` polls it, `tasks/cancel` is cooperative, and `wait_for_attempt` remains the fallback. Prompts (`ship_feature`, `fix_failed_attempt`, `triage_board`, `review_deployment`) are user-invoked workflows over the same tools and resources.
+`GET /.well-known/oauth-protected-resource` is public and always returns `404`; the route stays registered so a discovery probe gets a clean `404` instead of the login redirect. `GET /mcp/server-card` publishes the Server Card and `/.well-known/ai-catalog.json` points at it; both are public, cacheable, and derived from the request host. When a client declares `io.modelcontextprotocol/tasks`, `submit_attempt` and `start_work_item` materialize an in-process task backed by the durable attempt; `tasks/get` polls it, `tasks/cancel` is cooperative, and `wait_for_attempt` remains the fallback. Prompts (`ship_feature`, `fix_failed_attempt`, `triage_board`, `review_deployment`) are user-invoked workflows over the same tools and resources.
 
 Resources mirror the same state without a tool call. `workbench://projects`,
 `workbench://deliveries`, `workbench://agents`, `workbench://triggers`, and
@@ -754,9 +754,9 @@ body, and content type.
 | `413`  | Body over 1 MiB (`MAX_RELAY_BODY`).                                 |
 | `502`  | Collector unreachable, or no answer within 10 s.                    |
 
-Both routes are in `auth::is_public`, so they work with `WORKBENCH_AUTH=oidc`.
-The trade-off is deliberate: anyone who can reach the server can push up to
-1 MiB per request to the collector, and there is no rate limit yet.
+Neither route is in `auth::is_public`: with `WORKBENCH_AUTH=oidc` the browser's
+same-origin export carries the session cookie, and an unauthenticated request
+is redirected to login.
 `instrument_request` skips `/otlp/`, so relayed exports are not server spans.
 
 **Console handoff.** When traces or logs are exported, `web::console_html`

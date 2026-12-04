@@ -185,7 +185,7 @@ async fn unreachable_collector_is_a_bad_gateway() {
 }
 
 #[tokio::test]
-async fn relay_is_public_when_oidc_is_enabled() {
+async fn relay_needs_a_session_when_oidc_is_enabled() {
     let (endpoint, collector) = collector().await;
     let (server, _dir, _db) = test_server().await;
     let server = server.with_telemetry(&config(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint)]));
@@ -206,13 +206,22 @@ async fn relay_is_public_when_oidc_is_enabled() {
     )));
     let router = web::router(state);
 
-    let response = router
-        .clone()
-        .oneshot(export("/otlp/v1/traces", "application/json", "{}"))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    assert_eq!(collector.received.lock().unwrap().len(), 1);
+    for path in ["/otlp/v1/traces", "/otlp/v1/logs"] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND, "{path}");
+    }
+    assert!(collector.received.lock().unwrap().is_empty());
 
     let protected = router
         .oneshot(
