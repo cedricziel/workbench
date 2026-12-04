@@ -941,6 +941,14 @@ mod tests {
     }
 
     #[test]
+    fn slugify_checks_the_length_after_pushing_a_character() {
+        // The UI mirror in ui/src/projects.test.ts pins the same vector.
+        let slug = slugify(&format!("{} b", "a".repeat(47)));
+        assert_eq!(slug, format!("{}-b", "a".repeat(47)));
+        assert_eq!(slug.len(), 49);
+    }
+
+    #[test]
     fn project_new_derives_identity_and_url() {
         let project = Project::new("coffee-shop", "Coffee Shop", "file:///repos/coffee-shop");
         assert_eq!(project.slug, "coffee-shop");

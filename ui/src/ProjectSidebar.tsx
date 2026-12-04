@@ -1,6 +1,10 @@
 import { useState, type FormEvent } from "react";
 import { AppLink } from "./applink";
-import { slugPreview, type Project } from "./projects";
+import {
+  slugAllocationPreview,
+  slugPreview,
+  type Project,
+} from "./projects";
 
 const DEFAULT_SLUG = "project";
 
@@ -37,11 +41,16 @@ export function ProjectSidebar({
   const active = projects.find((project) => project.id === activeId);
 
   const canCreate = draft.trim() !== "";
-  const slug = slugPreview(draft) || DEFAULT_SLUG;
+  const base = slugPreview(draft) || DEFAULT_SLUG;
+  const slug = slugAllocationPreview(
+    draft,
+    projects.map((project) => project.slug),
+  );
+  const slugHint = slug === base ? slug : `${slug} (${base} is taken)`;
   const helper =
     createError ??
     (canCreate
-      ? `slug: ${slug} — the app will live at /apps/projects/${slug}/`
+      ? `slug: ${slugHint} — the app will live at /apps/projects/${slug}/`
       : "Enter a name to create the project.");
 
   async function create(event: FormEvent) {

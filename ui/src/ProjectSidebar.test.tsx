@@ -77,9 +77,26 @@ describe("ProjectSidebar create form", () => {
       "slug: coffee — the app will live at /apps/projects/coffee/",
     );
 
-    fireEvent.change(input(), { target: { value: "Coffee Shop!" } });
+    fireEvent.change(input(), { target: { value: "Tea Shop!" } });
     expect(helper()?.textContent).toBe(
-      "slug: coffee-shop — the app will live at /apps/projects/coffee-shop/",
+      "slug: tea-shop — the app will live at /apps/projects/tea-shop/",
+    );
+  });
+
+  it("previews the suffixed slug when the name's slug is taken, without an error state", () => {
+    render(<Harness onCreate={async () => null} />);
+    fireEvent.change(input(), { target: { value: "Coffee Shop" } });
+    expect(helper()?.textContent).toBe(
+      "slug: coffee-shop-2 (coffee-shop is taken) — the app will live at /apps/projects/coffee-shop-2/",
+    );
+    expect(helper()).not.toHaveClass("invalid");
+    expect(helper()).not.toHaveAttribute("role");
+    expect(input()).not.toHaveAttribute("aria-invalid");
+    expect(create()).toBeEnabled();
+
+    fireEvent.change(input(), { target: { value: "Tea Shop" } });
+    expect(helper()?.textContent).toBe(
+      "slug: tea-shop — the app will live at /apps/projects/tea-shop/",
     );
   });
 

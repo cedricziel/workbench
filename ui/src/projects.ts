@@ -62,15 +62,42 @@ export function listProjectAttempts(projectId: string): Promise<Attempt[]> {
 }
 
 const MAX_SLUG_LEN = 48;
+const DEFAULT_SLUG = "project";
 
 /** Mirrors `slugify` in workbench-core so the preview matches the server. */
 export function slugPreview(name: string): string {
-  return name
-    .replace(/[^A-Za-z0-9]+/g, "-")
-    .toLowerCase()
-    .replace(/^-+/, "")
-    .slice(0, MAX_SLUG_LEN)
-    .replace(/-+$/, "");
+  let out = "";
+  let pendingDash = false;
+  for (const ch of name) {
+    if (/[A-Za-z0-9]/.test(ch)) {
+      if (pendingDash && out !== "") out += "-";
+      pendingDash = false;
+      out += ch.toLowerCase();
+    } else {
+      pendingDash = true;
+    }
+    if (out.length >= MAX_SLUG_LEN) break; // after the push, as in Rust
+  }
+  return out.replace(/-+$/, "");
+}
+
+function truncateSlug(base: string, maxLen: number): string {
+  return base.length <= maxLen ? base : base.slice(0, maxLen).replace(/-+$/, "");
+}
+
+/** Mirrors `allocate_slug`: first free slug, then -2, -3, …, stem shrunk to fit the suffix. */
+export function slugAllocationPreview(
+  name: string,
+  taken: Iterable<string>,
+): string {
+  const takenSet = new Set(taken);
+  const base = slugPreview(name) || DEFAULT_SLUG;
+  if (!takenSet.has(base)) return base;
+  for (let n = 2; ; n++) {
+    const suffix = `-${n}`;
+    const candidate = `${truncateSlug(base, MAX_SLUG_LEN - suffix.length)}${suffix}`;
+    if (!takenSet.has(candidate)) return candidate;
+  }
 }
 
 export function createProject(name: string): Promise<Project> {
