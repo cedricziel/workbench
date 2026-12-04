@@ -203,10 +203,34 @@ fn is_host_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '.' || c == '-'
 }
 
+/// Whether `before` ends in a JSON string escape (`\n`, `\"`, `\u001b`, ...).
+/// Responses are scrubbed as serialized text, where the character after a
+/// line break is preceded by the letter of its escape, not by a boundary.
+/// A literal backslash followed by a letter counts too: over-redacting there
+/// is fine, leaving an address visible is not.
+fn ends_with_json_escape(before: &str) -> bool {
+    let bytes = before.as_bytes();
+    let simple = |tail: &[u8]| {
+        matches!(
+            tail,
+            [
+                b'\\',
+                b'n' | b'r' | b't' | b'b' | b'f' | b'"' | b'\\' | b'/'
+            ]
+        )
+    };
+    let unicode = |tail: &[u8]| match tail {
+        [b'\\', b'u', hex @ ..] => hex.len() == 4 && hex.iter().all(u8::is_ascii_hexdigit),
+        _ => false,
+    };
+    simple(&bytes[bytes.len().saturating_sub(2)..])
+        || unicode(&bytes[bytes.len().saturating_sub(6)..])
+}
+
 /// Replaces `needle` in `text` where it stands alone: the character before it
-/// is not a host character, and, when `check_end` is set, neither is the one
-/// after it. A `.` after the needle ends a sentence unless a label follows it
-/// (`192.168.178.6.example.com`).
+/// is not a host character (or is the tail of a JSON escape), and, when
+/// `check_end` is set, neither is the one after it. A `.` after the needle
+/// ends a sentence unless a label follows it (`192.168.178.6.example.com`).
 fn replace_whole(text: &str, needle: &str, with: &str, check_end: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
@@ -215,7 +239,8 @@ fn replace_whole(text: &str, needle: &str, with: &str, check_end: bool) -> Strin
         let before_ok = text[..start]
             .chars()
             .next_back()
-            .is_none_or(|c| !is_host_char(c));
+            .is_none_or(|c| !is_host_char(c))
+            || ends_with_json_escape(&text[..start]);
         let mut after = text[end..].chars();
         let after_ok = !check_end
             || match after.next() {
@@ -419,6 +444,7 @@ mod tests {
             "Failed to connect to 192.168.178.6 port 30142".to_string(),
             "192.168.178.6:30142 192.168.178.6 [forge] [forge]0".to_string(),
             format!("{INTERNAL}/{INTERNAL}/a.git"),
+            r"line1\n192.168.178.6:30142 unreachable\t192.168.178.6".to_string(),
         ];
         for view in [
             PublicView::forgejo(INTERNAL, None),
@@ -428,6 +454,32 @@ mod tests {
             for text in &samples {
                 let once = view.scrub(text);
                 assert_eq!(view.scrub(&once), once, "not idempotent for {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn scrub_redacts_an_address_after_a_json_escape() {
+        for view in [
+            PublicView::forgejo(INTERNAL, None),
+            PublicView::forgejo(INTERNAL, Some(PUBLIC)),
+        ] {
+            for escape in [
+                r"\n", r"\r", r"\t", r"\b", r"\f", r"\u001b", r"\\", r"\/", "\\\"",
+            ] {
+                for address in [
+                    "192.168.178.6:30142 unreachable",
+                    "192.168.178.6 unreachable",
+                    "192.168.178.6:30142/workbench/x.git",
+                    "http://192.168.178.6:30142/workbench/x.git",
+                ] {
+                    let text = format!("line1{escape}{address}");
+                    assert_no_internal(&view.scrub(&text));
+                }
+            }
+            // A host continuation behind an escape is still a longer host.
+            for text in [r"line1\nx192.168.178.6", r"line1\n192.168.178.60"] {
+                assert_eq!(view.scrub(text), text);
             }
         }
     }

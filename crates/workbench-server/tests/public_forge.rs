@@ -162,3 +162,50 @@ async fn mcp_results_never_carry_the_internal_host() {
         assert_no_internal_forge(tool, &result.to_string());
     }
 }
+
+/// Text a failed clone leaves behind: the address starts a line, so in the
+/// serialized JSON body it is preceded by the escape `\n`, not by a newline.
+fn multiline_forge_text() -> String {
+    format!(
+        "cloning failed\n192.168.178.6:30142 unreachable\n192.168.178.6 refused\n\
+         tab\t192.168.178.6:30142/x\ncloning failed\n{INTERNAL_CLONE_URL}\n{INTERNAL_FORGE}/api/v1/repos"
+    )
+}
+
+async fn seed_multiline_attempt(
+    server: &workbench_server::Server,
+    project: &workbench_core::Project,
+) -> uuid::Uuid {
+    let mut attempt = workbench_core::Attempt::new(project, "multiline");
+    attempt.log(multiline_forge_text());
+    attempt.error = Some(multiline_forge_text());
+    let id = attempt.id;
+    server
+        .factory
+        .store()
+        .insert_attempt(attempt)
+        .await
+        .expect("seed attempt");
+    id
+}
+
+#[tokio::test]
+async fn an_address_that_starts_a_line_is_redacted_in_the_serialized_body() {
+    let (server, project, _attempt, _dir, _db) = forge_server(Some(PUBLIC_FORGE)).await;
+    let id = seed_multiline_attempt(&server, &project).await;
+
+    let body = get_text(&server.router(), &format!("/api/attempts/{id}")).await;
+    assert!(body.contains(r"\n"), "fixture lost its escapes: {body}");
+    assert_no_internal_forge("GET /api/attempts/{id}", &body);
+
+    let toolset = Toolset::new(server.factory.clone());
+    let result = toolset
+        .call("get_attempt", json!({ "id": id }))
+        .await
+        .unwrap();
+    assert_no_internal_forge("get_attempt", &result.to_string());
+    assert_no_internal_forge(
+        "get_attempt content text",
+        result["content"][0]["text"].as_str().unwrap(),
+    );
+}
