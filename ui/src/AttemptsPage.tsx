@@ -201,9 +201,50 @@ function AttemptsOverview({ project }: { project: Project }) {
   );
 }
 
-function firstLine(text: string, max = 140): string {
-  const line = text.trim().split("\n")[0];
+/**
+ * One short line of an attempt error for the headline. The raw text can carry
+ * a provider response body, so URLs are removed and the rest is capped.
+ */
+function headlineOf(error: string, max = 140): string {
+  const line = (error.trim().split("\n")[0] ?? "")
+    .replace(/https?:\/\/\S*/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+function BuildFailure({
+  error,
+  note,
+  retrying,
+  onRetry,
+}: {
+  error?: string | null;
+  note: string | null;
+  retrying: boolean;
+  onRetry: () => void;
+}) {
+  useEffect(() => {
+    if (error) console.error("attempts: attempt failed", error);
+  }, [error]);
+  const reason = error ? headlineOf(error) : "";
+  return (
+    <ErrorPanel
+      headline={reason ? `Build failed: ${reason}` : "Build failed."}
+      cause="The full output is in the log below."
+      note={note}
+      action={
+        <button
+          type="button"
+          className="btn secondary"
+          disabled={retrying}
+          onClick={onRetry}
+        >
+          Retry attempt
+        </button>
+      }
+    />
+  );
 }
 
 function AttemptDetail({
@@ -314,13 +355,11 @@ function AttemptDetail({
       .finally(() => setRetrying(false));
   };
 
-  const deployed = attempt.stage === "deployed" || Boolean(attempt.deployment);
-
   return (
     <>
       <div className="page-head">
         {back}
-        <AppButton url={project.url} deployed={deployed} />
+        <AppButton url={project.url} deployed />
       </div>
 
       <div className="detail-head">
@@ -356,24 +395,11 @@ function AttemptDetail({
       <StageTimeline stage={attempt.stage} />
 
       {attempt.stage === "failed" ? (
-        <ErrorPanel
-          headline={
-            attempt.error
-              ? `Build failed: ${firstLine(attempt.error)}`
-              : "Build failed."
-          }
-          cause="The full output is in the log below."
+        <BuildFailure
+          error={attempt.error}
           note={retryNote}
-          action={
-            <button
-              type="button"
-              className="btn secondary"
-              disabled={retrying}
-              onClick={retryAttempt}
-            >
-              Retry attempt
-            </button>
-          }
+          retrying={retrying}
+          onRetry={retryAttempt}
         />
       ) : null}
 

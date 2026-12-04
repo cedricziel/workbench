@@ -347,6 +347,40 @@ describe("AttemptsPage", () => {
     expect(screen.queryByText("not deployed yet")).not.toBeInTheDocument();
   });
 
+  it("offers a working 'open app' on a failed attempt when the app answers 200", async () => {
+    renderPage("attempt-1");
+    await screen.findByText("add a menu page");
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(project.url, { method: "HEAD" }),
+    );
+    expect(screen.getByText("open app")).toHaveAttribute("href", project.url);
+    expect(screen.queryByText("not deployed yet")).not.toBeInTheDocument();
+  });
+
+  it("disables 'open app' with its reason on a failed attempt when the app answers 404", async () => {
+    appStatus = 404;
+    renderPage("attempt-1");
+    const control = await screen.findByText("not deployed yet");
+    expect(control).toHaveAttribute("aria-disabled", "true");
+    expect(control).toHaveAttribute("title", expect.stringMatching(/first successful deployment/));
+    expect(screen.queryByText("open app")).not.toBeInTheDocument();
+  });
+
+  it("keeps URLs and the raw error out of the failure headline", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const raw =
+      "generation failed:   provider 502 from https://api.example.com/v1/messages?key=abc {\"error\":\"overloaded\"}\nsecond line";
+    attempts = [{ ...failed, error: raw, logs: [{ at: "2026-01-01T10:00:00Z", message: "attempt queued" }] }];
+    const { container } = renderPage("attempt-1");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/^Build failed: generation failed: provider 502 from/);
+    expect(container.textContent).not.toMatch(/https?:|example\.com/);
+    expect(container.textContent).not.toContain(raw);
+    expect(container.textContent).not.toContain("second line");
+    expect(consoleError).toHaveBeenCalledWith("attempts: attempt failed", raw);
+    consoleError.mockRestore();
+  });
+
   it("keeps 'open app' disabled while a deployed app still answers 404", async () => {
     appStatus = 404;
     attempts = [{ ...running, stage: "deployed" }];
