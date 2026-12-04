@@ -71,7 +71,8 @@ provisioning one: `POST /api/projects` with `repository_url`. The active adapter
 validates the URL — the configured forge host, or an absolute local path when no
 forge is configured — and the project records `repository_origin: "attached"`.
 Attempts never write the repository's default branch; each pushes `attempt/<id>`
-for a person to review and merge.
+for a person to review and merge. A repository workbench provisions starts with
+its default branch (`main`), which no attempt moves.
 Attaching never creates or deletes the repository, and deleting the project
 leaves the repository in place.
 

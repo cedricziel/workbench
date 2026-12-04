@@ -77,7 +77,10 @@ impl Workspace for GitWorkspace {
                         "fetch pull request",
                     )
                     .await?;
-                let base = request.base_ref.as_deref().unwrap_or("main");
+                let base = request
+                    .base_ref
+                    .as_deref()
+                    .unwrap_or(workbench_core::DEFAULT_BRANCH);
                 source
                     .git
                     .run(

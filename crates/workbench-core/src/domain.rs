@@ -7,6 +7,10 @@ use uuid::Uuid;
 pub type ProjectId = Uuid;
 pub type AttemptId = Uuid;
 
+/// Default branch of a repository workbench provisions. Provisioning creates it
+/// so it exists before the first attempt; attempts never move it.
+pub const DEFAULT_BRANCH: &str = "main";
+
 /// Branch an attempt's commit is pushed to. Attempts never write to a
 /// repository's default branch; integration is a human or merge step.
 pub fn attempt_branch(attempt: AttemptId) -> String {

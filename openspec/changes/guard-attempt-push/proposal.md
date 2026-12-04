@@ -21,14 +21,25 @@ attaching the repository it is built from.
   repository and the deploy script forwards it. Unset refuses nothing.
 - The attempt log names the branch it pushed to.
 
+- **Provisioned repositories have a default branch.** Provisioning creates
+  `main` (the shared `DEFAULT_BRANCH`) so it exists before the first attempt:
+  Forgejo repositories are created with `auto_init` and `default_branch`; local
+  bare repositories get `main` on an empty-tree commit with no files. Pull
+  requests and workspace checkouts that name `main` therefore always find it.
+  An attempt never moves it.
+
 No backwards compatibility: a repository that previously accumulated attempts
-on its default branch now accumulates `attempt/<id>` branches, and an empty
-repository keeps no default branch until someone merges one.
+on its default branch now keeps that branch at its provisioning commit and
+accumulates `attempt/<id>` branches beside it. Existing managed repositories
+that were provisioned without a default branch are not repaired; a fresh data
+directory and forge organisation is the upgrade path.
 
 ## Impact
 
 - Specs: `project-repositories`.
-- Code: `workbench-adapters` (`git`, `forgejo`), `workbench-core` (`config`,
+- Code: `workbench-adapters` (`git`, `forgejo`, `local_repository`), `workbench-core` (`config`,
   `domain`, `factory` log line), `workbench-server` wiring,
   `.forgejo/workflows/ci.yml`, `scripts/deploy-truenas.sh`.
-- Deploy semantics are unchanged: the deployer serves the local artifact.
+- Deploy semantics are unchanged: the deployer serves the local artifact. The
+  initial Forgejo commit holds a `README.md`, which the template agent
+  overwrites.

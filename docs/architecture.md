@@ -257,8 +257,13 @@ An attempt on any project commits on top of the repository's default branch and
 pushes `attempt/<id>`; the default branch is never written, whatever it is
 called, so an attached repository only changes through a branch a person can
 review and merge. `commit_and_push` builds its push target in one place and
-refuses any ref outside `refs/heads/attempt/`. The generated app is still served
-from the local build artifact, so the push does not change what is deployed.
+refuses any ref outside `refs/heads/attempt/`. A managed repository is
+provisioned with its default branch (`DEFAULT_BRANCH`, `main`): Forgejo creates
+it with `auto_init` and `default_branch`, and the local adapter points `main` at
+an empty-tree commit. Pull requests and workspace checkouts name that branch, so
+it exists before the first attempt, and no attempt moves it. The generated app
+is still served from the local build artifact, so the push does not change what
+is deployed.
 
 The repository workbench is built from is the one repository that must never be
 attached: an attempt's generated files would land in workbench's own source.
@@ -711,7 +716,8 @@ Worktrees, builds, and deployments are siblings, never inside a worktree, so
   error).
 - An attempt never writes a repository's default branch, whatever it is called:
   the push target is built in one place and refuses any ref outside
-  `refs/heads/attempt/`. Integrating `attempt/<id>` is a human or merge step.
+  `refs/heads/attempt/`. Integrating `attempt/<id>` is a human or merge step, and the
+  provisioned `main` is never moved by an attempt.
 - If the repository push fails, the attempt fails and the project stays
   readable and usable for later attempts.
 - A soft-deleted project disappears from lists, lookups, attempt reads, health

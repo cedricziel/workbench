@@ -1,5 +1,43 @@
 ## MODIFIED Requirements
 
+### Requirement: Repository provisioning
+
+Creating a project SHALL provision a git repository for it and record the
+repository URL on the project. The repository name SHALL be the configured
+prefix followed by the project slug. The provisioned repository SHALL have a
+default branch named `main` from the moment it is created, before any attempt
+runs; the Forgejo adapter SHALL create it with `auto_init` and
+`default_branch`, and the local adapter SHALL point `main` at a commit over the
+empty tree. If repository provisioning fails, project creation SHALL fail and
+no project SHALL be recorded.
+
+#### Scenario: Project creation provisions a repository
+
+- **WHEN** a project with slug `coffee-shop` is created
+- **THEN** a repository exists for that project
+- **AND** the project response contains a non-empty `repository_url` that
+  identifies that repository
+
+#### Scenario: Provisioning failure creates no project
+
+- **WHEN** the repository backend rejects repository creation
+- **THEN** the project creation request returns an error
+- **AND** listing projects does not show the failed project
+
+#### Scenario: A provisioned repository has a default branch
+
+- **WHEN** a project is created and no attempt has run
+- **THEN** the repository has a `main` branch
+- **AND** under the local adapter that branch holds no files and cloning the
+  repository succeeds with an empty worktree
+
+#### Scenario: Pull requests and workspaces find main after attempts only
+
+- **WHEN** a project has only ever run attempts and a code workspace is opened
+  and published
+- **THEN** the workspace checkout is based on `main` and the pull request is
+  opened against `main`, which exists
+
 ### Requirement: Every attempt commits and pushes
 
 Each successful attempt SHALL write its generated files into a working tree
@@ -13,8 +51,10 @@ Build artifacts, deployment output, and database files SHALL NOT be committed.
 #### Scenario: First attempt creates an initial commit
 
 - **WHEN** the first attempt on a project succeeds
-- **THEN** the repository contains the branch `attempt/<attempt id>` with one
-  commit holding the generated project files
+- **THEN** the repository contains the branch `attempt/<attempt id>` whose
+  commit holds the generated project files and has the default branch's commit
+  as its parent
+- **AND** the default branch points at the same commit as before the attempt
 - **AND** no other branch was created or updated by the attempt
 
 #### Scenario: A default branch with any name is left alone
@@ -29,7 +69,7 @@ Build artifacts, deployment output, and database files SHALL NOT be committed.
 - **WHEN** a second attempt on the same project generates identical content and
   succeeds
 - **THEN** the repository contains two `attempt/<id>` branches, each with its
-  own commit
+  own commit on top of the unmoved default branch
 
 #### Scenario: Commit maps to an attempt
 
@@ -55,8 +95,9 @@ require no credentials or network access.
 #### Scenario: Local repository holds the attempt history
 
 - **WHEN** two attempts succeed under the local adapter
-- **THEN** reading the bare repository with a git client shows both commits, one
-  on each `attempt/<id>` branch
+- **THEN** reading the bare repository with a git client shows `main` at its
+  provisioning commit and both attempt commits, one on each `attempt/<id>`
+  branch
 
 ## ADDED Requirements
 

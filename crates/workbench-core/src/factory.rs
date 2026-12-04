@@ -485,7 +485,7 @@ impl Factory {
         })?;
         let request = NewPullRequest {
             branch: branch.clone(),
-            base: "main".into(),
+            base: crate::domain::DEFAULT_BRANCH.into(),
             title: title.to_string(),
             body: body.to_string(),
         };

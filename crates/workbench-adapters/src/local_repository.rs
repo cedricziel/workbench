@@ -1,7 +1,10 @@
 use crate::git::{clone_into, commit_and_push, GitRunner};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
-use workbench_core::{AttemptId, Error, Project, Repository, Result};
+use workbench_core::{AttemptId, Error, Project, Repository, Result, DEFAULT_BRANCH};
+
+/// Object id of git's empty tree, which every repository knows without storing.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// Credential-free repository adapter backed by bare repositories on disk.
 /// Every project gets `<root>/<slug>.git`, cloned over `file://` URLs.
@@ -20,6 +23,37 @@ impl LocalRepository {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Points the default branch at a commit over the empty tree, so the
+    /// branch exists and clones check out no files.
+    async fn create_default_branch(&self, repo: &Path) -> Result<()> {
+        let commit = self
+            .git
+            .run(
+                Some(repo),
+                &[
+                    "-c",
+                    "user.name=workbench",
+                    "-c",
+                    "user.email=workbench@localhost",
+                    "commit-tree",
+                    EMPTY_TREE,
+                    "-m",
+                    "initial commit",
+                ],
+                "commit-tree",
+            )
+            .await?;
+        let reference = format!("refs/heads/{DEFAULT_BRANCH}");
+        self.git
+            .run(
+                Some(repo),
+                &["update-ref", &reference, commit.trim()],
+                "update-ref",
+            )
+            .await?;
+        Ok(())
     }
 
     fn repo_path(&self, slug: &str) -> PathBuf {
@@ -45,13 +79,11 @@ impl Repository for LocalRepository {
         let path_str = path
             .to_str()
             .ok_or_else(|| Error::Repository(format!("repository path is not utf-8: {path:?}")))?;
+        let initial_branch = format!("--initial-branch={DEFAULT_BRANCH}");
         self.git
-            .run(
-                None,
-                &["init", "--bare", "--initial-branch=main", path_str],
-                "init",
-            )
+            .run(None, &["init", "--bare", &initial_branch, path_str], "init")
             .await?;
+        self.create_default_branch(&path).await?;
         let absolute = std::fs::canonicalize(&path).map_err(|err| {
             Error::Repository(format!(
                 "repository {} is unreadable: {err}",
@@ -190,6 +222,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provisioning_leaves_an_empty_default_branch_that_clones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repository, worktrees, _, _) = layout(dir.path());
+        let (project, bare) = project(&repository, "notes").await;
+
+        assert_eq!(
+            git(&bare, &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/main"
+        );
+        assert_eq!(git(&bare, &["rev-list", "--count", "main"]), "1");
+        assert_eq!(git(&bare, &["ls-tree", "-r", "--name-only", "main"]), "");
+
+        let worktree = worktrees.join("fresh");
+        repository.checkout(&project, &worktree).await.unwrap();
+        assert_eq!(git(&worktree, &["symbolic-ref", "--short", "HEAD"]), "main");
+        let files: Vec<_> = std::fs::read_dir(&worktree)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(files, vec![std::ffi::OsString::from(".git")]);
+    }
+
+    #[tokio::test]
     async fn provision_creates_a_bare_repository_with_a_file_url() {
         let dir = tempfile::tempdir().unwrap();
         let (repository, _, _, _) = layout(dir.path());
@@ -220,7 +275,6 @@ mod tests {
             .commit_and_push(&project, attempt, &worktree, "add a page")
             .await
             .unwrap();
-        git(&worktree, &["push", "origin", "HEAD:refs/heads/main"]);
         let main_head = git(&bare, &["rev-parse", "main"]);
 
         tokio::fs::write(worktree.join("index.html"), "<h1>two</h1>")
@@ -249,10 +303,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_commit_lands_on_the_attempt_branch_and_never_on_main() {
+    async fn first_commit_lands_on_the_attempt_branch_and_never_moves_main() {
         let dir = tempfile::tempdir().unwrap();
         let (repository, worktrees, _, _) = layout(dir.path());
         let (project, bare) = project(&repository, "notes").await;
+        let main_head = git(&bare, &["rev-parse", "main"]);
         let attempt = AttemptId::new_v4();
         let worktree = worktrees.join(attempt.to_string());
 
@@ -269,9 +324,11 @@ mod tests {
         let branch = format!("attempt/{attempt}");
         assert_eq!(
             git(&bare, &["for-each-ref", "--format=%(refname)"]),
-            format!("refs/heads/{branch}")
+            format!("refs/heads/attempt/{attempt}\nrefs/heads/main")
         );
-        assert_eq!(git(&bare, &["rev-list", "--count", &branch]), "1");
+        assert_eq!(git(&bare, &["rev-parse", "main"]), main_head);
+        assert_eq!(git(&bare, &["rev-parse", &format!("{branch}^")]), main_head);
+        assert_eq!(git(&bare, &["rev-list", "--count", &branch]), "2");
         let message = git(&bare, &["log", &branch, "--format=%s"]);
         assert!(message.contains(&attempt.to_string()), "{message}");
         assert!(message.contains("add a page"), "{message}");
@@ -351,6 +408,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (repository, worktrees, _, _) = layout(dir.path());
         let (project, bare) = project(&repository, "notes").await;
+        let main_head = git(&bare, &["rev-parse", "main"]);
 
         for _ in 0..2 {
             let attempt = AttemptId::new_v4();
@@ -365,15 +423,20 @@ mod tests {
                 .unwrap();
 
             let branch = format!("attempt/{attempt}");
-            assert_eq!(git(&bare, &["rev-list", "--count", &branch]), "1");
-            let message = git(&bare, &["log", &branch, "--format=%s"]);
+            assert_eq!(git(&bare, &["rev-list", "--count", &branch]), "2");
+            let message = git(&bare, &["log", &branch, "-1", "--format=%s"]);
             assert!(message.contains(&attempt.to_string()), "{message}");
         }
 
+        assert_eq!(git(&bare, &["rev-parse", "main"]), main_head);
         let refs = git(&bare, &["for-each-ref", "--format=%(refname)"]);
-        assert_eq!(refs.lines().count(), 2, "{refs}");
-        assert!(
-            refs.lines().all(|r| r.starts_with("refs/heads/attempt/")),
+        assert_eq!(refs.lines().count(), 3, "{refs}");
+        assert!(refs.lines().any(|r| r == "refs/heads/main"), "{refs}");
+        assert_eq!(
+            refs.lines()
+                .filter(|r| r.starts_with("refs/heads/attempt/"))
+                .count(),
+            2,
             "{refs}"
         );
     }

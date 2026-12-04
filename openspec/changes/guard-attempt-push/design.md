@@ -12,6 +12,27 @@ is forced.
 
 `publish_branch` (code workspaces) keeps its own `main`/`master` refusal.
 
+## The default branch exists from provisioning
+
+Pushing attempts to a branch means nothing writes the default branch any more,
+so a managed repository would have none, while pull requests
+(`factory.rs`) and workspace bases (`workspace.rs`) name `main`. Forgejo's API
+cannot settle this: it reports `default_branch: "main"` with `empty: true` for a
+repository with no branches, so resolving the default branch would still point
+at a ref that does not exist. Provisioning therefore creates the branch.
+
+- `workbench_core::DEFAULT_BRANCH` (`"main"`) is the one name, used by
+  provisioning, the pull request base, and the workspace base fallback.
+- Forgejo: the create body sends `auto_init: true` and
+  `default_branch: DEFAULT_BRANCH`. The initial commit holds a `README.md`; the
+  template agent overwrites its own `README.md`, and the builder copies the
+  worktree, so the served artifact is the same.
+- Local: `init --bare --initial-branch=main`, then `commit-tree` over the empty
+  tree and `update-ref refs/heads/main`. No files, so a fresh clone checks out
+  an empty worktree exactly as before.
+- Attached repositories are not touched; they already have a default branch, and
+  an empty one still falls back to `checkout -b main` in `clone_into`.
+
 ## Attachment guard
 
 `normalize_repository_ref` strips the scheme, host and credentials, any query

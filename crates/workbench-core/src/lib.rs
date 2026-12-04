@@ -60,7 +60,8 @@ pub use domain::{
     Manifest, MessageStatus, NewPullRequest, NewThreadMessage, Overview, Priority, Project,
     ProjectId, ProjectOverview, PublishedWorkspace, PullRequest, RepoDiff, RepositoryOrigin, Stage,
     StageCount, StagePatch, Thread, ThreadDetail, ThreadId, ThreadMessage, ToolDefinition,
-    WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, MAX_SLUG_LEN,
+    WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, DEFAULT_BRANCH,
+    MAX_SLUG_LEN,
 };
 pub use error::{Error, Result};
 pub use event::{Event, PublishedEvent};

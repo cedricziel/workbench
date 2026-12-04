@@ -5,6 +5,7 @@ use std::time::Duration;
 use workbench_core::util::redact;
 use workbench_core::{
     normalize_repository_ref, AttemptId, Error, ForgejoConfig, Project, Repository, Result,
+    DEFAULT_BRANCH,
 };
 
 const MAX_ERROR_BODY: usize = 400;
@@ -77,7 +78,8 @@ impl ForgejoRepository {
             )
             .json(&serde_json::json!({
                 "name": name,
-                "auto_init": false,
+                "auto_init": true,
+                "default_branch": DEFAULT_BRANCH,
                 "private": true,
             }))
             .send()
@@ -518,7 +520,8 @@ pub(crate) mod tests {
         );
         let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
         assert_eq!(body["name"], "workbench-demo");
-        assert_eq!(body["auto_init"], false);
+        assert_eq!(body["auto_init"], true);
+        assert_eq!(body["default_branch"], DEFAULT_BRANCH);
         assert_eq!(body["private"], true);
     }
 
