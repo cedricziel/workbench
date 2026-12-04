@@ -60,8 +60,8 @@ async fn an_empty_title_becomes_the_default_and_long_titles_are_rejected() {
 async fn list_filters_by_project() {
     let (server, _dir, _db) = test_server().await;
     let router = server.router();
-    let first = create_project(&router, Some("Coffee Shop")).await;
-    let second = create_project(&router, Some("Bakery")).await;
+    let first = create_project(&router, "Coffee Shop").await;
+    let second = create_project(&router, "Bakery").await;
 
     create_thread(
         &router,
@@ -112,8 +112,8 @@ async fn rename_a_thread() {
 async fn an_unscoped_thread_adopts_a_project_once() {
     let (server, _dir, _db) = test_server().await;
     let router = server.router();
-    let first = create_project(&router, Some("Coffee Shop")).await;
-    let second = create_project(&router, Some("Bakery")).await;
+    let first = create_project(&router, "Coffee Shop").await;
+    let second = create_project(&router, "Bakery").await;
     let thread = create_thread(&router, json!({"title": "Launch"})).await;
     let id = thread["id"].as_str().unwrap();
 
@@ -144,7 +144,7 @@ async fn an_unscoped_thread_adopts_a_project_once() {
 async fn delete_a_thread_keeps_its_project() {
     let (server, _dir, _db) = test_server().await;
     let router = server.router();
-    let project = create_project(&router, Some("Coffee Shop")).await;
+    let project = create_project(&router, "Coffee Shop").await;
     let thread = create_thread(&router, json!({"project_id": project["id"]})).await;
     let id = thread["id"].as_str().unwrap();
 
@@ -227,7 +227,7 @@ async fn recently_updated_threads_come_first() {
 async fn deleting_a_project_clears_the_thread_scope() {
     let (server, _dir, _db) = test_server().await;
     let router = server.router();
-    let project = create_project(&router, Some("Coffee Shop")).await;
+    let project = create_project(&router, "Coffee Shop").await;
     let thread = create_thread(&router, json!({"project_id": project["id"]})).await;
     let id = thread["id"].as_str().unwrap();
     let project_id = project["id"].as_str().unwrap();

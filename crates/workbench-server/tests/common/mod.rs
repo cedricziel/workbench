@@ -91,12 +91,14 @@ pub async fn text(response: Response) -> String {
     String::from_utf8(bytes.to_vec()).expect("utf-8 body")
 }
 
-pub async fn create_project(router: &Router, name: Option<&str>) -> Value {
-    let body = match name {
-        Some(name) => json!({ "name": name }),
-        None => json!({}),
-    };
-    let response = call(router, Method::POST, "/api/projects", Some(body)).await;
+pub async fn create_project(router: &Router, name: &str) -> Value {
+    let response = call(
+        router,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": name })),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::CREATED, "create project");
     json(response).await
 }

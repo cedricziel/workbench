@@ -10,7 +10,7 @@ async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
     let (server, dir, _db) = test_server().await;
     let router = server.router();
 
-    let project = create_project(&router, Some("Coffee Shop")).await;
+    let project = create_project(&router, "Coffee Shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
     let slug = project["slug"].as_str().unwrap().to_string();
     let project_url = project["url"].as_str().unwrap().to_string();

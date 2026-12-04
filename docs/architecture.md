@@ -337,7 +337,7 @@ and write every project. That remains on the roadmap.
 | DELETE | `/api/threads/:id`                                                 | Delete a thread and its messages.                    |
 | GET    | `/api/events`                                                      | Factory changes as an SSE stream.                    |
 | GET    | `/openapi.json`                                                    | OpenAPI 3.1 document for the API.                    |
-| POST   | `/api/projects`                                                    | `{ "name"?, "repository_url"? }` → `201` project.    |
+| POST   | `/api/projects`                                                    | `{ "name", "repository_url"? }` → `201` project.     |
 | GET    | `/api/projects`                                                    | Live projects, newest first.                         |
 | GET    | `/api/projects/:id`                                                | One live project.                                    |
 | PATCH  | `/api/projects/:id`                                                | `{ "name" }` → renamed project.                      |

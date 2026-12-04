@@ -228,7 +228,7 @@ async fn chat_rejects_empty_bad_role_and_unknown_project() {
 #[tokio::test]
 async fn chat_executes_mcp_tools_and_streams_results() {
     let (server, _dir, _db) = common::test_server().await;
-    let project = common::create_project(&server.router(), Some("Coffee Shop")).await;
+    let project = common::create_project(&server.router(), "Coffee Shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
 
     let model = ScriptedModel::new(vec![

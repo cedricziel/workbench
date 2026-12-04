@@ -10,7 +10,7 @@ async fn a_repository_failure_does_not_disturb_the_published_app() {
     let (server, dir, _db) = test_server().await;
     let router = server.router();
 
-    let project = create_project(&router, Some("coffee-shop")).await;
+    let project = create_project(&router, "coffee-shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
     let slug = project["slug"].as_str().unwrap().to_string();
 
