@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetAppStatus } from "./applink";
 import { AttemptsPage } from "./AttemptsPage";
@@ -210,6 +210,12 @@ describe("AttemptsPage", () => {
   it("appends live log lines to the detail without refetching", async () => {
     renderPage("attempt-2");
     await screen.findByText("add opening hours");
+    // The app-link HEAD probe starts from a passive effect that can run just
+    // after the detail is visible; let it land so it is not mistaken for a
+    // refetch caused by the log line.
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(project.url, { method: "HEAD" }),
+    );
     const before = fetchMock.mock.calls.length;
     act(() =>
       emit({
