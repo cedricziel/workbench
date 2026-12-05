@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use std::time::Duration;
-use workbench_core::util::{redact, remote_failure};
+use workbench_core::util::{redact, remote_failure, transport_failure};
 use workbench_core::{Error, Forge, ForgeClient, ForgejoConfig, GithubConfig, RepoRef, Result};
 
 const MAX_ERROR_BODY: usize = 400;
@@ -50,7 +50,13 @@ impl ForgeClient for ForgejoClient {
             .json(&serde_json::json!({ "body": body }))
             .send()
             .await
-            .map_err(|err| Error::Forge(self.redact(&format!("forgejo comment failed: {err}"))))?;
+            .map_err(|err| {
+                tracing::warn!(
+                    error = %self.redact(&err.to_string()),
+                    "forgejo could not be reached"
+                );
+                Error::Forge(transport_failure("forgejo", "comment"))
+            })?;
         finish(response, "forgejo", &self.token).await
     }
 }
@@ -96,10 +102,11 @@ impl ForgeClient for GithubClient {
             .send()
             .await
             .map_err(|err| {
-                Error::Forge(redact(
-                    &self.token,
-                    &format!("github comment failed: {err}"),
-                ))
+                tracing::warn!(
+                    error = %redact(&self.token, &err.to_string()),
+                    "github could not be reached"
+                );
+                Error::Forge(transport_failure("github", "comment"))
             })?;
         finish(response, "github", &self.token).await
     }
@@ -283,5 +290,43 @@ mod tests {
         let err = client.comment(&repo(), 7, "body").await.unwrap_err();
         assert!(!err.to_string().contains("secret-token"), "{err}");
         assert!(matches!(err, Error::Forge(_)));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_forgejo_never_reaches_the_error_as_a_url() {
+        use crate::forgejo::tests::{assert_unreachable, refused_host};
+
+        let (host, port) = refused_host().await;
+        let client =
+            ForgejoClient::new(&ForgejoConfig::new(&host, "acme", "workbench-", "secret")).unwrap();
+        let err = client.comment(&repo(), 7, "body").await.unwrap_err();
+        assert!(matches!(err, Error::Forge(_)), "{err:?}");
+        assert_unreachable(
+            &err.to_string(),
+            port,
+            "forgejo comment could not be reached",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_github_never_reaches_the_error_as_a_url() {
+        use crate::forgejo::tests::{assert_unreachable, refused_host};
+
+        let (host, port) = refused_host().await;
+        let client = GithubClient::new(&GithubConfig::new(
+            "acme",
+            "secret",
+            "hook-secret",
+            &host,
+            "https://github.com",
+        ))
+        .unwrap();
+        let err = client.comment(&repo(), 7, "body").await.unwrap_err();
+        assert!(matches!(err, Error::Forge(_)), "{err:?}");
+        assert_unreachable(
+            &err.to_string(),
+            port,
+            "github comment could not be reached",
+        );
     }
 }
