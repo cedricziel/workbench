@@ -21,8 +21,8 @@ you tag a commit `M`:
 The release workflow does not check any of this. It cannot: re-releasing an
 older tag with `workflow_dispatch` legitimately runs while a newer commit is
 deployed. It does check what it can prove from the repository and the registry:
-that the tag equals the workspace version, that the commit is on `main`, and
-that `:<sha>` exists.
+that the tag equals the workspace version, that the commit is on `main`, that
+its release log entry exists, and that `:<sha>` exists.
 
 ## Verifying a deploy
 
@@ -70,7 +70,8 @@ the tagged commit. For an older commit, run the `release` workflow by hand with
 The `release` workflow then:
 
 1. Checks that the tag is `vX.Y.Z`, equals the workspace version at the tagged
-   commit, and that the commit is an ancestor of `origin/main`.
+   commit, that the commit is an ancestor of `origin/main`, and that the tag
+   carries its release log entry (see "The release log").
 2. Makes `:vX.Y.Z` name the same manifest as `:<tagged-sha>`, with no rebuild.
    It fails if `:<tagged-sha>` is missing, and it never moves a `:vX.Y.Z` that
    already names another digest.
