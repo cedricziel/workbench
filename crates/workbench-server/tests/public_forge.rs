@@ -101,17 +101,20 @@ async fn attaching_a_repository_that_is_already_attached_does_not_leak_the_host(
     assert_no_internal_forge("conflict", &text(response).await);
 }
 
+/// Frames read after the rename before giving up on `project.updated`.
+const MAX_FRAMES_BEFORE_PROJECT_UPDATED: usize = 32;
+
 #[tokio::test]
 async fn event_stream_frames_never_carry_the_internal_host() {
-    use tokio_stream::StreamExt;
-
     let (server, project, _attempt, _dir, _db) = forge_server(Some(PUBLIC_FORGE)).await;
     let router = server.router();
 
     let response = call(&router, Method::GET, "/api/events", None).await;
-    let mut stream = response.into_body().into_data_stream();
+    let mut frames = Frames::new(response.into_body());
     // The resync frame is sent on connect, so the subscription exists now.
-    let _ = stream.next().await;
+    let resync = frames.next_block().await;
+    assert!(resync.starts_with("event: resync\n"), "{resync}");
+    assert_no_internal_forge("resync frame", &resync);
 
     let renamed = call(
         &router,
@@ -122,15 +125,18 @@ async fn event_stream_frames_never_carry_the_internal_host() {
     .await;
     assert_eq!(renamed.status(), StatusCode::OK);
 
-    let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-        .await
-        .expect("project.updated frame")
-        .expect("stream open")
-        .expect("chunk");
-    let frame = String::from_utf8_lossy(&chunk).to_string();
-    assert!(frame.starts_with("event: project.updated\n"), "{frame}");
-    assert!(frame.contains(PUBLIC_CLONE_URL), "{frame}");
-    assert_no_internal_forge("event frame", &frame);
+    // The seeded attempt is dispatched against the internal host and publishes
+    // its own events, so frames other than project.updated may come first.
+    // Every frame is a leak surface; check each until project.updated arrives.
+    for _ in 0..MAX_FRAMES_BEFORE_PROJECT_UPDATED {
+        let frame = frames.next_block().await;
+        assert_no_internal_forge("event frame", &frame);
+        if frame.starts_with("event: project.updated\n") {
+            assert!(frame.contains(PUBLIC_CLONE_URL), "{frame}");
+            return;
+        }
+    }
+    panic!("no project.updated frame within {MAX_FRAMES_BEFORE_PROJECT_UPDATED} frames");
 }
 
 #[tokio::test]
