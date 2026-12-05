@@ -16,6 +16,7 @@ import {
   StageTimeline,
   StatusBadge,
 } from "./AttemptViews";
+import { startWorkItem } from "./board";
 import { useLiveProjects } from "./live";
 import {
   getAttempt,
@@ -60,6 +61,16 @@ function causeOf(failure: unknown, what: string): string {
   return failure instanceof TypeError
     ? "The console couldn't reach the server."
     : "The server couldn't answer the request.";
+}
+
+/**
+ * The panel note for a refused or failed retry. A network failure is worth
+ * retrying; anything else carries the server's own reason, which is not.
+ */
+function retryNoteOf(failure: unknown): string {
+  const unsent = "The retry was not submitted. Try again in a moment.";
+  if (failure instanceof TypeError) return unsent;
+  return failure instanceof Error && failure.message ? failure.message : unsent;
 }
 
 function navigateTo(href: string) {
@@ -354,13 +365,16 @@ function AttemptDetail({
   const retryAttempt = () => {
     setRetrying(true);
     setRetryNote(null);
-    submitAttempt(project.id, attempt.prompt)
+    const resubmit = attempt.work_item_id
+      ? startWorkItem(project.id, attempt.work_item_id)
+      : submitAttempt(project.id, attempt.prompt);
+    resubmit
       .then((fresh) =>
         navigateTo(`/projects/${project.slug}/attempts/${fresh.id}`),
       )
       .catch((error) => {
         console.error("attempts: failed to resubmit the attempt", error);
-        setRetryNote("The retry was not submitted. Try again in a moment.");
+        setRetryNote(retryNoteOf(error));
       })
       .finally(() => setRetrying(false));
   };

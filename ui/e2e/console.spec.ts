@@ -537,3 +537,61 @@ test("browses a project's attempts and reads an attempt's log", async ({
   await page.getByRole("link", { name: "← all attempts" }).click();
   await expect(page).toHaveURL(/\/projects\/coffee-shop\/attempts$/);
 });
+
+test("keeps the attempts screen readable at 375px", async ({ page }) => {
+  const prompt = "add a menu page with seasonal drinks and opening hours";
+  const failed = {
+    ...attempt,
+    stage: "failed",
+    prompt,
+    error: "build exploded in step two",
+    deployment: null,
+    created_at: "2026-01-01T10:00:00Z",
+    updated_at: "2026-01-01T10:02:05Z",
+  };
+
+  await page.setViewportSize({ width: 375, height: 800 });
+  await page.route("**/auth/me", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
+  );
+  await page.route("**/api/projects", (route) =>
+    route.fulfill({ json: [project] }),
+  );
+  await page.route(`**/api/projects/${project.id}/attempts`, (route) =>
+    route.fulfill({ json: [failed] }),
+  );
+  await page.route("**/api/events", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: ": connected\n\n",
+    }),
+  );
+  await page.route("**/apps/projects/coffee-shop/", (route) =>
+    route.fulfill({ status: 404, body: "" }),
+  );
+
+  await page.goto("/projects/coffee-shop/attempts");
+
+  const rail = page.getByRole("navigation", { name: "Destinations" });
+  for (const label of ["Overview", "Board", "Chat", "Attempts"]) {
+    await expect(rail.getByRole("button", { name: label })).toBeVisible();
+  }
+
+  const row = page.getByRole("listitem").filter({ hasText: "failed" });
+  await expect(row).toContainText(prompt);
+
+  const promptLine = row.locator(".p");
+  const clipped = await promptLine.evaluate(
+    (element) => element.scrollWidth > element.clientWidth,
+  );
+  expect(clipped).toBe(false);
+
+  const overflow = await page.locator("main").evaluate((main) => {
+    const box = main.getBoundingClientRect();
+    return [main, ...main.querySelectorAll("*")].filter(
+      (element) => element.getBoundingClientRect().right > box.right + 1,
+    ).length;
+  });
+  expect(overflow).toBe(0);
+});

@@ -41,6 +41,13 @@ const failed: Attempt = {
   updated_at: "2026-01-01T10:02:05Z",
 };
 
+const boardFailed: Attempt = {
+  ...failed,
+  id: "attempt-4",
+  prompt: "add a menu page (stale prompt)",
+  work_item_id: "item-1",
+};
+
 const running: Attempt = {
   id: "attempt-2",
   project_id: project.id,
@@ -51,6 +58,14 @@ const running: Attempt = {
   deployment: null,
   created_at: "2026-01-01T11:00:00Z",
   updated_at: "2026-01-01T11:00:10Z",
+};
+
+const retried: Attempt = {
+  ...running,
+  id: "attempt-5",
+  prompt: "the work item as it stands",
+  stage: "queued",
+  work_item_id: "item-1",
 };
 
 const listeners = new Set<(event: LiveEvent) => void>();
@@ -97,15 +112,20 @@ describe("AttemptsPage", () => {
   const fetchMock = vi.fn();
   let attempts: Attempt[];
   let appStatus: number;
+  let startResponse: () => Response;
 
   beforeEach(() => {
     resetAppStatus();
     attempts = [running, failed];
     appStatus = 200;
+    startResponse = () => json(retried);
     fetchMock.mockReset();
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (init?.method === "HEAD") return new Response(null, { status: appStatus });
       if (url === `/api/projects/${project.id}/attempts`) return json(attempts);
+      if (url === `/api/projects/${project.id}/work-items/item-1/start`) {
+        return startResponse();
+      }
       const one = attempts.find((item) => url === `/api/attempts/${item.id}`);
       return one ? json(one) : json({ error: "attempt not found" }, 404);
     });
@@ -262,6 +282,82 @@ describe("AttemptsPage", () => {
       "href",
       "/projects/coffee-shop/attempts",
     );
+  });
+
+  const posts = () =>
+    fetchMock.mock.calls
+      .filter(([, init]) => init?.method === "POST")
+      .map(([url]) => url);
+
+  it("retries a board attempt through its work item and lands on the new attempt", async () => {
+    attempts = [boardFailed, retried];
+    renderPage("attempt-4");
+    await userClick(await screen.findByRole("button", { name: "Retry attempt" }));
+
+    await waitFor(() =>
+      expect(window.location.pathname).toBe(
+        "/projects/coffee-shop/attempts/attempt-5",
+      ),
+    );
+    expect(posts()).toEqual([
+      `/api/projects/${project.id}/work-items/item-1/start`,
+    ]);
+    window.history.pushState({}, "", "/");
+  });
+
+  it("retries an unlinked attempt as a fresh submission with its prompt", async () => {
+    const fresh = { ...running, id: "attempt-6", work_item_id: null };
+    attempts = [failed, fresh];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "HEAD") return new Response(null, { status: 200 });
+      if (init?.method === "POST") return json(fresh);
+      const one = attempts.find((item) => url === `/api/attempts/${item.id}`);
+      return one ? json(one) : json({ error: "attempt not found" }, 404);
+    });
+    renderPage("attempt-1");
+    await userClick(await screen.findByRole("button", { name: "Retry attempt" }));
+
+    await waitFor(() =>
+      expect(window.location.pathname).toBe(
+        "/projects/coffee-shop/attempts/attempt-6",
+      ),
+    );
+    const post = fetchMock.mock.calls.find(([, init]) => init?.method === "POST");
+    expect(post?.[0]).toBe(`/api/projects/${project.id}/attempts`);
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({
+      prompt: "add a menu page",
+    });
+    window.history.pushState({}, "", "/");
+  });
+
+  it("says the card already has an attempt running when the board refuses the retry", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    startResponse = () =>
+      json({ error: "work item already has an active attempt" }, 409);
+    attempts = [boardFailed];
+    renderPage("attempt-4");
+    await userClick(await screen.findByRole("button", { name: "Retry attempt" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("work item already has an active attempt");
+    expect(alert.textContent).not.toMatch(/try again in a moment/i);
+    expect(window.location.pathname).not.toMatch(/attempt-5/);
+    consoleError.mockRestore();
+  });
+
+  it("keeps the try-again note when the retry never reached the server", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    startResponse = () => {
+      throw new TypeError("Failed to fetch");
+    };
+    attempts = [boardFailed];
+    renderPage("attempt-4");
+    await userClick(await screen.findByRole("button", { name: "Retry attempt" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The retry was not submitted. Try again in a moment.",
+    );
+    consoleError.mockRestore();
   });
 
   it("appends live log lines to the detail without refetching", async () => {
