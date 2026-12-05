@@ -338,8 +338,15 @@ describe("AttemptsPage", () => {
     renderPage("attempt-4");
     await userClick(await screen.findByRole("button", { name: "Retry attempt" }));
 
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("work item already has an active attempt");
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "The retry was not submitted: this card already has an attempt running. Retry once it finishes.",
+      ),
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).not.toContain(
+      "work item already has an active attempt",
+    );
     expect(alert.textContent).not.toMatch(/try again in a moment/i);
     expect(window.location.pathname).not.toMatch(/attempt-5/);
     consoleError.mockRestore();
@@ -354,10 +361,49 @@ describe("AttemptsPage", () => {
     renderPage("attempt-4");
     await userClick(await screen.findByRole("button", { name: "Retry attempt" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "The retry was not submitted. Try again in a moment.",
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "The retry was not submitted. Try again in a moment.",
+      ),
     );
     consoleError.mockRestore();
+  });
+
+  it("keeps the retry button focused and enabled while the retry is in flight", async () => {
+    const startUrl = `/api/projects/${project.id}/work-items/item-1/start`;
+    let release: (response: Response) => void = () => {};
+    const held = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "HEAD") return new Response(null, { status: appStatus });
+      if (url === startUrl) return held;
+      const one = attempts.find((item) => url === `/api/attempts/${item.id}`);
+      return one ? json(one) : json({ error: "attempt not found" }, 404);
+    });
+    attempts = [boardFailed];
+    renderPage("attempt-4");
+    const retry = await screen.findByRole("button", { name: "Retry attempt" });
+    retry.focus();
+    await userClick(retry);
+
+    expect(retry).toBeEnabled();
+    expect(document.activeElement).toBe(retry);
+    await userClick(retry);
+    const starts = fetchMock.mock.calls.filter(
+      ([url, init]) => init?.method === "POST" && url === startUrl,
+    );
+    expect(starts).toHaveLength(1);
+
+    await act(async () => {
+      release(json(retried));
+    });
+    await waitFor(() =>
+      expect(window.location.pathname).toBe(
+        "/projects/coffee-shop/attempts/attempt-5",
+      ),
+    );
+    window.history.pushState({}, "", "/");
   });
 
   it("appends live log lines to the detail without refetching", async () => {

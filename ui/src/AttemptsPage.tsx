@@ -63,14 +63,24 @@ function causeOf(failure: unknown, what: string): string {
     : "The server couldn't answer the request.";
 }
 
+/** Server refusals worth a sentence of our own, keyed by the exact server message. */
+const REFUSED: Record<string, string> = {
+  "work item already has an active attempt":
+    "The retry was not submitted: this card already has an attempt running. Retry once it finishes.",
+};
+
 /**
  * The panel note for a refused or failed retry. A network failure is worth
- * retrying; anything else carries the server's own reason, which is not.
+ * retrying, a refusal we recognise gets its own sentence, and anything else
+ * carries the server's own reason.
  */
 function retryNoteOf(failure: unknown): string {
   const unsent = "The retry was not submitted. Try again in a moment.";
   if (failure instanceof TypeError) return unsent;
-  return failure instanceof Error && failure.message ? failure.message : unsent;
+  const message =
+    failure instanceof Error && failure.message ? failure.message : "";
+  const known = REFUSED[message];
+  return known ?? (message || unsent);
 }
 
 function navigateTo(href: string) {
@@ -237,12 +247,10 @@ function headlineOf(error: string, max = 140): string {
 function BuildFailure({
   error,
   note,
-  retrying,
   onRetry,
 }: {
   error?: string | null;
   note: string | null;
-  retrying: boolean;
   onRetry: () => void;
 }) {
   useEffect(() => {
@@ -258,7 +266,6 @@ function BuildFailure({
         <button
           type="button"
           className="btn secondary"
-          disabled={retrying}
           onClick={onRetry}
         >
           Retry attempt
@@ -363,6 +370,7 @@ function AttemptDetail({
   }
 
   const retryAttempt = () => {
+    if (retrying) return;
     setRetrying(true);
     setRetryNote(null);
     const resubmit = attempt.work_item_id
@@ -422,7 +430,6 @@ function AttemptDetail({
         <BuildFailure
           error={attempt.error}
           note={retryNote}
-          retrying={retrying}
           onRetry={retryAttempt}
         />
       ) : null}
