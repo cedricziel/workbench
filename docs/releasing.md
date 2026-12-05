@@ -21,8 +21,20 @@ you tag a commit `M`:
 The release workflow does not check any of this. It cannot: re-releasing an
 older tag with `workflow_dispatch` legitimately runs while a newer commit is
 deployed. It does check what it can prove from the repository and the registry:
-that the tag equals the workspace version, that the commit is on `main`, and
-that `:<sha>` exists.
+that the tag equals the workspace version, that the commit is on `main`, that
+its release log entry exists, and that `:<sha>` exists.
+
+## Verifying a deploy
+
+`<WORKBENCH_PUBLIC_URL>/api/health` is the record of what runs: `commit` is the
+deployed commit, `version` the workspace version, `built_at` the image build
+time, `status` the app's own health.
+
+A redeploy **restarts the app**: the whole surface answers `502` while the
+container comes back. Measured between roughly 20 seconds and two minutes —
+run 232 (2026-12-04) took about a minute. A `502` inside that window is the
+restart, not a failed deploy: wait and re-probe. Never run a live check inside a
+deploy window, and record the reading you did take in the release log entry.
 
 ## Version numbers
 
@@ -58,7 +70,8 @@ the tagged commit. For an older commit, run the `release` workflow by hand with
 The `release` workflow then:
 
 1. Checks that the tag is `vX.Y.Z`, equals the workspace version at the tagged
-   commit, and that the commit is an ancestor of `origin/main`.
+   commit, that the commit is an ancestor of `origin/main`, and that the tag
+   carries its release log entry (see "The release log").
 2. Makes `:vX.Y.Z` name the same manifest as `:<tagged-sha>`, with no rebuild.
    It fails if `:<tagged-sha>` is missing, and it never moves a `:vX.Y.Z` that
    already names another digest.
@@ -108,6 +121,37 @@ So the notes for `v0.1.0`, which has no previous tag, begin
 the history of the tagged commit, then give the maintenance count and the image
 line. That is long once; later releases cover only the commits since the last
 tag.
+
+## The release log
+
+`docs/releases/<tag>.md` is the release log: the one file a later reader opens
+to see what a release changed and that the commit it names was verified live.
+
+**It is required.** `scripts/release-check.sh` refuses a tag whose commit has no
+`docs/releases/<tag>.md`, so a release cannot be cut from generated notes alone.
+Write it in the bump pull request. Records start at `v0.3.0`; earlier tags
+predate the convention and can still be re-released.
+
+**Why it is required:** the generated sections can only carry a breaking change
+whose own commit marks it (`feat(mcp)!: …` or a `BREAKING CHANGE:` footer). A
+client-visible change nobody marked would otherwise reach the notes as nothing
+at all and no step would fail. The hand-written file is where that change gets
+named, and it is reviewed with the bump pull request.
+
+**An entry contains:**
+
+1. the client-visible changes — what changed, and what a client has to do about
+   each — and the upgrade line;
+2. a `## Live verification` section: the tagged commit, the `/api/health`
+   reading (`commit`, `version`, `built_at`, `status`) and the image digest.
+
+Section 2 is written as a follow-up commit on `main` after the tag, because the
+tagged commit cannot record the verification of itself. The next release's
+`release-check` refuses to run while the previous release's entry has no
+`## Live verification` section, so the record cannot be forgotten.
+
+The workflow prints the file between the intro and the generated sections, so
+its content also reaches the published release body.
 
 ## Rollback
 
