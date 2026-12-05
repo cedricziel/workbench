@@ -157,17 +157,37 @@
   color: var(--muted);
 }
 
-.skeleton {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-3);
+/* The skeleton is the real row with its text replaced by bars: the bars are
+   non-breaking-space lines, so their height is the text's line height. */
+.skeleton .row:hover {
+  background: transparent;
 }
 
-.skeleton-row {
-  height: 56px;
+.skeleton-row .bar {
   border-radius: var(--r-control);
   background: var(--panel-2);
+  color: transparent;
+  user-select: none;
   animation: skeleton-pulse 1.2s ease-in-out infinite;
+}
+
+/* The stage bar is a real .badge, so it keeps the badge's own height. */
+.skeleton-row .row-stage .bar {
+  width: 6.5rem;
+  border-radius: var(--r-pill);
+}
+
+.skeleton-row .what .p {
+  width: 85%;
+}
+
+.skeleton-row .what .row-meta {
+  width: 40%;
+}
+
+.skeleton-row .when .bar {
+  display: inline-block;
+  width: 9rem;
 }
 
 @keyframes skeleton-pulse {
@@ -181,7 +201,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .skeleton-row {
+  .skeleton-row .bar {
     animation: none;
   }
 }

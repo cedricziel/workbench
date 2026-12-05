@@ -161,7 +161,10 @@ export function AttemptRows({
   );
 }
 
-/** Placeholder rows at the height of real ones, so the list does not jump. */
+/**
+ * Placeholder rows built from the real row structure, so their box (padding,
+ * divider, stacked layout) is the row's own and cannot drift from it.
+ */
 export function RowsSkeleton({
   count,
   label,
@@ -171,9 +174,26 @@ export function RowsSkeleton({
 }) {
   return (
     <div className="skeleton" role="status" aria-busy="true" aria-label={label}>
-      {Array.from({ length: count }, (_, index) => (
-        <div className="skeleton-row" key={index} />
-      ))}
+      <div className="panel" aria-hidden="true">
+        <ul className="rows">
+          {Array.from({ length: count }, (_, index) => (
+            <li key={index}>
+              <div className="row skeleton-row">
+                <span className="row-stage">
+                  <span className="badge bar">&nbsp;</span>
+                </span>
+                <span className="what">
+                  <p className="p bar">&nbsp;</p>
+                  <p className="row-meta bar">&nbsp;</p>
+                </span>
+                <span className="when">
+                  <span className="bar">&nbsp;</span>
+                </span>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </div>
     </div>
   );
 }

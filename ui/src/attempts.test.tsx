@@ -201,6 +201,10 @@ describe("AttemptsPage", () => {
       name: "Loading attempts",
     });
     expect(loading.querySelectorAll(".skeleton-row")).toHaveLength(3);
+    // Same shape as the real list, so the rows inherit its box.
+    expect(
+      loading.querySelectorAll(".panel > ul.rows > li > .row.skeleton-row"),
+    ).toHaveLength(3);
     expect(screen.queryByText("No attempts yet.")).not.toBeInTheDocument();
 
     await act(async () => release(json(attempts)));
