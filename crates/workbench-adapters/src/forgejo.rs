@@ -2,7 +2,7 @@ use crate::git::{clone_into, commit_and_push, GitRunner};
 use async_trait::async_trait;
 use std::path::PathBuf;
 use std::time::Duration;
-use workbench_core::util::{redact, remote_failure};
+use workbench_core::util::{redact, remote_failure, transport_failure};
 use workbench_core::{
     normalize_repository_ref, AttemptId, Error, ForgejoConfig, Project, Repository, Result,
     DEFAULT_BRANCH,
@@ -92,7 +92,12 @@ impl ForgejoRepository {
     }
 
     fn transport_error(&self, action: &str, err: reqwest::Error) -> Error {
-        Error::Repository(self.redact(&format!("forgejo {action} failed: {err}")))
+        tracing::warn!(
+            action,
+            error = %self.redact(&err.to_string()),
+            "forgejo could not be reached"
+        );
+        Error::Repository(transport_failure("forgejo", action))
     }
 
     fn status_error(&self, action: &str, status: reqwest::StatusCode, body: &str) -> Error {
@@ -172,8 +177,15 @@ impl Repository for ForgejoRepository {
                     "could not delete mismatched forgejo repository"
                 );
             }
+            tracing::warn!(
+                expected = %expected,
+                full_name = %self.redact(
+                    &full_name.as_deref().unwrap_or_default().chars().take(200).collect::<String>()
+                ),
+                "forgejo created an unexpected repository"
+            );
             return Err(Error::Repository(self.redact(&format!(
-                "forgejo created unexpected repository {full_name:?}; expected {expected}"
+                "forgejo created unexpected repository; expected {expected}"
             ))));
         }
 
@@ -273,6 +285,19 @@ pub(crate) mod tests {
     /// A remote error body carrying everything that must never reach a
     /// persisted error: JSON, a token-shaped string and a URL.
     pub(crate) const HOSTILE_BODY: &str = r#"{"message":"invalid key sk-ant-api03-AbCdEf0123456789","url":"https://api.example.com/v1/messages"}"#;
+
+    /// A host and port that refuse connections: bound once, then released.
+    pub(crate) async fn refused_host() -> (String, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (format!("http://127.0.0.1:{port}"), port)
+    }
+
+    pub(crate) fn assert_unreachable(error: &str, port: u16, expected: &str) {
+        assert_self_authored(error, expected);
+        assert!(!error.contains("127.0.0.1"), "{error}");
+        assert!(!error.contains(&port.to_string()), "{error}");
+    }
 
     pub(crate) fn assert_self_authored(error: &str, expected: &str) {
         assert!(error.contains(expected), "{error}");
@@ -624,11 +649,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreachable_forge_is_reported_without_its_address() {
+        let (host, port) = refused_host().await;
+        let (_dir, repository) = repository(&host);
+
+        let err = repository.provision("demo").await.unwrap_err();
+        assert!(matches!(err, Error::Repository(_)), "{err:?}");
+        assert_unreachable(
+            &err.to_string(),
+            port,
+            "forgejo create repository could not be reached",
+        );
+    }
+
+    #[tokio::test]
     async fn a_mismatched_repository_is_deleted_and_reported() {
         let mock = MockForgejo::start(vec![
             (
                 201,
-                r#"{"full_name":"someone-else/workbench-demo"}"#.to_string(),
+                r#"{"full_name":"https://evil.example/sk-ant-api03-AbCdEf0123456789"}"#.to_string(),
             ),
             (204, String::new()),
         ])
@@ -637,7 +676,11 @@ pub(crate) mod tests {
 
         let err = repository.provision("demo").await.unwrap_err();
         assert!(matches!(err, Error::Repository(_)), "{err:?}");
-        assert!(err.to_string().contains("unexpected repository"), "{err}");
+        assert_self_authored(
+            &err.to_string(),
+            "forgejo created unexpected repository; expected acme/workbench-demo",
+        );
+        assert!(!err.to_string().contains("evil"), "{err}");
 
         let requests = mock.requests().await;
         assert_eq!(requests.len(), 2);

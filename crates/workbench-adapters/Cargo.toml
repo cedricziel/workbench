@@ -25,4 +25,4 @@ serde.workspace = true
 tempfile.workspace = true
 url.workspace = true
 uuid.workspace = true
-workbench-core = { path = "../workbench-core", features = ["test-support"] }
+workbench-core = { path = "../workbench-core", features = ["test-support", "testing"] }

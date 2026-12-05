@@ -111,9 +111,16 @@ impl GitRunner {
         })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(workbench_core::Error::Repository(
-                self.redact(&format!("git {what} failed: {}", stderr.trim())),
-            ));
+            tracing::warn!(
+                action = what,
+                status = %output.status,
+                stderr = %self.redact(stderr.trim()),
+                "git failed"
+            );
+            return Err(workbench_core::Error::Reported(git_failure(
+                what,
+                output.status.code(),
+            )));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
@@ -133,6 +140,21 @@ impl GitRunner {
             Some(token) => redact(token, text),
             None => text.to_string(),
         }
+    }
+}
+
+/// Self-authored text for a failed git child. Git's stderr carries the remote
+/// URL and the forge's own prose, so it is logged and never persisted.
+fn git_failure(what: &str, code: Option<i32>) -> String {
+    let code = code.map_or_else(|| "signal".to_string(), |code| code.to_string());
+    match what {
+        "clone" => {
+            format!("the project repository could not be cloned (git exited {code})")
+        }
+        "push" => {
+            format!("the changes could not be pushed to the project repository (git exited {code})")
+        }
+        other => format!("git {other} failed (git exited {code})"),
     }
 }
 
@@ -390,7 +412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_redacts_the_token_from_git_stderr() {
+    async fn run_keeps_the_token_and_stderr_out_of_the_error() {
         let dir = tempfile::tempdir().unwrap();
         let runner = GitRunner::with_credentials(dir.path().join("askpass"), "acme", "tok-123");
         let url = format!(
@@ -402,10 +424,73 @@ mod tests {
             .run(None, &["ls-remote", &url], "ls-remote")
             .await
             .unwrap_err();
-        assert!(matches!(err, workbench_core::Error::Repository(_)));
         let message = err.to_string();
         assert!(!message.contains("tok-123"), "{message}");
-        assert!(message.contains("<redacted>"), "{message}");
+        assert!(
+            message.starts_with("git ls-remote failed (git exited"),
+            "{message}"
+        );
+    }
+
+    /// Recorded stderr of a failed clone, replayed through git's `ext::`
+    /// transport so the runner sees a real non-zero exit with this output.
+    async fn failing_clone(stderr: &str) -> workbench_core::Error {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("remote.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ncat >&2 <<'RECORDED'\n{stderr}\nRECORDED\nexit 128\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let target = dir.path().join("checkout");
+        let runner = GitRunner::with_credentials(dir.path().join("askpass"), "acme", "sk-ant-tok");
+        runner
+            .run(
+                None,
+                &[
+                    "-c",
+                    "protocol.ext.allow=always",
+                    "clone",
+                    &format!("ext::{}", script.display()),
+                    target.to_str().unwrap(),
+                ],
+                "clone",
+            )
+            .await
+            .unwrap_err()
+    }
+
+    fn assert_self_authored_clone_failure(err: &workbench_core::Error) {
+        let message = err.to_string();
+        assert_eq!(
+            message,
+            "the project repository could not be cloned (git exited 128)"
+        );
+        for forbidden in ["http", "Repository not found", "sk-ant", "{"] {
+            assert!(!message.contains(forbidden), "{forbidden}: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_clone_reports_a_self_authored_message_for_a_missing_repository() {
+        let err = failing_clone(
+            "remote: Repository not found\n\
+             fatal: repository 'https://code.58lab.org/cedricziel/definitely-not-a-repo-xyz.git/' not found",
+        )
+        .await;
+        assert_self_authored_clone_failure(&err);
+    }
+
+    #[tokio::test]
+    async fn a_failed_clone_reports_a_self_authored_message_for_a_rejected_credential() {
+        let err = failing_clone(
+            "remote: Die Zugangsdaten sind inkorrekt oder abgelaufen. Versuche es erneut oder siehe https://codeberg.org/forgejo/forgejo/issues/2809 für mehr Informationen\n\
+             fatal: Authentication failed for 'https://code.58lab.org/cedricziel/definitely-not-a-repo-xyz.git/'",
+        )
+        .await;
+        assert_self_authored_clone_failure(&err);
     }
 
     #[test]

@@ -36,6 +36,10 @@ pub enum Error {
     Deploy(String),
     #[error("repository failed: {0}")]
     Repository(String),
+    /// A self-authored failure message that already reads as a complete sentence.
+    /// It is surfaced verbatim, so it must never carry remote-derived text.
+    #[error("{0}")]
+    Reported(String),
     #[error("store failed: {0}")]
     Store(String),
     #[error("invalid request: {0}")]

@@ -45,6 +45,12 @@ pub fn remote_failure(service: &str, action: &str, status: &str) -> String {
     format!("{service} {action} rejected with {status}")
 }
 
+/// Self-authored text for a remote call that never reached the server. The
+/// transport error itself carries the URL, so it is logged, never persisted.
+pub fn transport_failure(service: &str, action: &str) -> String {
+    format!("{service} {action} could not be reached")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,6 +60,14 @@ mod tests {
         assert_eq!(
             remote_failure("forgejo", "create repository", "422 Unprocessable Entity"),
             "forgejo create repository rejected with 422 Unprocessable Entity"
+        );
+    }
+
+    #[test]
+    fn transport_failure_names_the_call_and_nothing_else() {
+        assert_eq!(
+            transport_failure("forgejo", "create repository"),
+            "forgejo create repository could not be reached"
         );
     }
 

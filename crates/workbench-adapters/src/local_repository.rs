@@ -506,7 +506,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pushing_to_a_deleted_repository_is_a_repository_error() {
+    async fn pushing_to_a_deleted_repository_is_a_reported_error() {
         let dir = tempfile::tempdir().unwrap();
         let (repository, worktrees, _, _) = layout(dir.path());
         let (project, bare) = project(&repository, "notes").await;
@@ -530,11 +530,11 @@ mod tests {
             .commit_and_push(&project, attempt, &worktree, "second")
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::Repository(_)), "{err:?}");
+        assert!(matches!(err, Error::Reported(_)), "{err:?}");
     }
 
     #[tokio::test]
-    async fn cloning_a_missing_repository_is_a_repository_error() {
+    async fn cloning_a_missing_repository_is_a_reported_error() {
         let dir = tempfile::tempdir().unwrap();
         let (repository, worktrees, _, _) = layout(dir.path());
         let project = Project::new(
@@ -546,6 +546,6 @@ mod tests {
             .checkout(&project, &worktrees.join("attempt"))
             .await
             .unwrap_err();
-        assert!(matches!(err, Error::Repository(_)), "{err:?}");
+        assert!(matches!(err, Error::Reported(_)), "{err:?}");
     }
 }
