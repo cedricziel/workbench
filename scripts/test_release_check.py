@@ -46,6 +46,15 @@ class Repo:
         self.git("commit", "-q", "--allow-empty", "-m", f"version {version}")
         return self.git("rev-parse", "HEAD")
 
+    def file(self, path, text):
+        full = os.path.join(self.path, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(text)
+        self.git("add", path)
+        self.git("commit", "-q", "-m", f"add {path}")
+        return self.git("rev-parse", "HEAD")
+
     def publish_main(self):
         self.git("update-ref", "refs/remotes/origin/main", "main")
 
@@ -142,6 +151,63 @@ class ReleaseCheckTest(unittest.TestCase):
         sha = self.repo.commit("0.1.0")
         self.repo.git("tag", "v0.1.0")
         result = self.repo.check("v0.1.0", "main")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), sha)
+
+    def test_release_log_is_required_from_v0_3_0(self):
+        self.repo.commit("0.3.0")
+        self.repo.publish_main()
+        self.repo.git("tag", "v0.3.0")
+        result = self.repo.check("v0.3.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("docs/releases/v0.3.0.md", result.stderr)
+
+    def test_release_log_is_read_at_the_tagged_commit(self):
+        self.repo.commit("0.3.0")
+        self.repo.git("tag", "v0.3.0")
+        self.repo.file("docs/releases/v0.3.0.md", "# v0.3.0\n")
+        self.repo.publish_main()
+        result = self.repo.check("v0.3.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("docs/releases/v0.3.0.md", result.stderr)
+
+    def test_release_log_present_passes_and_prints_the_commit(self):
+        self.repo.commit("0.3.0")
+        sha = self.repo.file("docs/releases/v0.3.0.md", "# v0.3.0\n")
+        self.repo.publish_main()
+        self.repo.git("tag", "v0.3.0")
+        result = self.repo.check("v0.3.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), sha)
+
+    def release_v0_3_0_then_commit_0_4_0(self, notes):
+        self.repo.commit("0.3.0")
+        self.repo.file("docs/releases/v0.3.0.md", notes)
+        self.repo.git("tag", "v0.3.0")
+        self.repo.commit("0.4.0")
+        self.repo.file("docs/releases/v0.4.0.md", "# v0.4.0\n")
+        self.repo.publish_main()
+        self.repo.git("tag", "v0.4.0")
+
+    def test_previous_release_log_without_live_verification_fails(self):
+        self.release_v0_3_0_then_commit_0_4_0("# v0.3.0\n")
+        result = self.repo.check("v0.4.0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("v0.3.0", result.stderr)
+        self.assertIn("## Live verification", result.stderr)
+
+    def test_previous_release_log_with_live_verification_passes(self):
+        self.release_v0_3_0_then_commit_0_4_0(
+            "# v0.3.0\n\n## Live verification\n\nverified\n"
+        )
+        result = self.repo.check("v0.4.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_pre_convention_tag_needs_no_release_log(self):
+        sha = self.repo.commit("0.2.0")
+        self.repo.publish_main()
+        self.repo.git("tag", "v0.2.0")
+        result = self.repo.check("v0.2.0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), sha)
 
