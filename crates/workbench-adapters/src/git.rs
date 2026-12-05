@@ -147,15 +147,14 @@ impl GitRunner {
 /// Self-authored text for a failed git child. Git's stderr carries the remote
 /// URL and the forge's own prose, so it is logged and never persisted.
 fn git_failure(what: &str, code: Option<i32>) -> String {
-    let code = code.map_or_else(|| "signal".to_string(), |code| code.to_string());
+    let code = match code {
+        Some(code) => format!("git exited {code}"),
+        None => "git was terminated by a signal".to_string(),
+    };
     match what {
-        "clone" => {
-            format!("the project repository could not be cloned (git exited {code})")
-        }
-        "push" => {
-            format!("the changes could not be pushed to the project repository (git exited {code})")
-        }
-        other => format!("git {other} could not complete (git exited {code})"),
+        "clone" => format!("the project repository could not be cloned ({code})"),
+        "push" => format!("the changes could not be pushed to the project repository ({code})"),
+        other => format!("git {other} could not complete ({code})"),
     }
 }
 
@@ -501,6 +500,26 @@ mod tests {
         )
         .await;
         assert_self_authored_clone_failure(&err);
+    }
+
+    #[test]
+    fn git_failure_names_the_exit_code_or_the_signal() {
+        assert_eq!(
+            git_failure("clone", Some(1)),
+            "the project repository could not be cloned (git exited 1)"
+        );
+        assert_eq!(
+            git_failure("clone", None),
+            "the project repository could not be cloned (git was terminated by a signal)"
+        );
+        assert_eq!(
+            git_failure("push", None),
+            "the changes could not be pushed to the project repository (git was terminated by a signal)"
+        );
+        assert_eq!(
+            git_failure("commit", None),
+            "git commit could not complete (git was terminated by a signal)"
+        );
     }
 
     #[tokio::test]
