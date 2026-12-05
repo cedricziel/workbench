@@ -209,3 +209,40 @@ async fn an_address_that_starts_a_line_is_redacted_in_the_serialized_body() {
         result["content"][0]["text"].as_str().unwrap(),
     );
 }
+
+#[tokio::test]
+async fn attaching_the_factory_repository_is_refused_through_the_api() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = workbench_core::test_support::TestDatabase::start().await;
+    let values = std::collections::HashMap::from([
+        ("WORKBENCH_DATA_DIR", dir.path().to_str().unwrap()),
+        ("WORKBENCH_DATABASE_URL", db.url()),
+        ("WORKBENCH_FORGEJO_HOST", INTERNAL_FORGE),
+        ("WORKBENCH_FORGEJO_OWNER", "workbench"),
+        ("WORKBENCH_FORGEJO_TOKEN", "test-token"),
+        ("WORKBENCH_FACTORY_REPOSITORY", "acme/workbench"),
+    ]);
+    let config = workbench_core::Config::from_lookup(|key| values.get(key).map(|v| v.to_string()))
+        .expect("forge config");
+    let server = workbench_server::Server::build_with_config(config)
+        .await
+        .expect("server");
+    let router = server.router();
+
+    let response = call(
+        &router,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Factory",
+            "repository_url": format!("{INTERNAL_FORGE}/acme/workbench.git"),
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = text(response).await;
+    assert!(
+        body.contains("that is the repository workbench is built from"),
+        "{body}"
+    );
+}

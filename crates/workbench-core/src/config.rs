@@ -415,10 +415,15 @@ pub struct Config {
     run_timeout: Duration,
 }
 
-/// Reduces a repository reference to `owner/repo`: the scheme, host, and any
-/// credentials are dropped, as are a query, a fragment, trailing slashes, and
-/// a trailing `.git`; the result is lowercased. `owner/repo` is already in
-/// that form, so one function compares a configured value with a candidate URL.
+/// Reduces a repository reference to its canonical `owner/repo` form, the one
+/// the forge resolves a git-http request to, so a configured value and any
+/// candidate URL compare equal exactly when they name the same repository.
+///
+/// The scheme, host, credentials, query and fragment are dropped. The path is
+/// percent-decoded once (the forge decodes once, so `%252E` stays the literal
+/// `%2E`; invalid escapes stay literal; `%2F` becomes a separator, which is
+/// conservative), lowercased, stripped of a trailing `.git` in any case, and
+/// has repeated, leading and trailing `/` and trailing `.` removed.
 pub fn normalize_repository_ref(value: &str) -> String {
     let value = value.trim();
     let path = match value.split_once("://") {
@@ -426,9 +431,37 @@ pub fn normalize_repository_ref(value: &str) -> String {
         None => value,
     };
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    let path = path.trim_matches('/');
+    let path = percent_decode_once(path).to_lowercase();
+    let path = path.split('/').filter(|part| !part.is_empty());
+    let path = path.collect::<Vec<_>>().join("/");
+    let path = path.trim_end_matches('.');
     let path = path.strip_suffix(".git").unwrap_or(path);
-    path.trim_matches('/').to_lowercase()
+    path.trim_end_matches(['/', '.']).to_string()
+}
+
+fn percent_decode_once(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// Reads the optional factory repository. A value that does not reduce to
@@ -995,6 +1028,41 @@ mod tests {
                 "cedricziel/workbench",
                 "{value}"
             );
+        }
+    }
+
+    #[test]
+    fn repository_refs_canonicalise_encoding_case_and_empty_segments() {
+        for value in [
+            "https://code.58lab.org/cedricziel/workbench%2Egit",
+            "https://code.58lab.org/cedricziel/%77orkbench",
+            "https://code.58lab.org/%63edricziel/workbench",
+            "https://code.58lab.org/cedricziel//workbench.git",
+            "https://code.58lab.org/CedricZiel/WORKBENCH.GIT",
+            "https://code.58lab.org/cedricziel/workbench.",
+            "cedricziel%2Fworkbench",
+        ] {
+            assert_eq!(
+                normalize_repository_ref(value),
+                "cedricziel/workbench",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_refs_decode_exactly_once_and_keep_invalid_escapes() {
+        assert_eq!(
+            normalize_repository_ref("acme/work%252Ebench"),
+            "acme/work%2ebench"
+        );
+        for (value, expected) in [
+            ("acme/work%2", "acme/work%2"),
+            ("acme/work%zz", "acme/work%zz"),
+            ("acme/work%", "acme/work%"),
+            ("acme/work%+1", "acme/work%+1"),
+        ] {
+            assert_eq!(normalize_repository_ref(value), expected, "{value}");
         }
     }
 

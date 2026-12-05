@@ -443,6 +443,10 @@ pub(crate) mod tests {
             "acme/workbench",
             "acme/workbench.git",
             "ACME/Workbench.git/",
+            // Already refused before the canonicalisation fix: regression
+            // coverage for trailing slashes, not proof of that fix.
+            "acme/workbench/",
+            "acme/workbench.git/",
         ] {
             let err = repository
                 .validate_attached(&format!("{}/{path}", mock.host))
@@ -460,6 +464,40 @@ pub(crate) mod tests {
         assert_eq!(repository.validate_attached(&other).unwrap(), other);
         let prefixed = format!("{}/acme/workbench-notes.git", mock.host);
         assert_eq!(repository.validate_attached(&prefixed).unwrap(), prefixed);
+    }
+
+    #[tokio::test]
+    async fn validate_attached_refuses_percent_encoded_and_uncollapsed_forms() {
+        let mock = MockForgejo::start(vec![]).await;
+        let (_dir, repository) = repository(&mock.host);
+        let repository = repository.with_factory_repository(Some("acme/workbench"));
+
+        // Each of these resolves to the factory repository on the forge's
+        // git-http route (the last, uppercase one does not, but is closed too).
+        for path in [
+            "acme/workbench%2Egit",
+            "acme/%77orkbench",
+            "%61cme/workbench",
+            "acme//workbench.git",
+            "ACME/WORKBENCH.GIT",
+        ] {
+            let err = repository
+                .validate_attached(&format!("{}/{path}", mock.host))
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidRequest(_)), "{path}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_attached_decodes_only_once() {
+        let mock = MockForgejo::start(vec![]).await;
+        let (_dir, repository) = repository(&mock.host);
+        let repository = repository.with_factory_repository(Some("acme/workbench"));
+
+        // `%252E` is the literal text `%2E` after one decode, which the forge
+        // does not treat as `.`, so it names a different repository.
+        let url = format!("{}/acme/workbench%252Egit", mock.host);
+        assert_eq!(repository.validate_attached(&url).unwrap(), url);
     }
 
     #[tokio::test]
@@ -490,6 +528,13 @@ pub(crate) mod tests {
             "invalid request: refusing to attach acme/workbench: \
              that is the repository workbench is built from"
         );
+        for url in [
+            "https://code.example.test/acme/workbench%2Egit",
+            "https://code.example.test/%61cme//workbench.git",
+        ] {
+            let err = repository.validate_attached(url).unwrap_err();
+            assert!(matches!(err, Error::InvalidRequest(_)), "{url}: {err:?}");
+        }
         assert_eq!(
             repository
                 .validate_attached("https://code.example.test/acme/existing.git")
