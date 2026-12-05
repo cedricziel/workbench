@@ -88,6 +88,11 @@ mod tests {
             "repository failed: push rejected"
         );
         assert_eq!(
+            Error::Reported("the project repository could not be cloned (git exited 128)".into())
+                .to_string(),
+            "the project repository could not be cloned (git exited 128)"
+        );
+        assert_eq!(
             Error::Config("WORKBENCH_FORGEJO_OWNER is required".into()).to_string(),
             "configuration error: WORKBENCH_FORGEJO_OWNER is required"
         );

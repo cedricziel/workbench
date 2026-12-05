@@ -14,9 +14,13 @@ when a board card shows a failed attempt, or when an attempt is stuck.
 
 1. Get the attempt. Call `get_attempt` with its id, or `get_work_item` for a
    card and take the newest attempt. Read `stage`, `error`, and `logs`.
-2. Place the failure. The `error` text starts with the failing part:
+2. Place the failure. The `error` text usually starts with the failing part:
    `agent failed:`, `repository failed:`, `build failed:`, or
-   `deploy failed:`. The last log lines before `failed:` show the last stage
+   `deploy failed:`. A git failure during checkout or push has no prefix. It
+   reads `the project repository could not be cloned (git exited <code>)` or
+   `the changes could not be pushed to the project repository (git exited
+   <code>)`. Other git steps read `git <command> could not complete (git
+   exited <code>)`. The last log lines before `failed:` show the last stage
    reached. Logs are also at `workbench://attempts/{id}/logs`.
 3. Look the message up in the [failure catalog](references/failure-catalog.md)
    and take the action it names.

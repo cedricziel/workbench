@@ -107,7 +107,8 @@ impl GitRunner {
         let mut command = self.command(dir);
         command.args(args);
         let output = command.output().await.map_err(|err| {
-            workbench_core::Error::Repository(format!("git {what} failed to start: {err}"))
+            tracing::warn!(action = what, error = %err, "git could not start");
+            workbench_core::Error::Reported(git_start_failure(what))
         })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -154,9 +155,17 @@ fn git_failure(what: &str, code: Option<i32>) -> String {
         "push" => {
             format!("the changes could not be pushed to the project repository (git exited {code})")
         }
-        other => format!("git {other} failed (git exited {code})"),
+        other => format!("git {other} could not complete (git exited {code})"),
     }
 }
+
+/// Self-authored text for a git child that never ran; the OS error is logged.
+fn git_start_failure(what: &str) -> String {
+    format!("git {what} could not start")
+}
+
+/// Self-authored text for a worktree path git cannot be given; the path is logged.
+const WORKTREE_PATH_UNUSABLE: &str = "the attempt worktree path is not usable";
 
 /// Clones `url` into a fresh directory. Empty repositories are left on an
 /// unborn `HEAD`, so a branch has to be created before the first commit.
@@ -168,7 +177,8 @@ pub(crate) async fn clone_into(runner: &GitRunner, url: &str, dir: &Path) -> Res
         tokio::fs::create_dir_all(parent).await?;
     }
     let dir = dir.to_str().ok_or_else(|| {
-        workbench_core::Error::Repository(format!("worktree path is not utf-8: {}", dir.display()))
+        tracing::warn!(path = %dir.display(), "worktree path is not utf-8");
+        workbench_core::Error::Reported(WORKTREE_PATH_UNUSABLE.to_string())
     })?;
     runner
         .run(None, &["clone", "--quiet", url, dir], "clone")
@@ -427,7 +437,7 @@ mod tests {
         let message = err.to_string();
         assert!(!message.contains("tok-123"), "{message}");
         assert!(
-            message.starts_with("git ls-remote failed (git exited"),
+            message.starts_with("git ls-remote could not complete (git exited"),
             "{message}"
         );
     }
@@ -491,6 +501,31 @@ mod tests {
         )
         .await;
         assert_self_authored_clone_failure(&err);
+    }
+
+    #[tokio::test]
+    async fn a_git_that_cannot_start_reports_without_the_os_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-dir");
+        let err = GitRunner::new()
+            .run(Some(&missing), &["status"], "status")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, workbench_core::Error::Reported(m) if m == "git status could not start"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unusable_worktree_path_is_reported_without_the_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+        let err = clone_into(&GitRunner::new(), "file:///nowhere", &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "the attempt worktree path is not usable");
     }
 
     #[test]
