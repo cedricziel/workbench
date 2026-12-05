@@ -333,7 +333,7 @@ async fn attempts_are_listed_per_project_and_readable_by_id() {
 }
 
 #[tokio::test]
-async fn discovery_reports_the_modern_revision_and_refuses_legacy_handshakes() {
+async fn discovery_reports_the_modern_revision_and_supported_versions() {
     let (server, _dir, _db) = test_server().await;
     let handler = WorkbenchHandler::new(server.factory.clone());
 
@@ -413,6 +413,17 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
             "method": "tools/list",
             "params": { "_meta": meta }
         }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2026-07-28",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" },
+                "_meta": meta
+            }
+        }),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     ];
     for request in requests {
@@ -434,11 +445,13 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
     );
 
     let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
-    let messages: Vec<Value> = stdout
+    let mut messages: Vec<Value> = stdout
         .lines()
         .map(|line| serde_json::from_str(line).expect("every stdout line is JSON"))
         .collect();
-    assert_eq!(messages.len(), 2, "notification is not answered");
+    // Requests are served concurrently, so replies arrive in completion order.
+    messages.sort_by_key(|message| message["id"].as_i64());
+    assert_eq!(messages.len(), 3, "notification is not answered");
     assert_eq!(messages[0]["id"], 1);
     assert_eq!(
         messages[0]["result"]["supportedVersions"],
@@ -452,6 +465,12 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
     assert_eq!(
         tools_of(&messages[1]["result"]).len(),
         api::OPERATIONS.len() + 1
+    );
+    assert_eq!(messages[2]["id"], 3);
+    assert_eq!(messages[2]["error"]["code"], -32601);
+    assert_eq!(
+        messages[2]["error"]["data"]["supported"],
+        json!(["2026-07-28"])
     );
     assert!(
         !output.stderr.is_empty(),
@@ -694,7 +713,26 @@ fn modern_meta() -> Value {
     })
 }
 
+/// Which MCP request headers a test sends alongside the body.
+#[derive(Clone, Copy, Debug)]
+enum McpHeaders {
+    /// Neither `MCP-Protocol-Version` nor `Mcp-Method`.
+    None,
+    /// `MCP-Protocol-Version` only.
+    Version,
+    /// `MCP-Protocol-Version`, `Mcp-Method` and, when the message names one, `Mcp-Name`.
+    Full,
+}
+
 async fn http_post(server: &Server, message: Value) -> (StatusCode, Value) {
+    http_post_with(server, message, McpHeaders::Full).await
+}
+
+async fn http_post_with(
+    server: &Server,
+    message: Value,
+    headers: McpHeaders,
+) -> (StatusCode, Value) {
     let method = message["method"].as_str().unwrap_or_default().to_string();
     let name = message["params"]["name"]
         .as_str()
@@ -707,11 +745,15 @@ async fn http_post(server: &Server, message: Value) -> (StatusCode, Value) {
         .uri("/mcp")
         .header(header::HOST, "workbench.local")
         .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream")
-        .header("MCP-Protocol-Version", "2026-07-28")
-        .header("Mcp-Method", method);
-    if !name.is_empty() {
-        builder = builder.header("Mcp-Name", name);
+        .header(header::ACCEPT, "application/json, text/event-stream");
+    if !matches!(headers, McpHeaders::None) {
+        builder = builder.header("MCP-Protocol-Version", "2026-07-28");
+    }
+    if matches!(headers, McpHeaders::Full) {
+        builder = builder.header("Mcp-Method", method);
+        if !name.is_empty() {
+            builder = builder.header("Mcp-Name", name);
+        }
     }
     let request = builder
         .body(Body::from(message.to_string()))
@@ -719,6 +761,69 @@ async fn http_post(server: &Server, message: Value) -> (StatusCode, Value) {
     let response = server.router().oneshot(request).await.unwrap();
     let status = response.status();
     (status, common::json(response).await)
+}
+
+#[tokio::test]
+async fn initialize_is_answered_with_method_not_found_over_http() {
+    let (server, _dir, _db) = test_server().await;
+    let expected = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+            "code": -32601,
+            "message": "initialize",
+            "data": { "supported": ["2026-07-28"] }
+        }
+    });
+    let initialize = |with_meta: bool| {
+        let mut params = json!({
+            "protocolVersion": "2026-07-28",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "0" }
+        });
+        if with_meta {
+            params["_meta"] = modern_meta();
+        }
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params })
+    };
+
+    for headers in [McpHeaders::None, McpHeaders::Version, McpHeaders::Full] {
+        let (status, body) = http_post_with(&server, initialize(false), headers).await;
+        assert_eq!(status, StatusCode::OK, "no _meta, {headers:?}");
+        assert_eq!(body, expected, "no _meta, {headers:?}");
+
+        let (status, body) = http_post_with(&server, initialize(true), headers).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "with _meta, {headers:?}");
+        assert_eq!(body, expected, "with _meta, {headers:?}");
+    }
+
+    let (status, discovered) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "server/discover",
+            "params": { "_meta": modern_meta() }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        discovered["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+    let (status, listed) = http_post(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": { "_meta": modern_meta() }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tools_of(&listed["result"]).len(), api::OPERATIONS.len() + 1);
 }
 
 #[tokio::test]

@@ -1236,6 +1236,25 @@ impl ServerHandler for WorkbenchHandler {
         Cow::Borrowed(&[rmcp::model::ProtocolVersion::V_2026_07_28])
     }
 
+    /// Revision `2026-07-28` has no `initialize` handshake: the handshake is
+    /// `server/discover`. rmcp's default answers `initialize` with `-32022` and
+    /// lists the request's own version as supported; answer it like any other
+    /// unknown method instead, naming the revision a client should use.
+    async fn initialize(
+        &self,
+        _request: rmcp::model::InitializeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<rmcp::model::InitializeResult, ErrorData> {
+        let versions = self.supported_protocol_versions();
+        let supported: Vec<&str> = versions
+            .iter()
+            .map(rmcp::model::ProtocolVersion::as_str)
+            .collect();
+        let mut error = ErrorData::method_not_found::<rmcp::model::InitializeResultMethod>();
+        error.data = Some(json!({ "supported": supported }));
+        Err(error)
+    }
+
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,

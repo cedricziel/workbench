@@ -211,6 +211,15 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -d '{"jsonrpc":"2.0","id":3,"method":"prompts/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
   | python3 -c 'import json,sys; names=[p["name"] for p in json.load(sys.stdin)["result"]["prompts"]]; assert "ship_feature" in names, names'
 
+# Revision 2026-07-28 has no `initialize`: it is method-not-found, not a version error.
+[ "$(curl -sS -o "$DATA/initialize.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/mcp" \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -H 'mcp-protocol-version: 2026-07-28' \
+  -H 'mcp-method: initialize' \
+  -d '{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"verify","version":"0"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"verify","version":"0"},"io.modelcontextprotocol/clientCapabilities":{}}}}')" = "404" ]
+python3 -c 'import json,sys; e=json.load(open(sys.argv[1]))["error"]; assert e == {"code": -32601, "message": "initialize", "data": {"supported": ["2026-07-28"]}}, e' "$DATA/initialize.json"
+
 curl -fsS "http://127.0.0.1:$PORT/mcp/server-card" \
   | python3 -c 'import json,sys; card=json.load(sys.stdin); assert card["remotes"][0]["supportedProtocolVersions"] == ["2026-07-28"], card'
 
@@ -367,6 +376,12 @@ assert discover["supportedVersions"] == ["2026-07-28"], discover
 assert discover["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "workbench"
 assert discover["capabilities"]["extensions"]["io.modelcontextprotocol/skills"] == {"directoryRead": True}, discover
 assert "skill://workbench-factory/SKILL.md" in discover["instructions"], discover
+legacy = call("initialize", {
+    "protocolVersion": "2026-07-28",
+    "capabilities": {},
+    "clientInfo": {"name": "verify", "version": "0"},
+})["error"]
+assert legacy["code"] == -32601 and legacy["data"] == {"supported": ["2026-07-28"]}, legacy
 names = sorted(item["name"] for item in call("tools/list")["result"]["tools"])
 EXPECTED_TOOLS = [
     "get_health", "create_project", "list_projects", "get_project",
@@ -428,7 +443,8 @@ PY
 rm -rf "$MCP_DATA"
 ```
 
-Expect discovery to report `2026-07-28`, the Skills extension with directory
+Expect `initialize` to answer `-32601` naming `2026-07-28` (HTTP `404` with
+`_meta`), discovery to report `2026-07-28`, the Skills extension with directory
 reads, instructions that name `skill://workbench-factory/SKILL.md`, and fifty
 tools. Expect a project with a repository URL and slug URL, a rename that keeps
 the slug, a health snapshot, a queued attempt that `wait_for_attempt` can
@@ -684,7 +700,7 @@ never sent. A `text/plain` body must return `415`.
 - Postgres persistence and restart recovery (unit tests).
 - Repository commit/push and deployment pointer behavior (unit tests).
 - Artifact validation and HTML escaping (unit tests).
-- MCP handshake, fifty-tool inventory, skills list and digests, HTTP transport, submission, waiting,
+- MCP discovery, `initialize` method-not-found, fifty-tool inventory, skills list and digests, HTTP transport, submission, waiting,
   rename, delete, health, invalid input (unit tests).
 - Webhook signature verification, normalization, owner scope, idempotent
   delivery storage, trigger dispatch, and delivery reads (unit and integration
