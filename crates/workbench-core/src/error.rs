@@ -36,6 +36,10 @@ pub enum Error {
     Deploy(String),
     #[error("repository failed: {0}")]
     Repository(String),
+    /// A self-authored failure message that already reads as a complete sentence.
+    /// It is surfaced verbatim, so it must never carry remote-derived text.
+    #[error("{0}")]
+    Reported(String),
     #[error("store failed: {0}")]
     Store(String),
     #[error("invalid request: {0}")]
@@ -82,6 +86,11 @@ mod tests {
         assert_eq!(
             Error::Repository("push rejected".into()).to_string(),
             "repository failed: push rejected"
+        );
+        assert_eq!(
+            Error::Reported("the project repository could not be cloned (git exited 128)".into())
+                .to_string(),
+            "the project repository could not be cloned (git exited 128)"
         );
         assert_eq!(
             Error::Config("WORKBENCH_FORGEJO_OWNER is required".into()).to_string(),

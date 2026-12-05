@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use serde_json::json;
 use std::time::Duration;
-use workbench_core::util::{redact, remote_failure};
+use workbench_core::util::{redact, remote_failure, transport_failure};
 use workbench_core::{
     Error, ForgejoConfig, NewPullRequest, Project, PullRequest, PullRequests, Result,
 };
@@ -49,7 +49,12 @@ impl ForgejoPullRequests {
     }
 
     fn transport_error(&self, action: &str, err: reqwest::Error) -> Error {
-        Error::Repository(self.redact(&format!("forgejo {action} failed: {err}")))
+        tracing::warn!(
+            action,
+            error = %self.redact(&err.to_string()),
+            "forgejo could not be reached"
+        );
+        Error::Repository(transport_failure("forgejo", action))
     }
 
     /// Parses `owner/repo` from a project repository URL on the configured
@@ -194,7 +199,9 @@ impl PullRequests for ForgejoPullRequests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forgejo::tests::{assert_self_authored, MockForgejo, HOSTILE_BODY};
+    use crate::forgejo::tests::{
+        assert_self_authored, assert_unreachable, refused_host, MockForgejo, HOSTILE_BODY,
+    };
     use workbench_core::RepositoryOrigin;
 
     fn repository(host: &str) -> ForgejoPullRequests {
@@ -263,6 +270,23 @@ mod tests {
         assert_self_authored(
             &err.to_string(),
             "forgejo open pull request rejected with 422 Unprocessable Entity",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_forge_is_reported_without_its_address() {
+        let (host, port) = refused_host().await;
+        let repository = repository(&host);
+
+        let err = repository
+            .open(&project(&host), request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Repository(_)), "{err:?}");
+        assert_unreachable(
+            &err.to_string(),
+            port,
+            "forgejo open pull request could not be reached",
         );
     }
 

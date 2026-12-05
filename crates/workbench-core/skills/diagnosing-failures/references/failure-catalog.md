@@ -11,13 +11,18 @@ column names the outcome: retry, rewrite the prompt, change code, or stop.
 | `project not found: <id>`                                  | Wrong id, or the project was soft-deleted.    | `list_projects`. Do not guess ids.                  |
 | `conflict: repository is already attached to a project: <url>` | `create_project` with a taken `repository_url`. | Use the existing project.                       |
 | `repository failed: ...` on `create_project`               | The forge refused creation. A missing organization or a token without `write:organization` fails here. | Stop. Report the error. |
+| `repository failed: forgejo create repository could not be reached` on `create_project` | The forge is unreachable. | Stop. Report the error. |
 
 ## During an attempt
 
 | Stage when it failed | Message or symptom                                    | Cause                                              | Action                                         |
 | -------------------- | ----------------------------------------------------- | -------------------------------------------------- | ---------------------------------------------- |
 | any running stage    | `attempt interrupted by restart`                      | The server restarted mid-attempt.                  | Retry as is.                                   |
-| `generating`         | `repository failed: ...` on checkout or push          | The repository was unreachable or refused the push. The project stays usable. | Retry once. If it repeats, stop and report. |
+| `generating`         | `the project repository could not be cloned (git exited <code>)` | Checkout failed: the repository was unreachable or refused access. The project stays usable. | Retry once. If it repeats, stop and report. |
+| `generating`         | `the changes could not be pushed to the project repository (git exited <code>)` | Push failed: the repository was unreachable or refused the push. The project stays usable. | Retry once. If it repeats, stop and report. |
+| `generating`         | `git <command> could not complete (git exited <code>)` | Another git step in the attempt failed, such as `add` or `commit`. | Retry once. If it repeats, stop and report. |
+| `generating`         | `git <command> could not start`                       | The server could not run git, so the attempt never reached the repository. | Stop and report. |
+| `generating`         | `the attempt worktree path is not usable`             | The attempt's checkout directory has a name git cannot be given. | Stop and report. |
 | `generating`         | `agent failed: ...`                                   | The agent could not produce the app.               | Read the message. Rewrite the prompt.          |
 | `building`           | `build failed: invalid entry path: <entry>`           | `app.json` `entry` is absolute or contains `..`.   | Rewrite the prompt. See the app contract in `shipping-attempts`. |
 | `building`           | `build failed: entry <entry> not found in generated project` | `entry` names a file that does not exist.   | Rewrite the prompt to keep `index.html`. If the repo holds its own `app.json`, change code. |
