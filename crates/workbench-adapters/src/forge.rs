@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use std::time::Duration;
-use workbench_core::util::redact;
+use workbench_core::util::{redact, remote_failure};
 use workbench_core::{Error, Forge, ForgeClient, ForgejoConfig, GithubConfig, RepoRef, Result};
 
 const MAX_ERROR_BODY: usize = 400;
@@ -120,12 +120,16 @@ async fn finish(response: reqwest::Response, forge: &str, token: &str) -> Result
     }
     let body = response.text().await.unwrap_or_default();
     let body = body.chars().take(MAX_ERROR_BODY).collect::<String>();
-    Err(Error::Forge(redact(
-        token,
-        &format!(
-            "{forge} rejected the comment with {status}: {}",
-            body.trim()
-        ),
+    tracing::warn!(
+        forge,
+        %status,
+        body = %redact(token, body.trim()),
+        "forge rejected the comment"
+    );
+    Err(Error::Forge(remote_failure(
+        forge,
+        "comment",
+        &status.to_string(),
     )))
 }
 
@@ -147,19 +151,25 @@ mod tests {
         body: String,
     }
 
+    type MockState = (Arc<Mutex<Vec<Recorded>>>, StatusCode, &'static str);
+
     struct Mock {
         base: String,
         requests: Arc<Mutex<Vec<Recorded>>>,
     }
 
     async fn start(status: StatusCode) -> Mock {
+        start_with_body(status, "").await
+    }
+
+    async fn start_with_body(status: StatusCode, body: &'static str) -> Mock {
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let state = (requests.clone(), status);
+        let state = (requests.clone(), status, body);
         let app = Router::new()
             .route(
                 "/{*path}",
                 post(
-                    |State((requests, status)): State<(Arc<Mutex<Vec<Recorded>>>, StatusCode)>,
+                    |State((requests, status, response)): State<MockState>,
                      Path(path): Path<String>,
                      headers: HeaderMap,
                      body: Bytes| async move {
@@ -177,7 +187,7 @@ mod tests {
                                 .to_string(),
                             body: String::from_utf8_lossy(&body).to_string(),
                         });
-                        status
+                        (status, response)
                     },
                 ),
             )
@@ -237,6 +247,26 @@ mod tests {
         assert_eq!(requests[0].path, "repos/acme/widgets/issues/7/comments");
         assert_eq!(requests[0].authorization, "Bearer secret-token");
         assert_eq!(requests[0].accept, "application/vnd.github+json");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_comment_carries_the_status_and_never_the_body() {
+        use crate::forgejo::tests::{assert_self_authored, HOSTILE_BODY};
+
+        let mock = start_with_body(StatusCode::UNPROCESSABLE_ENTITY, HOSTILE_BODY).await;
+        let client = ForgejoClient::new(&ForgejoConfig::new(
+            &mock.base,
+            "acme",
+            "workbench-",
+            "secret-token",
+        ))
+        .unwrap();
+        let err = client.comment(&repo(), 7, "body").await.unwrap_err();
+        assert!(matches!(err, Error::Forge(_)), "{err:?}");
+        assert_self_authored(
+            &err.to_string(),
+            "forgejo comment rejected with 422 Unprocessable Entity",
+        );
     }
 
     #[tokio::test]

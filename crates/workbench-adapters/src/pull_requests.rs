@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use serde_json::json;
 use std::time::Duration;
-use workbench_core::util::redact;
+use workbench_core::util::{redact, remote_failure};
 use workbench_core::{
     Error, ForgejoConfig, NewPullRequest, Project, PullRequest, PullRequests, Result,
 };
@@ -39,10 +39,13 @@ impl ForgejoPullRequests {
 
     fn status_error(&self, action: &str, status: reqwest::StatusCode, body: &str) -> Error {
         let body = body.chars().take(MAX_ERROR_BODY).collect::<String>();
-        Error::Repository(self.redact(&format!(
-            "forgejo {action} rejected with {status}: {}",
-            body.trim()
-        )))
+        tracing::warn!(
+            action,
+            %status,
+            body = %self.redact(body.trim()),
+            "forgejo rejected the request"
+        );
+        Error::Repository(remote_failure("forgejo", action, &status.to_string()))
     }
 
     fn transport_error(&self, action: &str, err: reqwest::Error) -> Error {
@@ -191,7 +194,7 @@ impl PullRequests for ForgejoPullRequests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forgejo::tests::MockForgejo;
+    use crate::forgejo::tests::{assert_self_authored, MockForgejo, HOSTILE_BODY};
     use workbench_core::RepositoryOrigin;
 
     fn repository(host: &str) -> ForgejoPullRequests {
@@ -245,6 +248,22 @@ mod tests {
         assert_eq!(body["head"], "workbench/ws-1234");
         assert_eq!(body["base"], "main");
         assert_eq!(body["title"], "Change things");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_open_carries_the_status_and_never_the_body() {
+        let mock = MockForgejo::start(vec![(422, HOSTILE_BODY.to_string())]).await;
+        let repository = repository(&mock.host);
+
+        let err = repository
+            .open(&project(&mock.host), request())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Repository(_)), "{err:?}");
+        assert_self_authored(
+            &err.to_string(),
+            "forgejo open pull request rejected with 422 Unprocessable Entity",
+        );
     }
 
     #[tokio::test]

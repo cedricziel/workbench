@@ -29,7 +29,7 @@ struct RepositoryState {
     published: Vec<(String, String)>,
     diff: RepoDiff,
     fail_provision: bool,
-    fail_checkout: bool,
+    checkout_failure: Option<String>,
     fail_push: bool,
 }
 
@@ -55,7 +55,11 @@ impl FakeRepository {
     }
 
     pub fn fail_checkout(&self) {
-        self.state().fail_checkout = true;
+        self.fail_checkout_with("clone rejected");
+    }
+
+    pub fn fail_checkout_with(&self, message: &str) {
+        self.state().checkout_failure = Some(message.to_string());
     }
 
     pub fn fail_push(&self) {
@@ -136,8 +140,8 @@ impl Repository for FakeRepository {
     async fn checkout(&self, project: &Project, dir: &Path) -> Result<()> {
         {
             let mut state = self.state();
-            if state.fail_checkout {
-                return Err(Error::Repository("clone rejected".into()));
+            if let Some(message) = &state.checkout_failure {
+                return Err(Error::Repository(message.clone()));
             }
             state
                 .checkouts

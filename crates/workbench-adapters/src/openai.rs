@@ -3,6 +3,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
+use workbench_core::util::{redact, remote_failure};
 use workbench_core::{
     ChatDelta, ChatMessage, ChatModel, ChatRole, ChatToolCall, ChatTurn, Error, ModelConfig,
     Result, ToolDefinition,
@@ -77,9 +78,15 @@ impl ChatModel for OpenAiChatModel {
         let status = response.status();
         if !status.is_success() {
             let detail = response.text().await.unwrap_or_default();
-            return Err(Error::Chat(format!(
-                "model returned {status}: {}",
-                truncate(&detail, 400)
+            tracing::warn!(
+                %status,
+                body = %redact(&self.api_key, &truncate(&detail, 400)),
+                "model rejected the request"
+            );
+            return Err(Error::Chat(remote_failure(
+                "model",
+                "chat request",
+                &status.to_string(),
             )));
         }
 
@@ -111,7 +118,15 @@ impl ChatModel for OpenAiChatModel {
                 let value: Value = serde_json::from_str(data)
                     .map_err(|err| Error::Chat(format!("invalid model event: {err}")))?;
                 if let Some(error) = value.get("error") {
-                    return Err(Error::Chat(format!("model error: {error}")));
+                    tracing::warn!(
+                        error = %redact(&self.api_key, &truncate(&error.to_string(), 400)),
+                        "model stream reported an error"
+                    );
+                    return Err(Error::Chat(remote_failure(
+                        "model",
+                        "chat stream",
+                        "an error event",
+                    )));
                 }
                 let Some(delta) = value
                     .get("choices")
@@ -366,6 +381,37 @@ mod tests {
         let err = model.chat(Vec::new(), Vec::new(), tx).await.unwrap_err();
         assert!(matches!(err, Error::Chat(_)));
         assert!(err.to_string().contains("500"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn upstream_rejection_carries_the_status_and_never_the_body() {
+        use crate::forgejo::tests::{assert_self_authored, HOSTILE_BODY};
+
+        let base_url = serve(HOSTILE_BODY.to_string(), StatusCode::UNPROCESSABLE_ENTITY).await;
+        let model = OpenAiChatModel::new(&config(base_url)).unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let err = model.chat(Vec::new(), Vec::new(), tx).await.unwrap_err();
+        assert!(matches!(err, Error::Chat(_)), "{err:?}");
+        assert_self_authored(
+            &err.to_string(),
+            "model chat request rejected with 422 Unprocessable Entity",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_error_event_never_reaches_the_error_text() {
+        use crate::forgejo::tests::{assert_self_authored, HOSTILE_BODY};
+
+        let body = format!("data: {{\"error\":{HOSTILE_BODY}}}\n\n");
+        let base_url = serve(body, StatusCode::OK).await;
+        let model = OpenAiChatModel::new(&config(base_url)).unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let err = model.chat(Vec::new(), Vec::new(), tx).await.unwrap_err();
+        assert!(matches!(err, Error::Chat(_)), "{err:?}");
+        assert_self_authored(
+            &err.to_string(),
+            "model chat stream rejected with an error event",
+        );
     }
 
     #[test]

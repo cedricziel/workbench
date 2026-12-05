@@ -2,7 +2,7 @@ use crate::git::{clone_into, commit_and_push, GitRunner};
 use async_trait::async_trait;
 use std::path::PathBuf;
 use std::time::Duration;
-use workbench_core::util::redact;
+use workbench_core::util::{redact, remote_failure};
 use workbench_core::{
     normalize_repository_ref, AttemptId, Error, ForgejoConfig, Project, Repository, Result,
     DEFAULT_BRANCH,
@@ -97,10 +97,13 @@ impl ForgejoRepository {
 
     fn status_error(&self, action: &str, status: reqwest::StatusCode, body: &str) -> Error {
         let body = body.chars().take(MAX_ERROR_BODY).collect::<String>();
-        Error::Repository(self.redact(&format!(
-            "forgejo {action} rejected with {status}: {}",
-            body.trim()
-        )))
+        tracing::warn!(
+            action,
+            %status,
+            body = %self.redact(body.trim()),
+            "forgejo rejected the request"
+        );
+        Error::Repository(remote_failure("forgejo", action, &status.to_string()))
     }
 
     async fn delete_repository(&self, slug: &str) -> Result<()> {
@@ -266,6 +269,17 @@ pub(crate) mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
+
+    /// A remote error body carrying everything that must never reach a
+    /// persisted error: JSON, a token-shaped string and a URL.
+    pub(crate) const HOSTILE_BODY: &str = r#"{"message":"invalid key sk-ant-api03-AbCdEf0123456789","url":"https://api.example.com/v1/messages"}"#;
+
+    pub(crate) fn assert_self_authored(error: &str, expected: &str) {
+        assert!(error.contains(expected), "{error}");
+        for foreign in ["{", "sk-ant", "http"] {
+            assert!(!error.contains(foreign), "{foreign:?} in {error}");
+        }
+    }
 
     #[derive(Debug, Clone)]
     pub(crate) struct Recorded {
@@ -597,6 +611,19 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejected_create_carries_the_status_and_never_the_body() {
+        let mock = MockForgejo::start(vec![(422, HOSTILE_BODY.to_string())]).await;
+        let (_dir, repository) = repository(&mock.host);
+
+        let err = repository.provision("demo").await.unwrap_err();
+        assert!(matches!(err, Error::Repository(_)), "{err:?}");
+        assert_self_authored(
+            &err.to_string(),
+            "forgejo create repository rejected with 422 Unprocessable Entity",
+        );
+    }
+
+    #[tokio::test]
     async fn a_mismatched_repository_is_deleted_and_reported() {
         let mock = MockForgejo::start(vec![
             (
@@ -646,7 +673,7 @@ pub(crate) mod tests {
         let err = repository.provision("demo").await.unwrap_err();
         let message = err.to_string();
         assert!(!message.contains("secret-token"), "{message}");
-        assert!(message.contains("<redacted>"), "{message}");
+        assert!(!message.contains("rejected secret"), "{message}");
     }
 
     #[tokio::test]

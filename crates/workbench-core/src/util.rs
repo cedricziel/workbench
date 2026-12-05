@@ -39,9 +39,23 @@ pub fn redact(secret: &str, text: &str) -> String {
     text.replace(secret, "<redacted>")
 }
 
+/// Self-authored text for a rejected remote call: the status and its reason,
+/// never the response body.
+pub fn remote_failure(service: &str, action: &str, status: &str) -> String {
+    format!("{service} {action} rejected with {status}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_failure_names_the_call_and_status() {
+        assert_eq!(
+            remote_failure("forgejo", "create repository", "422 Unprocessable Entity"),
+            "forgejo create repository rejected with 422 Unprocessable Entity"
+        );
+    }
 
     #[test]
     fn redact_removes_every_occurrence() {

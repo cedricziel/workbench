@@ -2515,6 +2515,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_remote_rejection_persists_only_the_self_authored_text() {
+        let h = harness().await;
+        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        h.repository
+            .fail_checkout_with(&crate::util::remote_failure(
+                "forgejo",
+                "create repository",
+                "422 Unprocessable Entity",
+            ));
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let attempt = wait_terminal(h.store.as_ref(), submitted.id).await;
+        let persisted = h
+            .store
+            .get_attempt(attempt.id)
+            .await
+            .unwrap()
+            .expect("attempt is persisted");
+
+        let expected = "forgejo create repository rejected with 422 Unprocessable Entity";
+        let error = persisted.error.as_deref().unwrap();
+        let last_log = &persisted
+            .logs
+            .last()
+            .expect("attempt log has entries")
+            .message;
+        assert!(error.contains(expected), "{error}");
+        assert!(last_log.contains(expected), "{last_log}");
+        for text in [error, last_log.as_str()] {
+            for foreign in ["{", "sk-ant", "http"] {
+                assert!(!text.contains(foreign), "{foreign:?} in {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn generate_failure_fails_the_attempt_and_skips_later_stages() {
         let h = harness().await;
         let project = h.factory.create_project(Some("notes")).await.unwrap();
