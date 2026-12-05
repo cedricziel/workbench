@@ -3,7 +3,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
-use workbench_core::util::{redact, remote_failure};
+use workbench_core::util::{redact, remote_failure, transport_failure};
 use workbench_core::{
     ChatDelta, ChatMessage, ChatModel, ChatRole, ChatToolCall, ChatTurn, Error, ModelConfig,
     Result, ToolDefinition,
@@ -73,7 +73,13 @@ impl ChatModel for OpenAiChatModel {
             .json(&body)
             .send()
             .await
-            .map_err(|err| Error::Chat(format!("model request failed: {err}")))?;
+            .map_err(|err| {
+                tracing::warn!(
+                    error = %redact(&self.api_key, &err.to_string()),
+                    "model request could not be sent"
+                );
+                Error::Chat(transport_failure("model", "chat request"))
+            })?;
 
         let status = response.status();
         if !status.is_success() {
@@ -97,7 +103,13 @@ impl ChatModel for OpenAiChatModel {
         let mut calls: BTreeMap<usize, PartialCall> = BTreeMap::new();
 
         'stream: while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|err| Error::Chat(format!("model stream failed: {err}")))?;
+            let chunk = chunk.map_err(|err| {
+                tracing::warn!(
+                    error = %redact(&self.api_key, &err.to_string()),
+                    "model stream could not be read"
+                );
+                Error::Chat(transport_failure("model", "chat stream"))
+            })?;
             buffer.extend_from_slice(&chunk);
 
             while let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
@@ -338,6 +350,51 @@ mod tests {
 
     fn config(base_url: String) -> ModelConfig {
         ModelConfig::new(base_url, "test-model", "secret", Duration::from_secs(5))
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_model_names_the_call_and_never_the_url() {
+        use crate::forgejo::tests::{assert_unreachable, refused_host};
+
+        let (host, port) = refused_host().await;
+        let model = OpenAiChatModel::new(&config(format!("{host}/v1"))).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let err = model.chat(Vec::new(), Vec::new(), tx).await.unwrap_err();
+        assert!(matches!(err, Error::Chat(_)), "{err:?}");
+        assert_unreachable(
+            &err.to_string(),
+            port,
+            "model chat request could not be reached",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_model_stream_names_the_call_and_never_the_url() {
+        use crate::forgejo::tests::assert_self_authored;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(b"5\r\ndata:\r\n").await.unwrap();
+            socket.flush().await.unwrap();
+            // Close mid-body without the terminating chunk.
+        });
+        let model = OpenAiChatModel::new(&config(format!("http://{address}/v1"))).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let err = model.chat(Vec::new(), Vec::new(), tx).await.unwrap_err();
+        assert!(matches!(err, Error::Chat(_)), "{err:?}");
+        assert_self_authored(&err.to_string(), "model chat stream could not be reached");
+        assert!(!err.to_string().contains("127.0.0.1"), "{err}");
+        assert!(
+            !err.to_string().contains(&address.port().to_string()),
+            "{err}"
+        );
     }
 
     #[tokio::test]
