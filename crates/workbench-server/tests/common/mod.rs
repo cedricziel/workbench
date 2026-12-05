@@ -3,11 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, BodyDataStream};
 use axum::http::{header, Method, Request, StatusCode};
 use axum::response::Response;
 use axum::Router;
 use serde_json::{json, Value};
+use tokio_stream::StreamExt;
 use tower::ServiceExt;
 use uuid::Uuid;
 use workbench_core::test_support::TestDatabase;
@@ -118,6 +119,46 @@ pub async fn submit_attempt(router: &Router, project_id: &str, prompt: &str) -> 
     .await;
     assert_eq!(response.status(), StatusCode::CREATED, "submit attempt");
     json(response).await
+}
+
+/// Reads an SSE body as whole frames, however the transport chunks it.
+pub struct Frames {
+    stream: BodyDataStream,
+    buffer: String,
+}
+
+impl Frames {
+    pub fn new(body: Body) -> Self {
+        Self {
+            stream: body.into_data_stream(),
+            buffer: String::new(),
+        }
+    }
+
+    pub async fn next_block(&mut self) -> String {
+        loop {
+            if let Some(index) = self.buffer.find("\n\n") {
+                let block = self.buffer[..index].to_string();
+                self.buffer.drain(..index + 2);
+                return block;
+            }
+            let chunk = tokio::time::timeout(Duration::from_secs(5), self.stream.next())
+                .await
+                .expect("event frame timed out")
+                .expect("event stream ended")
+                .expect("event body chunk");
+            self.buffer.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+
+    pub async fn next_event(&mut self, name: &str) -> String {
+        loop {
+            let block = self.next_block().await;
+            if block.starts_with(&format!("event: {name}\n")) {
+                return block;
+            }
+        }
+    }
 }
 
 pub fn uuid(value: &Value) -> Uuid {

@@ -1,51 +1,10 @@
 mod common;
 
-use axum::body::{Body, BodyDataStream};
+use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use common::*;
 use serde_json::Value;
-use std::time::Duration;
-use tokio_stream::StreamExt;
 use tower::ServiceExt;
-
-struct Frames {
-    stream: BodyDataStream,
-    buffer: String,
-}
-
-impl Frames {
-    fn new(body: Body) -> Self {
-        Self {
-            stream: body.into_data_stream(),
-            buffer: String::new(),
-        }
-    }
-
-    async fn next_block(&mut self) -> String {
-        loop {
-            if let Some(index) = self.buffer.find("\n\n") {
-                let block = self.buffer[..index].to_string();
-                self.buffer.drain(..index + 2);
-                return block;
-            }
-            let chunk = tokio::time::timeout(Duration::from_secs(5), self.stream.next())
-                .await
-                .expect("event frame timed out")
-                .expect("event stream ended")
-                .expect("event body chunk");
-            self.buffer.push_str(&String::from_utf8_lossy(&chunk));
-        }
-    }
-
-    async fn next_event(&mut self, name: &str) -> String {
-        loop {
-            let block = self.next_block().await;
-            if block.starts_with(&format!("event: {name}\n")) {
-                return block;
-            }
-        }
-    }
-}
 
 fn data(block: &str) -> Value {
     let data = block
