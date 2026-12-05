@@ -4,14 +4,26 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import type { Attempt } from "./attempts";
-import { AppLink } from "./applink";
+import { AppButton } from "./applink";
 import {
   AttemptDuration,
-  AttemptList,
-  AttemptLog,
+  AttemptRows,
+  EmptyAttempts,
+  ErrorPanel,
+  LiveLog,
+  RowsSkeleton,
+  shortId,
+  StageTimeline,
+  StatusBadge,
 } from "./AttemptViews";
+import { startWorkItem } from "./board";
 import { useLiveProjects } from "./live";
-import { getAttempt, listProjectAttempts, type Project } from "./projects";
+import {
+  getAttempt,
+  listProjectAttempts,
+  submitAttempt,
+  type Project,
+} from "./projects";
 import { useShell } from "./shell";
 
 /** The attempt with the later `updated_at`; ties go to `incoming`. */
@@ -40,8 +52,40 @@ function upsert(list: Attempt[], attempt: Attempt): Attempt[] {
   return next;
 }
 
-function errorText(failure: unknown, fallback: string): string {
-  return failure instanceof Error ? failure.message : fallback;
+/**
+ * A short cause for the error panel. The raw failure can carry a provider
+ * body, JSON or a URL, so it goes to the console and never to the page.
+ */
+function causeOf(failure: unknown, what: string): string {
+  console.error(`attempts: failed to load ${what}`, failure);
+  return failure instanceof TypeError
+    ? "The console couldn't reach the server."
+    : "The server couldn't answer the request.";
+}
+
+/** Server refusals worth a sentence of our own, keyed by the exact server message. */
+const REFUSED: Record<string, string> = {
+  "work item already has an active attempt":
+    "The retry was not submitted: this card already has an attempt running. Retry once it finishes.",
+};
+
+/**
+ * The panel note for a refused or failed retry. A network failure is worth
+ * retrying, a refusal we recognise gets its own sentence, and anything else
+ * carries the server's own reason.
+ */
+function retryNoteOf(failure: unknown): string {
+  const unsent = "The retry was not submitted. Try again in a moment.";
+  if (failure instanceof TypeError) return unsent;
+  const message =
+    failure instanceof Error && failure.message ? failure.message : "";
+  const known = REFUSED[message];
+  return known ?? (message || unsent);
+}
+
+function navigateTo(href: string) {
+  window.history.pushState({}, "", href);
+  window.dispatchEvent(new PopStateEvent("popstate"));
 }
 
 /** Keeps in-console links client-side so the live state survives navigation. */
@@ -60,8 +104,7 @@ function followInternalLinks(event: ReactMouseEvent<HTMLElement>) {
   const href = anchor?.getAttribute("href");
   if (!anchor || !href?.startsWith("/projects/") || anchor.target) return;
   event.preventDefault();
-  window.history.pushState({}, "", href);
-  window.dispatchEvent(new PopStateEvent("popstate"));
+  navigateTo(href);
 }
 
 export function AttemptsPage({ attemptId }: { attemptId: string | null }) {
@@ -85,13 +128,14 @@ function AttemptsOverview({ project }: { project: Project }) {
   const { subscribe } = useLiveProjects();
   const [attempts, setAttempts] = useState<Attempt[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [retries, setRetries] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
     setAttempts([]);
     setLoaded(false);
-    setError(null);
+    setFailure(null);
 
     const unsubscribe = subscribe((event) => {
       if (cancelled) return;
@@ -120,9 +164,9 @@ function AttemptsOverview({ project }: { project: Project }) {
         setAttempts((current) => mergeFetched(fetched, current));
         setLoaded(true);
       })
-      .catch((failure) => {
+      .catch((error) => {
         if (cancelled) return;
-        setError(errorText(failure, "failed to load attempts"));
+        setFailure(causeOf(error, "the attempts"));
         setLoaded(true);
       });
 
@@ -130,7 +174,11 @@ function AttemptsOverview({ project }: { project: Project }) {
       cancelled = true;
       unsubscribe();
     };
-  }, [project.id, subscribe]);
+  }, [project.id, subscribe, retries]);
+
+  const deployed = attempts.some(
+    (attempt) => attempt.stage === "deployed" || attempt.deployment,
+  );
 
   return (
     <>
@@ -141,34 +189,89 @@ function AttemptsOverview({ project }: { project: Project }) {
             {project.name} · newest first, updated live.
           </p>
         </div>
-        <AppLink url={project.url} />
+        <AppButton url={project.url} deployed={deployed} />
       </div>
 
-      {error ? (
-        <p className="banner" role="alert">
-          {error}
-        </p>
+      {failure ? (
+        <ErrorPanel
+          headline="Couldn't load attempts."
+          cause={failure}
+          action={
+            <button
+              type="button"
+              className="btn secondary"
+              onClick={() => setRetries((count) => count + 1)}
+            >
+              Retry
+            </button>
+          }
+        />
       ) : !loaded && attempts.length === 0 ? (
-        <p className="muted">Loading attempts…</p>
+        <RowsSkeleton count={3} label="Loading attempts" />
       ) : attempts.length === 0 ? (
-        <div className="empty">
-          <h3>No attempts yet</h3>
-          <p>
-            Nothing has been submitted for this project.{" "}
-            <a href={`/projects/${project.slug}/board`}>Start one from the board</a>
-            .
-          </p>
-        </div>
+        <EmptyAttempts chatHref={`/projects/${project.slug}/chat`} />
       ) : (
-        <AttemptList
+        <AttemptRows
           attempts={attempts}
-          showDuration
           detailHref={(attempt) =>
             `/projects/${project.slug}/attempts/${attempt.id}`
           }
         />
       )}
     </>
+  );
+}
+
+/** Credential-shaped tokens: vendor-prefixed keys, bearer tokens, long opaque secrets. */
+const CREDENTIAL =
+  /\b(?:[Bb]earer\s+\S+|(?:sk|pk|rk)-[\w-]{6,}|gh[pousr]_\w{10,}|xox[a-z]-[\w-]{6,}|AKIA[0-9A-Z]{12,})|(?<![\w+/=-])(?=[\w+/=-]*\d)(?=[\w+/=-]*[a-z])(?=[\w+/=-]*[A-Z])[\w+/=-]{24,}/g;
+
+/**
+ * One short line of an attempt error for the headline. The raw text can carry
+ * a provider response body, so external URLs and credential-shaped tokens are
+ * removed, everything from the first JSON object, array or key onward is
+ * dropped, and the prose that precedes them is capped.
+ */
+function headlineOf(error: string, max = 140): string {
+  const scrubbed = (error.trim().split("\n")[0] ?? "")
+    .replace(/(?:https?:\/\/|www\.)\S*/gi, "")
+    .replace(CREDENTIAL, "");
+  const body = scrubbed.search(/[{[]|"[^"\s]*"\s*:/);
+  const line = (body < 0 ? scrubbed : scrubbed.slice(0, body))
+    .replace(/[{}[\]]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+function BuildFailure({
+  error,
+  note,
+  onRetry,
+}: {
+  error?: string | null;
+  note: string | null;
+  onRetry: () => void;
+}) {
+  useEffect(() => {
+    if (error) console.error("attempts: attempt failed", error);
+  }, [error]);
+  const reason = error ? headlineOf(error) : "";
+  return (
+    <ErrorPanel
+      headline={reason ? `Build failed: ${reason}` : "Build failed."}
+      cause="The full output is in the log below."
+      note={note}
+      action={
+        <button
+          type="button"
+          className="btn secondary"
+          onClick={onRetry}
+        >
+          Retry attempt
+        </button>
+      }
+    />
   );
 }
 
@@ -181,12 +284,15 @@ function AttemptDetail({
 }) {
   const { subscribe } = useLiveProjects();
   const [attempt, setAttempt] = useState<Attempt | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [retries, setRetries] = useState(0);
+  const [retrying, setRetrying] = useState(false);
+  const [retryNote, setRetryNote] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     setAttempt(null);
-    setError(null);
+    setFailure(null);
 
     const unsubscribe = subscribe((event) => {
       if (cancelled) return;
@@ -213,20 +319,20 @@ function AttemptDetail({
       .then((fetched) => {
         if (cancelled) return;
         if (fetched.project_id !== project.id) {
-          setError(`This attempt does not belong to ${project.name}.`);
+          setFailure(`It does not belong to ${project.name}.`);
           return;
         }
         setAttempt((current) => newer(current ?? undefined, fetched));
       })
-      .catch((failure) => {
-        if (!cancelled) setError(errorText(failure, "failed to load the attempt"));
+      .catch((error) => {
+        if (!cancelled) setFailure(causeOf(error, "the attempt"));
       });
 
     return () => {
       cancelled = true;
       unsubscribe();
     };
-  }, [attemptId, project.id, project.name, subscribe]);
+  }, [attemptId, project.id, project.name, subscribe, retries]);
 
   const back = (
     <a className="back-link" href={`/projects/${project.slug}/attempts`}>
@@ -234,13 +340,23 @@ function AttemptDetail({
     </a>
   );
 
-  if (error) {
+  if (failure) {
     return (
       <>
         {back}
-        <p className="banner" role="alert">
-          {error}
-        </p>
+        <ErrorPanel
+          headline="Couldn't load this attempt."
+          cause={failure}
+          action={
+            <button
+              type="button"
+              className="btn secondary"
+              onClick={() => setRetries((count) => count + 1)}
+            >
+              Retry
+            </button>
+          }
+        />
       </>
     );
   }
@@ -248,59 +364,81 @@ function AttemptDetail({
     return (
       <>
         {back}
-        <p className="muted">Loading the attempt…</p>
+        <RowsSkeleton count={1} label="Loading the attempt" />
       </>
     );
   }
 
+  const retryAttempt = () => {
+    if (retrying) return;
+    setRetrying(true);
+    setRetryNote(null);
+    const resubmit = attempt.work_item_id
+      ? startWorkItem(project.id, attempt.work_item_id)
+      : submitAttempt(project.id, attempt.prompt);
+    resubmit
+      .then((fresh) =>
+        navigateTo(`/projects/${project.slug}/attempts/${fresh.id}`),
+      )
+      .catch((error) => {
+        console.error("attempts: failed to resubmit the attempt", error);
+        setRetryNote(retryNoteOf(error));
+      })
+      .finally(() => setRetrying(false));
+  };
+
   return (
     <>
       <div className="page-head">
-        <div>
-          {back}
-          <h2>Attempt</h2>
-        </div>
-        <AppLink url={project.url} />
+        {back}
+        <AppButton url={project.url} deployed />
       </div>
 
-      <dl className="attempt-meta">
-        <dt>Prompt</dt>
-        <dd className="attempt-prompt">{attempt.prompt}</dd>
-        <dt>Project</dt>
-        <dd>{project.name}</dd>
-        <dt>Stage</dt>
-        <dd>
-          <span className={`stage-badge ${attempt.stage}`}>{attempt.stage}</span>
-        </dd>
-        <dt>Submitted</dt>
-        <dd>{new Date(attempt.created_at ?? "").toLocaleString()}</dd>
-        <dt>Duration</dt>
-        <dd>
+      <div className="detail-head">
+        <p className="eyebrow">
+          ATTEMPT #{shortId(attempt.id)} · {attempt.stage.toUpperCase()}
+        </p>
+        <h2>{attempt.prompt}</h2>
+        <p className="sub">
+          <StatusBadge stage={attempt.stage} />
+          <span>{project.name}</span>
+          <span>
+            Submitted {new Date(attempt.created_at ?? "").toLocaleString()}
+          </span>
           <AttemptDuration attempt={attempt} />
-        </dd>
+          {attempt.deployment ? (
+            <span>deployed via {attempt.deployment.adapter}</span>
+          ) : null}
+        </p>
         {attempt.deployment ? (
-          <>
-            <dt>Deployment</dt>
-            <dd>
-              <a href={attempt.deployment.url} target="_blank" rel="noreferrer">
-                open deployment
-              </a>
-            </dd>
-          </>
+          <p className="detail-actions">
+            <a
+              className="btn secondary"
+              href={attempt.deployment.url}
+              target="_blank"
+              rel="noreferrer"
+            >
+              open deployment
+            </a>
+          </p>
         ) : null}
-      </dl>
+      </div>
 
-      {attempt.error ? (
-        <pre className="attempt-error" role="alert">
-          {attempt.error}
-        </pre>
+      <StageTimeline stage={attempt.stage} />
+
+      {attempt.stage === "failed" ? (
+        <BuildFailure
+          error={attempt.error}
+          note={retryNote}
+          onRetry={retryAttempt}
+        />
       ) : null}
 
-      <h3>Log</h3>
+      <h3 className="section-title">Log</h3>
       {attempt.logs.length === 0 ? (
-        <p className="muted">No log lines yet.</p>
+        <p className="log-empty">No log lines yet.</p>
       ) : (
-        <AttemptLog logs={attempt.logs} className="attempt-log" />
+        <LiveLog logs={attempt.logs} failure={attempt.error} />
       )}
     </>
   );

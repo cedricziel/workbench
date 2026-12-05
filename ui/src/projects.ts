@@ -100,6 +100,16 @@ export function slugAllocationPreview(
   }
 }
 
+export function submitAttempt(
+  projectId: string,
+  prompt: string,
+): Promise<Attempt> {
+  return request<Attempt>(
+    `/api/projects/${projectId}/attempts`,
+    jsonInit("POST", { prompt }),
+  );
+}
+
 export function createProject(name: string): Promise<Project> {
   const trimmed = name.trim();
   if (!trimmed) {
