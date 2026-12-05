@@ -107,7 +107,7 @@ async fn managed_project_with_only_attempts_has_a_main_for_workspaces_and_pull_r
     let (server, dir, _db) = test_server_with(pull_requests.clone()).await;
     let router = server.router();
 
-    let project = create_project(&router, Some("Notes")).await;
+    let project = create_project(&router, "Notes").await;
     let project_id = project["id"].as_str().unwrap().to_string();
     let slug = project["slug"].as_str().unwrap().to_string();
     let bare = repo_path(dir.path(), &slug);

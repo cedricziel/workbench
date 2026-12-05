@@ -2364,11 +2364,14 @@ mod tests {
         let pushed = attempt
             .logs
             .iter()
-            .find(|line| line.message.starts_with("committed and pushed to"))
+            .find(|line| line.message.starts_with("committed and pushed"))
             .expect("push log line");
         assert_eq!(
             pushed.message,
-            "committed and pushed to workbench/workbench-notes"
+            format!(
+                "committed and pushed attempt/{} to workbench/workbench-notes",
+                attempt.id
+            )
         );
         let stored = h.store.get_project(project.id).await.unwrap().unwrap();
         assert_eq!(
