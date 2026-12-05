@@ -2,8 +2,8 @@
 
 Workbench is a software factory: a request goes in, a running deployment comes
 out. A request is always an **attempt** on a durable **project**; the project
-owns one git repository and one stable URL, and every attempt is a commit in
-that repository. Every adapter boundary is a trait, so local stubs can be
+owns one git repository and one stable URL, and every attempt is a commit on its
+own `attempt/<id>` branch in that repository. Every adapter boundary is a trait, so local stubs can be
 replaced with real infrastructure without changing the surfaces or the
 pipeline.
 
@@ -42,7 +42,7 @@ client (web / HTTP / MCP / chat)
       │         │            │            │
       │         │            │            └─ Deployer::stage  (immutable version)
       │         │            └─ Builder     (artifact tree)
-      │         └─ Repository::checkout + Agent, then commit and push
+      │         └─ Repository::checkout + Agent, then commit and push attempt/<id>
       └─ on any error: failed (no deployment, published app untouched)
 ```
 
@@ -166,6 +166,7 @@ pub trait Repository: Send + Sync {
     async fn checkout(&self, project: &Project, dir: &Path) -> Result<()>;
     async fn head(&self, dir: &Path) -> Result<String>;
     async fn diff(&self, dir: &Path) -> Result<RepoDiff>;
+    // pushes HEAD to attempt/<id>; never the default branch, never forced
     async fn commit_and_push(&self, project: &Project, attempt: AttemptId, dir: &Path, summary: &str) -> Result<()>;
     async fn remove(&self, slug: &str) -> Result<()>; // rollback after a failed insert
 }
@@ -241,7 +242,7 @@ is serialized toward a client (HTTP project responses, MCP project payloads,
 `project.*` event frames) `repository_url` carries
 `<WORKBENCH_FORGEJO_PUBLIC_HOST>/<owner>/<repo>.git` when that optional host is
 set, and the host-free `<owner>/<repo>` otherwise. `file://` URLs in local mode
-pass through. The attempt log line is `committed and pushed to <owner>/<repo>`.
+pass through. The attempt log line is `committed and pushed attempt/<id> to <owner>/<repo>`.
 As a last line of defense, log lines and errors stored before this rule also
 lose the internal host and port: MCP results and `project.*` event frames are
 redacted at the source by `PublicView` (`scrub_value`, `event_payload`), and an
@@ -250,6 +251,27 @@ HTTP middleware redacts every response whose content type starts with
 `Project` is never rewritten, so the store keeps the clone URL.
 `POST /api/projects` still accepts `repository_url`; the Forgejo adapter takes
 either the internal or the public host and stores the internal form.
+
+A project can attach an existing repository (`repository_origin: "attached"`).
+An attempt on any project commits on top of the repository's default branch and
+pushes `attempt/<id>`; the default branch is never written, whatever it is
+called, so an attached repository only changes through a branch a person can
+review and merge. `commit_and_push` builds its push target in one place and
+refuses any ref outside `refs/heads/attempt/`. A managed repository is
+provisioned with its default branch (`DEFAULT_BRANCH`, `main`): Forgejo creates
+it with `auto_init` and `default_branch`, and the local adapter points `main` at
+an empty-tree commit. Pull requests and workspace checkouts name that branch, so
+it exists before the first attempt, and no attempt moves it. The generated app
+is still served from the local build artifact, so the push does not change what
+is deployed.
+
+The repository workbench is built from is the one repository that must never be
+attached: an attempt's generated files would land in workbench's own source.
+When `WORKBENCH_FACTORY_REPOSITORY` is set, `ForgejoRepository::validate_attached`
+refuses a URL that normalises to it (scheme, host, trailing `.git`, and trailing
+slashes stripped; lowercased) with `refusing to attach <owner/repo>: that is the
+repository workbench is built from`. CI sets it to the workflow's repository.
+Unset, nothing is refused.
 
 Wiring lives in `workbench_server::Server::build`, the composition root. It
 creates the data directories, opens the store, runs startup recovery and
@@ -692,6 +714,10 @@ Worktrees, builds, and deployments are siblings, never inside a worktree, so
   deployed content stays live.
 - Empty prompts are rejected before an attempt is created (HTTP `400`, MCP tool
   error).
+- An attempt never writes a repository's default branch, whatever it is called:
+  the push target is built in one place and refuses any ref outside
+  `refs/heads/attempt/`. Integrating `attempt/<id>` is a human or merge step, and the
+  provisioned `main` is never moved by an attempt.
 - If the repository push fails, the attempt fails and the project stays
   readable and usable for later attempts.
 - A soft-deleted project disappears from lists, lookups, attempt reads, health

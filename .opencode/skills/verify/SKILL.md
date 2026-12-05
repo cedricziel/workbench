@@ -67,6 +67,9 @@ PROJECT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects" \
   -d '{"name":"Smoke Test"}')
 PROJECT_ID=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 SLUG=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["slug"])')
+# Provisioning creates main; no attempt below may move it.
+BARE="$DATA/repos/$SLUG.git"
+MAIN_BEFORE=$(git -C "$BARE" rev-parse refs/heads/main)
 
 # Before the first deployment the app URL answers a readable 404, for HEAD too.
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
@@ -132,6 +135,12 @@ for _ in $(seq 1 100); do
 done
 [ "$STAGE" = "deployed" ]
 
+# The attempt pushed attempt/<id> with the artifact and did not move main.
+[ "$(git -C "$BARE" rev-parse refs/heads/main)" = "$MAIN_BEFORE" ]
+git -C "$BARE" show-ref --verify --quiet "refs/heads/attempt/$ATTEMPT_ID"
+! git -C "$BARE" for-each-ref --format='%(refname)' | grep -v -e '^refs/heads/main$' -e '^refs/heads/attempt/'
+git -C "$BARE" show "attempt/$ATTEMPT_ID:index.html" | grep -q "smoke test page"
+
 THREAD=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/threads" \
   -H 'content-type: application/json' \
   -d "{\"title\":\"Workspace smoke\",\"project_id\":\"$PROJECT_ID\"}")
@@ -139,8 +148,9 @@ THREAD_ID=$(printf '%s' "$THREAD" | python3 -c 'import json,sys; print(json.load
 WORKSPACE=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/workspaces" \
   -H 'content-type: application/json' -d "{\"thread_id\":\"$THREAD_ID\"}")
 WORKSPACE_ID=$(printf '%s' "$WORKSPACE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+# Workspaces check out main, which stays empty until a person merges an attempt.
 curl -fsS "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/files" \
-  | python3 -c 'import json,sys; names=[e["path"] for e in json.load(sys.stdin)["entries"]]; assert "README.md" in names, names'
+  | python3 -c 'import json,sys; names=[e["path"] for e in json.load(sys.stdin)["entries"]]; assert names == [], names'
 curl -fsS -X PUT "http://127.0.0.1:$PORT/api/workspaces/$WORKSPACE_ID/file" \
   -H 'content-type: application/json' \
   -d '{"path":"src/smoke.txt","content":"workspace smoke\n"}' >/dev/null
@@ -229,7 +239,9 @@ else
 fi
 ```
 
-`/api/health` must report `status: ok` with one project and one attempt.
+`/api/health` must report `status: ok` with one project and one attempt. `main` is created when
+the project is provisioned; the attempt must leave it at the same commit and
+push only `attempt/<id>`, which carries the generated files.
 `GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
 built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
 `POST /mcp` must answer `server/discover`, expose the same fifty tools, and read a project resource, and `/api/chat` must stream `[DONE]`

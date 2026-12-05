@@ -24,10 +24,15 @@ const POINTER_TIMEOUT: Duration = Duration::from_secs(10);
 /// The container is returned so it outlives the server; dropping it removes the
 /// database.
 pub async fn test_server() -> (Server, tempfile::TempDir, TestDatabase) {
+    test_server_with(workbench_core::testing::FakePullRequests::new()).await
+}
+
+/// Like `test_server`, with the given pull request adapter.
+pub async fn test_server_with(
+    pull_requests: std::sync::Arc<dyn workbench_core::PullRequests>,
+) -> (Server, tempfile::TempDir, TestDatabase) {
     let dir = tempfile::tempdir().expect("temp dir");
     let db = TestDatabase::start().await;
-    let pull_requests: std::sync::Arc<dyn workbench_core::PullRequests> =
-        workbench_core::testing::FakePullRequests::new();
     let server = Server::build_with_config_and_pull_requests(
         Config::local(dir.path(), db.url()),
         Some(pull_requests),
@@ -228,11 +233,13 @@ pub async fn wait_for_deployed_and_live(server: &Server, id: Uuid) -> Attempt {
     attempt
 }
 
+/// Commits reachable from any branch. Attempts push `attempt/<id>` branches,
+/// so no single branch holds the history.
 pub async fn git_rev_list_count(repo: &Path) -> usize {
     let output = tokio::process::Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["rev-list", "--count", "main"])
+        .args(["rev-list", "--count", "--branches"])
         .output()
         .await
         .expect("git should run");
@@ -252,7 +259,7 @@ pub async fn git_log_subjects(repo: &Path) -> Vec<String> {
     let output = tokio::process::Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["log", "--format=%s", "main"])
+        .args(["log", "--format=%s", "--branches"])
         .output()
         .await
         .expect("git should run");
@@ -331,4 +338,103 @@ pub fn assert_no_internal_forge(what: &str, body: &str) {
     for needle in ["192.168.178.6", "30142"] {
         assert!(!body.contains(needle), "{what} leaked {needle}: {body}");
     }
+}
+
+pub async fn git_branches(repo: &Path) -> Vec<String> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["for-each-ref", "--format=%(refname)", "refs/heads"])
+        .output()
+        .await
+        .expect("git should run");
+    assert!(
+        output.status.success(),
+        "git for-each-ref failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Pull request adapter that, like a forge, rejects a pull request whose base
+/// or head branch does not exist in the project's repository.
+#[derive(Default)]
+pub struct BranchCheckingPullRequests {
+    opened: std::sync::Mutex<Vec<workbench_core::NewPullRequest>>,
+}
+
+impl BranchCheckingPullRequests {
+    pub fn opened(&self) -> Vec<workbench_core::NewPullRequest> {
+        self.opened.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl workbench_core::PullRequests for BranchCheckingPullRequests {
+    fn supports(&self) -> bool {
+        true
+    }
+
+    async fn open(
+        &self,
+        project: &workbench_core::Project,
+        request: workbench_core::NewPullRequest,
+    ) -> workbench_core::Result<workbench_core::PullRequest> {
+        let repository = project
+            .repository_url
+            .strip_prefix("file://")
+            .expect("local repository url");
+        for branch in [&request.base, &request.branch] {
+            let found = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repository)
+                .args(["rev-parse", "--verify", "--quiet"])
+                .arg(format!("refs/heads/{branch}"))
+                .output()
+                .expect("git should run")
+                .status
+                .success();
+            if !found {
+                return Err(workbench_core::Error::Repository(format!(
+                    "branch {branch} does not exist"
+                )));
+            }
+        }
+        self.opened.lock().unwrap().push(request);
+        Ok(workbench_core::PullRequest {
+            number: 1,
+            url: "https://forge.test/acme/notes/pulls/1".to_string(),
+        })
+    }
+
+    async fn find(
+        &self,
+        _project: &workbench_core::Project,
+        _branch: &str,
+    ) -> workbench_core::Result<Option<workbench_core::PullRequest>> {
+        Ok(None)
+    }
+}
+
+pub async fn git_rev_parse(repo: &Path, revision: &str) -> String {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", revision])
+        .output()
+        .await
+        .expect("git should run");
+    assert!(
+        output.status.success(),
+        "git rev-parse {revision} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("utf-8")
+        .trim()
+        .to_string()
 }

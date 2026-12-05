@@ -70,6 +70,9 @@ A project can also attach a repository that already exists instead of
 provisioning one: `POST /api/projects` with `repository_url`. The active adapter
 validates the URL — the configured forge host, or an absolute local path when no
 forge is configured — and the project records `repository_origin: "attached"`.
+Attempts never write the repository's default branch; each pushes `attempt/<id>`
+for a person to review and merge. A repository workbench provisions starts with
+its default branch (`main`), which no attempt moves.
 Attaching never creates or deletes the repository, and deleting the project
 leaves the repository in place.
 
@@ -229,6 +232,7 @@ credential. A session cookie or bearer token does not substitute for it.
 | `WORKBENCH_ADDR`                          | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                                    |
 | `WORKBENCH_DATABASE_URL`                  | —                             | Postgres URL holding projects, attempts, threads, work items, deliveries, agents, triggers, and runs. Required. |
 | `WORKBENCH_DATA_DIR`                      | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                                  |
+| `WORKBENCH_FACTORY_REPOSITORY`            | unset                         | `owner/repo` or URL of the repository workbench is built from; attaching it is refused. Unset refuses nothing. |
 | `WORKBENCH_FORGEJO_HOST`                  | unset                         | Forgejo base URL reachable for API and git; unset selects local bare repositories.                              |
 | `WORKBENCH_FORGEJO_PUBLIC_HOST`           | unset                         | Public Forgejo base URL shown to clients as the repository link; presentation only, never used for git or API.  |
 | `WORKBENCH_FORGEJO_OWNER`                 | —                             | Organization that owns generated repositories; it must already exist. Required with host.                       |

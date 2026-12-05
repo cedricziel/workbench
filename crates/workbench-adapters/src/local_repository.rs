@@ -1,7 +1,10 @@
 use crate::git::{clone_into, commit_and_push, GitRunner};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
-use workbench_core::{AttemptId, Error, Project, Repository, Result};
+use workbench_core::{AttemptId, Error, Project, Repository, Result, DEFAULT_BRANCH};
+
+/// Object id of git's empty tree, which every repository knows without storing.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// Credential-free repository adapter backed by bare repositories on disk.
 /// Every project gets `<root>/<slug>.git`, cloned over `file://` URLs.
@@ -20,6 +23,37 @@ impl LocalRepository {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Points the default branch at a commit over the empty tree, so the
+    /// branch exists and clones check out no files.
+    async fn create_default_branch(&self, repo: &Path) -> Result<()> {
+        let commit = self
+            .git
+            .run(
+                Some(repo),
+                &[
+                    "-c",
+                    "user.name=workbench",
+                    "-c",
+                    "user.email=workbench@localhost",
+                    "commit-tree",
+                    EMPTY_TREE,
+                    "-m",
+                    "initial commit",
+                ],
+                "commit-tree",
+            )
+            .await?;
+        let reference = format!("refs/heads/{DEFAULT_BRANCH}");
+        self.git
+            .run(
+                Some(repo),
+                &["update-ref", &reference, commit.trim()],
+                "update-ref",
+            )
+            .await?;
+        Ok(())
     }
 
     fn repo_path(&self, slug: &str) -> PathBuf {
@@ -45,13 +79,11 @@ impl Repository for LocalRepository {
         let path_str = path
             .to_str()
             .ok_or_else(|| Error::Repository(format!("repository path is not utf-8: {path:?}")))?;
+        let initial_branch = format!("--initial-branch={DEFAULT_BRANCH}");
         self.git
-            .run(
-                None,
-                &["init", "--bare", "--initial-branch=main", path_str],
-                "init",
-            )
+            .run(None, &["init", "--bare", &initial_branch, path_str], "init")
             .await?;
+        self.create_default_branch(&path).await?;
         let absolute = std::fs::canonicalize(&path).map_err(|err| {
             Error::Repository(format!(
                 "repository {} is unreadable: {err}",
@@ -190,6 +222,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provisioning_leaves_an_empty_default_branch_that_clones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repository, worktrees, _, _) = layout(dir.path());
+        let (project, bare) = project(&repository, "notes").await;
+
+        assert_eq!(
+            git(&bare, &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/main"
+        );
+        assert_eq!(git(&bare, &["rev-list", "--count", "main"]), "1");
+        assert_eq!(git(&bare, &["ls-tree", "-r", "--name-only", "main"]), "");
+
+        let worktree = worktrees.join("fresh");
+        repository.checkout(&project, &worktree).await.unwrap();
+        assert_eq!(git(&worktree, &["symbolic-ref", "--short", "HEAD"]), "main");
+        let files: Vec<_> = std::fs::read_dir(&worktree)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(files, vec![std::ffi::OsString::from(".git")]);
+    }
+
+    #[tokio::test]
     async fn provision_creates_a_bare_repository_with_a_file_url() {
         let dir = tempfile::tempdir().unwrap();
         let (repository, _, _, _) = layout(dir.path());
@@ -248,10 +303,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_checkout_bootstraps_main_and_first_commit_pushes() {
+    async fn first_commit_lands_on_the_attempt_branch_and_never_moves_main() {
         let dir = tempfile::tempdir().unwrap();
         let (repository, worktrees, _, _) = layout(dir.path());
         let (project, bare) = project(&repository, "notes").await;
+        let main_head = git(&bare, &["rev-parse", "main"]);
         let attempt = AttemptId::new_v4();
         let worktree = worktrees.join(attempt.to_string());
 
@@ -265,33 +321,97 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(git(&bare, &["rev-list", "--count", "main"]), "1");
-        let message = git(&bare, &["log", "main", "--format=%s"]);
+        let branch = format!("attempt/{attempt}");
+        assert_eq!(
+            git(&bare, &["for-each-ref", "--format=%(refname)"]),
+            format!("refs/heads/attempt/{attempt}\nrefs/heads/main")
+        );
+        assert_eq!(git(&bare, &["rev-parse", "main"]), main_head);
+        assert_eq!(git(&bare, &["rev-parse", &format!("{branch}^")]), main_head);
+        assert_eq!(git(&bare, &["rev-list", "--count", &branch]), "2");
+        let message = git(&bare, &["log", &branch, "--format=%s"]);
         assert!(message.contains(&attempt.to_string()), "{message}");
         assert!(message.contains("add a page"), "{message}");
+    }
 
-        // A second checkout lands on the existing main branch.
-        let second = worktrees.join(AttemptId::new_v4().to_string());
-        repository.checkout(&project, &second).await.unwrap();
-        assert_eq!(git(&second, &["symbolic-ref", "--short", "HEAD"]), "main");
+    #[tokio::test]
+    async fn an_attempt_never_writes_the_default_branch_whatever_it_is_called() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repository, worktrees, _, _) = layout(dir.path());
+        let bare = dir.path().join("attached.git");
+        git(
+            dir.path(),
+            &[
+                "init",
+                "--bare",
+                "--initial-branch=trunk",
+                bare.to_str().unwrap(),
+            ],
+        );
+        let seed = dir.path().join("seed");
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                bare.to_str().unwrap(),
+                seed.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(seed.join("README.md"), "# kept").unwrap();
+        git(&seed, &["add", "--all"]);
+        git(
+            &seed,
+            &[
+                "-c",
+                "user.name=seed",
+                "-c",
+                "user.email=seed@localhost",
+                "commit",
+                "-m",
+                "seed",
+            ],
+        );
+        git(&seed, &["push", "origin", "HEAD:refs/heads/trunk"]);
+        let trunk_head = git(&bare, &["rev-parse", "trunk"]);
+
+        let url = repository
+            .validate_attached(bare.to_str().unwrap())
+            .unwrap();
+        let project = Project::new("attached", "attached", url);
+        let attempt = AttemptId::new_v4();
+        let worktree = worktrees.join(attempt.to_string());
+        repository.checkout(&project, &worktree).await.unwrap();
+        tokio::fs::write(worktree.join("README.md"), "# clobbered")
+            .await
+            .unwrap();
+        repository
+            .commit_and_push(&project, attempt, &worktree, "replace the readme")
+            .await
+            .unwrap();
+
+        assert_eq!(git(&bare, &["rev-parse", "trunk"]), trunk_head);
+        assert_eq!(git(&bare, &["show", "trunk:README.md"]), "# kept");
+        let branch = format!("attempt/{attempt}");
         assert_eq!(
-            tokio::fs::read_to_string(second.join("index.html"))
-                .await
-                .unwrap(),
-            "<h1>one</h1>"
+            git(&bare, &["show", &format!("{branch}:README.md")]),
+            "# clobbered"
+        );
+        assert_eq!(
+            git(&bare, &["rev-parse", &format!("{branch}^")]),
+            trunk_head
         );
     }
 
     #[tokio::test]
-    async fn repeat_attempt_with_identical_files_adds_a_second_commit() {
+    async fn repeat_attempt_with_identical_files_adds_a_commit_on_its_own_branch() {
         let dir = tempfile::tempdir().unwrap();
         let (repository, worktrees, _, _) = layout(dir.path());
         let (project, bare) = project(&repository, "notes").await;
+        let main_head = git(&bare, &["rev-parse", "main"]);
 
-        let mut attempts = Vec::new();
-        for round in 0..2 {
+        for _ in 0..2 {
             let attempt = AttemptId::new_v4();
-            attempts.push(attempt);
             let worktree = worktrees.join(attempt.to_string());
             repository.checkout(&project, &worktree).await.unwrap();
             tokio::fs::write(worktree.join("index.html"), "<h1>same</h1>")
@@ -301,20 +421,24 @@ mod tests {
                 .commit_and_push(&project, attempt, &worktree, "same prompt")
                 .await
                 .unwrap();
-            assert_eq!(
-                git(&bare, &["rev-list", "--count", "main"]),
-                (round + 1).to_string()
-            );
+
+            let branch = format!("attempt/{attempt}");
+            assert_eq!(git(&bare, &["rev-list", "--count", &branch]), "2");
+            let message = git(&bare, &["log", &branch, "-1", "--format=%s"]);
+            assert!(message.contains(&attempt.to_string()), "{message}");
         }
 
-        let messages = git(&bare, &["log", "main", "--format=%s"]);
-        assert_eq!(messages.lines().count(), 2, "{messages}");
-        for attempt in attempts {
-            assert!(
-                messages.contains(&attempt.to_string()),
-                "commit message for {attempt} missing from {messages}"
-            );
-        }
+        assert_eq!(git(&bare, &["rev-parse", "main"]), main_head);
+        let refs = git(&bare, &["for-each-ref", "--format=%(refname)"]);
+        assert_eq!(refs.lines().count(), 3, "{refs}");
+        assert!(refs.lines().any(|r| r == "refs/heads/main"), "{refs}");
+        assert_eq!(
+            refs.lines()
+                .filter(|r| r.starts_with("refs/heads/attempt/"))
+                .count(),
+            2,
+            "{refs}"
+        );
     }
 
     #[tokio::test]
@@ -349,7 +473,8 @@ mod tests {
             .await
             .unwrap();
 
-        let tracked: Vec<String> = git(&bare, &["ls-tree", "-r", "--name-only", "main"])
+        let branch = format!("attempt/{attempt}");
+        let tracked: Vec<String> = git(&bare, &["ls-tree", "-r", "--name-only", &branch])
             .lines()
             .map(str::to_string)
             .collect();

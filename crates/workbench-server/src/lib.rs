@@ -98,7 +98,10 @@ impl Server {
         };
 
         let repository: Arc<dyn Repository> = match config.forgejo() {
-            Some(forgejo) => Arc::new(ForgejoRepository::new(forgejo, paths.askpass_path())?),
+            Some(forgejo) => Arc::new(
+                ForgejoRepository::new(forgejo, paths.askpass_path())?
+                    .with_factory_repository(config.factory_repository()),
+            ),
             None => Arc::new(LocalRepository::new(paths.repos_dir())),
         };
         let pull_requests: Option<Arc<dyn PullRequests>> = match pull_requests {

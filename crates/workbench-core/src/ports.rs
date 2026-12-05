@@ -88,7 +88,9 @@ pub trait Repository: Send + Sync {
         branch: &str,
         message: &str,
     ) -> Result<()>;
-    /// Commits the working tree once and pushes it to `main`.
+    /// Commits the working tree once and pushes it to `attempt/<id>`.
+    /// Implementations SHALL NOT write the repository's default branch and SHALL
+    /// NOT force-push.
     async fn commit_and_push(
         &self,
         project: &Project,

@@ -42,6 +42,9 @@ pub const GITHUB_API_URL_ENV: &str = "WORKBENCH_GITHUB_API_URL";
 pub const GITHUB_CLONE_URL_ENV: &str = "WORKBENCH_GITHUB_CLONE_URL";
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
 pub const DEFAULT_GITHUB_CLONE_URL: &str = "https://github.com";
+/// Optional `owner/repo` or URL of the repository workbench is built from.
+/// When set, attaching that repository to a project is refused.
+pub const FACTORY_REPOSITORY_ENV: &str = "WORKBENCH_FACTORY_REPOSITORY";
 pub const RUN_TIMEOUT_ENV: &str = "WORKBENCH_RUN_TIMEOUT";
 pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 600;
 
@@ -408,7 +411,76 @@ pub struct Config {
     model: Option<ModelConfig>,
     auth: Option<AuthConfig>,
     webhooks: Option<WebhooksConfig>,
+    factory_repository: Option<String>,
     run_timeout: Duration,
+}
+
+/// Reduces a repository reference to its canonical `owner/repo` form, the one
+/// the forge resolves a git-http request to, so a configured value and any
+/// candidate URL compare equal exactly when they name the same repository.
+///
+/// The scheme, host, credentials, query and fragment are dropped. The path is
+/// percent-decoded once (the forge decodes once, so `%252E` stays the literal
+/// `%2E`; invalid escapes stay literal; `%2F` becomes a separator, which is
+/// conservative), lowercased, stripped of a trailing `.git` in any case, and
+/// has repeated, leading and trailing `/` and trailing `.` removed.
+pub fn normalize_repository_ref(value: &str) -> String {
+    let value = value.trim();
+    let path = match value.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
+        None => value,
+    };
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let path = percent_decode_once(path).to_lowercase();
+    let path = path.split('/').filter(|part| !part.is_empty());
+    let path = path.collect::<Vec<_>>().join("/");
+    let path = path.trim_end_matches('.');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    path.trim_end_matches(['/', '.']).to_string()
+}
+
+fn percent_decode_once(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            None => {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Reads the optional factory repository. A value that does not reduce to
+/// `owner/repo` is a startup error: a guard that can never match is worse than
+/// none.
+fn factory_repository(non_empty: &impl Fn(&str) -> Option<String>) -> Result<Option<String>> {
+    let Some(value) = non_empty(FACTORY_REPOSITORY_ENV) else {
+        return Ok(None);
+    };
+    let normalized = normalize_repository_ref(&value);
+    let mut segments = normalized.split('/');
+    match (segments.next(), segments.next(), segments.next()) {
+        (Some(owner), Some(repo), None) if !owner.is_empty() && !repo.is_empty() => {
+            Ok(Some(normalized))
+        }
+        _ => Err(Error::Config(format!(
+            "{FACTORY_REPOSITORY_ENV} must be `owner/repo` or a repository URL"
+        ))),
+    }
 }
 
 /// Reads the model settings. All three required variables must be present or
@@ -702,6 +774,7 @@ impl Config {
             }
         };
         let webhooks = webhooks_config(&non_empty)?;
+        let factory_repository = factory_repository(&non_empty)?;
         let run_timeout = positive_seconds(&non_empty, RUN_TIMEOUT_ENV, DEFAULT_RUN_TIMEOUT_SECS)?;
         let database_url = non_empty(DATABASE_URL_ENV).ok_or_else(|| {
             Error::Config(format!(
@@ -719,6 +792,7 @@ impl Config {
                 model,
                 auth,
                 webhooks,
+                factory_repository,
                 run_timeout,
             });
         };
@@ -749,6 +823,7 @@ impl Config {
             model,
             auth,
             webhooks,
+            factory_repository,
             run_timeout,
         })
     }
@@ -764,6 +839,7 @@ impl Config {
             model: None,
             auth: None,
             webhooks: None,
+            factory_repository: None,
             run_timeout: Duration::from_secs(DEFAULT_RUN_TIMEOUT_SECS),
         }
     }
@@ -802,6 +878,12 @@ impl Config {
 
     pub fn webhooks(&self) -> Option<&WebhooksConfig> {
         self.webhooks.as_ref()
+    }
+
+    /// Normalised `owner/repo` of the repository workbench is built from, when
+    /// configured. Unset means no repository is refused.
+    pub fn factory_repository(&self) -> Option<&str> {
+        self.factory_repository.as_deref()
     }
 
     pub fn run_timeout(&self) -> Duration {
@@ -927,6 +1009,85 @@ mod tests {
         map.entry(DATABASE_URL_ENV.to_string())
             .or_insert_with(|| "postgres://localhost/workbench".to_string());
         Config::from_lookup(|key| map.get(key).cloned())
+    }
+
+    #[test]
+    fn repository_refs_reduce_to_a_lowercase_owner_and_repo() {
+        for value in [
+            "cedricziel/workbench",
+            "CedricZiel/Workbench",
+            "https://github.com/cedricziel/workbench",
+            "https://github.com/cedricziel/workbench.git",
+            "https://github.com/cedricziel/workbench.git/",
+            "https://token@code.example:3000/CedricZiel/workbench/",
+            "http://code.example/cedricziel/workbench.git?x=1#frag",
+            "  cedricziel/workbench/  ",
+        ] {
+            assert_eq!(
+                normalize_repository_ref(value),
+                "cedricziel/workbench",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_refs_canonicalise_encoding_case_and_empty_segments() {
+        for value in [
+            "https://code.58lab.org/cedricziel/workbench%2Egit",
+            "https://code.58lab.org/cedricziel/%77orkbench",
+            "https://code.58lab.org/%63edricziel/workbench",
+            "https://code.58lab.org/cedricziel//workbench.git",
+            "https://code.58lab.org/CedricZiel/WORKBENCH.GIT",
+            "https://code.58lab.org/cedricziel/workbench.",
+            "cedricziel%2Fworkbench",
+        ] {
+            assert_eq!(
+                normalize_repository_ref(value),
+                "cedricziel/workbench",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn repository_refs_decode_exactly_once_and_keep_invalid_escapes() {
+        assert_eq!(
+            normalize_repository_ref("acme/work%252Ebench"),
+            "acme/work%2ebench"
+        );
+        for (value, expected) in [
+            ("acme/work%2", "acme/work%2"),
+            ("acme/work%zz", "acme/work%zz"),
+            ("acme/work%", "acme/work%"),
+            ("acme/work%+1", "acme/work%+1"),
+        ] {
+            assert_eq!(normalize_repository_ref(value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn factory_repository_is_optional_and_normalised() {
+        let unset = config_with(&[]).unwrap();
+        assert_eq!(unset.factory_repository(), None);
+        let blank = config_with(&[(FACTORY_REPOSITORY_ENV, "  ")]).unwrap();
+        assert_eq!(blank.factory_repository(), None);
+
+        let set = config_with(&[(
+            FACTORY_REPOSITORY_ENV,
+            "https://github.com/CedricZiel/Workbench.git",
+        )])
+        .unwrap();
+        assert_eq!(set.factory_repository(), Some("cedricziel/workbench"));
+    }
+
+    #[test]
+    fn factory_repository_must_name_an_owner_and_a_repo() {
+        for value in ["workbench", "a/b/c", "https://github.com/", "/"] {
+            let err = config_with(&[(FACTORY_REPOSITORY_ENV, value)]).unwrap_err();
+            assert!(matches!(err, Error::Config(_)), "{value}: {err:?}");
+            assert!(err.to_string().contains(FACTORY_REPOSITORY_ENV), "{err}");
+        }
     }
 
     #[test]

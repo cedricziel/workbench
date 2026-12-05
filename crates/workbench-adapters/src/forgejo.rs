@@ -3,7 +3,10 @@ use async_trait::async_trait;
 use std::path::PathBuf;
 use std::time::Duration;
 use workbench_core::util::redact;
-use workbench_core::{AttemptId, Error, ForgejoConfig, Project, Repository, Result};
+use workbench_core::{
+    normalize_repository_ref, AttemptId, Error, ForgejoConfig, Project, Repository, Result,
+    DEFAULT_BRANCH,
+};
 
 const MAX_ERROR_BODY: usize = 400;
 
@@ -21,6 +24,7 @@ pub struct ForgejoRepository {
     owner: String,
     repo_prefix: String,
     token: String,
+    factory_repository: Option<String>,
     git: GitRunner,
 }
 
@@ -39,8 +43,18 @@ impl ForgejoRepository {
             owner: config.owner().to_string(),
             repo_prefix: config.repo_prefix().to_string(),
             token: config.token().to_string(),
+            factory_repository: None,
             git: GitRunner::with_credentials(askpass, config.owner(), config.token()),
         })
+    }
+
+    /// Refuses to attach the repository workbench is built from. `None` refuses
+    /// nothing. The value is normalised the same way a candidate URL is.
+    pub fn with_factory_repository(mut self, factory_repository: Option<&str>) -> Self {
+        self.factory_repository = factory_repository
+            .map(normalize_repository_ref)
+            .filter(|value| !value.is_empty());
+        self
     }
 
     pub fn repo_name(&self, slug: &str) -> String {
@@ -64,7 +78,8 @@ impl ForgejoRepository {
             )
             .json(&serde_json::json!({
                 "name": name,
-                "auto_init": false,
+                "auto_init": true,
+                "default_branch": DEFAULT_BRANCH,
                 "private": true,
             }))
             .send()
@@ -194,6 +209,12 @@ impl Repository for ForgejoRepository {
             return Err(Error::InvalidRequest(
                 "attached repository URL must name a repository".into(),
             ));
+        }
+        let normalized = normalize_repository_ref(candidate.as_str());
+        if self.factory_repository.as_deref() == Some(normalized.as_str()) {
+            return Err(Error::InvalidRequest(format!(
+                "refusing to attach {normalized}: that is the repository workbench is built from"
+            )));
         }
         if on_public_host && !same_origin(&base) {
             return Ok(format!("{}{}", self.host, candidate.path()));
@@ -413,6 +434,116 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn validate_attached_refuses_the_factory_repository() {
+        let mock = MockForgejo::start(vec![]).await;
+        let (_dir, repository) = repository(&mock.host);
+        let repository = repository.with_factory_repository(Some("Acme/Workbench"));
+
+        for path in [
+            "acme/workbench",
+            "acme/workbench.git",
+            "ACME/Workbench.git/",
+            // Already refused before the canonicalisation fix: regression
+            // coverage for trailing slashes, not proof of that fix.
+            "acme/workbench/",
+            "acme/workbench.git/",
+        ] {
+            let err = repository
+                .validate_attached(&format!("{}/{path}", mock.host))
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidRequest(_)), "{path}: {err:?}");
+            assert_eq!(
+                err.to_string(),
+                "invalid request: refusing to attach acme/workbench: \
+                 that is the repository workbench is built from",
+                "{path}"
+            );
+        }
+
+        let other = format!("{}/acme/existing.git", mock.host);
+        assert_eq!(repository.validate_attached(&other).unwrap(), other);
+        let prefixed = format!("{}/acme/workbench-notes.git", mock.host);
+        assert_eq!(repository.validate_attached(&prefixed).unwrap(), prefixed);
+    }
+
+    #[tokio::test]
+    async fn validate_attached_refuses_percent_encoded_and_uncollapsed_forms() {
+        let mock = MockForgejo::start(vec![]).await;
+        let (_dir, repository) = repository(&mock.host);
+        let repository = repository.with_factory_repository(Some("acme/workbench"));
+
+        // Each of these resolves to the factory repository on the forge's
+        // git-http route (the last, uppercase one does not, but is closed too).
+        for path in [
+            "acme/workbench%2Egit",
+            "acme/%77orkbench",
+            "%61cme/workbench",
+            "acme//workbench.git",
+            "ACME/WORKBENCH.GIT",
+        ] {
+            let err = repository
+                .validate_attached(&format!("{}/{path}", mock.host))
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidRequest(_)), "{path}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_attached_decodes_only_once() {
+        let mock = MockForgejo::start(vec![]).await;
+        let (_dir, repository) = repository(&mock.host);
+        let repository = repository.with_factory_repository(Some("acme/workbench"));
+
+        // `%252E` is the literal text `%2E` after one decode, which the forge
+        // does not treat as `.`, so it names a different repository.
+        let url = format!("{}/acme/workbench%252Egit", mock.host);
+        assert_eq!(repository.validate_attached(&url).unwrap(), url);
+    }
+
+    #[tokio::test]
+    async fn validate_attached_refuses_nothing_without_a_factory_repository() {
+        let mock = MockForgejo::start(vec![]).await;
+        let (_dir, repository) = repository(&mock.host);
+
+        let url = format!("{}/acme/workbench.git", mock.host);
+        assert_eq!(repository.validate_attached(&url).unwrap(), url);
+    }
+
+    #[tokio::test]
+    async fn validate_attached_refuses_the_factory_repository_on_the_public_host() {
+        let mock = MockForgejo::start(vec![]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = ForgejoConfig::new(&mock.host, "acme", "workbench-", "secret-token")
+            .with_public_host("https://code.example.test");
+        let repository = ForgejoRepository::new(&config, dir.path().join("git-askpass.sh"))
+            .unwrap()
+            .with_factory_repository(Some("acme/workbench"));
+
+        let err = repository
+            .validate_attached("https://code.example.test/Acme/Workbench.git")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "invalid request: refusing to attach acme/workbench: \
+             that is the repository workbench is built from"
+        );
+        for url in [
+            "https://code.example.test/acme/workbench%2Egit",
+            "https://code.example.test/%61cme//workbench.git",
+        ] {
+            let err = repository.validate_attached(url).unwrap_err();
+            assert!(matches!(err, Error::InvalidRequest(_)), "{url}: {err:?}");
+        }
+        assert_eq!(
+            repository
+                .validate_attached("https://code.example.test/acme/existing.git")
+                .unwrap(),
+            format!("{}/acme/existing.git", mock.host)
+        );
+    }
+
+    #[tokio::test]
     async fn provisioning_uses_the_org_endpoint_and_verifies_full_name() {
         let mock = MockForgejo::start(vec![(
             201,
@@ -434,7 +565,8 @@ pub(crate) mod tests {
         );
         let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
         assert_eq!(body["name"], "workbench-demo");
-        assert_eq!(body["auto_init"], false);
+        assert_eq!(body["auto_init"], true);
+        assert_eq!(body["default_branch"], DEFAULT_BRANCH);
         assert_eq!(body["private"], true);
     }
 

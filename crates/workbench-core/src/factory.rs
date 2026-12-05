@@ -485,7 +485,7 @@ impl Factory {
         })?;
         let request = NewPullRequest {
             branch: branch.clone(),
-            base: "main".into(),
+            base: crate::domain::DEFAULT_BRANCH.into(),
             title: title.to_string(),
             body: body.to_string(),
         };
@@ -1546,7 +1546,8 @@ impl Factory {
                 .commit_and_push(project, attempt.id, &worktree, summary)
                 .await?;
             attempt.log(format!(
-                "committed and pushed to {}",
+                "committed and pushed {} to {}",
+                crate::domain::attempt_branch(attempt.id),
                 self.public.repository_name(&project.repository_url)
             ));
             self.persist_attempt(attempt).await?;
@@ -2363,11 +2364,14 @@ mod tests {
         let pushed = attempt
             .logs
             .iter()
-            .find(|line| line.message.starts_with("committed and pushed to"))
+            .find(|line| line.message.starts_with("committed and pushed"))
             .expect("push log line");
         assert_eq!(
             pushed.message,
-            "committed and pushed to workbench/workbench-notes"
+            format!(
+                "committed and pushed attempt/{} to workbench/workbench-notes",
+                attempt.id
+            )
         );
         let stored = h.store.get_project(project.id).await.unwrap().unwrap();
         assert_eq!(

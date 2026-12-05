@@ -24,6 +24,9 @@
 #   WORKBENCH_PUBLIC_URL  health-checked at <url>/api/health after deploy; with
 #                         EXPECTED_COMMIT, the commit it reports is checked
 #   DEPLOY_TIMEOUT        seconds per wait phase, default: 300
+#   WORKBENCH_FACTORY_REPOSITORY  optional owner/repo or URL of the repository
+#                         workbench is built from; the app refuses to attach it.
+#                         CI sets it to the workflow's repository
 #   WORKBENCH_FORGEJO_HOST        Forgejo base URL, empty selects local repositories
 #   WORKBENCH_FORGEJO_PUBLIC_HOST optional public Forgejo base URL shown to clients
 #                                 instead of the internal host, e.g. https://code.58lab.org
@@ -96,6 +99,7 @@ export WB_EXPECTED_DIGEST="${EXPECTED_DIGEST:-}"
 export WB_EXPECTED_COMMIT="${EXPECTED_COMMIT:-}"
 export WB_TIMEOUT="$DEPLOY_TIMEOUT"
 export WB_PUBLIC_URL="${WORKBENCH_PUBLIC_URL:-}"
+export WORKBENCH_FACTORY_REPOSITORY="${WORKBENCH_FACTORY_REPOSITORY:-}"
 export WORKBENCH_FORGEJO_HOST="${WORKBENCH_FORGEJO_HOST:-}"
 export WORKBENCH_FORGEJO_PUBLIC_HOST="${WORKBENCH_FORGEJO_PUBLIC_HOST:-}"
 export WORKBENCH_FORGEJO_OWNER="${WORKBENCH_FORGEJO_OWNER:-}"
@@ -137,6 +141,7 @@ STEP_SUMMARY = os.environ.get("GITHUB_STEP_SUMMARY", "")
 SERVICE = "workbench"
 TIMEOUT = int(os.environ["WB_TIMEOUT"])
 PUBLIC_URL = os.environ.get("WB_PUBLIC_URL", "").rstrip("/")
+FACTORY_REPOSITORY = os.environ.get("WORKBENCH_FACTORY_REPOSITORY", "")
 FORGEJO_HOST = os.environ.get("WORKBENCH_FORGEJO_HOST", "")
 FORGEJO_PUBLIC_HOST = os.environ.get("WORKBENCH_FORGEJO_PUBLIC_HOST", "")
 FORGEJO_OWNER = os.environ.get("WORKBENCH_FORGEJO_OWNER", "")
@@ -326,6 +331,7 @@ def compose_config():
                     "WORKBENCH_DATA_DIR": "/data",
                     "WORKBENCH_DATABASE_URL": DATABASE_URL,
                     "RUST_LOG": "info",
+                    "WORKBENCH_FACTORY_REPOSITORY": FACTORY_REPOSITORY,
                     "WORKBENCH_FORGEJO_HOST": FORGEJO_HOST,
                     "WORKBENCH_FORGEJO_PUBLIC_HOST": FORGEJO_PUBLIC_HOST,
                     "WORKBENCH_FORGEJO_OWNER": FORGEJO_OWNER,
