@@ -7,9 +7,9 @@ use crate::domain::{
     allocate_slug, default_board_stages, normalize_labels, Attempt, AttemptId, Board, BoardStage,
     BoardStageId, CheckKind, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceFile,
     CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts,
-    GenerationRequest, NewPullRequest, Project, ProjectId, PublishedWorkspace, RepositoryOrigin,
-    Stage, StagePatch, ThreadId, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
-    WorkItemPatch,
+    GenerationRequest, Membership, NewPullRequest, Org, Project, ProjectId, PublishedWorkspace,
+    RepositoryOrigin, Role, Stage, StagePatch, ThreadId, WorkItem, WorkItemDetail, WorkItemId,
+    WorkItemInput, WorkItemPatch,
 };
 use crate::event::{Event, PublishedEvent};
 use crate::ports::{
@@ -137,6 +137,10 @@ impl Factory {
         &self.public
     }
 
+    pub fn store(&self) -> Arc<dyn Store> {
+        Arc::clone(&self.store)
+    }
+
     fn event_store(&self) -> Result<&Arc<dyn EventStore>> {
         self.event_store
             .as_ref()
@@ -190,12 +194,53 @@ impl Factory {
         let _ = self.events.send(PublishedEvent { seq, event });
     }
 
-    pub fn store(&self) -> Arc<dyn Store> {
-        Arc::clone(&self.store)
-    }
-
     pub fn paths(&self) -> &Paths {
         &self.paths
+    }
+
+    pub async fn create_org(
+        &self,
+        name: Option<&str>,
+        subject: &str,
+        username: &str,
+    ) -> Result<Org> {
+        self.store.create_org(name, subject, username).await
+    }
+
+    pub async fn list_orgs(&self, subject: &str) -> Result<Vec<Org>> {
+        self.store.list_orgs(subject).await
+    }
+
+    pub async fn get_org(&self, id: Uuid, subject: &str) -> Result<Option<Org>> {
+        self.store.get_org(id, subject).await
+    }
+
+    pub async fn rename_org(&self, id: Uuid, subject: &str, name: &str) -> Result<Option<Org>> {
+        self.store.rename_org(id, subject, name).await
+    }
+
+    pub async fn soft_delete_org(&self, id: Uuid, subject: &str) -> Result<bool> {
+        self.store.soft_delete_org(id, subject).await
+    }
+
+    pub async fn list_memberships(&self, id: Uuid, subject: &str) -> Result<Vec<Membership>> {
+        self.store.list_memberships(id, subject).await
+    }
+
+    pub async fn change_membership_role(
+        &self,
+        id: Uuid,
+        actor: &str,
+        subject: &str,
+        role: Role,
+    ) -> Result<Option<Membership>> {
+        self.store
+            .change_membership_role(id, actor, subject, role)
+            .await
+    }
+
+    pub async fn remove_membership(&self, id: Uuid, actor: &str, subject: &str) -> Result<bool> {
+        self.store.remove_membership(id, actor, subject).await
     }
 
     /// Marks in-flight attempts failed and repairs deployment pointers. Startup

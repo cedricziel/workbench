@@ -397,7 +397,7 @@ pub async fn instrument_request(
         otel.status_code = tracing::field::Empty,
         http.request.method = %method,
         http.route = route.as_deref(),
-        url.path = %request.uri().path(),
+        url.path = route.as_deref().unwrap_or("/"),
         http.response.status_code = tracing::field::Empty,
     );
     let parent = global::get_text_map_propagator(|propagator| {
