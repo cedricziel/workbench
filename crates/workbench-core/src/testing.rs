@@ -489,6 +489,54 @@ impl Store for NoWakeupStore {
     async fn remove_membership(&self, id: uuid::Uuid, actor: &str, subject: &str) -> Result<bool> {
         self.inner.remove_membership(id, actor, subject).await
     }
+    async fn create_invite(
+        &self,
+        org_id: uuid::Uuid,
+        actor: &str,
+        role: crate::domain::Role,
+    ) -> Result<crate::domain::CreatedInvite> {
+        self.inner.create_invite(org_id, actor, role).await
+    }
+    async fn list_invites(
+        &self,
+        org_id: uuid::Uuid,
+        actor: &str,
+    ) -> Result<Vec<crate::domain::Invite>> {
+        self.inner.list_invites(org_id, actor).await
+    }
+    async fn revoke_invite(
+        &self,
+        org_id: uuid::Uuid,
+        actor: &str,
+        invite_id: uuid::Uuid,
+    ) -> Result<bool> {
+        self.inner.revoke_invite(org_id, actor, invite_id).await
+    }
+    async fn redeem_invite(
+        &self,
+        token: &str,
+        subject: &str,
+        username: &str,
+    ) -> Result<crate::domain::Membership> {
+        self.inner.redeem_invite(token, subject, username).await
+    }
+    async fn create_api_token(
+        &self,
+        subject: &str,
+        username: &str,
+        name: &str,
+    ) -> Result<crate::domain::CreatedApiToken> {
+        self.inner.create_api_token(subject, username, name).await
+    }
+    async fn list_api_tokens(&self, subject: &str) -> Result<Vec<crate::domain::ApiToken>> {
+        self.inner.list_api_tokens(subject).await
+    }
+    async fn revoke_api_token(&self, subject: &str, id: uuid::Uuid) -> Result<bool> {
+        self.inner.revoke_api_token(subject, id).await
+    }
+    async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<crate::domain::Actor>> {
+        self.inner.lookup_api_token(token_hash).await
+    }
     async fn insert_project(
         &self,
         project: Project,
@@ -614,6 +662,54 @@ impl Store for InsertFailingStore {
     }
     async fn remove_membership(&self, id: uuid::Uuid, actor: &str, subject: &str) -> Result<bool> {
         self.inner.remove_membership(id, actor, subject).await
+    }
+    async fn create_invite(
+        &self,
+        org_id: uuid::Uuid,
+        actor: &str,
+        role: crate::domain::Role,
+    ) -> Result<crate::domain::CreatedInvite> {
+        self.inner.create_invite(org_id, actor, role).await
+    }
+    async fn list_invites(
+        &self,
+        org_id: uuid::Uuid,
+        actor: &str,
+    ) -> Result<Vec<crate::domain::Invite>> {
+        self.inner.list_invites(org_id, actor).await
+    }
+    async fn revoke_invite(
+        &self,
+        org_id: uuid::Uuid,
+        actor: &str,
+        invite_id: uuid::Uuid,
+    ) -> Result<bool> {
+        self.inner.revoke_invite(org_id, actor, invite_id).await
+    }
+    async fn redeem_invite(
+        &self,
+        token: &str,
+        subject: &str,
+        username: &str,
+    ) -> Result<crate::domain::Membership> {
+        self.inner.redeem_invite(token, subject, username).await
+    }
+    async fn create_api_token(
+        &self,
+        subject: &str,
+        username: &str,
+        name: &str,
+    ) -> Result<crate::domain::CreatedApiToken> {
+        self.inner.create_api_token(subject, username, name).await
+    }
+    async fn list_api_tokens(&self, subject: &str) -> Result<Vec<crate::domain::ApiToken>> {
+        self.inner.list_api_tokens(subject).await
+    }
+    async fn revoke_api_token(&self, subject: &str, id: uuid::Uuid) -> Result<bool> {
+        self.inner.revoke_api_token(subject, id).await
+    }
+    async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<crate::domain::Actor>> {
+        self.inner.lookup_api_token(token_hash).await
     }
     async fn insert_project(
         &self,

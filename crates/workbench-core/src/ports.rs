@@ -1,10 +1,11 @@
 use crate::agents::{AgentDefinition, Run, Skill, Trigger};
 use crate::domain::{
-    Approval, Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId, ChatDelta,
-    ChatMessage, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId, Counts,
-    Deployment, GeneratedProject, GenerationRequest, Membership, NewPullRequest, NewThreadMessage,
-    Org, Overview, Project, ProjectId, PullRequest, RepoDiff, Role, Thread, ThreadDetail, ThreadId,
-    ToolDefinition, WorkItem, WorkItemDetail, WorkItemId,
+    Actor, ApiToken, Approval, Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId,
+    ChatDelta, ChatMessage, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId,
+    Counts, CreatedApiToken, CreatedInvite, Deployment, GeneratedProject, GenerationRequest,
+    Invite, Membership, NewPullRequest, NewThreadMessage, Org, Overview, Project, ProjectId,
+    PullRequest, RepoDiff, Role, Thread, ThreadDetail, ThreadId, ToolDefinition, WorkItem,
+    WorkItemDetail, WorkItemId,
 };
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
@@ -137,6 +138,40 @@ pub trait Store: Send + Sync {
         actor_subject: &str,
         subject: &str,
     ) -> Result<bool>;
+
+    /// Creates a single-use invite and returns its raw token only in this result.
+    async fn create_invite(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        role: Role,
+    ) -> Result<CreatedInvite>;
+    /// Lists invite metadata without exposing credential material.
+    async fn list_invites(&self, org_id: Uuid, actor_subject: &str) -> Result<Vec<Invite>>;
+    /// Revokes an unredeemed invite, returning whether it changed.
+    async fn revoke_invite(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        invite_id: Uuid,
+    ) -> Result<bool>;
+    /// Redeems a valid invite for a subject, atomically adding their membership.
+    async fn redeem_invite(&self, token: &str, subject: &str, username: &str)
+        -> Result<Membership>;
+
+    /// Creates a token and returns its raw value exactly once.
+    async fn create_api_token(
+        &self,
+        subject: &str,
+        username: &str,
+        name: &str,
+    ) -> Result<CreatedApiToken>;
+    /// Lists token metadata without exposing credential material.
+    async fn list_api_tokens(&self, subject: &str) -> Result<Vec<ApiToken>>;
+    /// Revokes a token owned by the subject, returning whether it changed.
+    async fn revoke_api_token(&self, subject: &str, id: Uuid) -> Result<bool>;
+    /// Looks up an active bearer token by its SHA-256 hash and resolves its actor.
+    async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<Actor>>;
 
     /// Writes a project and its initial board stages in one transaction.
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()>;
