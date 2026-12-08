@@ -233,24 +233,112 @@ Rules:
 - The console speaks customer language: "Who it's for" over the roster and "What
   they need" over stories and jobs. "Persona" stays in the API and the URL.
 
+## Open decisions
+
+Agents produce questions that only a person can answer. A run of about 120 PRs
+on another project, with an orchestrator and parallel workers, showed that these
+questions fall into a few fixed kinds. It also showed that they get lost when
+they live only as prose at the end of a report. They get re-asked across workers,
+and their answers stay in chat. The factory keeps them as records instead, next
+to the discovery records they often change.
+
+| Kind                | What happened                                                        | Typical answer                  |
+| ------------------- | -------------------------------------------------------------------- | ------------------------------- |
+| `spec-conflict`     | A test shows the code doing X; the spec says Y                       | Spec delta, or a code-fix task  |
+| `wording-drift`     | Behavior is right, spec text is off (boundary, dates, language)      | Bulk "approve these rewordings" |
+| `direction`         | Several reasonable paths, the choice shapes later work               | Pick one of the offered options |
+| `default-applied`   | The agent chose a reversible default and kept going                  | Acknowledge, or override        |
+| `customer-question` | Design work needs the end customer, in the customer's language       | Answer on a shared sheet        |
+| `data-gap`          | Customer data does not fit the model (column dropped, format absent) | Build it, or accept the gap     |
+
+### Policy for agents
+
+- Decide reversible things with a stated default, file a `default-applied`
+  decision, and continue.
+- Block only on direction or irreversible choices, and ask them as multiple
+  choice: each option with a one-line trade-off, one marked recommended.
+- Never resolve a `spec-conflict` by editing the spec or by tagging a test whose
+  assertions do not match the scenario. File it and park the scenario.
+
+The policy lives in the skills of the assistant, the spec writer and the code
+agent. The parts that must not depend on a model are enforced:
+
+- Agents file decisions and never answer them. Answering is an HTTP action by a
+  member, the same rule as discovery approval.
+- Agent results carry `decisions[]` and `spec_mismatches[]` against a JSON
+  schema. The factory files them, so nobody scrapes prose.
+- Filing deduplicates by project and subject: a scenario id, a discovery record,
+  or a normalised question. A second agent asking the same thing attaches its
+  evidence to the open decision instead of opening another one.
+
+### Decision record
+
+A decision is a work item on the project's board, so it shows up where the work
+is and can block the items that depend on it.
+
+| Field           | Meaning                                                                             |
+| --------------- | ----------------------------------------------------------------------------------- |
+| question, kind  | What is asked, and which of the six kinds it is                                     |
+| evidence        | Links to a spec scenario, a test, a code line, a PR, a discovery record, an attempt |
+| options         | Each with a trade-off; one marked recommended                                       |
+| default_applied | What the agent already did, if anything                                             |
+| blocking        | `blocks`, `default-applied`, or `info`                                              |
+| audience        | `member` (the org's product owner), `end-customer`, or `operator`                   |
+| affects         | Scenarios, stories, work items and attempts that wait on the answer                 |
+| answer          | Chosen option or text, who answered, when, and what it produced                     |
+
+Gates become decisions too. An attempt at `awaiting_spec` or `awaiting_promote`
+opens a `direction` decision with audience `member` and `blocks`, and the gate
+verdict is its answer. Workflow gates and open decisions then share one inbox
+and one answer path, instead of two approval mechanisms. Write-tool approvals in
+chat stay separate. They allow one tool call now, and they are not a record
+about the work.
+
+### Inbox and answers
+
+- **Inbox.** One view per org, grouped by blocking level, then kind. Option
+  questions are one click. `wording-drift` items can be approved in bulk, and
+  `default-applied` items acknowledged in bulk. A digest shows only what changed
+  since the member last looked, so nothing is asked twice.
+- **Propagation.** An answer produces work instead of only text.
+  - A `spec-conflict` or `wording-drift` answer produces a spec delta or a
+    code-fix work item, and re-runs the parked scenario.
+  - A `customer-question` answer becomes a discovery write, because it usually
+    sharpens a persona or a story.
+  - A `direction` answer unblocks the dependent work items.
+  - Every answer lands in a decision log that later agents read through a tool,
+    so a settled question stays settled.
+- **Customer sheet.** Decisions with audience `end-customer` export as a
+  shareable document in the customer's language: context, the current default,
+  and the options. Answers come back into the same records.
+- **Reconciliation check.** Spec-coverage tooling flags a scenario that a test
+  exercises but cannot claim, because the test asserts different behavior. It
+  files that scenario as a `spec-conflict` on its own. In the run above, this
+  was the largest source of real questions.
+- **Customer data intake.** "The customer sent a file" is a standard job. The
+  factory makes a fixture from the file, runs an import against it, and records
+  a column-to-field mapping and the gaps ranked by go-live impact. It files each
+  gap as a `data-gap` decision.
+
 ## Domain model
 
-| Entity              | Key fields and rules                                                                                                                                                 |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Org`               | slug, name, plan, gate policy, quotas.                                                                                                                               |
-| `Membership`        | user (OIDC subject) × org × role: `owner`, `admin`, `member`. Operators are a separate global role.                                                                  |
-| `Project`           | belongs to one org. Slug, repository, stable URL, gate overrides, declared services.                                                                                 |
-| `Persona`           | belongs to one org. Name, role, goals, pains, constraints, origin (`assistant` or `human`), version, archived_at.                                                    |
-| `ProjectPersona`    | project × persona × pinned persona version. The project's roster, a subset of the org library.                                                                       |
-| `UserStory`         | belongs to one project and one roster persona. Title, `as a / i want / so that`, acceptance criteria, priority, status.                                              |
-| `Job`               | belongs to one project and one roster persona, or none. Situation, motivation, expected outcome, current workaround, status.                                         |
-| `DiscoveryRevision` | belongs to one project. Counter (unique per project), snapshot of its roster and stories and jobs, persona versions, digest, author, skill set version, approved_at. |
-| `Attempt`           | belongs to one project. Prompt, stage, discovery revision, logs, spec, image reference, preview, usage, decision records.                                            |
-| `Decision`          | gate, actor, verdict (approve, reject), comment, time.                                                                                                               |
-| `UsageRecord`       | org, project, attempt, kind (`model_tokens`, `sandbox_seconds`, `runtime_seconds`, `storage_bytes`).                                                                 |
-| `ServiceBinding`    | project × environment × service kind → provisioned resource + injected env names.                                                                                    |
-| `Secret`            | project-scoped name and encrypted value. Readable by the runtime only, never by the agent or the API.                                                                |
-| `Domain`            | project × hostname, verification state, certificate state.                                                                                                           |
+| Entity              | Key fields and rules                                                                                                                                                          |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Org`               | slug, name, plan, gate policy, quotas.                                                                                                                                        |
+| `Membership`        | user (OIDC subject) × org × role: `owner`, `admin`, `member`. Operators are a separate global role.                                                                           |
+| `Project`           | belongs to one org. Slug, repository, stable URL, gate overrides, declared services.                                                                                          |
+| `Persona`           | belongs to one org. Name, role, goals, pains, constraints, origin (`assistant` or `human`), version, archived_at.                                                             |
+| `ProjectPersona`    | project × persona × pinned persona version. The project's roster, a subset of the org library.                                                                                |
+| `UserStory`         | belongs to one project and one roster persona. Title, `as a / i want / so that`, acceptance criteria, priority, status.                                                       |
+| `Job`               | belongs to one project and one roster persona, or none. Situation, motivation, expected outcome, current workaround, status.                                                  |
+| `DiscoveryRevision` | belongs to one project. Counter (unique per project), snapshot of its roster and stories and jobs, persona versions, digest, author, skill set version, approved_at.          |
+| `Attempt`           | belongs to one project. Prompt, stage, discovery revision, logs, spec, image reference, preview, usage, decision records.                                                     |
+| `Decision`          | belongs to one project, as a work item. Kind, question, evidence, options, default applied, blocking, audience, affects, answer. Gate verdicts are answers to gate decisions. |
+| `DecisionLog`       | append-only per project: every answer with its decision, actor, time, and the deltas or work items it produced.                                                               |
+| `UsageRecord`       | org, project, attempt, kind (`model_tokens`, `sandbox_seconds`, `runtime_seconds`, `storage_bytes`).                                                                          |
+| `ServiceBinding`    | project × environment × service kind → provisioned resource + injected env names.                                                                                             |
+| `Secret`            | project-scoped name and encrypted value. Readable by the runtime only, never by the agent or the API.                                                                         |
+| `Domain`            | project × hostname, verification state, certificate state.                                                                                                                    |
 
 Environments are `preview` (one per attempt, short-lived) and `production` (one
 per project, the stable URL).
@@ -394,14 +482,21 @@ delivery rather than opening new capabilities.
 | --- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1   | `orgs-and-tenancy`       | Orgs, memberships, roles, project ownership, quotas, usage ledger. **The first external customer comes after this slice.**                                 |
 | 2   | `product-discovery`      | Org persona library and per-project stories and jobs, maintained by the assistant, revisioned and pinned, rendered into the spec.                          |
-| 3   | `sandboxed-coding-agent` | opencode generates code in a gVisor sandbox through a metered model gateway. Partly superseded by code change workspaces; the sandbox and metering remain. |
-| 4   | `worker-fleet`           | Workers lease attempts over a worker API. Sandboxes run on worker hosts. The control plane owns the queue.                                                 |
-| 5   | `oci-build-and-deploy`   | App spec, image builds in a sandbox, a registry, the first container `Deployer`, and the separate apps domain.                                             |
-| 6   | `workflow-gates`         | Spec, preview, promote and review gates with org policy and project overrides.                                                                             |
-| 7   | `managed-services`       | Postgres, object storage and secrets, provisioned from the app spec.                                                                                       |
-| 8   | `custom-domains`         | Customer domains with verification and TLS through the `Ingress` port.                                                                                     |
+| 3   | `decision-inbox`         | Decisions as board work items, structured `decisions[]` and `spec_mismatches[]` in agent results with dedupe, and the org inbox with bulk answers.         |
+| 4   | `sandboxed-coding-agent` | opencode generates code in a gVisor sandbox through a metered model gateway. Partly superseded by code change workspaces; the sandbox and metering remain. |
+| 5   | `worker-fleet`           | Workers lease attempts over a worker API. Sandboxes run on worker hosts. The control plane owns the queue.                                                 |
+| 6   | `oci-build-and-deploy`   | App spec, image builds in a sandbox, a registry, the first container `Deployer`, and the separate apps domain.                                             |
+| 7   | `workflow-gates`         | Spec, preview, promote and review gates with org policy and project overrides, each opened as a blocking decision in the inbox.                            |
+| 8   | `decision-propagation`   | Answers produce spec deltas, code-fix items and discovery writes; the reconciliation check files spec conflicts on its own.                                |
+| 9   | `customer-loop`          | Customer question sheets in the customer's language, and customer data intake that files gaps as decisions.                                                |
+| 10  | `managed-services`       | Postgres, object storage and secrets, provisioned from the app spec.                                                                                       |
+| 11  | `custom-domains`         | Customer domains with verification and TLS through the `Ingress` port.                                                                                     |
 
-Slices 1–2 run on a trusted operator's own requests. Nothing opens to external
+`decision-inbox` comes before `workflow-gates` so that gates are built as
+decisions from the start, rather than as a second approval mechanism that is
+later folded in.
+
+Slices 1–3 run on a trusted operator's own requests. Nothing opens to external
 customers before the org slice lands, because until then the factory has no
 ownership checks. Generated apps still share the factory's origin until the
 container deployer ships.
@@ -423,4 +518,10 @@ container deployer ships.
   boundary.
 - **Draft churn.** Continuous enhancement plus a newest-draft attempt rule means
   drafts accumulate faster than people approve them. How the console shows that
-  backlog, and whether it batches approvals per project, is open.
+  backlog, and whether it batches approvals per project, is open. The decision
+  inbox's digest and bulk answers may cover it.
+- **End-customer answers.** An end customer is usually not an org member. Whether
+  they answer a sheet through a signed link, a document comment, or a member
+  relaying the answer decides whether the factory needs a guest identity.
+- **Decision storage.** Whether a decision is a new work item kind on the
+  existing board tables or its own table linked from a work item.
