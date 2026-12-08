@@ -641,7 +641,10 @@ async fn create_invite(
             .ok_or_else(|| ApiError::BadRequest("invite role must be member or admin".into()))?,
         Some(_) => return Err(ApiError::BadRequest("`role` must be a string".into())),
     };
-    let invite = state.store.create_invite(id, &actor.subject, role).await?;
+    let invite = state
+        .factory
+        .create_invite(id, &actor.subject, role)
+        .await?;
     Ok((StatusCode::CREATED, Json(invite)))
 }
 
@@ -652,7 +655,7 @@ async fn list_invites(
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&org_id, "org")?;
     Ok(Json(json!(
-        state.store.list_invites(id, &actor.subject).await?
+        state.factory.list_invites(id, &actor.subject).await?
     )))
 }
 
@@ -664,7 +667,7 @@ async fn delete_invite(
     let org_id = parse_uuid(&org_id, "org")?;
     let invite_id = parse_uuid(&invite_id, "invite")?;
     if !state
-        .store
+        .factory
         .revoke_invite(org_id, &actor.subject, invite_id)
         .await?
     {
@@ -679,7 +682,7 @@ async fn accept_invite(
     AxumPath(token): AxumPath<String>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let membership = state
-        .store
+        .factory
         .redeem_invite(&token, &actor.subject, &actor.username)
         .await?;
     Ok((StatusCode::CREATED, Json(json!(membership))))
@@ -694,7 +697,7 @@ async fn create_token(
     reject_unknown(&object, &["name"])?;
     let name = required_string(&object, "name")?;
     let token = state
-        .store
+        .factory
         .create_api_token(&actor.subject, &actor.username, &name)
         .await?;
     Ok((StatusCode::CREATED, Json(token)))
@@ -705,7 +708,7 @@ async fn list_tokens(
     Extension(actor): Extension<Actor>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!(
-        state.store.list_api_tokens(&actor.subject).await?
+        state.factory.list_api_tokens(&actor.subject).await?
     )))
 }
 
@@ -715,7 +718,7 @@ async fn delete_token(
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&id, "token")?;
-    if !state.store.revoke_api_token(&actor.subject, id).await? {
+    if !state.factory.revoke_api_token(&actor.subject, id).await? {
         return Err(ApiError::NotFound(format!("token not found: {id}")));
     }
     Ok(Json(json!({"deleted": true})))

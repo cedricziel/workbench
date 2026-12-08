@@ -4,12 +4,12 @@ use crate::agents::{
 };
 use crate::config::Paths;
 use crate::domain::{
-    allocate_slug, default_board_stages, normalize_labels, Attempt, AttemptId, Board, BoardStage,
-    BoardStageId, CheckKind, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceFile,
+    allocate_slug, default_board_stages, normalize_labels, ApiToken, Attempt, AttemptId, Board,
+    BoardStage, BoardStageId, CheckKind, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceFile,
     CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts,
-    GenerationRequest, Membership, NewPullRequest, Org, Project, ProjectId, PublishedWorkspace,
-    RepositoryOrigin, Role, Stage, StagePatch, ThreadId, WorkItem, WorkItemDetail, WorkItemId,
-    WorkItemInput, WorkItemPatch,
+    CreatedApiToken, CreatedInvite, GenerationRequest, Invite, Membership, NewPullRequest, Org,
+    Project, ProjectId, PublishedWorkspace, RepositoryOrigin, Role, Stage, StagePatch, ThreadId,
+    WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
 };
 use crate::event::{Event, PublishedEvent};
 use crate::ports::{
@@ -241,6 +241,49 @@ impl Factory {
 
     pub async fn remove_membership(&self, id: Uuid, actor: &str, subject: &str) -> Result<bool> {
         self.store.remove_membership(id, actor, subject).await
+    }
+
+    pub async fn create_invite(
+        &self,
+        org_id: Uuid,
+        actor: &str,
+        role: Role,
+    ) -> Result<CreatedInvite> {
+        self.store.create_invite(org_id, actor, role).await
+    }
+
+    pub async fn list_invites(&self, org_id: Uuid, actor: &str) -> Result<Vec<Invite>> {
+        self.store.list_invites(org_id, actor).await
+    }
+
+    pub async fn revoke_invite(&self, org_id: Uuid, actor: &str, invite_id: Uuid) -> Result<bool> {
+        self.store.revoke_invite(org_id, actor, invite_id).await
+    }
+
+    pub async fn redeem_invite(
+        &self,
+        token: &str,
+        subject: &str,
+        username: &str,
+    ) -> Result<Membership> {
+        self.store.redeem_invite(token, subject, username).await
+    }
+
+    pub async fn create_api_token(
+        &self,
+        subject: &str,
+        username: &str,
+        name: &str,
+    ) -> Result<CreatedApiToken> {
+        self.store.create_api_token(subject, username, name).await
+    }
+
+    pub async fn list_api_tokens(&self, subject: &str) -> Result<Vec<ApiToken>> {
+        self.store.list_api_tokens(subject).await
+    }
+
+    pub async fn revoke_api_token(&self, subject: &str, id: Uuid) -> Result<bool> {
+        self.store.revoke_api_token(subject, id).await
     }
 
     /// Marks in-flight attempts failed and repairs deployment pointers. Startup
