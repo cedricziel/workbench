@@ -11,8 +11,8 @@
 - [x] 1.7 Resolve an `Actor` in the auth middleware from the session or token, including the caller's org memberships; verify a request with a session and a request with the owner's token resolve the same actor.
 - [x] 1.8 Pass the actor into the MCP `Toolset` and the chat service, and resolve the stdio subject from `WORKBENCH_STDIO_SUBJECT`; verify an stdio call with no membership returns a tool error.
 - [x] 1.9 Change `Operation` in `crates/workbench-core/src/api.rs` to carry an optional HTTP method and path plus an optional MCP tool name, require at least one, and support several success statuses; verify the contract tests assert distinct tool names rather than one tool per operation.
-- [ ] 1.10 Add the org, member, invite and token operations to the registry and the routes, marking invite and token operations HTTP-only; verify `/openapi.json` contains every path and the MCP inventory contains only the eight org and member tools.
-- [ ] 1.11 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.
+- [x] 1.10 Add the org, member, invite and token operations to the registry and the routes, marking invite and token operations HTTP-only; verify `/openapi.json` contains every path and the MCP inventory contains only the eight org and member tools.
+- [x] 1.11 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.
 
 ## 2. Projects under orgs (PR 2)
 

@@ -181,6 +181,11 @@ async fn registry_operations_exist_on_http_mcp_and_openapi() {
         "/api/orgs/{org_id}",
         "/api/orgs/{org_id}/members",
         "/api/orgs/{org_id}/members/{subject}",
+        "/api/orgs/{org_id}/invites",
+        "/api/orgs/{org_id}/invites/{invite_id}",
+        "/api/invites/{token}/accept",
+        "/api/tokens",
+        "/api/tokens/{id}",
     ] {
         assert!(
             document["paths"].get(path).is_some(),
@@ -549,6 +554,231 @@ async fn org_and_member_http_routes_enforce_membership_and_roles() {
             &router,
             Method::DELETE,
             &format!("/api/orgs/{}", empty["id"].as_str().unwrap()),
+            None,
+            owner_token
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn invite_and_token_routes_enforce_lifecycle_and_redact_values() {
+    let (server, _dir, db) = test_server().await;
+    let (router, store, tokens) =
+        authenticated_router(&server, db.url(), &["owner", "admin", "member", "stranger"]).await;
+    let owner_token = &tokens["owner"];
+    let admin_token = &tokens["admin"];
+    let member_token = &tokens["member"];
+    let stranger_token = &tokens["stranger"];
+    let org = store
+        .create_org(Some("Invites"), "owner", "owner")
+        .await
+        .unwrap();
+    let org_id = org.id.to_string();
+    let admin_invite = store
+        .create_invite(org.id, "owner", Role::Admin)
+        .await
+        .unwrap();
+    store
+        .redeem_invite(&admin_invite.token, "admin", "admin")
+        .await
+        .unwrap();
+    let member_invite = store
+        .create_invite(org.id, "owner", Role::Member)
+        .await
+        .unwrap();
+    store
+        .redeem_invite(&member_invite.token, "member", "member")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::POST,
+            &format!("/api/orgs/{org_id}/invites"),
+            Some(json!({})),
+            member_token
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::POST,
+            &format!("/api/orgs/{org_id}/invites"),
+            Some(json!({"role":"owner"})),
+            admin_token
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let invite = authenticated_call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/invites"),
+        Some(json!({"role":"member"})),
+        admin_token,
+    )
+    .await;
+    assert_eq!(invite.status(), StatusCode::CREATED);
+    let invite = json(invite).await;
+    let raw_invite = invite["token"].as_str().unwrap().to_string();
+    assert!(invite["invite"]["expires_at"].is_string());
+    let invites = text(
+        authenticated_call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/invites"),
+            None,
+            admin_token,
+        )
+        .await,
+    )
+    .await;
+    assert!(!invites.contains(&raw_invite));
+    let accepted = authenticated_call(
+        &router,
+        Method::POST,
+        &format!("/api/invites/{raw_invite}/accept"),
+        None,
+        stranger_token,
+    )
+    .await;
+    assert_eq!(accepted.status(), StatusCode::CREATED);
+    let membership = json(accepted).await;
+    assert_eq!(membership["org_id"], org_id);
+    assert_eq!(membership["role"], "member");
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::POST,
+            &format!("/api/invites/{raw_invite}/accept"),
+            None,
+            stranger_token
+        )
+        .await
+        .status(),
+        StatusCode::GONE
+    );
+
+    let duplicate = authenticated_call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/invites"),
+        Some(json!({})),
+        admin_token,
+    )
+    .await;
+    let duplicate = json(duplicate).await;
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::POST,
+            &format!(
+                "/api/invites/{}/accept",
+                duplicate["token"].as_str().unwrap()
+            ),
+            None,
+            member_token
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+
+    let expired = authenticated_call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/invites"),
+        Some(json!({})),
+        admin_token,
+    )
+    .await;
+    let expired = json(expired).await;
+    let expired_id: uuid::Uuid = expired["invite"]["id"].as_str().unwrap().parse().unwrap();
+    let pool = sqlx::PgPool::connect(db.url()).await.unwrap();
+    sqlx::query("UPDATE invites SET expires_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(expired_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::POST,
+            &format!("/api/invites/{}/accept", expired["token"].as_str().unwrap()),
+            None,
+            stranger_token
+        )
+        .await
+        .status(),
+        StatusCode::GONE
+    );
+
+    let revoked = authenticated_call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/invites"),
+        Some(json!({})),
+        admin_token,
+    )
+    .await;
+    let revoked = json(revoked).await;
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::DELETE,
+            &format!(
+                "/api/orgs/{org_id}/invites/{}",
+                revoked["invite"]["id"].as_str().unwrap()
+            ),
+            None,
+            admin_token
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::POST,
+            &format!("/api/invites/{}/accept", revoked["token"].as_str().unwrap()),
+            None,
+            stranger_token
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let token = authenticated_call(
+        &router,
+        Method::POST,
+        "/api/tokens",
+        Some(json!({"name":"deploy"})),
+        owner_token,
+    )
+    .await;
+    assert_eq!(token.status(), StatusCode::CREATED);
+    let token = json(token).await;
+    let raw_token = token["value"].as_str().unwrap().to_string();
+    let token_list =
+        text(authenticated_call(&router, Method::GET, "/api/tokens", None, owner_token).await)
+            .await;
+    assert!(!token_list.contains(&raw_token));
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::DELETE,
+            &format!("/api/tokens/{}", token["token"]["id"].as_str().unwrap()),
             None,
             owner_token
         )

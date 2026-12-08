@@ -103,7 +103,7 @@ async fn span_is_named_after_the_route_template() {
             .map(|kv| kv.value.to_string())
     };
     assert_eq!(attribute("http.route").as_deref(), Some("/items/{id}"));
-    assert_eq!(attribute("url.path").as_deref(), Some("/items/{id}"));
+    assert_eq!(attribute("url.path").as_deref(), Some("/items/42"));
     assert_eq!(
         attribute("http.response.status_code").as_deref(),
         Some("200")
