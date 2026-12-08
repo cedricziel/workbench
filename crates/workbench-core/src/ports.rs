@@ -2,9 +2,9 @@ use crate::agents::{AgentDefinition, Run, Skill, Trigger};
 use crate::domain::{
     Approval, Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId, ChatDelta,
     ChatMessage, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId, Counts,
-    Deployment, GeneratedProject, GenerationRequest, NewPullRequest, NewThreadMessage, Overview,
-    Project, ProjectId, PullRequest, RepoDiff, Thread, ThreadDetail, ThreadId, ToolDefinition,
-    WorkItem, WorkItemDetail, WorkItemId,
+    Deployment, GeneratedProject, GenerationRequest, Membership, NewPullRequest, NewThreadMessage,
+    Org, Overview, Project, ProjectId, PullRequest, RepoDiff, Role, Thread, ThreadDetail, ThreadId,
+    ToolDefinition, WorkItem, WorkItemDetail, WorkItemId,
 };
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
@@ -105,6 +105,39 @@ pub trait Repository: Send + Sync {
 /// Persistence boundary for projects and attempts.
 #[async_trait]
 pub trait Store: Send + Sync {
+    /// Creates an org and its first owner membership atomically.
+    async fn create_org(
+        &self,
+        name: Option<&str>,
+        creator_subject: &str,
+        creator_username: &str,
+    ) -> Result<Org>;
+    /// Lists live orgs where the subject has a membership, newest first.
+    async fn list_orgs(&self, subject: &str) -> Result<Vec<Org>>;
+    /// Reads a live org only when the subject is a member.
+    async fn get_org(&self, id: Uuid, subject: &str) -> Result<Option<Org>>;
+    /// Renames an org for an admin or owner and returns the updated value.
+    async fn rename_org(&self, id: Uuid, actor_subject: &str, name: &str) -> Result<Option<Org>>;
+    /// Soft deletes an org for an owner, returning a conflict when it has live projects.
+    async fn soft_delete_org(&self, id: Uuid, actor_subject: &str) -> Result<bool>;
+    /// Lists an org's members for an admin or owner.
+    async fn list_memberships(&self, org_id: Uuid, actor_subject: &str) -> Result<Vec<Membership>>;
+    /// Changes a membership role for an owner, refusing to demote the last owner.
+    async fn change_membership_role(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        subject: &str,
+        role: Role,
+    ) -> Result<Option<Membership>>;
+    /// Removes a member under the role rules and preserves an owner at all times.
+    async fn remove_membership(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        subject: &str,
+    ) -> Result<bool>;
+
     /// Writes a project and its initial board stages in one transaction.
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()>;
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>>;

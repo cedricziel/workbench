@@ -443,6 +443,52 @@ pub struct NoWakeupStore {
 
 #[async_trait]
 impl Store for NoWakeupStore {
+    async fn create_org(
+        &self,
+        name: Option<&str>,
+        subject: &str,
+        username: &str,
+    ) -> Result<crate::domain::Org> {
+        self.inner.create_org(name, subject, username).await
+    }
+    async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::Org>> {
+        self.inner.list_orgs(subject).await
+    }
+    async fn get_org(&self, id: uuid::Uuid, subject: &str) -> Result<Option<crate::domain::Org>> {
+        self.inner.get_org(id, subject).await
+    }
+    async fn rename_org(
+        &self,
+        id: uuid::Uuid,
+        actor: &str,
+        name: &str,
+    ) -> Result<Option<crate::domain::Org>> {
+        self.inner.rename_org(id, actor, name).await
+    }
+    async fn soft_delete_org(&self, id: uuid::Uuid, actor: &str) -> Result<bool> {
+        self.inner.soft_delete_org(id, actor).await
+    }
+    async fn list_memberships(
+        &self,
+        id: uuid::Uuid,
+        actor: &str,
+    ) -> Result<Vec<crate::domain::Membership>> {
+        self.inner.list_memberships(id, actor).await
+    }
+    async fn change_membership_role(
+        &self,
+        id: uuid::Uuid,
+        actor: &str,
+        subject: &str,
+        role: crate::domain::Role,
+    ) -> Result<Option<crate::domain::Membership>> {
+        self.inner
+            .change_membership_role(id, actor, subject, role)
+            .await
+    }
+    async fn remove_membership(&self, id: uuid::Uuid, actor: &str, subject: &str) -> Result<bool> {
+        self.inner.remove_membership(id, actor, subject).await
+    }
     async fn insert_project(
         &self,
         project: Project,
@@ -523,6 +569,52 @@ pub struct InsertFailingStore {
 
 #[async_trait]
 impl Store for InsertFailingStore {
+    async fn create_org(
+        &self,
+        name: Option<&str>,
+        subject: &str,
+        username: &str,
+    ) -> Result<crate::domain::Org> {
+        self.inner.create_org(name, subject, username).await
+    }
+    async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::Org>> {
+        self.inner.list_orgs(subject).await
+    }
+    async fn get_org(&self, id: uuid::Uuid, subject: &str) -> Result<Option<crate::domain::Org>> {
+        self.inner.get_org(id, subject).await
+    }
+    async fn rename_org(
+        &self,
+        id: uuid::Uuid,
+        actor: &str,
+        name: &str,
+    ) -> Result<Option<crate::domain::Org>> {
+        self.inner.rename_org(id, actor, name).await
+    }
+    async fn soft_delete_org(&self, id: uuid::Uuid, actor: &str) -> Result<bool> {
+        self.inner.soft_delete_org(id, actor).await
+    }
+    async fn list_memberships(
+        &self,
+        id: uuid::Uuid,
+        actor: &str,
+    ) -> Result<Vec<crate::domain::Membership>> {
+        self.inner.list_memberships(id, actor).await
+    }
+    async fn change_membership_role(
+        &self,
+        id: uuid::Uuid,
+        actor: &str,
+        subject: &str,
+        role: crate::domain::Role,
+    ) -> Result<Option<crate::domain::Membership>> {
+        self.inner
+            .change_membership_role(id, actor, subject, role)
+            .await
+    }
+    async fn remove_membership(&self, id: uuid::Uuid, actor: &str, subject: &str) -> Result<bool> {
+        self.inner.remove_membership(id, actor, subject).await
+    }
     async fn insert_project(
         &self,
         _project: Project,
