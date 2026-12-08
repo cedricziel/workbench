@@ -42,7 +42,7 @@ docker run -d --name "$DB" -p 127.0.0.1::5432 \
   -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
 DB_PORT=$(docker port "$DB" 5432/tcp | head -1 | sed 's/.*://')
 for _ in $(seq 1 60); do
-  docker exec "$DB" pg_isready -U workbench -d workbench >/dev/null 2>&1 && break
+  docker exec "$DB" psql -U workbench -d workbench -c 'SELECT 1' >/dev/null 2>&1 && break
   sleep 0.5
 done
 DATABASE_URL="postgres://workbench:workbench@127.0.0.1:$DB_PORT/workbench"
@@ -259,7 +259,7 @@ with a model configured or return `503` without one.
 ## 3. Auth smoke test
 
 No live identity provider is needed: startup does not contact the issuer, so
-this exercises the middleware, bearer authenticator, and public routes.
+this exercises the middleware, stored-token lookup, and public routes.
 
 ```sh
 set -euo pipefail
@@ -271,7 +271,7 @@ docker run -d --name "$DB" -p 127.0.0.1::5432 \
   -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
 DB_PORT=$(docker port "$DB" 5432/tcp | head -1 | sed 's/.*://')
 for _ in $(seq 1 60); do
-  docker exec "$DB" pg_isready -U workbench -d workbench >/dev/null 2>&1 && break
+  docker exec "$DB" psql -U workbench -d workbench -c 'SELECT 1' >/dev/null 2>&1 && break
   sleep 0.5
 done
 cargo build -p workbench-server
@@ -284,11 +284,17 @@ WORKBENCH_AUTH_CLIENT_ID=workbench \
 WORKBENCH_AUTH_CLIENT_SECRET=smoke-secret \
 WORKBENCH_AUTH_REDIRECT_URL=http://127.0.0.1:$PORT/auth/callback \
 WORKBENCH_AUTH_COOKIE_SECURE=false \
-WORKBENCH_AUTH_API_TOKENS=ci=smoke-token \
   ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
 PID=$!
 trap 'kill $PID 2>/dev/null || true; docker rm -f "$DB" >/dev/null 2>&1 || true; rm -rf "$DATA"' EXIT
 for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break; sleep 0.1; done
+
+# Seed one stored token after startup creates the schema. Only the digest is stored.
+TOKEN_HASH=$(python3 -c 'import hashlib; print(hashlib.sha256(b"smoke-token").hexdigest())')
+docker exec -i "$DB" psql -U workbench -d workbench -v token_hash="$TOKEN_HASH" <<'SQL'
+INSERT INTO api_tokens (id, subject, username, name, token_hash, created_at)
+VALUES ('00000000-0000-4000-8000-000000000001', 'ci', 'ci', 'ci', :'token_hash', now());
+SQL
 
 # Public health, protected API, protected console.
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/health")" = "200" ]
@@ -298,7 +304,7 @@ for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/nu
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/.well-known/oauth-protected-resource")" = "404" ]
 [ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/otlp/v1/traces")" = "401" ]
 
-# Bearer token works for the API, MCP, and identity endpoint.
+# A stored bearer token works for the API, MCP, and identity endpoint.
 curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/api/projects"
 curl -fsS -H 'authorization: Bearer smoke-token' \
   -X POST "http://127.0.0.1:$PORT/mcp" \
@@ -325,7 +331,41 @@ curl -fsS -H 'authorization: Bearer smoke-token' -D - -o /dev/null "http://127.0
 ## 4. MCP smoke test
 
 ```sh
+set -euo pipefail
+DB=workbench-mcp-$$
+SEED_DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-mcp-seed.XXXXXX")
 MCP_DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-mcp.XXXXXX")
+docker run -d --name "$DB" -p 127.0.0.1::5432 \
+  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench \
+  -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
+DB_PORT=$(docker port "$DB" 5432/tcp | head -1 | sed 's/.*://')
+DATABASE_URL="postgres://workbench:workbench@127.0.0.1:$DB_PORT/workbench"
+SEED_PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+trap 'kill "${SEED_PID:-}" 2>/dev/null || true; docker rm -f "$DB" >/dev/null 2>&1 || true; rm -rf "$SEED_DATA" "$MCP_DATA"' EXIT
+for _ in $(seq 1 60); do
+  docker exec "$DB" psql -U workbench -d workbench -c 'SELECT 1' >/dev/null 2>&1 && break
+  sleep 0.5
+done
+WORKBENCH_ADDR=127.0.0.1:$SEED_PORT \
+WORKBENCH_DATA_DIR="$SEED_DATA" \
+WORKBENCH_DATABASE_URL="$DATABASE_URL" \
+  ./target/debug/workbench serve >"$SEED_DATA/server.log" 2>&1 &
+SEED_PID=$!
+SEED_READY=
+for _ in $(seq 1 100); do
+  if curl -fsS "http://127.0.0.1:$SEED_PORT/api/health" >/dev/null 2>&1; then SEED_READY=1; break; fi
+  sleep 0.1
+done
+[ "$SEED_READY" = 1 ] || { cat "$SEED_DATA/server.log"; exit 1; }
+docker exec -i "$DB" psql -U workbench -d workbench <<'SQL'
+INSERT INTO orgs (id, slug, name, created_by, created_at, updated_at)
+VALUES ('00000000-0000-4000-8000-000000000002', 'verify-org', 'Verify Org', 'verify', now(), now());
+INSERT INTO memberships (org_id, subject, username, role, created_at)
+VALUES ('00000000-0000-4000-8000-000000000002', 'verify', 'verify', 'owner', now());
+SQL
+kill "$SEED_PID" 2>/dev/null || true
+wait "$SEED_PID" 2>/dev/null || true
+SEED_PID=
 python3 - "$MCP_DATA" "$DATABASE_URL" <<'PY'
 import hashlib
 import json
@@ -334,7 +374,8 @@ import subprocess
 import sys
 
 env = dict(os.environ, WORKBENCH_DATA_DIR=sys.argv[1],
-           WORKBENCH_DATABASE_URL=sys.argv[2])
+           WORKBENCH_DATABASE_URL=sys.argv[2],
+           WORKBENCH_STDIO_SUBJECT="verify")
 process = subprocess.Popen(
     ["./target/debug/workbench", "mcp"],
     stdin=subprocess.PIPE,
@@ -440,7 +481,6 @@ process.stdin.close()
 process.wait(timeout=10)
 print("MCP OK")
 PY
-rm -rf "$MCP_DATA"
 ```
 
 Expect `initialize` to answer `-32601` naming `2026-07-28` (HTTP `404` with
@@ -461,8 +501,20 @@ set -euo pipefail
 IMAGE=workbench:verify
 docker build -t "$IMAGE" .
 docker run --rm --entrypoint git "$IMAGE" --version
-docker run -d --rm --name workbench-verify -p 18789:8787 "$IMAGE"
-trap 'docker rm -f workbench-verify >/dev/null 2>&1 || true' EXIT
+NETWORK=workbench-verify-$$
+DB=workbench-verify-db-$$
+docker network create "$NETWORK" >/dev/null
+docker run -d --rm --name "$DB" --network "$NETWORK" --network-alias postgres \
+  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench \
+  -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
+for _ in $(seq 1 60); do
+  docker exec "$DB" psql -U workbench -d workbench -c 'SELECT 1' >/dev/null 2>&1 && break
+  sleep 0.5
+done
+docker run -d --rm --name workbench-verify --network "$NETWORK" \
+  -p 18789:8787 -e WORKBENCH_DATA_DIR=/data \
+  -e WORKBENCH_DATABASE_URL=postgres://workbench:workbench@postgres:5432/workbench "$IMAGE"
+trap 'docker rm -f workbench-verify "$DB" >/dev/null 2>&1 || true; docker network rm "$NETWORK" >/dev/null 2>&1 || true' EXIT
 for _ in $(seq 1 30); do
   [ "$(docker inspect -f '{{.State.Health.Status}}' workbench-verify)" = healthy ] && break
   sleep 1
@@ -502,7 +554,7 @@ docker run -d --name "$DB" -p 127.0.0.1::5432 \
   -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
 DB_PORT=$(docker port "$DB" 5432/tcp | head -1 | sed 's/.*://')
 for _ in $(seq 1 60); do
-  docker exec "$DB" pg_isready -U workbench -d workbench >/dev/null 2>&1 && break
+  docker exec "$DB" psql -U workbench -d workbench -c 'SELECT 1' >/dev/null 2>&1 && break
   sleep 0.5
 done
 WORKBENCH_ADDR=127.0.0.1:$PORT WORKBENCH_DATA_DIR="$DATA" \
@@ -637,7 +689,7 @@ docker run -d --name "$DB" -p 127.0.0.1::5432 \
   -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
 DB_PORT=$(docker port "$DB" 5432/tcp | head -1 | sed 's/.*://')
 for _ in $(seq 1 60); do
-  docker exec "$DB" pg_isready -U workbench -d workbench >/dev/null 2>&1 && break
+  docker exec "$DB" psql -U workbench -d workbench -c 'SELECT 1' >/dev/null 2>&1 && break
   sleep 0.5
 done
 cat >"$DATA/collector.py" <<'PY'

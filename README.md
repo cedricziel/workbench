@@ -170,8 +170,8 @@ HTTP route except `GET /api/health`, the `/auth/*` login routes, and the
   `HttpOnly`, `SameSite=Lax` session cookie. Sessions are stored in SQLite and
   survive restarts. `/auth/logout` deletes the session and, when the provider
   advertises an end-session endpoint, logs out of the provider too.
-- **API, CI, MCP** — `Authorization: Bearer <token>` using the static tokens in
-  `WORKBENCH_AUTH_API_TOKENS`. They never create a session cookie.
+- **API, CI, MCP** — `Authorization: Bearer <token>` using per-user tokens
+  stored hashed in Postgres. They never create a session cookie.
 
 The provider is selected in the composition root and discovered from its
 issuer, so Kanidm, Keycloak, Authentik, or a hosted provider all work by
@@ -258,7 +258,6 @@ credential. A session cookie or bearer token does not substitute for it.
 | `WORKBENCH_AUTH_SCOPES`                   | `openid profile email groups` | Space- or comma-separated scopes.                                                                               |
 | `WORKBENCH_AUTH_SESSION_TTL`              | `28800`                       | Session lifetime in seconds.                                                                                    |
 | `WORKBENCH_AUTH_COOKIE_SECURE`            | `true`                        | Set `false` only for plain-HTTP development; production must keep `Secure`.                                     |
-| `WORKBENCH_AUTH_API_TOKENS`               | unset                         | Optional `name=token` pairs, comma-separated, for API and MCP clients.                                          |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`             | unset                         | OTLP/HTTP base URL. Setting it turns telemetry on; `/v1/traces`, `/v1/logs`, `/v1/metrics` are appended.        |
 | `OTEL_EXPORTER_OTLP_PROTOCOL`             | `http/protobuf`               | `http/protobuf` or `http/json`. `grpc` and anything else fail startup.                                          |
 | `OTEL_EXPORTER_OTLP_HEADERS`              | unset                         | `key=value` pairs, comma-separated, percent-decoded, e.g. `authorization=Bearer%20token`.                       |

@@ -229,7 +229,6 @@ jobs:
           WORKBENCH_AUTH_SCOPES: ${{ secrets.WORKBENCH_AUTH_SCOPES }}
           WORKBENCH_AUTH_SESSION_TTL: ${{ secrets.WORKBENCH_AUTH_SESSION_TTL }}
           WORKBENCH_AUTH_COOKIE_SECURE: ${{ secrets.WORKBENCH_AUTH_COOKIE_SECURE }}
-          WORKBENCH_AUTH_API_TOKENS: ${{ secrets.WORKBENCH_AUTH_API_TOKENS }}
           WORKBENCH_PUBLIC_URL: ${{ secrets.WORKBENCH_PUBLIC_URL }}
         run: |
           set -eu

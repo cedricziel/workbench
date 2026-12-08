@@ -193,13 +193,9 @@ Optional repository variables:
 
 For CI and remote MCP clients, add named tokens as a secret, comma-separated:
 
-| Secret                      | Value                                 |
-| --------------------------- | ------------------------------------- |
-| `WORKBENCH_AUTH_API_TOKENS` | `ci=<openssl rand -hex 32>,agent=...` |
-
+Create per-user API tokens in Workbench and store each value as a CI secret.
 Then call the API or HTTP MCP with `Authorization: Bearer <token>`. If auth is
-disabled by leaving `WORKBENCH_AUTH` unset, the deployment stays open as before;
-the deploy script passes the variables through only when present.
+disabled by leaving `WORKBENCH_AUTH` unset, the deployment stays open as before.
 
 ### 6. Port and public URL
 
@@ -340,8 +336,8 @@ answer to "what is running" is `GET <public url>/api/health`.
 - **Security:** set `WORKBENCH_AUTH=oidc` before exposing the app. Without it
   the HTTP API and MCP are open, and generated apps are served from the same
   surface. Keep `TRUENAS_API_KEY`, `WORKBENCH_FORGEJO_TOKEN`,
-  `WORKBENCH_AUTH_CLIENT_SECRET`, and `WORKBENCH_AUTH_API_TOKENS` in secrets
-  only. Session cookies are `Secure`; terminate TLS at the edge.
+  and `WORKBENCH_AUTH_CLIENT_SECRET` in secrets only. Store API token values as
+  CI secrets. Session cookies are `Secure`; terminate TLS at the edge.
 
 ## Verifying the deploy path without hive
 

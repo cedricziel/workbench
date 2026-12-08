@@ -46,7 +46,6 @@
 #   WORKBENCH_AUTH_SCOPES         default: openid profile email groups
 #   WORKBENCH_AUTH_SESSION_TTL    session seconds, default: 28800
 #   WORKBENCH_AUTH_COOKIE_SECURE  true (default) or false for plain HTTP
-#   WORKBENCH_AUTH_API_TOKENS     comma-separated name=token pairs, never printed
 #   WORKBENCH_DATABASE_PASSWORD   Postgres password, default: workbench
 #   POSTGRES_IMAGE                Postgres image, default: postgres:17-alpine
 set -euo pipefail
@@ -118,7 +117,6 @@ export WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL="${WORKBENCH_AUTH_POST_LOGOUT_RED
 export WORKBENCH_AUTH_SCOPES="${WORKBENCH_AUTH_SCOPES:-}"
 export WORKBENCH_AUTH_SESSION_TTL="${WORKBENCH_AUTH_SESSION_TTL:-}"
 export WORKBENCH_AUTH_COOKIE_SECURE="${WORKBENCH_AUTH_COOKIE_SECURE:-}"
-export WORKBENCH_AUTH_API_TOKENS="${WORKBENCH_AUTH_API_TOKENS:-}"
 export WORKBENCH_DATABASE_PASSWORD="${WORKBENCH_DATABASE_PASSWORD:-workbench}"
 export POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:17-alpine}"
 
@@ -160,7 +158,6 @@ AUTH_POST_LOGOUT_REDIRECT_URL = os.environ.get("WORKBENCH_AUTH_POST_LOGOUT_REDIR
 AUTH_SCOPES = os.environ.get("WORKBENCH_AUTH_SCOPES", "")
 AUTH_SESSION_TTL = os.environ.get("WORKBENCH_AUTH_SESSION_TTL", "")
 AUTH_COOKIE_SECURE = os.environ.get("WORKBENCH_AUTH_COOKIE_SECURE", "")
-AUTH_API_TOKENS = os.environ.get("WORKBENCH_AUTH_API_TOKENS", "")
 DATABASE_PASSWORD = os.environ.get("WORKBENCH_DATABASE_PASSWORD", "workbench")
 POSTGRES_IMAGE = os.environ.get("POSTGRES_IMAGE", "postgres:17-alpine")
 DATABASE_URL = f"postgres://workbench:{DATABASE_PASSWORD}@postgres:5432/workbench"
@@ -350,7 +347,6 @@ def compose_config():
                     "WORKBENCH_AUTH_SCOPES": AUTH_SCOPES,
                     "WORKBENCH_AUTH_SESSION_TTL": AUTH_SESSION_TTL,
                     "WORKBENCH_AUTH_COOKIE_SECURE": AUTH_COOKIE_SECURE,
-                    "WORKBENCH_AUTH_API_TOKENS": AUTH_API_TOKENS,
                 },
                 "volumes": ["workbench-data:/data"],
                 "healthcheck": {
