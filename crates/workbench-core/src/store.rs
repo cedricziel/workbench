@@ -19,9 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 mod tenancy;
-use uuid::Uuid;
 
 /// Serializes schema creation across processes starting at the same time.
 const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
@@ -502,6 +502,96 @@ async fn lock_schema(tx: &mut Transaction<'_, Postgres>) -> std::result::Result<
 
 #[async_trait]
 impl Store for PostgresStore {
+    async fn create_org(
+        &self,
+        name: Option<&str>,
+        creator_subject: &str,
+        creator_username: &str,
+    ) -> Result<crate::domain::Org> {
+        PostgresStore::create_org(self, name, creator_subject, creator_username).await
+    }
+    async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::Org>> {
+        PostgresStore::list_orgs(self, subject).await
+    }
+    async fn get_org(&self, id: Uuid, subject: &str) -> Result<Option<crate::domain::Org>> {
+        PostgresStore::get_org(self, id, subject).await
+    }
+    async fn rename_org(
+        &self,
+        id: Uuid,
+        actor_subject: &str,
+        name: &str,
+    ) -> Result<Option<crate::domain::Org>> {
+        PostgresStore::rename_org(self, id, actor_subject, name).await
+    }
+    async fn soft_delete_org(&self, id: Uuid, actor_subject: &str) -> Result<bool> {
+        PostgresStore::soft_delete_org(self, id, actor_subject).await
+    }
+    async fn list_memberships(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+    ) -> Result<Vec<crate::domain::Membership>> {
+        PostgresStore::list_memberships(self, org_id, actor_subject).await
+    }
+    async fn change_membership_role(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        subject: &str,
+        role: crate::domain::Role,
+    ) -> Result<Option<crate::domain::Membership>> {
+        PostgresStore::change_membership_role(self, org_id, actor_subject, subject, role).await
+    }
+    async fn remove_membership(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        subject: &str,
+    ) -> Result<bool> {
+        PostgresStore::remove_membership(self, org_id, actor_subject, subject).await
+    }
+    async fn create_invite(
+        &self,
+        org_id: Uuid,
+        actor: &str,
+        role: crate::domain::Role,
+    ) -> Result<crate::domain::CreatedInvite> {
+        PostgresStore::create_invite(self, org_id, actor, role).await
+    }
+    async fn list_invites(&self, org_id: Uuid, actor: &str) -> Result<Vec<crate::domain::Invite>> {
+        PostgresStore::list_invites(self, org_id, actor).await
+    }
+    async fn revoke_invite(&self, org_id: Uuid, actor: &str, invite_id: Uuid) -> Result<bool> {
+        PostgresStore::revoke_invite(self, org_id, actor, invite_id).await
+    }
+    async fn redeem_invite(
+        &self,
+        token: &str,
+        subject: &str,
+        username: &str,
+    ) -> Result<crate::domain::Membership> {
+        PostgresStore::redeem_invite(self, token, subject, username).await
+    }
+
+    async fn create_api_token(
+        &self,
+        subject: &str,
+        username: &str,
+        name: &str,
+    ) -> Result<crate::domain::CreatedApiToken> {
+        PostgresStore::create_api_token(self, subject, username, name).await
+    }
+    async fn list_api_tokens(&self, subject: &str) -> Result<Vec<crate::domain::ApiToken>> {
+        PostgresStore::list_api_tokens(self, subject).await
+    }
+    async fn revoke_api_token(&self, subject: &str, id: Uuid) -> Result<bool> {
+        PostgresStore::revoke_api_token(self, subject, id).await
+    }
+    async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<crate::domain::Actor>> {
+        PostgresStore::lookup_api_token(self, token_hash).await
+    }
+
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
