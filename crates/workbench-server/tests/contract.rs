@@ -643,18 +643,18 @@ async fn invite_and_token_routes_enforce_lifecycle_and_redact_values() {
     )
     .await;
     assert!(!invites.contains(&raw_invite));
-    assert_eq!(
-        authenticated_call(
-            &router,
-            Method::POST,
-            &format!("/api/invites/{raw_invite}/accept"),
-            None,
-            stranger_token
-        )
-        .await
-        .status(),
-        StatusCode::CREATED
-    );
+    let accepted = authenticated_call(
+        &router,
+        Method::POST,
+        &format!("/api/invites/{raw_invite}/accept"),
+        None,
+        stranger_token,
+    )
+    .await;
+    assert_eq!(accepted.status(), StatusCode::CREATED);
+    let membership = json(accepted).await;
+    assert_eq!(membership["org_id"], org_id);
+    assert_eq!(membership["role"], "member");
     assert_eq!(
         authenticated_call(
             &router,
