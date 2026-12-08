@@ -13,6 +13,15 @@ async fn a_repository_failure_does_not_disturb_the_published_app() {
     let project = create_project(&router, "coffee-shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
     let slug = project["slug"].as_str().unwrap().to_string();
+    let repository_name = project["repository_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("file://")
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".git");
 
     let first = submit_attempt(&router, &project_id, "content A is published").await;
     wait_for_deployed_and_live(&server, uuid(&first["id"])).await;
@@ -20,7 +29,7 @@ async fn a_repository_failure_does_not_disturb_the_published_app() {
     assert!(page.contains("content A is published"));
 
     // Break the repository: the next clone and/or push cannot succeed.
-    tokio::fs::remove_dir_all(repo_path(dir.path(), &slug))
+    tokio::fs::remove_dir_all(repo_path(dir.path(), repository_name))
         .await
         .expect("remove the bare repository");
 

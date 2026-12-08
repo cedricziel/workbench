@@ -17,6 +17,29 @@ use workbench_server::mcp::{Toolset, WorkbenchHandler};
 use workbench_server::Server;
 
 async fn tool_call(server: &Server, name: &str, arguments: Value) -> Value {
+    let mut arguments = arguments;
+    if matches!(name, "create_project" | "list_projects")
+        || (name == "get_project"
+            && arguments.get("slug").is_some()
+            && arguments.get("org_id").is_none())
+    {
+        let org_id = match server.factory.list_orgs("local").await.unwrap().first() {
+            Some(org) => org.id,
+            None => {
+                server
+                    .factory
+                    .create_org(Some("Test Org"), "local", "local")
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        arguments
+            .as_object_mut()
+            .expect("project tool arguments must be an object")
+            .entry("org_id")
+            .or_insert_with(|| json!(org_id));
+    }
     Toolset::new(server.factory.clone())
         .call(name, arguments)
         .await
@@ -129,8 +152,8 @@ async fn tool_inventory_is_project_first() {
     assert_eq!(required("wait_for_attempt"), json!(["id"]));
     assert_eq!(required("update_project"), json!(["id", "name"]));
     assert_eq!(required("delete_project"), json!(["id"]));
-    assert!(required("create_project").is_null());
-    assert!(required("list_projects").is_null());
+    assert_eq!(required("create_project"), json!(["org_id"]));
+    assert_eq!(required("list_projects"), json!(["org_id"]));
     assert!(required("get_project").is_null());
     assert!(required("get_health").is_null());
     assert_eq!(required("read_skill_file"), json!(["name", "path"]));
@@ -244,6 +267,47 @@ async fn get_project_requires_a_known_uuid() {
     .await;
     assert_eq!(found["isError"], false);
     assert_eq!(payload(&found)["slug"], "project");
+}
+
+#[tokio::test]
+async fn project_tools_reject_non_members_and_ambiguous_project_lookups() {
+    let (server, _dir, _db) = test_server().await;
+    let org = server
+        .factory
+        .create_org(Some("Acme"), "owner", "owner")
+        .await
+        .unwrap();
+    let project = server
+        .factory
+        .create_project_in_org(org.id, "owner", Some("notes"))
+        .await
+        .unwrap();
+    let outsider = Toolset::with_actor(
+        server.factory.clone(),
+        workbench_core::Actor::new("outsider", "outsider", Vec::new()),
+    );
+
+    let denied = outsider
+        .call("list_projects", json!({"org_id": org.id}))
+        .await
+        .unwrap();
+    assert_eq!(denied["isError"], true);
+    let denied_create = outsider
+        .call(
+            "create_project",
+            json!({"org_id": org.id, "name": "private"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_create["isError"], true);
+
+    let ambiguous = tool_call(
+        &server,
+        "get_project",
+        json!({"id": project.id, "org_id": org.id, "slug": project.slug}),
+    )
+    .await;
+    assert_eq!(ambiguous["isError"], true);
 }
 
 #[tokio::test]
@@ -496,7 +560,7 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
     assert!(messages[3]["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("organization membership"));
+        .contains("org_id"));
     assert!(
         !output.stderr.is_empty(),
         "logs belong on stderr, not stdout"
@@ -898,6 +962,12 @@ async fn http_transport_is_stateless_and_matches_stdio() {
     let catalog = Toolset::new(server.factory.clone()).tools();
     assert_eq!(listed["result"]["tools"], catalog["tools"]);
 
+    let org_id = server
+        .factory
+        .create_org(Some("HTTP Org"), "local", "local")
+        .await
+        .unwrap()
+        .id;
     let (status, created) = http_post(
         &server,
         json!({
@@ -906,7 +976,7 @@ async fn http_transport_is_stateless_and_matches_stdio() {
             "method": "tools/call",
             "params": {
                 "name": "create_project",
-                "arguments": { "name": "HTTP Shop" },
+                "arguments": { "org_id": org_id, "name": "HTTP Shop" },
                 "_meta": modern_meta()
             }
         }),

@@ -267,38 +267,38 @@ pub const OPERATIONS: &[Operation] = &[
     },
     Operation {
         id: "create_project",
-        summary: "Create a project with a repository and a stable app URL.",
+        summary: "Create a project under an organization.",
         method: Some("POST"),
-        path: Some("/api/projects"),
+        path: Some("/api/orgs/{org_id}/projects"),
         request: Some("CreateProject"),
         response: "Project",
         success_statuses: &[201],
         mcp: Some(McpTool {
             name: "create_project",
             title: "Create project",
-            description: "Create a project with a git repository and a stable app URL. Returns the project JSON.",
+            description: "Create a project in an organization. Returns the project JSON.",
             read_only: false,
             destructive: false,
             idempotent: false,
-            input_schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Optional display name; the slug is derived from it."},"repository_url":{"type":"string","description":"Optional existing repository URL to attach instead of provisioning one."}},"additionalProperties":false}"#,
+            input_schema: r#"{"type":"object","properties":{"org_id":{"type":"string","format":"uuid"},"name":{"type":"string","description":"Optional display name; the slug is derived from it."},"repository_url":{"type":"string","description":"Optional existing repository URL to attach instead of provisioning one."}},"required":["org_id"],"additionalProperties":false}"#,
         }),
     },
     Operation {
         id: "list_projects",
-        summary: "List live projects, newest first.",
+        summary: "List an organization's live projects, newest first.",
         method: Some("GET"),
-        path: Some("/api/projects"),
+        path: Some("/api/orgs/{org_id}/projects"),
         request: None,
         response: "ProjectList",
         success_statuses: &[200],
         mcp: Some(McpTool {
             name: "list_projects",
             title: "List projects",
-            description: "List all live projects, newest first.",
+            description: "List live projects in an organization, newest first.",
             read_only: true,
             destructive: false,
             idempotent: true,
-            input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+            input_schema: r#"{"type":"object","properties":{"org_id":{"type":"string","format":"uuid"}},"required":["org_id"],"additionalProperties":false}"#,
         }),
     },
     Operation {
@@ -312,11 +312,11 @@ pub const OPERATIONS: &[Operation] = &[
         mcp: Some(McpTool {
             name: "get_project",
             title: "Get project",
-            description: "Fetch one live project by UUID or slug.",
+            description: "Fetch one live project by UUID or by org_id and slug.",
             read_only: true,
             destructive: false,
             idempotent: true,
-            input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."},"slug":{"type":"string","description":"Project slug, e.g. coffee-shop."}},"oneOf":[{"required":["id"]},{"required":["slug"]}],"additionalProperties":false}"#,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."},"org_id":{"type":"string","format":"uuid"},"slug":{"type":"string","description":"Project slug, e.g. coffee-shop."}},"oneOf":[{"required":["id"]},{"required":["org_id","slug"]}],"additionalProperties":false}"#,
         }),
     },
     Operation {
@@ -1426,11 +1426,12 @@ fn component_schemas() -> Value {
         "Project": {
             "type": "object",
             "required": [
-                "id", "slug", "name", "repository_url", "repository_origin", "url",
+                "id", "org_id", "slug", "name", "repository_url", "repository_origin", "url",
                 "created_at", "updated_at", "deleted_at"
             ],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
+                "org_id": { "type": "string", "format": "uuid" },
                 "slug": { "type": "string" },
                 "name": { "type": "string" },
                 "repository_url": {

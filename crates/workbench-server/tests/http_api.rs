@@ -600,7 +600,7 @@ async fn project_creation_parses_and_validates_the_body() {
     let malformed = call_raw(
         &router,
         Method::POST,
-        "/api/projects",
+        &format!("/api/orgs/{}/projects", default_org_id(&router).await),
         Some("application/json"),
         axum::body::Body::from("{\"name\":"),
     )
@@ -609,7 +609,16 @@ async fn project_creation_parses_and_validates_the_body() {
     assert!(json(malformed).await["error"].is_string());
 
     // Nothing above created a project besides the valid one.
-    let list = json(call(&router, Method::GET, "/api/projects", None).await).await;
+    let list = json(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{}/projects", default_org_id(&router).await),
+            None,
+        )
+        .await,
+    )
+    .await;
     assert_eq!(list.as_array().unwrap().len(), 1);
 }
 

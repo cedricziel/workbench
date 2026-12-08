@@ -185,7 +185,7 @@ async fn unauthenticated_surfaces_are_challenged() {
     let fixture = auth_fixture().await;
     let router = &fixture.router;
 
-    let api = get(router, "/api/projects", &[]).await;
+    let api = get(router, "/api/orgs", &[]).await;
     assert_eq!(api.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
         api.headers()
@@ -234,10 +234,10 @@ async fn unauthenticated_surfaces_are_challenged() {
 #[tokio::test]
 async fn login_creates_a_session_and_reports_the_identity() {
     let fixture = auth_fixture().await;
-    let state = login(&fixture, "/api/projects").await;
+    let state = login(&fixture, "/api/orgs").await;
     let response = callback(&fixture, &state, "good-code").await;
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(location(&response), "/api/projects");
+    assert_eq!(location(&response), "/api/orgs");
     let set_cookie = response
         .headers()
         .get(header::SET_COOKIE)
@@ -250,7 +250,7 @@ async fn login_creates_a_session_and_reports_the_identity() {
     assert!(set_cookie.starts_with(&format!("{SESSION_COOKIE}=")));
     let cookie = cookie(&response);
 
-    let projects = get(&fixture.router, "/api/projects", &[("cookie", &cookie)]).await;
+    let projects = get(&fixture.router, "/api/orgs", &[("cookie", &cookie)]).await;
     assert_eq!(projects.status(), StatusCode::OK);
 
     let me = get(&fixture.router, "/auth/me", &[("cookie", &cookie)]).await;
@@ -307,7 +307,7 @@ async fn bearer_authenticates_api_mcp_and_me() {
     let authorization_value = format!("Bearer {}", fixture.token);
     let authorization = ("authorization", authorization_value.as_str());
 
-    let projects = get(&fixture.router, "/api/projects", &[authorization]).await;
+    let projects = get(&fixture.router, "/api/orgs", &[authorization]).await;
     assert_eq!(projects.status(), StatusCode::OK);
 
     let mcp = post_json(
@@ -357,7 +357,7 @@ async fn bearer_authenticates_api_mcp_and_me() {
 
     let invalid = get(
         &fixture.router,
-        "/api/projects",
+        "/api/orgs",
         &[("authorization", "Bearer wrong")],
     )
     .await;
@@ -367,6 +367,7 @@ async fn bearer_authenticates_api_mcp_and_me() {
 #[tokio::test]
 async fn http_mcp_rejects_project_creation_without_an_org_membership() {
     let fixture = auth_fixture().await;
+    let org_id = fixture.server.factory.list_orgs("user-1").await.unwrap()[0].id;
     let authorization_value = format!("Bearer {}", fixture.unmember_token);
     let response = post_json(
         &fixture.router,
@@ -377,7 +378,7 @@ async fn http_mcp_rejects_project_creation_without_an_org_membership() {
             "method": "tools/call",
             "params": {
                 "name": "create_project",
-                "arguments": { "name": "Unscoped project" },
+                "arguments": { "org_id": org_id, "name": "Unscoped project" },
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {}
@@ -400,7 +401,7 @@ async fn http_mcp_rejects_project_creation_without_an_org_membership() {
     assert!(body["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("organization membership"));
+        .contains("org not found"));
 }
 
 #[tokio::test]
@@ -421,7 +422,7 @@ async fn logout_deletes_the_session_and_expires_the_cookie() {
     assert!(cleared.contains("Max-Age=0"));
     assert!(fixture.sessions.is_empty());
 
-    let projects = get(&fixture.router, "/api/projects", &[("cookie", &cookie)]).await;
+    let projects = get(&fixture.router, "/api/orgs", &[("cookie", &cookie)]).await;
     assert_eq!(projects.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -492,7 +493,7 @@ async fn expired_sessions_are_rejected() {
         .unwrap();
     let response = get(
         &fixture.router,
-        "/api/projects",
+        "/api/orgs",
         &[("cookie", &format!("{SESSION_COOKIE}={token}"))],
     )
     .await;
@@ -505,7 +506,7 @@ async fn disabled_auth_keeps_the_surfaces_open() {
     let (server, _dir, _db) = test_server().await;
     let router = server.router();
     assert_eq!(
-        get(&router, "/api/projects", &[]).await.status(),
+        get(&router, "/api/orgs", &[]).await.status(),
         StatusCode::OK
     );
     let me = get(&router, "/auth/me", &[]).await;

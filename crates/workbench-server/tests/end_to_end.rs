@@ -12,11 +12,17 @@ async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
 
     let project = create_project(&router, "Coffee Shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
-    let slug = project["slug"].as_str().unwrap().to_string();
     let project_url = project["url"].as_str().unwrap().to_string();
     let repository_url = project["repository_url"].as_str().unwrap().to_string();
     assert!(repository_url.starts_with("file://"), "{repository_url}");
-    let bare = repo_path(dir.path(), &slug);
+    let repository_name = repository_url
+        .strip_prefix("file://")
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".git");
+    let bare = repo_path(dir.path(), repository_name);
     let main_head = git_rev_parse(&bare, "refs/heads/main").await;
 
     let first = submit_attempt(&router, &project_id, "first prompt builds the shop").await;
@@ -109,8 +115,16 @@ async fn managed_project_with_only_attempts_has_a_main_for_workspaces_and_pull_r
 
     let project = create_project(&router, "Notes").await;
     let project_id = project["id"].as_str().unwrap().to_string();
-    let slug = project["slug"].as_str().unwrap().to_string();
-    let bare = repo_path(dir.path(), &slug);
+    let repository_name = project["repository_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("file://")
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .trim_end_matches(".git");
+    let bare = repo_path(dir.path(), repository_name);
     let main_head = git_rev_parse(&bare, "refs/heads/main").await;
 
     let attempt = submit_attempt(&router, &project_id, "a notes page").await;

@@ -62,12 +62,41 @@ impl Toolset {
     /// Dispatches one tool call. `Err` is a protocol-level error such as an
     /// unknown tool; invalid arguments are returned as `isError` results.
     pub async fn call(&self, name: &str, args: Value) -> ToolResult {
-        // Interim guard until projects belong to orgs (tasks 2.2 and 2.5).
-        if !self.actor.local
-            && self.actor.memberships.is_empty()
-            && matches!(name, "create_project" | "list_projects")
-        {
-            return Ok(tool_error("an organization membership is required"));
+        let project_id = args.get("project_id").and_then(Value::as_str).or_else(|| {
+            matches!(name, "get_board" | "list_attempts")
+                .then(|| args.get("id").and_then(Value::as_str))
+                .flatten()
+        });
+        let project_item_id = (matches!(name, "update_project" | "delete_project"))
+            .then(|| args.get("id").and_then(Value::as_str))
+            .flatten();
+        if let Some(raw_id) = project_id.or(project_item_id) {
+            let Ok(id) = Uuid::parse_str(raw_id) else {
+                return Ok(tool_error("invalid project UUID"));
+            };
+            if self
+                .factory
+                .get_project_for_subject(id, &self.actor.subject)
+                .await
+                .is_err()
+            {
+                return Ok(tool_error(format!("project not found: {id}")));
+            }
+        }
+        if matches!(name, "get_attempt" | "wait_for_attempt") {
+            if let Some(raw_id) = args.get("id").and_then(Value::as_str) {
+                let Ok(id) = Uuid::parse_str(raw_id) else {
+                    return Ok(tool_error("invalid attempt UUID"));
+                };
+                if self
+                    .factory
+                    .get_attempt_for_subject(id, &self.actor.subject)
+                    .await
+                    .is_err()
+                {
+                    return Ok(tool_error(format!("attempt not found: {id}")));
+                }
+            }
         }
         let public = self.factory.public();
         match self.dispatch(name, args).await {
@@ -227,9 +256,13 @@ impl Toolset {
                 }
             }
             "create_project" => {
-                if let Err(err) = only_keys(object, &["name", "repository_url"]) {
+                if let Err(err) = only_keys(object, &["org_id", "name", "repository_url"]) {
                     return Ok(err);
                 }
+                let org_id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
                 let name = match object.get("name") {
                     None => None,
                     Some(Value::String(name)) => Some(name.clone()),
@@ -243,10 +276,19 @@ impl Toolset {
                 let created = match repository_url.as_deref() {
                     Some(url) => {
                         self.factory
-                            .create_project_from_repository(name.as_deref(), url)
+                            .create_project_from_repository_in_org(
+                                org_id,
+                                &self.actor.subject,
+                                name.as_deref(),
+                                url,
+                            )
                             .await
                     }
-                    None => self.factory.create_project(name.as_deref()).await,
+                    None => {
+                        self.factory
+                            .create_project_in_org(org_id, &self.actor.subject, name.as_deref())
+                            .await
+                    }
                 };
                 match created {
                     Ok(project) => Ok(tool_result(
@@ -257,10 +299,18 @@ impl Toolset {
                 }
             }
             "list_projects" => {
-                if let Err(err) = only_keys(object, &[]) {
+                if let Err(err) = only_keys(object, &["org_id"]) {
                     return Ok(err);
                 }
-                match self.factory.list_projects().await {
+                let org_id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .list_projects_in_org(org_id, &self.actor.subject)
+                    .await
+                {
                     Ok(projects) => Ok(tool_result(
                         json!(self.factory.public().projects(&projects)),
                         false,
@@ -278,18 +328,24 @@ impl Toolset {
                 }
             }
             "get_project" => {
-                if let Err(err) = only_keys(object, &["id", "slug"]) {
+                if let Err(err) = only_keys(object, &["id", "org_id", "slug"]) {
                     return Ok(err);
                 }
-                match (object.get("id"), object.get("slug")) {
-                    (Some(_), Some(_)) => Ok(tool_error("provide exactly one of `id` or `slug`")),
-                    (None, None) => Ok(tool_error("provide `id` or `slug`")),
-                    (Some(_), None) => {
+                match (object.get("id"), object.get("org_id"), object.get("slug")) {
+                    (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                        Ok(tool_error("provide `id` or `org_id` with `slug`, not both"))
+                    }
+                    (None, None, None) => Ok(tool_error("provide `id` or `org_id` with `slug`")),
+                    (Some(_), None, None) => {
                         let id = match uuid_arg(object, "id") {
                             Ok(id) => id,
                             Err(err) => return Ok(err),
                         };
-                        match self.factory.get_project(id).await {
+                        match self
+                            .factory
+                            .get_project_for_subject(id, &self.actor.subject)
+                            .await
+                        {
                             Ok(project) => Ok(tool_result(
                                 json!(self.factory.public().project(&project)),
                                 false,
@@ -297,17 +353,26 @@ impl Toolset {
                             Err(err) => Ok(tool_error(err.to_string())),
                         }
                     }
-                    (None, Some(Value::String(slug))) => {
-                        match self.factory.get_project_by_slug(slug).await {
-                            Ok(Some(project)) => Ok(tool_result(
+                    (None, Some(_), Some(Value::String(slug))) => {
+                        let org_id = match uuid_arg(object, "org_id") {
+                            Ok(id) => id,
+                            Err(err) => return Ok(err),
+                        };
+                        match self
+                            .factory
+                            .get_project_by_org_slug(org_id, &self.actor.subject, slug)
+                            .await
+                        {
+                            Ok(project) => Ok(tool_result(
                                 json!(self.factory.public().project(&project)),
                                 false,
                             )),
-                            Ok(None) => Ok(tool_error(format!("project not found: {slug}"))),
                             Err(err) => Ok(tool_error(err.to_string())),
                         }
                     }
-                    (None, Some(_)) => Ok(tool_error("`slug` must be a string")),
+                    (None, Some(_), Some(_)) => Ok(tool_error("`slug` must be a string")),
+                    (None, Some(_), None) => Ok(tool_error("`org_id` requires `slug`")),
+                    (None, None, Some(_)) => Ok(tool_error("`slug` requires `org_id`")),
                 }
             }
             "update_project" => {

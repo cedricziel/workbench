@@ -107,7 +107,10 @@ pub fn router(state: AppState) -> Router {
         .route("/otlp/v1/logs", post(crate::relay::logs))
         .route("/api/events", get(events))
         .route("/api/chat", post(chat_turn))
-        .route("/api/projects", post(create_project).get(list_projects))
+        .route(
+            "/api/orgs/{org_id}/projects",
+            post(create_project).get(list_projects),
+        )
         .route("/api/overview", get(overview))
         .route(
             "/api/projects/{id}",
@@ -187,6 +190,10 @@ pub fn router(state: AppState) -> Router {
         .route("/apps/projects/{slug}/{*path}", get(serve_app_file))
         .layer(axum::middleware::from_fn(mcp_guard))
         .layer(axum::middleware::from_fn_with_state(
+            middleware_state.clone(),
+            authorize_project_access,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             public,
             scrub_json_responses,
         ))
@@ -199,6 +206,57 @@ pub fn router(state: AppState) -> Router {
             crate::telemetry::HttpMetrics::global(),
             crate::telemetry::instrument_request,
         ))
+}
+
+async fn authorize_project_access(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path();
+    let scoped_id = path
+        .strip_prefix("/api/projects/")
+        .and_then(|tail| tail.split('/').next())
+        .filter(|id| !id.is_empty());
+    let attempt_id = path
+        .strip_prefix("/api/attempts/")
+        .filter(|tail| !tail.contains('/'));
+    if scoped_id.is_none() && attempt_id.is_none() {
+        return next.run(request).await;
+    }
+    let Some(actor) = request.extensions().get::<Actor>() else {
+        return ApiError::Internal("request actor was not resolved".into()).into_response();
+    };
+
+    let access = if let Some(raw_id) = scoped_id {
+        let id = match parse_uuid(raw_id, "project") {
+            Ok(id) => id,
+            Err(error) => return error.into_response(),
+        };
+        state
+            .factory
+            .get_project_for_subject(id, &actor.subject)
+            .await
+            .map(|_| ())
+    } else {
+        if let Some(raw_id) = attempt_id {
+            let id = match parse_uuid(raw_id, "attempt") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            state
+                .factory
+                .get_attempt_for_subject(id, &actor.subject)
+                .await
+                .map(|_| ())
+        } else {
+            Ok(())
+        }
+    };
+    if let Err(error) = access {
+        return ApiError::from(error).into_response();
+    }
+    next.run(request).await
 }
 
 async fn mcp_http(
@@ -787,17 +845,25 @@ fn live_frame(name: &str, seq: u64, payload: Value) -> Bytes {
 
 async fn create_project(
     State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<(StatusCode, Json<workbench_core::Project>), ApiError> {
+    let org_id = parse_uuid(&org_id, "org")?;
     let (name, repository_url) = parse_project_body(extract_body(body)?)?;
     let project = match repository_url.as_deref() {
         Some(url) => {
             state
                 .factory
-                .create_project_from_repository(Some(&name), url)
+                .create_project_from_repository_in_org(org_id, &actor.subject, Some(&name), url)
                 .await?
         }
-        None => state.factory.create_project(Some(&name)).await?,
+        None => {
+            state
+                .factory
+                .create_project_in_org(org_id, &actor.subject, Some(&name))
+                .await?
+        }
     };
     Ok((
         StatusCode::CREATED,
@@ -807,8 +873,14 @@ async fn create_project(
 
 async fn list_projects(
     State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
 ) -> Result<Json<Vec<workbench_core::Project>>, ApiError> {
-    let projects = state.factory.list_projects().await?;
+    let org_id = parse_uuid(&org_id, "org")?;
+    let projects = state
+        .factory
+        .list_projects_in_org(org_id, &actor.subject)
+        .await?;
     Ok(Json(state.factory.public().projects(&projects)))
 }
 
@@ -2248,6 +2320,9 @@ impl From<Error> for ApiError {
                 ApiError::NotFound(format!("workspace not found: {id}"))
             }
             Error::OrgNotFound(id) => ApiError::NotFound(format!("org not found: {id}")),
+            Error::ProjectSlugNotFound(slug) => {
+                ApiError::NotFound(format!("project not found: {slug}"))
+            }
             Error::InviteNotFound(id) => ApiError::NotFound(format!("invite not found: {id}")),
             Error::InviteTokenNotFound => ApiError::NotFound("invite not found".into()),
             Error::Forbidden(message) => ApiError::Forbidden(message),
