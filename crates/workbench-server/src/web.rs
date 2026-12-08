@@ -7,7 +7,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use include_dir::{include_dir, Dir};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,11 +22,11 @@ use tokio_stream::wrappers::{BroadcastStream, IntervalStream, ReceiverStream};
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 use workbench_core::{
-    AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
+    Actor, AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
     CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
     CodeWorkspaceWriteResult, ConversationStore, Delivery, Error, Factory, Forge, Manifest,
     Priority, PublicView, PublishedEvent, PublishedWorkspace, RepoDiff, Run, Skill,
-    SkillFileContent, SkillPatch, StagePatch, Thread, ThreadDetail, ThreadId, Trigger,
+    SkillFileContent, SkillPatch, StagePatch, Store, Thread, ThreadDetail, ThreadId, Trigger,
     TriggerPatch, WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch,
 };
 
@@ -46,6 +46,7 @@ pub struct AppState {
     pub chat: Option<Arc<ChatService>>,
     pub conversations: Arc<dyn ConversationStore>,
     pub auth: Option<Arc<AuthService>>,
+    pub store: Arc<dyn Store>,
     pub webhooks: Vec<Arc<dyn WebhookProvider>>,
     pub tasks: rmcp::task_manager::TaskManager,
     pub relay: Arc<crate::relay::Relay>,
@@ -67,10 +68,7 @@ pub fn router(state: AppState) -> Router {
         .route("/manifest.webmanifest", get(web_manifest))
         .route("/sw.js", get(service_worker))
         .route("/icons/{*path}", get(ui_icon))
-        .route_service(
-            "/mcp",
-            crate::mcp::http_service(Arc::clone(&state.factory), state.tasks.clone()),
-        )
+        .route("/mcp", post(mcp_http))
         .route("/mcp/server-card", get(server_card))
         .route("/.well-known/ai-catalog.json", get(ai_catalog))
         .route(
@@ -179,6 +177,21 @@ pub fn router(state: AppState) -> Router {
             crate::telemetry::HttpMetrics::global(),
             crate::telemetry::instrument_request,
         ))
+}
+
+async fn mcp_http(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    request: axum::extract::Request,
+) -> Response {
+    use tower::ServiceExt;
+
+    let response = crate::mcp::http_service(Arc::clone(&state.factory), state.tasks.clone(), actor)
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|never| match never {});
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, Body::new(body))
 }
 
 pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
@@ -394,6 +407,7 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
 
 async fn chat_turn(
     State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
     body: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Response {
     let Json(request) = match body {
@@ -431,7 +445,7 @@ async fn chat_turn(
 
     let (frames, mut responses) = mpsc::channel(32);
     tokio::spawn(async move {
-        service.run(request, frames).await;
+        service.run(request, frames, actor).await;
     });
 
     match responses.recv().await {

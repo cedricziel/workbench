@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use workbench_core::{
-    api, AgentDefinition, AgentPatch, Attempt, Factory, Forge, Priority, Skill, SkillPatch,
+    api, Actor, AgentDefinition, AgentPatch, Attempt, Factory, Forge, Priority, Skill, SkillPatch,
     StagePatch, ToolDefinition, Trigger, TriggerPatch, WebhookEventKind, WorkItemInput,
     WorkItemPatch,
 };
@@ -23,13 +23,22 @@ use workbench_core::{
 #[derive(Clone)]
 pub struct Toolset {
     factory: Arc<Factory>,
+    actor: Actor,
 }
 
 pub type ToolResult = std::result::Result<Value, (i64, String)>;
 
 impl Toolset {
     pub fn new(factory: Arc<Factory>) -> Self {
-        Self { factory }
+        Self::with_actor(factory, Actor::local())
+    }
+
+    pub fn with_actor(factory: Arc<Factory>, actor: Actor) -> Self {
+        Self { factory, actor }
+    }
+
+    pub fn actor(&self) -> &Actor {
+        &self.actor
     }
 
     pub fn tools(&self) -> Value {
@@ -53,6 +62,13 @@ impl Toolset {
     /// Dispatches one tool call. `Err` is a protocol-level error such as an
     /// unknown tool; invalid arguments are returned as `isError` results.
     pub async fn call(&self, name: &str, args: Value) -> ToolResult {
+        // Interim guard until projects belong to orgs (tasks 2.2 and 2.5).
+        if !self.actor.local
+            && self.actor.memberships.is_empty()
+            && matches!(name, "create_project" | "list_projects")
+        {
+            return Ok(tool_error("an organization membership is required"));
+        }
         let public = self.factory.public();
         match self.dispatch(name, args).await {
             Ok(mut value) => {
@@ -1202,8 +1218,12 @@ impl WorkbenchHandler {
     /// transport creates a handler per request, so task state cannot live in
     /// the handler itself.
     pub fn with_tasks(factory: Arc<Factory>, tasks: TaskManager) -> Self {
+        Self::with_tasks_and_actor(factory, tasks, Actor::local())
+    }
+
+    pub fn with_tasks_and_actor(factory: Arc<Factory>, tasks: TaskManager, actor: Actor) -> Self {
         Self {
-            toolset: Toolset::new(factory),
+            toolset: Toolset::with_actor(factory, actor),
             tasks,
         }
     }
@@ -1929,9 +1949,9 @@ fn attempt_logs(attempt: &Attempt) -> String {
 
 /// MCP stdio transport: one JSON-RPC message per line, responses on stdout,
 /// logs on stderr. The protocol lifecycle and framing belong to rmcp.
-pub async fn serve_stdio(factory: Arc<Factory>) -> anyhow::Result<()> {
+pub async fn serve_stdio(factory: Arc<Factory>, actor: Actor) -> anyhow::Result<()> {
     let service = rmcp::service::serve_directly::<RoleServer, _, _, _, _>(
-        WorkbenchHandler::new(factory),
+        WorkbenchHandler::with_tasks_and_actor(factory, TaskManager::new(), actor),
         rmcp::transport::stdio(),
         None,
     );
@@ -1943,12 +1963,14 @@ pub async fn serve_stdio(factory: Arc<Factory>) -> anyhow::Result<()> {
 pub fn http_service(
     factory: Arc<Factory>,
     tasks: TaskManager,
+    actor: Actor,
 ) -> StreamableHttpService<WorkbenchHandler, NeverSessionManager> {
     StreamableHttpService::new(
         move || {
-            Ok(WorkbenchHandler::with_tasks(
+            Ok(WorkbenchHandler::with_tasks_and_actor(
                 Arc::clone(&factory),
                 tasks.clone(),
+                actor.clone(),
             ))
         },
         Arc::new(NeverSessionManager::default()),

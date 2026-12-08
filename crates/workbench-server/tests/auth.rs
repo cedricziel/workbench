@@ -3,7 +3,7 @@ mod common;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::response::Response;
-use axum::Router;
+use axum::{Extension, Json, Router};
 use chrono::Utc;
 use common::*;
 use serde_json::{json, Value};
@@ -13,8 +13,8 @@ use tower::ServiceExt;
 use url::Url;
 use workbench_core::testing::{MemorySessionStore, ScriptedAuthProvider};
 use workbench_core::{
-    hash_session_token, ApiToken, AuthService, BearerAuthenticator, Identity, Session,
-    SessionAuthenticator, SessionStore, SESSION_COOKIE,
+    hash_session_token, AuthService, Identity, PostgresStore, Session, SessionAuthenticator,
+    SessionStore, Store, SESSION_COOKIE,
 };
 use workbench_server::web;
 
@@ -24,7 +24,10 @@ struct AuthFixture {
     _db: workbench_core::test_support::TestDatabase,
     sessions: Arc<MemorySessionStore>,
     provider: Arc<ScriptedAuthProvider>,
+    token: String,
+    unmember_token: String,
     router: Router,
+    actor_router: Router,
 }
 
 async fn auth_fixture() -> AuthFixture {
@@ -37,29 +40,57 @@ async fn auth_fixture() -> AuthFixture {
         groups: vec!["admins".into()],
     });
     let sessions = MemorySessionStore::new();
-    let bearer = Arc::new(BearerAuthenticator::new(vec![ApiToken::new(
-        "ci",
-        "test-token",
-    )]));
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    store
+        .create_org(Some("Alice's org"), "user-1", "alice")
+        .await
+        .unwrap();
+    let token = store
+        .create_api_token("user-1", "alice", "ci")
+        .await
+        .unwrap()
+        .value;
+    let unmember_token = store
+        .create_api_token("user-2", "bob", "unaffiliated")
+        .await
+        .unwrap()
+        .value;
     let session = Arc::new(SessionAuthenticator::new(sessions.clone()));
     let auth = Arc::new(AuthService::new(
         provider.clone(),
         sessions.clone(),
-        vec![bearer, session],
+        vec![session],
         Duration::from_secs(3600),
         true,
     ));
     let mut state = server.state();
     state.auth = Some(auth);
+    let actor_state = state.clone();
     let router = web::router(state);
+    let actor_router = Router::new()
+        .route("/actor", axum::routing::get(current_actor))
+        .with_state(actor_state.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            actor_state,
+            workbench_server::auth::require_auth,
+        ));
     AuthFixture {
         server,
         _dir: dir,
         _db: db,
         sessions,
         provider,
+        token,
+        unmember_token,
         router,
+        actor_router,
     }
+}
+
+async fn current_actor(
+    Extension(actor): Extension<workbench_core::Actor>,
+) -> Json<workbench_core::Actor> {
+    Json(actor)
 }
 
 async fn request(
@@ -273,7 +304,8 @@ async fn unsafe_return_paths_fall_back_to_root() {
 #[tokio::test]
 async fn bearer_authenticates_api_mcp_and_me() {
     let fixture = auth_fixture().await;
-    let authorization = ("authorization", "Bearer test-token");
+    let authorization_value = format!("Bearer {}", fixture.token);
+    let authorization = ("authorization", authorization_value.as_str());
 
     let projects = get(&fixture.router, "/api/projects", &[authorization]).await;
     assert_eq!(projects.status(), StatusCode::OK);
@@ -288,6 +320,7 @@ async fn bearer_authenticates_api_mcp_and_me() {
             "params": {
                 "_meta": {
                     "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
                     "io.modelcontextprotocol/clientCapabilities": {}
                 }
             }
@@ -307,8 +340,20 @@ async fn bearer_authenticates_api_mcp_and_me() {
     let me = get(&fixture.router, "/auth/me", &[authorization]).await;
     assert_eq!(me.status(), StatusCode::OK);
     let me = json(me).await;
-    assert_eq!(me["username"], "ci");
-    assert_eq!(me["subject"], "api:ci");
+    assert_eq!(me["username"], "alice");
+    assert_eq!(me["subject"], "user-1");
+
+    let state = login(&fixture, "/").await;
+    let session = cookie(&callback(&fixture, &state, "good-code").await);
+    let session_me = json(get(&fixture.router, "/auth/me", &[("cookie", &session)]).await).await;
+    assert_eq!(session_me["subject"], me["subject"]);
+    assert_eq!(session_me["username"], me["username"]);
+    let token_actor = json(get(&fixture.actor_router, "/actor", &[authorization]).await).await;
+    let session_actor =
+        json(get(&fixture.actor_router, "/actor", &[("cookie", &session)]).await).await;
+    assert_eq!(session_actor, token_actor);
+    assert_eq!(session_actor["subject"], "user-1");
+    assert_eq!(session_actor["memberships"].as_array().unwrap().len(), 1);
 
     let invalid = get(
         &fixture.router,
@@ -317,6 +362,45 @@ async fn bearer_authenticates_api_mcp_and_me() {
     )
     .await;
     assert_eq!(invalid.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn http_mcp_rejects_project_creation_without_an_org_membership() {
+    let fixture = auth_fixture().await;
+    let authorization_value = format!("Bearer {}", fixture.unmember_token);
+    let response = post_json(
+        &fixture.router,
+        "/mcp",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "create_project",
+                "arguments": { "name": "Unscoped project" },
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }),
+        &[
+            ("authorization", authorization_value.as_str()),
+            ("host", "workbench.local"),
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "create_project"),
+            ("Accept", "application/json, text/event-stream"),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json(response).await;
+    assert_eq!(body["result"]["isError"], true);
+    assert!(body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("organization membership"));
 }
 
 #[tokio::test]
@@ -393,7 +477,13 @@ async fn expired_sessions_are_rejected() {
         .sessions
         .insert_session(Session {
             token_hash: hash_session_token(token),
-            identity: Identity::api("old"),
+            identity: Identity {
+                subject: "old".into(),
+                username: "old".into(),
+                email: None,
+                display_name: None,
+                groups: Vec::new(),
+            },
             id_token: None,
             created_at: Utc::now() - chrono::Duration::hours(2),
             expires_at: Utc::now() - chrono::Duration::hours(1),

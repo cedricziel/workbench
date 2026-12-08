@@ -16,9 +16,9 @@ use workbench_adapters::{
     OidcProvider, OpenAiChatModel, StaticBuilder, TemplateAgent, DEFAULT_CHECK_TIMEOUT,
 };
 use workbench_core::{
-    AgentRunner, AuthService, BearerAuthenticator, BoardStore, ChatModel, Config,
-    ConversationStore, EventStore, Factory, Forge, ForgeClient, PostgresStore, PublicView,
-    PullRequests, Repository, SessionAuthenticator, SessionStore, Store, WebhookProvider,
+    Actor, AgentRunner, AuthService, BoardStore, ChatModel, Config, ConversationStore, EventStore,
+    Factory, Forge, ForgeClient, PostgresStore, PublicView, PullRequests, Repository,
+    SessionAuthenticator, SessionStore, Store, WebhookProvider,
 };
 
 /// Composition root: everything the surfaces need, built once at startup.
@@ -31,6 +31,7 @@ pub struct Server {
     chat: Option<Arc<chat::ChatService>>,
     conversations: Arc<dyn ConversationStore>,
     auth: Option<Arc<AuthService>>,
+    store: Arc<dyn Store>,
     webhooks: Vec<Arc<dyn WebhookProvider>>,
     tasks: rmcp::task_manager::TaskManager,
     relay: Arc<relay::Relay>,
@@ -79,12 +80,11 @@ impl Server {
         let auth = match config.auth() {
             Some(auth_config) => {
                 let provider = Arc::new(OidcProvider::new(auth_config.oidc())?);
-                let bearer = Arc::new(BearerAuthenticator::new(auth_config.api_tokens().to_vec()));
                 let session = Arc::new(SessionAuthenticator::new(Arc::clone(&sessions)));
                 let service = Arc::new(AuthService::new(
                     provider,
                     sessions,
-                    vec![bearer, session],
+                    vec![session],
                     auth_config.session_ttl(),
                     auth_config.cookie_secure(),
                 ));
@@ -164,7 +164,7 @@ impl Server {
         };
 
         let mut factory = Factory::new(
-            store,
+            Arc::clone(&store),
             board,
             repository,
             agent,
@@ -205,6 +205,7 @@ impl Server {
             chat,
             conversations,
             auth,
+            store: Arc::clone(&store),
             webhooks,
             tasks: rmcp::task_manager::TaskManager::new(),
             relay: Arc::new(relay::Relay::default()),
@@ -223,6 +224,12 @@ impl Server {
         Arc::clone(&self.conversations)
     }
 
+    pub async fn stdio_actor(&self) -> anyhow::Result<Actor> {
+        let subject = std::env::var("WORKBENCH_STDIO_SUBJECT")
+            .context("WORKBENCH_STDIO_SUBJECT is required for the MCP stdio transport")?;
+        Ok(self.store.actor_for_subject(&subject, &subject).await?)
+    }
+
     pub fn state(&self) -> web::AppState {
         web::AppState {
             factory: Arc::clone(&self.factory),
@@ -230,6 +237,7 @@ impl Server {
             chat: self.chat.clone(),
             conversations: Arc::clone(&self.conversations),
             auth: self.auth.clone(),
+            store: Arc::clone(&self.store),
             webhooks: self.webhooks.clone(),
             tasks: self.tasks.clone(),
             relay: Arc::clone(&self.relay),

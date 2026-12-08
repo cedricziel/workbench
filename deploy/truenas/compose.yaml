@@ -56,7 +56,7 @@ services:
       WORKBENCH_MODEL_TIMEOUT: "__MODEL_TIMEOUT__"
       # Authentication. Leave WORKBENCH_AUTH empty/disabled for a trusted local
       # install; set it to oidc and fill the client settings to protect every
-      # HTTP surface. Bearer tokens are `name=token` pairs, comma-separated.
+      # HTTP surface. API tokens are created and revoked in the console.
       WORKBENCH_AUTH: "__AUTH_MODE__"
       WORKBENCH_AUTH_ISSUER: "__AUTH_ISSUER__"
       WORKBENCH_AUTH_CLIENT_ID: "__AUTH_CLIENT_ID__"
@@ -66,7 +66,6 @@ services:
       WORKBENCH_AUTH_SCOPES: "__AUTH_SCOPES__"
       WORKBENCH_AUTH_SESSION_TTL: "__AUTH_SESSION_TTL__"
       WORKBENCH_AUTH_COOKIE_SECURE: "__AUTH_COOKIE_SECURE__"
-      WORKBENCH_AUTH_API_TOKENS: "__AUTH_API_TOKENS__"
     volumes:
       - workbench-data:/data
     healthcheck:

@@ -591,6 +591,13 @@ impl Store for PostgresStore {
     async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<crate::domain::Actor>> {
         PostgresStore::lookup_api_token(self, token_hash).await
     }
+    async fn actor_for_subject(
+        &self,
+        subject: &str,
+        username: &str,
+    ) -> Result<crate::domain::Actor> {
+        PostgresStore::actor_for_subject(self, subject, username).await
+    }
 
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;

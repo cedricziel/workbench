@@ -319,9 +319,11 @@ All surfaces share one `Factory` instance and the same adapters.
 `Server::build` constructs an `AuthService` with:
 
 - an `OidcProvider` selected by the composition root;
-- a `BearerAuthenticator` for `WORKBENCH_AUTH_API_TOKENS`;
-- a `SessionAuthenticator` backed by the `sessions` table in the same SQLite
-  database.
+- a `SessionAuthenticator` backed by the `sessions` table in Postgres.
+
+Bearer credentials are SHA-256 hashed and looked up in the `api_tokens` table;
+the request actor is then resolved with the same stored memberships as a
+browser session.
 
 `workbench-server/src/auth.rs` owns the flow and one router-wide middleware:
 
@@ -683,9 +685,9 @@ Example MCP client config (stdio):
 
 Remote clients can use `http://<host>:8787/mcp` with any Streamable HTTP MCP
 client. When authentication is enabled, send `Authorization: Bearer <token>`
-using a token from `WORKBENCH_AUTH_API_TOKENS`, or share the browser session
-cookie. The stdio transport (`workbench mcp`) is a local child process and is
-not affected by HTTP authentication.
+using a per-user API token created in Workbench, or share the browser session
+cookie. The stdio transport (`workbench mcp`) uses the configured
+`WORKBENCH_STDIO_SUBJECT` and that subject's stored memberships.
 
 ## On-disk layout
 

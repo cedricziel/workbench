@@ -385,6 +385,7 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
         .arg("mcp")
         .env("WORKBENCH_DATA_DIR", dir.path())
         .env("WORKBENCH_DATABASE_URL", db.url())
+        .env("WORKBENCH_STDIO_SUBJECT", "stdio-test")
         .env_remove("WORKBENCH_FORGEJO_HOST")
         .env_remove("WORKBENCH_FORGEJO_OWNER")
         .env_remove("WORKBENCH_FORGEJO_REPO_PREFIX")
@@ -424,6 +425,16 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
                 "_meta": meta
             }
         }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "create_project",
+                "arguments": { "name": "Unscoped project" },
+                "_meta": meta
+            }
+        }),
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
     ];
     for request in requests {
@@ -451,7 +462,7 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
         .collect();
     // Requests are served concurrently, so replies arrive in completion order.
     messages.sort_by_key(|message| message["id"].as_i64());
-    assert_eq!(messages.len(), 3, "notification is not answered");
+    assert_eq!(messages.len(), 4, "notification is not answered");
     assert_eq!(messages[0]["id"], 1);
     assert_eq!(
         messages[0]["result"]["supportedVersions"],
@@ -472,6 +483,12 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
         messages[2]["error"]["data"]["supported"],
         json!(["2026-07-28"])
     );
+    assert_eq!(messages[3]["id"], 4);
+    assert_eq!(messages[3]["result"]["isError"], true);
+    assert!(messages[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("organization membership"));
     assert!(
         !output.stderr.is_empty(),
         "logs belong on stderr, not stdout"

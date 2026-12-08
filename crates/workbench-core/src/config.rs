@@ -1,6 +1,4 @@
-use crate::auth::ApiToken;
 use crate::{Error, Result};
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -31,7 +29,6 @@ pub const AUTH_POST_LOGOUT_REDIRECT_URL_ENV: &str = "WORKBENCH_AUTH_POST_LOGOUT_
 pub const AUTH_SCOPES_ENV: &str = "WORKBENCH_AUTH_SCOPES";
 pub const AUTH_SESSION_TTL_ENV: &str = "WORKBENCH_AUTH_SESSION_TTL";
 pub const AUTH_COOKIE_SECURE_ENV: &str = "WORKBENCH_AUTH_COOKIE_SECURE";
-pub const AUTH_API_TOKENS_ENV: &str = "WORKBENCH_AUTH_API_TOKENS";
 pub const DEFAULT_AUTH_SCOPES: &str = "openid profile email groups";
 pub const DEFAULT_AUTH_SESSION_TTL_SECS: u64 = 8 * 60 * 60;
 pub const FORGEJO_WEBHOOK_SECRET_ENV: &str = "WORKBENCH_FORGEJO_WEBHOOK_SECRET";
@@ -364,21 +361,14 @@ impl fmt::Debug for OidcConfig {
 #[derive(Clone, Debug)]
 pub struct AuthConfig {
     oidc: OidcConfig,
-    api_tokens: Vec<ApiToken>,
     session_ttl: Duration,
     cookie_secure: bool,
 }
 
 impl AuthConfig {
-    pub fn new(
-        oidc: OidcConfig,
-        api_tokens: Vec<ApiToken>,
-        session_ttl: Duration,
-        cookie_secure: bool,
-    ) -> Self {
+    pub fn new(oidc: OidcConfig, session_ttl: Duration, cookie_secure: bool) -> Self {
         Self {
             oidc,
-            api_tokens,
             session_ttl,
             cookie_secure,
         }
@@ -386,10 +376,6 @@ impl AuthConfig {
 
     pub fn oidc(&self) -> &OidcConfig {
         &self.oidc
-    }
-
-    pub fn api_tokens(&self) -> &[ApiToken] {
-        &self.api_tokens
     }
 
     pub fn session_ttl(&self) -> Duration {
@@ -536,7 +522,6 @@ fn auth_config(non_empty: &impl Fn(&str) -> Option<String>) -> Result<Option<Aut
             &AUTH_SCOPES_ENV,
             &AUTH_SESSION_TTL_ENV,
             &AUTH_COOKIE_SECURE_ENV,
-            &AUTH_API_TOKENS_ENV,
         ])
         .any(|key| non_empty(key).is_some());
 
@@ -591,7 +576,6 @@ fn auth_config(non_empty: &impl Fn(&str) -> Option<String>) -> Result<Option<Aut
                     )))
                 }
             };
-            let api_tokens = parse_api_tokens(non_empty(AUTH_API_TOKENS_ENV))?;
             Ok(Some(AuthConfig::new(
                 OidcConfig::new(
                     issuer,
@@ -601,7 +585,6 @@ fn auth_config(non_empty: &impl Fn(&str) -> Option<String>) -> Result<Option<Aut
                     post_logout_redirect_url,
                     scopes,
                 ),
-                api_tokens,
                 session_ttl,
                 cookie_secure,
             )))
@@ -615,39 +598,6 @@ fn auth_config(non_empty: &impl Fn(&str) -> Option<String>) -> Result<Option<Aut
 fn required(non_empty: &impl Fn(&str) -> Option<String>, key: &str) -> Result<String> {
     non_empty(key)
         .ok_or_else(|| Error::Config(format!("{key} must be set when {AUTH_MODE_ENV}=oidc")))
-}
-
-fn parse_api_tokens(value: Option<String>) -> Result<Vec<ApiToken>> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    let mut names = HashSet::new();
-    let mut tokens = Vec::new();
-    for entry in value.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let Some((name, token)) = entry.split_once('=') else {
-            return Err(Error::Config(format!(
-                "{AUTH_API_TOKENS_ENV} entries must be `name=token`"
-            )));
-        };
-        let name = name.trim();
-        let token = token.trim();
-        if name.is_empty() || token.is_empty() {
-            return Err(Error::Config(format!(
-                "{AUTH_API_TOKENS_ENV} entries must be `name=token`"
-            )));
-        }
-        if !names.insert(name.to_string()) {
-            return Err(Error::Config(format!(
-                "{AUTH_API_TOKENS_ENV} contains duplicate name `{name}`"
-            )));
-        }
-        tokens.push(ApiToken::new(name, token));
-    }
-    Ok(tokens)
 }
 
 fn webhook_required(
@@ -1327,11 +1277,10 @@ mod tests {
             Duration::from_secs(DEFAULT_AUTH_SESSION_TTL_SECS)
         );
         assert!(auth.cookie_secure());
-        assert!(auth.api_tokens().is_empty());
     }
 
     #[test]
-    fn oidc_config_reads_optional_settings_and_tokens() {
+    fn oidc_config_reads_optional_settings() {
         let config = config_with(&[
             (AUTH_MODE_ENV, "oidc"),
             (
@@ -1345,7 +1294,6 @@ mod tests {
             (AUTH_SCOPES_ENV, "openid, profile  groups"),
             (AUTH_SESSION_TTL_ENV, "120"),
             (AUTH_COOKIE_SECURE_ENV, "false"),
-            (AUTH_API_TOKENS_ENV, "ci=token-one, agent=token-two"),
         ])
         .unwrap();
         let auth = config.auth().unwrap();
@@ -1356,9 +1304,6 @@ mod tests {
         );
         assert_eq!(auth.session_ttl(), Duration::from_secs(120));
         assert!(!auth.cookie_secure());
-        assert_eq!(auth.api_tokens().len(), 2);
-        assert_eq!(auth.api_tokens()[0].name(), "ci");
-        assert_eq!(auth.api_tokens()[1].name(), "agent");
     }
 
     #[test]
@@ -1405,29 +1350,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_api_tokens_are_rejected() {
-        for value in ["ci", "ci=", "=token", "ci=one,ci=two"] {
-            let err = config_with(&[
-                (AUTH_MODE_ENV, "oidc"),
-                (
-                    AUTH_ISSUER_ENV,
-                    "https://idm.example.test/oauth2/openid/workbench",
-                ),
-                (AUTH_CLIENT_ID_ENV, "workbench"),
-                (AUTH_CLIENT_SECRET_ENV, "super-secret"),
-                (
-                    AUTH_REDIRECT_URL_ENV,
-                    "https://workbench.example.test/auth/callback",
-                ),
-                (AUTH_API_TOKENS_ENV, value),
-            ])
-            .unwrap_err();
-            assert!(matches!(err, Error::Config(_)), "{value}: {err}");
-        }
-    }
-
-    #[test]
-    fn oidc_secret_and_api_tokens_are_redacted() {
+    fn oidc_secret_is_redacted() {
         let config = config_with(&[
             (AUTH_MODE_ENV, "oidc"),
             (
@@ -1440,12 +1363,10 @@ mod tests {
                 AUTH_REDIRECT_URL_ENV,
                 "https://workbench.example.test/auth/callback",
             ),
-            (AUTH_API_TOKENS_ENV, "ci=token-secret"),
         ])
         .unwrap();
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("super-secret"), "{rendered}");
-        assert!(!rendered.contains("token-secret"), "{rendered}");
         assert!(rendered.contains("<redacted>"));
     }
 

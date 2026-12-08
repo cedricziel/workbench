@@ -6,7 +6,9 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::json;
-use workbench_core::{cookie_value, Error, Identity, RequestCredentials, SESSION_COOKIE};
+use workbench_core::{
+    cookie_value, hash_session_token, Actor, Error, Identity, RequestCredentials, SESSION_COOKIE,
+};
 
 const BEARER_SCHEME: &str = "Bearer";
 
@@ -144,6 +146,7 @@ pub async fn require_auth(
     next: Next,
 ) -> Response {
     let Some(auth) = state.auth.as_ref() else {
+        request.extensions_mut().insert(Actor::local());
         return next.run(request).await;
     };
     if is_public(request.uri().path()) {
@@ -151,8 +154,38 @@ pub async fn require_auth(
     }
 
     let credentials = credentials(request.headers());
-    match auth.authenticate(&credentials).await {
-        Ok(Some(identity)) => {
+    let bearer = credentials.authorization.as_deref().and_then(bearer_value);
+    let resolved = if let Some(token) = bearer {
+        state
+            .store
+            .lookup_api_token(&hash_session_token(token))
+            .await
+            .map(|actor| actor.map(|actor| (actor, None)))
+    } else {
+        let session_credentials = RequestCredentials {
+            authorization: None,
+            cookie: credentials.cookie,
+        };
+        match auth.authenticate(&session_credentials).await {
+            Ok(Some(identity)) => state
+                .store
+                .actor_for_subject(&identity.subject, &identity.username)
+                .await
+                .map(|actor| Some((actor, Some(identity)))),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
+    match resolved {
+        Ok(Some((actor, identity))) => {
+            let identity = identity.unwrap_or_else(|| Identity {
+                subject: actor.subject.clone(),
+                username: actor.username.clone(),
+                email: None,
+                display_name: None,
+                groups: Vec::new(),
+            });
+            request.extensions_mut().insert(actor);
             request.extensions_mut().insert(identity);
             next.run(request).await
         }
@@ -166,6 +199,11 @@ pub async fn require_auth(
                 .into_response()
         }
     }
+}
+
+fn bearer_value(header: &str) -> Option<&str> {
+    let (scheme, value) = header.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case(BEARER_SCHEME) && !value.trim().is_empty()).then(|| value.trim())
 }
 
 fn credentials(headers: &HeaderMap) -> RequestCredentials {

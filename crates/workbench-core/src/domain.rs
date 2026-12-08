@@ -308,9 +308,20 @@ pub struct Actor {
     pub subject: String,
     pub username: String,
     pub memberships: Vec<Membership>,
+    /// Set only when authentication is disabled; never derived from a subject.
+    #[serde(skip)]
+    pub local: bool,
 }
 
 impl Actor {
+    /// The caller when authentication is disabled: no subject to check.
+    pub fn local() -> Self {
+        Self {
+            local: true,
+            ..Self::new("local", "local", Vec::new())
+        }
+    }
+
     /// Builds an actor with the memberships already resolved for its subject.
     pub fn new(
         subject: impl Into<String>,
@@ -321,6 +332,7 @@ impl Actor {
             subject: subject.into(),
             username: username.into(),
             memberships,
+            local: false,
         }
     }
 }
@@ -1358,6 +1370,15 @@ mod tenancy_domain_tests {
     fn roles_order_from_member_to_owner() {
         assert!(Role::Member < Role::Admin);
         assert!(Role::Admin < Role::Owner);
+    }
+
+    #[test]
+    fn only_the_local_constructor_yields_a_local_actor() {
+        assert!(Actor::local().local);
+        assert!(!Actor::new("local", "local", Vec::new()).local);
+        let round_tripped: Actor =
+            serde_json::from_value(serde_json::to_value(Actor::local()).unwrap()).unwrap();
+        assert!(!round_tripped.local);
     }
 
     #[test]

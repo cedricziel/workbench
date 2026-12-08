@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use workbench_core::{
-    api, ChatApproval, ChatDelta, ChatMessage, ChatModel, ChatPart, ChatRole, ChatStatus,
+    api, Actor, ChatApproval, ChatDelta, ChatMessage, ChatModel, ChatPart, ChatRole, ChatStatus,
     ChatToolCall, ChatToolResult, ChatTranscript, ChatTurn, ConversationStore, Error, Factory,
     MessageStatus, NewThreadMessage, Project, Result, ThreadId,
 };
@@ -45,7 +45,6 @@ pub enum ChatFrame {
 /// executes a tool.
 pub struct ChatService {
     model: Arc<dyn ChatModel>,
-    toolset: Toolset,
     factory: Arc<Factory>,
     conversations: Arc<dyn ConversationStore>,
 }
@@ -58,7 +57,6 @@ impl ChatService {
     ) -> Self {
         Self {
             model,
-            toolset: Toolset::new(Arc::clone(&factory)),
             factory,
             conversations,
         }
@@ -70,8 +68,8 @@ impl ChatService {
 
     /// Drives one conversation turn. Errors are delivered as an `Error` frame
     /// unless the client has already disconnected.
-    pub async fn run(&self, request: ChatRequest, frames: mpsc::Sender<ChatFrame>) {
-        if let Err(err) = self.run_inner(request, &frames).await {
+    pub async fn run(&self, request: ChatRequest, frames: mpsc::Sender<ChatFrame>, actor: Actor) {
+        if let Err(err) = self.run_inner(request, &frames, actor).await {
             tracing::warn!(error = %err, "conversation run failed");
             let _ = frames.send(ChatFrame::Error(err.to_string())).await;
         }
@@ -81,7 +79,9 @@ impl ChatService {
         &self,
         mut request: ChatRequest,
         frames: &mpsc::Sender<ChatFrame>,
+        actor: Actor,
     ) -> Result<()> {
+        let toolset = Toolset::with_actor(Arc::clone(&self.factory), actor);
         let thread = self
             .conversations
             .get_thread(request.thread_id)
@@ -92,7 +92,7 @@ impl ChatService {
             None => None,
         };
         self.maybe_title(&thread, &request.messages).await?;
-        let resolution = self.resolve_approvals(&mut request).await?;
+        let resolution = self.resolve_approvals(&mut request, &toolset).await?;
         let mut settled = resolution.settled;
         let mut turns = resolution.turns_used;
 
@@ -106,7 +106,7 @@ impl ChatService {
         let prior_messages = thread_messages(&prior);
         let mut prior_history = vec![ChatMessage::system(system_prompt(project.as_ref())?)];
         prior_history.extend(convert_history(prior)?);
-        let tools = self.toolset.definitions();
+        let tools = toolset.definitions();
 
         let mut transcript = ChatTranscript {
             content: resumed.map(|message| message.content).unwrap_or_default(),
@@ -192,7 +192,9 @@ impl ChatService {
                         .await;
                     return Ok(());
                 }
-                let (payload, is_error) = self.execute(request.thread_id, &name, &arguments).await;
+                let (payload, is_error) = self
+                    .execute(&toolset, request.thread_id, &name, &arguments)
+                    .await;
                 if let Some(ChatPart::ToolCall {
                     result,
                     is_error: rendered_error,
@@ -407,7 +409,11 @@ impl ChatService {
 
     /// Applies approval decisions carried by the request. Unknown, mismatched,
     /// or already-decided approvals become tool errors and never execute.
-    async fn resolve_approvals(&self, request: &mut ChatRequest) -> Result<Resolution> {
+    async fn resolve_approvals(
+        &self,
+        request: &mut ChatRequest,
+        toolset: &Toolset,
+    ) -> Result<Resolution> {
         let mut resolution = Resolution::default();
         for message in &mut request.messages {
             for part in &mut message.content {
@@ -455,7 +461,10 @@ impl ChatService {
                 };
                 let (payload, failed) = match error {
                     Some(message) => (json!({ "error": message }), true),
-                    None => self.execute(request.thread_id, tool_name, args).await,
+                    None => {
+                        self.execute(toolset, request.thread_id, tool_name, args)
+                            .await
+                    }
                 };
                 *result = Some(payload);
                 *is_error = failed;
@@ -518,8 +527,14 @@ impl ChatService {
 
     /// Runs one tool through the shared MCP dispatch and returns the payload
     /// shown to both the model and the UI.
-    async fn execute(&self, thread_id: ThreadId, name: &str, arguments: &Value) -> (Value, bool) {
-        match self.toolset.call(name, arguments.clone()).await {
+    async fn execute(
+        &self,
+        toolset: &Toolset,
+        thread_id: ThreadId,
+        name: &str,
+        arguments: &Value,
+    ) -> (Value, bool) {
+        match toolset.call(name, arguments.clone()).await {
             Ok(result) => {
                 let is_error = result
                     .get("isError")

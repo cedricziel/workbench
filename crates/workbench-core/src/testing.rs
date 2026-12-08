@@ -537,6 +537,13 @@ impl Store for NoWakeupStore {
     async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<crate::domain::Actor>> {
         self.inner.lookup_api_token(token_hash).await
     }
+    async fn actor_for_subject(
+        &self,
+        subject: &str,
+        username: &str,
+    ) -> Result<crate::domain::Actor> {
+        self.inner.actor_for_subject(subject, username).await
+    }
     async fn insert_project(
         &self,
         project: Project,
@@ -710,6 +717,13 @@ impl Store for InsertFailingStore {
     }
     async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<crate::domain::Actor>> {
         self.inner.lookup_api_token(token_hash).await
+    }
+    async fn actor_for_subject(
+        &self,
+        subject: &str,
+        username: &str,
+    ) -> Result<crate::domain::Actor> {
+        self.inner.actor_for_subject(subject, username).await
     }
     async fn insert_project(
         &self,
