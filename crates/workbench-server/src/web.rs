@@ -6,7 +6,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Json, Router};
 use include_dir::{include_dir, Dir};
 use serde::Deserialize;
@@ -25,7 +25,7 @@ use workbench_core::{
     Actor, AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
     CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
     CodeWorkspaceWriteResult, ConversationStore, Delivery, Error, Factory, Forge, Manifest,
-    Priority, PublicView, PublishedEvent, PublishedWorkspace, RepoDiff, Run, Skill,
+    Priority, PublicView, PublishedEvent, PublishedWorkspace, RepoDiff, Role, Run, Skill,
     SkillFileContent, SkillPatch, StagePatch, Store, Thread, ThreadDetail, ThreadId, Trigger,
     TriggerPatch, WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch,
 };
@@ -81,6 +81,16 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/logout", get(auth::logout))
         .route("/auth/me", get(auth::me))
         .route("/api/health", get(health))
+        .route("/api/orgs", post(create_org).get(list_orgs))
+        .route(
+            "/api/orgs/{org_id}",
+            get(get_org).patch(rename_org).delete(delete_org),
+        )
+        .route("/api/orgs/{org_id}/members", get(list_members))
+        .route(
+            "/api/orgs/{org_id}/members/{subject}",
+            patch(update_member).delete(remove_member),
+        )
         .route("/otlp/v1/traces", post(crate::relay::traces))
         .route("/otlp/v1/logs", post(crate::relay::logs))
         .route("/api/events", get(events))
@@ -487,6 +497,120 @@ fn sse_frame(frame: ChatFrame) -> Result<Bytes, Infallible> {
 
 async fn openapi() -> Json<Value> {
     Json(workbench_core::api::openapi())
+}
+
+async fn create_org(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let object = body_object(extract_body(body)?)?;
+    reject_unknown(&object, &["name"])?;
+    let name = match object.get("name") {
+        None => None,
+        Some(Value::String(name)) => Some(name.as_str()),
+        Some(_) => return Err(ApiError::BadRequest("`name` must be a string".into())),
+    };
+    let org = state
+        .store
+        .create_org(name, &actor.subject, &actor.username)
+        .await?;
+    Ok((StatusCode::CREATED, Json(json!(org))))
+}
+
+async fn list_orgs(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(state.store.list_orgs(&actor.subject).await?)))
+}
+
+async fn get_org(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_uuid(&org_id, "org")?;
+    let org = state
+        .store
+        .get_org(id, &actor.subject)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("org not found: {id}")))?;
+    Ok(Json(json!(org)))
+}
+
+async fn rename_org(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_uuid(&org_id, "org")?;
+    let name = parse_rename_body(extract_body(body)?)?;
+    let org = state
+        .store
+        .rename_org(id, &actor.subject, &name)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("org not found: {id}")))?;
+    Ok(Json(json!(org)))
+}
+
+async fn delete_org(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_uuid(&org_id, "org")?;
+    if !state.store.soft_delete_org(id, &actor.subject).await? {
+        return Err(ApiError::NotFound(format!("org not found: {id}")));
+    }
+    Ok(Json(json!({"deleted": true})))
+}
+
+async fn list_members(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_uuid(&org_id, "org")?;
+    Ok(Json(json!(
+        state.store.list_memberships(id, &actor.subject).await?
+    )))
+}
+
+async fn update_member(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath((org_id, subject)): AxumPath<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_uuid(&org_id, "org")?;
+    let object = body_object(extract_body(body)?)?;
+    reject_unknown(&object, &["role"])?;
+    let role = required_string(&object, "role")?;
+    let role = Role::parse(&role).ok_or_else(|| ApiError::BadRequest("invalid role".into()))?;
+    let membership = state
+        .store
+        .change_membership_role(id, &actor.subject, &subject, role)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("member not found: {subject}")))?;
+    Ok(Json(json!(membership)))
+}
+
+async fn remove_member(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath((org_id, subject)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_uuid(&org_id, "org")?;
+    if !state
+        .store
+        .remove_membership(id, &actor.subject, &subject)
+        .await?
+    {
+        return Err(ApiError::NotFound(format!("member not found: {subject}")));
+    }
+    Ok(Json(json!({"deleted": true})))
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -1987,6 +2111,7 @@ fn parse_event(value: &str) -> Result<WebhookEventKind, ApiError> {
 pub enum ApiError {
     BadRequest(String),
     NotFound(String),
+    Forbidden(String),
     Conflict(String),
     Internal(String),
 }
@@ -2010,6 +2135,8 @@ impl From<Error> for ApiError {
             Error::WorkspaceNotFound(id) => {
                 ApiError::NotFound(format!("workspace not found: {id}"))
             }
+            Error::OrgNotFound(id) => ApiError::NotFound(format!("org not found: {id}")),
+            Error::Forbidden(message) => ApiError::Forbidden(message),
             Error::Conflict(message) => ApiError::Conflict(message),
             Error::InvalidRequest(message) => ApiError::BadRequest(message),
             other => ApiError::Internal(other.to_string()),
@@ -2022,6 +2149,7 @@ impl IntoResponse for ApiError {
         let (status, message) = match self {
             ApiError::BadRequest(message) => (StatusCode::BAD_REQUEST, message),
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
+            ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
             ApiError::Internal(message) => {
                 tracing::error!(error = %message, "request failed");

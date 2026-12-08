@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use workbench_core::{
-    api, Actor, AgentDefinition, AgentPatch, Attempt, Factory, Forge, Priority, Skill, SkillPatch,
-    StagePatch, ToolDefinition, Trigger, TriggerPatch, WebhookEventKind, WorkItemInput,
+    api, Actor, AgentDefinition, AgentPatch, Attempt, Factory, Forge, Priority, Role, Skill,
+    SkillPatch, StagePatch, ToolDefinition, Trigger, TriggerPatch, WebhookEventKind, WorkItemInput,
     WorkItemPatch,
 };
 
@@ -85,6 +85,161 @@ impl Toolset {
         };
 
         match name {
+            "create_org" => {
+                if let Err(err) = only_keys(object, &["name"]) {
+                    return Ok(err);
+                }
+                let name = match object.get("name") {
+                    None => None,
+                    Some(Value::String(value)) => Some(value.as_str()),
+                    Some(_) => return Ok(tool_error("`name` must be a string")),
+                };
+                match self
+                    .factory
+                    .store()
+                    .create_org(name, &self.actor.subject, &self.actor.username)
+                    .await
+                {
+                    Ok(org) => Ok(tool_result(json!(org), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "list_orgs" => {
+                if let Err(err) = only_keys(object, &[]) {
+                    return Ok(err);
+                }
+                match self.factory.store().list_orgs(&self.actor.subject).await {
+                    Ok(orgs) => Ok(tool_result(json!(orgs), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_org" => {
+                if let Err(err) = only_keys(object, &["org_id"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self.factory.store().get_org(id, &self.actor.subject).await {
+                    Ok(Some(org)) => Ok(tool_result(json!(org), false)),
+                    Ok(None) => Ok(tool_error(format!("org not found: {id}"))),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "update_org" => {
+                if let Err(err) = only_keys(object, &["org_id", "name"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let name = match required_string(object, "name") {
+                    Ok(name) => name,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .store()
+                    .rename_org(id, &self.actor.subject, &name)
+                    .await
+                {
+                    Ok(Some(org)) => Ok(tool_result(json!(org), false)),
+                    Ok(None) => Ok(tool_error(format!("org not found: {id}"))),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "delete_org" => {
+                if let Err(err) = only_keys(object, &["org_id"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .store()
+                    .soft_delete_org(id, &self.actor.subject)
+                    .await
+                {
+                    Ok(true) => Ok(tool_result(json!({"deleted": true}), false)),
+                    Ok(false) => Ok(tool_error(format!("org not found: {id}"))),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "list_members" => {
+                if let Err(err) = only_keys(object, &["org_id"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .store()
+                    .list_memberships(id, &self.actor.subject)
+                    .await
+                {
+                    Ok(members) => Ok(tool_result(json!(members), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "update_member" => {
+                if let Err(err) = only_keys(object, &["org_id", "subject", "role"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let subject = match required_string(object, "subject") {
+                    Ok(value) => value,
+                    Err(err) => return Ok(err),
+                };
+                let role = match required_string(object, "role")
+                    .ok()
+                    .and_then(|value| Role::parse(&value))
+                {
+                    Some(role) => role,
+                    None => return Ok(tool_error("`role` must be owner, admin, or member")),
+                };
+                match self
+                    .factory
+                    .store()
+                    .change_membership_role(id, &self.actor.subject, &subject, role)
+                    .await
+                {
+                    Ok(Some(member)) => Ok(tool_result(json!(member), false)),
+                    Ok(None) => Ok(tool_error(format!("member not found: {subject}"))),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "remove_member" => {
+                if let Err(err) = only_keys(object, &["org_id", "subject"]) {
+                    return Ok(err);
+                }
+                let id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let subject = match required_string(object, "subject") {
+                    Ok(value) => value,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .store()
+                    .remove_membership(id, &self.actor.subject, &subject)
+                    .await
+                {
+                    Ok(true) => Ok(tool_result(json!({"deleted": true}), false)),
+                    Ok(false) => Ok(tool_error(format!("member not found: {subject}"))),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
             "create_project" => {
                 if let Err(err) = only_keys(object, &["name", "repository_url"]) {
                     return Ok(err);

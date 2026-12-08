@@ -51,6 +51,14 @@ pub const OPERATIONS: &[Operation] = &[
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
         }),
     },
+    Operation { id: "create_org", summary: "Create an org and make the caller its owner.", method: Some("POST"), path: Some("/api/orgs"), request: Some("CreateOrg"), response: "Org", success_statuses: &[201], mcp: Some(McpTool { name: "create_org", title: "Create org", description: "Create an org and become its owner.", read_only: false, destructive: false, idempotent: false, input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}"# }) },
+    Operation { id: "list_orgs", summary: "List orgs the caller belongs to.", method: Some("GET"), path: Some("/api/orgs"), request: None, response: "OrgList", success_statuses: &[200], mcp: Some(McpTool { name: "list_orgs", title: "List orgs", description: "List orgs the caller belongs to, newest first.", read_only: true, destructive: false, idempotent: true, input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"# }) },
+    Operation { id: "get_org", summary: "Read an org the caller belongs to.", method: Some("GET"), path: Some("/api/orgs/{org_id}"), request: None, response: "Org", success_statuses: &[200], mcp: Some(McpTool { name: "get_org", title: "Get org", description: "Read an org by UUID.", read_only: true, destructive: false, idempotent: true, input_schema: r#"{"type":"object","properties":{"org_id":{"type":"string","format":"uuid"}},"required":["org_id"],"additionalProperties":false}"# }) },
+    Operation { id: "update_org", summary: "Rename an org.", method: Some("PATCH"), path: Some("/api/orgs/{org_id}"), request: Some("UpdateOrg"), response: "Org", success_statuses: &[200], mcp: Some(McpTool { name: "update_org", title: "Update org", description: "Rename an org. Requires admin or owner.", read_only: false, destructive: false, idempotent: true, input_schema: r#"{"type":"object","properties":{"org_id":{"type":"string","format":"uuid"},"name":{"type":"string"}},"required":["org_id","name"],"additionalProperties":false}"# }) },
+    Operation { id: "delete_org", summary: "Soft-delete an empty org.", method: Some("DELETE"), path: Some("/api/orgs/{org_id}"), request: None, response: "Deleted", success_statuses: &[200], mcp: Some(McpTool { name: "delete_org", title: "Delete org", description: "Soft-delete an org with no live projects. Requires owner.", read_only: false, destructive: true, idempotent: true, input_schema: r#"{"type":"object","properties":{"org_id":{"type":"string","format":"uuid"}},"required":["org_id"],"additionalProperties":false}"# }) },
+    Operation { id: "list_members", summary: "List org memberships.", method: Some("GET"), path: Some("/api/orgs/{org_id}/members"), request: None, response: "MembershipList", success_statuses: &[200], mcp: Some(McpTool { name: "list_members", title: "List members", description: "List members of an org. Requires admin or owner.", read_only: true, destructive: false, idempotent: true, input_schema: r#"{"type":"object","properties":{"org_id":{"type":"string","format":"uuid"}},"required":["org_id"],"additionalProperties":false}"# }) },
+    Operation { id: "update_member", summary: "Change a member's role.", method: Some("PATCH"), path: Some("/api/orgs/{org_id}/members/{subject}"), request: Some("UpdateMember"), response: "Membership", success_statuses: &[200], mcp: Some(McpTool { name: "update_member", title: "Update member", description: "Change a member role. Requires owner.", read_only: false, destructive: false, idempotent: true, input_schema: r#"{"type":"object","properties":{"org_id":{"type":"string","format":"uuid"},"subject":{"type":"string"},"role":{"type":"string","enum":["owner","admin","member"]}},"required":["org_id","subject","role"],"additionalProperties":false}"# }) },
+    Operation { id: "remove_member", summary: "Remove a member from an org.", method: Some("DELETE"), path: Some("/api/orgs/{org_id}/members/{subject}"), request: None, response: "Deleted", success_statuses: &[200], mcp: Some(McpTool { name: "remove_member", title: "Remove member", description: "Remove a member. Requires admin, or owner when removing an admin or owner.", read_only: false, destructive: true, idempotent: true, input_schema: r#"{"type":"object","properties":{"org_id":{"type":"string","format":"uuid"},"subject":{"type":"string"}},"required":["org_id","subject"],"additionalProperties":false}"# }) },
     Operation {
         id: "create_project",
         summary: "Create a project with a repository and a stable app URL.",
@@ -933,6 +941,7 @@ pub const OPERATIONS: &[Operation] = &[
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Attempt UUID returned by submit_attempt."},"timeout_ms":{"type":"integer","minimum":0,"maximum":300000,"description":"Maximum wait in milliseconds; defaults to 60000."}},"required":["id"],"additionalProperties":false}"#,
         }),
     },
+
 ];
 
 fn schema(raw: &str) -> Value {
@@ -955,6 +964,11 @@ fn tag(path: &str) -> &'static str {
         "attempts"
     } else if path.starts_with("/api/deliveries") {
         "deliveries"
+    } else if path.starts_with("/api/orgs")
+        || path.starts_with("/api/invites")
+        || path.starts_with("/api/tokens")
+    {
+        "orgs"
     } else if path.starts_with("/api/agents") {
         "agents"
     } else if path.starts_with("/api/skills") {
@@ -1176,6 +1190,14 @@ fn component_schemas() -> Value {
                 "error": { "type": "string" }
             }
         },
+        "Org": { "type": "object", "required": ["id", "slug", "name", "created_by", "created_at", "updated_at", "deleted_at"], "properties": { "id": {"type":"string","format":"uuid"}, "slug":{"type":"string"}, "name":{"type":"string"}, "created_by":{"type":"string"}, "created_at":{"type":"string","format":"date-time"}, "updated_at":{"type":"string","format":"date-time"}, "deleted_at":{"type":["string","null"],"format":"date-time"} } },
+        "OrgList": { "type":"array", "items":{"$ref":"#/components/schemas/Org"} },
+        "Membership": { "type":"object", "required":["org_id","subject","username","role","created_at"], "properties":{"org_id":{"type":"string","format":"uuid"},"subject":{"type":"string"},"username":{"type":"string"},"role":{"type":"string","enum":["owner","admin","member"]},"created_at":{"type":"string","format":"date-time"}} },
+        "MembershipList": { "type":"array", "items":{"$ref":"#/components/schemas/Membership"} },
+        "Deleted": { "type":"object", "required":["deleted"], "properties":{"deleted":{"type":"boolean"}} },
+        "CreateOrg": { "type":"object", "properties":{"name":{"type":"string","maxLength":80}}, "additionalProperties":false },
+        "UpdateOrg": { "type":"object", "required":["name"], "properties":{"name":{"type":"string","minLength":1,"maxLength":80}}, "additionalProperties":false },
+        "UpdateMember": { "type":"object", "required":["role"], "properties":{"role":{"type":"string","enum":["owner","admin","member"]}}, "additionalProperties":false },
         "Health": {
             "type": "object",
             "required": ["status", "projects", "attempts", "version", "commit", "built_at"],

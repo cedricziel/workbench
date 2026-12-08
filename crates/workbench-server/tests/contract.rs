@@ -1,17 +1,87 @@
 mod common;
 
+use axum::body::Body;
+use axum::http::{header, Request};
 use axum::http::{Method, StatusCode};
 use common::*;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+use tower::ServiceExt;
 use workbench_core::api;
-use workbench_server::mcp::Toolset;
+use workbench_core::testing::{MemorySessionStore, ScriptedAuthProvider};
+use workbench_core::{
+    Actor, AuthService, Identity, PostgresStore, Role, SessionAuthenticator, Store,
+};
+use workbench_server::{mcp::Toolset, web};
 
 async fn tool(server: &workbench_server::Server, name: &str, arguments: Value) -> Value {
     Toolset::new(server.factory.clone())
         .call(name, arguments)
         .await
         .expect("tool should be dispatched")
+}
+
+async fn authenticated_call(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    token: &str,
+) -> axum::response::Response {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if body.is_some() {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+    }
+    router
+        .clone()
+        .oneshot(
+            request
+                .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn authenticated_router(
+    server: &workbench_server::Server,
+    database_url: &str,
+    subjects: &[&str],
+) -> (axum::Router, PostgresStore, HashMap<String, String>) {
+    let store = PostgresStore::connect(database_url).await.unwrap();
+    let mut tokens = HashMap::new();
+    for subject in subjects {
+        tokens.insert(
+            (*subject).to_string(),
+            store
+                .create_api_token(subject, subject, subject)
+                .await
+                .unwrap()
+                .value,
+        );
+    }
+    let sessions = MemorySessionStore::new();
+    let auth = Arc::new(AuthService::new(
+        ScriptedAuthProvider::new(Identity {
+            subject: "unused".into(),
+            username: "unused".into(),
+            email: None,
+            display_name: None,
+            groups: Vec::new(),
+        }),
+        sessions.clone(),
+        vec![Arc::new(SessionAuthenticator::new(sessions))],
+        Duration::from_secs(3600),
+        true,
+    ));
+    let mut state = server.state();
+    state.auth = Some(auth);
+    (web::router(state), store, tokens)
 }
 
 fn payload(result: &Value) -> Value {
@@ -60,6 +130,63 @@ async fn registry_operations_exist_on_http_mcp_and_openapi() {
         "MCP lists a tool more than once"
     );
     assert_eq!(listed_tool_names, distinct_tool_names);
+    let expected_org_tools: HashSet<_> = [
+        "create_org",
+        "list_orgs",
+        "get_org",
+        "update_org",
+        "delete_org",
+        "list_members",
+        "update_member",
+        "remove_member",
+    ]
+    .into_iter()
+    .collect();
+    let org_tools: HashSet<_> = tool_names
+        .iter()
+        .filter(|name| expected_org_tools.contains(name.as_str()))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(org_tools, expected_org_tools);
+    assert_eq!(
+        &tool_names[..9],
+        [
+            "get_health",
+            "create_org",
+            "list_orgs",
+            "get_org",
+            "update_org",
+            "delete_org",
+            "list_members",
+            "update_member",
+            "remove_member",
+        ]
+    );
+    for http_only in [
+        "create_invite",
+        "list_invites",
+        "delete_invite",
+        "accept_invite",
+        "create_token",
+        "list_tokens",
+        "delete_token",
+    ] {
+        assert!(
+            !tool_names.iter().any(|name| name == http_only),
+            "HTTP-only operation {http_only} leaked into MCP"
+        );
+    }
+    for path in [
+        "/api/orgs",
+        "/api/orgs/{org_id}",
+        "/api/orgs/{org_id}/members",
+        "/api/orgs/{org_id}/members/{subject}",
+    ] {
+        assert!(
+            document["paths"].get(path).is_some(),
+            "missing tenancy path {path}"
+        );
+    }
     for operation in api::OPERATIONS {
         if let (Some(method), Some(path)) = (operation.method, operation.path) {
             assert!(
@@ -78,6 +205,448 @@ async fn registry_operations_exist_on_http_mcp_and_openapi() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn org_and_member_http_routes_enforce_membership_and_roles() {
+    let (server, _dir, db) = test_server().await;
+    let (router, store, tokens) =
+        authenticated_router(&server, db.url(), &["owner", "admin", "member", "stranger"]).await;
+    let owner_token = &tokens["owner"];
+    let admin_token = &tokens["admin"];
+    let member_token = &tokens["member"];
+    let stranger_token = &tokens["stranger"];
+
+    assert_eq!(
+        call(&router, Method::POST, "/api/orgs", Some(json!({})))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let response = authenticated_call(
+        &router,
+        Method::POST,
+        "/api/orgs",
+        Some(json!({"name":"Acme"})),
+        owner_token,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let org = json(response).await;
+    let org_id = org["id"].as_str().unwrap().to_string();
+    assert_eq!(org["slug"], "acme");
+    let orgs =
+        json(authenticated_call(&router, Method::GET, "/api/orgs", None, owner_token).await).await;
+    assert_eq!(orgs.as_array().unwrap().len(), 1);
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::GET,
+            "/api/orgs/not-a-uuid",
+            None,
+            owner_token
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}"),
+            None,
+            stranger_token
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let duplicate = authenticated_call(
+        &router,
+        Method::POST,
+        "/api/orgs",
+        Some(json!({"name":"Acme"})),
+        owner_token,
+    )
+    .await;
+    assert_eq!(json(duplicate).await["slug"], "acme-2");
+    let unnamed = authenticated_call(
+        &router,
+        Method::POST,
+        "/api/orgs",
+        Some(json!({})),
+        owner_token,
+    )
+    .await;
+    assert_eq!(json(unnamed).await["slug"], "org");
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::POST,
+            "/api/orgs",
+            Some(json!({"name":42})),
+            owner_token
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let seeded_admin = store
+        .create_invite(org_id.parse().unwrap(), "owner", Role::Admin)
+        .await
+        .unwrap();
+    store
+        .redeem_invite(&seeded_admin.token, "admin", "admin")
+        .await
+        .unwrap();
+    let seeded_member = store
+        .create_invite(org_id.parse().unwrap(), "owner", Role::Member)
+        .await
+        .unwrap();
+    store
+        .redeem_invite(&seeded_member.token, "member", "member")
+        .await
+        .unwrap();
+    let members = json(
+        authenticated_call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/members"),
+            None,
+            owner_token,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(members.as_array().unwrap().len(), 3);
+    assert_eq!(members[0]["role"], "owner");
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}"),
+            None,
+            member_token
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/members"),
+            None,
+            member_token
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let renamed = authenticated_call(
+        &router,
+        Method::PATCH,
+        &format!("/api/orgs/{org_id}"),
+        Some(json!({"name":"Acme Labs"})),
+        admin_token,
+    )
+    .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+    assert_eq!(json(renamed).await["slug"], "acme");
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{org_id}"),
+            Some(json!({"name":"Nope"})),
+            member_token
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{org_id}/members/member"),
+            Some(json!({"role":"admin"})),
+            admin_token
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::DELETE,
+            &format!("/api/orgs/{org_id}/members/owner"),
+            None,
+            admin_token
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::DELETE,
+            &format!("/api/orgs/{org_id}"),
+            None,
+            member_token
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let promoted = authenticated_call(
+        &router,
+        Method::PATCH,
+        &format!("/api/orgs/{org_id}/members/member"),
+        Some(json!({"role":"admin"})),
+        owner_token,
+    )
+    .await;
+    assert_eq!(promoted.status(), StatusCode::OK);
+    assert_eq!(json(promoted).await["role"], "admin");
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::DELETE,
+            &format!("/api/orgs/{org_id}/members/member"),
+            None,
+            admin_token
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{org_id}/members/member"),
+            Some(json!({"role":"member"})),
+            owner_token
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::DELETE,
+            &format!("/api/orgs/{org_id}/members/member"),
+            None,
+            admin_token
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::DELETE,
+            &format!("/api/orgs/{org_id}/members/owner"),
+            None,
+            owner_token
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+
+    let owner_again = store
+        .create_invite(org_id.parse().unwrap(), "owner", Role::Member)
+        .await
+        .unwrap();
+    store
+        .redeem_invite(&owner_again.token, "member", "member")
+        .await
+        .unwrap();
+    let project = authenticated_call(
+        &router,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name":"Delete conflict"})),
+        owner_token,
+    )
+    .await;
+    assert_eq!(project.status(), StatusCode::CREATED);
+    let project = json(project).await;
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::DELETE,
+            &format!("/api/orgs/{org_id}"),
+            None,
+            owner_token
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::DELETE,
+            &format!("/api/projects/{}", project["id"].as_str().unwrap()),
+            None,
+            owner_token
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{org_id}/members/member"),
+            Some(json!({"role":"owner"})),
+            owner_token
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::DELETE,
+            &format!("/api/orgs/{org_id}/members/owner"),
+            None,
+            owner_token
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    let empty = json(
+        authenticated_call(
+            &router,
+            Method::POST,
+            "/api/orgs",
+            Some(json!({"name":"Empty"})),
+            owner_token,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::DELETE,
+            &format!("/api/orgs/{}", empty["id"].as_str().unwrap()),
+            None,
+            owner_token
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn org_mcp_tools_use_the_callers_actor_membership() {
+    let (server, _dir, db) = test_server().await;
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    let org = store
+        .create_org(Some("MCP org"), "owner", "owner")
+        .await
+        .unwrap();
+    let member_actor = store.actor_for_subject("owner", "owner").await.unwrap();
+    let stranger_actor = Actor::new("stranger", "stranger", Vec::new());
+    let member_tools = Toolset::with_actor(server.factory.clone(), member_actor);
+    let stranger_tools = Toolset::with_actor(server.factory.clone(), stranger_actor);
+
+    let member_result = member_tools
+        .call("get_org", json!({"org_id":org.id}))
+        .await
+        .unwrap();
+    assert_eq!(member_result["isError"], false);
+    let stranger_result = stranger_tools
+        .call("get_org", json!({"org_id":org.id}))
+        .await
+        .unwrap();
+    assert_eq!(stranger_result["isError"], true);
+    assert_eq!(
+        payload(&stranger_result)["error"],
+        format!("org not found: {}", org.id)
+    );
+    let stranger_members = stranger_tools
+        .call("list_members", json!({"org_id":org.id}))
+        .await
+        .unwrap();
+    assert_eq!(stranger_members["isError"], true);
+
+    let created = member_tools
+        .call("create_org", json!({"name":"Created through MCP"}))
+        .await
+        .unwrap();
+    assert_eq!(created["isError"], false);
+    let created_org = payload(&created);
+    let created_id: uuid::Uuid = created_org["id"].as_str().unwrap().parse().unwrap();
+    for (name, args) in [
+        ("list_orgs", json!({})),
+        ("get_org", json!({"org_id":created_id})),
+        (
+            "update_org",
+            json!({"org_id":created_id,"name":"MCP renamed"}),
+        ),
+        ("list_members", json!({"org_id":created_id})),
+    ] {
+        let result = member_tools.call(name, args).await.unwrap();
+        assert_eq!(result["isError"], false, "{name} returned {result}");
+    }
+    let invite = store
+        .create_invite(created_id, "owner", Role::Member)
+        .await
+        .unwrap();
+    store
+        .redeem_invite(&invite.token, "remove-me", "remove-me")
+        .await
+        .unwrap();
+    let promoted = member_tools
+        .call(
+            "update_member",
+            json!({"org_id":created_id,"subject":"remove-me","role":"admin"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(promoted["isError"], false);
+    let demoted = member_tools
+        .call(
+            "update_member",
+            json!({"org_id":created_id,"subject":"remove-me","role":"member"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(demoted["isError"], false);
+    let removed = member_tools
+        .call(
+            "remove_member",
+            json!({"org_id":created_id,"subject":"remove-me"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed["isError"], false);
+    let deleted = member_tools
+        .call("delete_org", json!({"org_id":created_id}))
+        .await
+        .unwrap();
+    assert_eq!(deleted["isError"], false);
 }
 
 #[tokio::test]
