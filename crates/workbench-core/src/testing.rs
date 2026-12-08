@@ -520,6 +520,23 @@ impl Store for NoWakeupStore {
     ) -> Result<crate::domain::Membership> {
         self.inner.redeem_invite(token, subject, username).await
     }
+    async fn create_api_token(
+        &self,
+        subject: &str,
+        username: &str,
+        name: &str,
+    ) -> Result<crate::domain::CreatedApiToken> {
+        self.inner.create_api_token(subject, username, name).await
+    }
+    async fn list_api_tokens(&self, subject: &str) -> Result<Vec<crate::domain::ApiToken>> {
+        self.inner.list_api_tokens(subject).await
+    }
+    async fn revoke_api_token(&self, subject: &str, id: uuid::Uuid) -> Result<bool> {
+        self.inner.revoke_api_token(subject, id).await
+    }
+    async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<crate::domain::Actor>> {
+        self.inner.lookup_api_token(token_hash).await
+    }
     async fn insert_project(
         &self,
         project: Project,
@@ -676,6 +693,23 @@ impl Store for InsertFailingStore {
         username: &str,
     ) -> Result<crate::domain::Membership> {
         self.inner.redeem_invite(token, subject, username).await
+    }
+    async fn create_api_token(
+        &self,
+        subject: &str,
+        username: &str,
+        name: &str,
+    ) -> Result<crate::domain::CreatedApiToken> {
+        self.inner.create_api_token(subject, username, name).await
+    }
+    async fn list_api_tokens(&self, subject: &str) -> Result<Vec<crate::domain::ApiToken>> {
+        self.inner.list_api_tokens(subject).await
+    }
+    async fn revoke_api_token(&self, subject: &str, id: uuid::Uuid) -> Result<bool> {
+        self.inner.revoke_api_token(subject, id).await
+    }
+    async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<crate::domain::Actor>> {
+        self.inner.lookup_api_token(token_hash).await
     }
     async fn insert_project(
         &self,

@@ -1,7 +1,103 @@
 use super::*;
-use crate::domain::{CreatedInvite, Invite, Membership, Org, Role};
+use crate::domain::{
+    Actor, ApiToken, CreatedApiToken, CreatedInvite, Invite, Membership, Org, Role,
+};
 
 impl PostgresStore {
+    pub(super) async fn create_api_token(
+        &self,
+        subject: &str,
+        username: &str,
+        name: &str,
+    ) -> Result<CreatedApiToken> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::InvalidRequest("token name must not be empty".into()));
+        }
+        let token_value = crate::auth::random_session_token();
+        let token_hash = crate::auth::hash_session_token(&token_value);
+        let created_at = crate::domain::now();
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO api_tokens (id, subject, username, name, token_hash, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(subject)
+        .bind(username)
+        .bind(name)
+        .bind(&token_hash)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| Error::Conflict("API token could not be stored".into()))?;
+        Ok(CreatedApiToken {
+            token: ApiToken::new(id, subject, name, token_hash, created_at),
+            value: token_value,
+        })
+    }
+
+    pub(super) async fn list_api_tokens(&self, subject: &str) -> Result<Vec<ApiToken>> {
+        let rows = sqlx::query(
+            "SELECT id, subject, name, token_hash, created_at, revoked_at
+             FROM api_tokens WHERE subject = $1 ORDER BY created_at DESC, id",
+        )
+        .bind(subject)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.iter().map(map_api_token).collect()
+    }
+
+    pub(super) async fn revoke_api_token(&self, subject: &str, id: Uuid) -> Result<bool> {
+        let changed = sqlx::query(
+            "UPDATE api_tokens SET revoked_at = $3 WHERE id = $1 AND subject = $2
+             AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .bind(subject)
+        .bind(crate::domain::now())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?
+        .rows_affected()
+            > 0;
+        Ok(changed)
+    }
+
+    pub(super) async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<Actor>> {
+        let row = sqlx::query(
+            "SELECT id, subject, username FROM api_tokens
+             WHERE token_hash = $1 AND revoked_at IS NULL",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let subject: String = row.try_get("subject").map_err(db_err)?;
+        let username: String = row.try_get("username").map_err(db_err)?;
+        let memberships = sqlx::query(
+            "SELECT m.org_id, m.subject, m.username, m.role, m.created_at
+             FROM memberships m JOIN orgs o ON o.id = m.org_id
+             WHERE m.subject = $1 AND o.deleted_at IS NULL",
+        )
+        .bind(&subject)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(Some(Actor::new(
+            subject,
+            username,
+            memberships
+                .iter()
+                .map(map_membership)
+                .collect::<Result<_>>()?,
+        )))
+    }
+
     pub(super) async fn create_invite(
         &self,
         org_id: Uuid,
@@ -448,6 +544,17 @@ fn map_invite(row: &PgRow) -> Result<Invite> {
     })
 }
 
+fn map_api_token(row: &PgRow) -> Result<ApiToken> {
+    Ok(ApiToken {
+        id: row.try_get("id").map_err(db_err)?,
+        subject: row.try_get("subject").map_err(db_err)?,
+        name: row.try_get("name").map_err(db_err)?,
+        token_hash: row.try_get("token_hash").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        revoked_at: row.try_get("revoked_at").map_err(db_err)?,
+    })
+}
+
 async fn org_role(tx: &mut Transaction<'_, Postgres>, org_id: Uuid, subject: &str) -> Result<Role> {
     let row = sqlx::query_scalar::<_, String>(
         "SELECT m.role FROM memberships m JOIN orgs o ON o.id = m.org_id
@@ -860,5 +967,95 @@ mod tests {
             .unwrap()
             .iter()
             .any(|invite| invite.id == revoked.invite.id && invite.revoked_at.is_some()));
+    }
+
+    #[tokio::test]
+    async fn api_tokens_return_the_raw_value_once_and_list_only_metadata() {
+        let (_db, store) = store().await;
+        let created = store
+            .create_api_token("deploy-sub", "deploy-user", "deploy")
+            .await
+            .unwrap();
+        assert_eq!(created.token.subject, "deploy-sub");
+        assert_eq!(created.token.name, "deploy");
+        assert_ne!(created.token.token_hash, created.value);
+        assert!(created.value.len() >= 32);
+        assert!(!format!("{created:?}").contains(&created.value));
+        let listed = store.list_api_tokens("deploy-sub").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        let json = serde_json::to_string(&listed).unwrap();
+        assert!(!json.contains(&created.value));
+        assert!(!json.contains(&created.token.token_hash));
+        assert!(!format!("{listed:?}").contains(&created.value));
+        assert!(matches!(
+            store
+                .create_api_token("deploy-sub", "deploy-user", " ")
+                .await,
+            Err(Error::InvalidRequest(_))
+        ));
+        let duplicate_hash = sqlx::query(
+            "INSERT INTO api_tokens (id, subject, username, name, token_hash, created_at)
+             VALUES ($1, 'other-sub', 'other', 'other', $2, $3)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&created.token.token_hash)
+        .bind(crate::domain::now())
+        .execute(store.pool())
+        .await;
+        assert!(duplicate_hash.is_err());
+    }
+
+    #[tokio::test]
+    async fn bearer_lookup_resolves_the_owner_and_revocation_is_immediate() {
+        let (db, store) = store().await;
+        let org = org(&store).await;
+        let created = store
+            .create_api_token("owner-sub", "owner", "deploy")
+            .await
+            .unwrap();
+        let actor = store
+            .lookup_api_token(&created.token.token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actor.subject, "owner-sub");
+        assert_eq!(actor.username, "owner");
+        assert_eq!(actor.memberships.len(), 1);
+        assert_eq!(actor.memberships[0].org_id, org.id);
+        let no_memberships = store
+            .create_api_token("new-sub", "new-user", "empty")
+            .await
+            .unwrap();
+        let actor = store
+            .lookup_api_token(&no_memberships.token.token_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actor.username, "new-user");
+        assert!(actor.memberships.is_empty());
+        assert!(store
+            .revoke_api_token("owner-sub", created.token.id)
+            .await
+            .unwrap());
+        assert!(store
+            .lookup_api_token(&created.token.token_hash)
+            .await
+            .unwrap()
+            .is_none());
+        let reopened = PostgresStore::connect(db.url()).await.unwrap();
+        assert!(reopened
+            .lookup_api_token(&created.token.token_hash)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!store
+            .revoke_api_token("owner-sub", created.token.id)
+            .await
+            .unwrap());
+        assert!(store
+            .lookup_api_token(&no_memberships.token.token_hash)
+            .await
+            .unwrap()
+            .is_some());
     }
 }

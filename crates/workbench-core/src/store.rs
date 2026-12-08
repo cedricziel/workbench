@@ -574,6 +574,24 @@ impl Store for PostgresStore {
         PostgresStore::redeem_invite(self, token, subject, username).await
     }
 
+    async fn create_api_token(
+        &self,
+        subject: &str,
+        username: &str,
+        name: &str,
+    ) -> Result<crate::domain::CreatedApiToken> {
+        PostgresStore::create_api_token(self, subject, username, name).await
+    }
+    async fn list_api_tokens(&self, subject: &str) -> Result<Vec<crate::domain::ApiToken>> {
+        PostgresStore::list_api_tokens(self, subject).await
+    }
+    async fn revoke_api_token(&self, subject: &str, id: Uuid) -> Result<bool> {
+        PostgresStore::revoke_api_token(self, subject, id).await
+    }
+    async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<crate::domain::Actor>> {
+        PostgresStore::lookup_api_token(self, token_hash).await
+    }
+
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
