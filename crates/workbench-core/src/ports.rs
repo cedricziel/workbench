@@ -2,9 +2,9 @@ use crate::agents::{AgentDefinition, Run, Skill, Trigger};
 use crate::domain::{
     Approval, Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId, ChatDelta,
     ChatMessage, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId, Counts,
-    Deployment, GeneratedProject, GenerationRequest, Membership, NewPullRequest, NewThreadMessage,
-    Org, Overview, Project, ProjectId, PullRequest, RepoDiff, Role, Thread, ThreadDetail, ThreadId,
-    ToolDefinition, WorkItem, WorkItemDetail, WorkItemId,
+    CreatedInvite, Deployment, GeneratedProject, GenerationRequest, Invite, Membership,
+    NewPullRequest, NewThreadMessage, Org, Overview, Project, ProjectId, PullRequest, RepoDiff,
+    Role, Thread, ThreadDetail, ThreadId, ToolDefinition, WorkItem, WorkItemDetail, WorkItemId,
 };
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
@@ -137,6 +137,26 @@ pub trait Store: Send + Sync {
         actor_subject: &str,
         subject: &str,
     ) -> Result<bool>;
+
+    /// Creates a single-use invite and returns its raw token only in this result.
+    async fn create_invite(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        role: Role,
+    ) -> Result<CreatedInvite>;
+    /// Lists invite metadata without exposing credential material.
+    async fn list_invites(&self, org_id: Uuid, actor_subject: &str) -> Result<Vec<Invite>>;
+    /// Revokes an unredeemed invite, returning whether it changed.
+    async fn revoke_invite(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        invite_id: Uuid,
+    ) -> Result<bool>;
+    /// Redeems a valid invite for a subject, atomically adding their membership.
+    async fn redeem_invite(&self, token: &str, subject: &str, username: &str)
+        -> Result<Membership>;
 
     /// Writes a project and its initial board stages in one transaction.
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()>;

@@ -551,6 +551,28 @@ impl Store for PostgresStore {
     ) -> Result<bool> {
         PostgresStore::remove_membership(self, org_id, actor_subject, subject).await
     }
+    async fn create_invite(
+        &self,
+        org_id: Uuid,
+        actor: &str,
+        role: crate::domain::Role,
+    ) -> Result<crate::domain::CreatedInvite> {
+        PostgresStore::create_invite(self, org_id, actor, role).await
+    }
+    async fn list_invites(&self, org_id: Uuid, actor: &str) -> Result<Vec<crate::domain::Invite>> {
+        PostgresStore::list_invites(self, org_id, actor).await
+    }
+    async fn revoke_invite(&self, org_id: Uuid, actor: &str, invite_id: Uuid) -> Result<bool> {
+        PostgresStore::revoke_invite(self, org_id, actor, invite_id).await
+    }
+    async fn redeem_invite(
+        &self,
+        token: &str,
+        subject: &str,
+        username: &str,
+    ) -> Result<crate::domain::Membership> {
+        PostgresStore::redeem_invite(self, token, subject, username).await
+    }
 
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
