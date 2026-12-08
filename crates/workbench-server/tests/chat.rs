@@ -10,7 +10,8 @@ use axum::http::Method;
 use axum::Router;
 use serde_json::{json, Value};
 use workbench_core::{
-    api, ChatDelta, ChatMessage, ChatModel, ChatToolCall, ChatTurn, Error, Result, ToolDefinition,
+    api, Actor, ChatDelta, ChatMessage, ChatModel, ChatToolCall, ChatTurn, Error, Result,
+    ToolDefinition,
 };
 use workbench_server::chat::ChatService;
 use workbench_server::web;
@@ -658,9 +659,12 @@ async fn dropping_the_client_stops_the_run() {
         }],
     };
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), chat.run(request, frames))
-        .await
-        .expect("a closed client stops the run");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        chat.run(request, frames, Actor::new("test", "test", Vec::new())),
+    )
+    .await
+    .expect("a closed client stops the run");
 
     let detail = server
         .conversations()
@@ -937,7 +941,10 @@ async fn a_run_that_never_finishes_keeps_what_it_did() {
     };
     let run = tokio::spawn({
         let chat = Arc::clone(&chat);
-        async move { chat.run(request, frames).await }
+        async move {
+            chat.run(request, frames, Actor::new("test", "test", Vec::new()))
+                .await
+        }
     });
     let drain = tokio::spawn(async move { while responses.recv().await.is_some() {} });
 

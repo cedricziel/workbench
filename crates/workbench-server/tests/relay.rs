@@ -15,8 +15,8 @@ use std::time::Duration;
 use tower::ServiceExt;
 use workbench_core::testing::{MemorySessionStore, ScriptedAuthProvider};
 use workbench_core::{
-    hash_session_token, ApiToken, AuthService, BearerAuthenticator, Identity, Session,
-    SessionAuthenticator, SessionStore, SESSION_COOKIE,
+    hash_session_token, AuthService, Identity, PostgresStore, Session, SessionAuthenticator,
+    SessionStore, Store, SESSION_COOKIE,
 };
 use workbench_server::telemetry::TelemetryConfig;
 use workbench_server::web;
@@ -192,6 +192,7 @@ struct OidcRelay {
     router: Router,
     sessions: Arc<MemorySessionStore>,
     collector: Collector,
+    token: String,
     _dir: tempfile::TempDir,
     _db: workbench_core::test_support::TestDatabase,
 }
@@ -201,10 +202,12 @@ async fn oidc_relay() -> OidcRelay {
     let (server, dir, db) = test_server().await;
     let server = server.with_telemetry(&config(&[("OTEL_EXPORTER_OTLP_ENDPOINT", &endpoint)]));
     let sessions = MemorySessionStore::new();
-    let bearer = Arc::new(BearerAuthenticator::new(vec![ApiToken::new(
-        "ci",
-        "test-token",
-    )]));
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    let token = store
+        .create_api_token("user-1", "alice", "ci")
+        .await
+        .unwrap()
+        .value;
     let session = Arc::new(SessionAuthenticator::new(sessions.clone()));
     let mut state = server.state();
     state.auth = Some(Arc::new(AuthService::new(
@@ -216,7 +219,7 @@ async fn oidc_relay() -> OidcRelay {
             groups: vec![],
         }),
         sessions.clone(),
-        vec![bearer, session],
+        vec![session],
         Duration::from_secs(3600),
         true,
     )));
@@ -224,6 +227,7 @@ async fn oidc_relay() -> OidcRelay {
         router: web::router(state),
         sessions,
         collector,
+        token,
         _dir: dir,
         _db: db,
     }
@@ -281,7 +285,13 @@ async fn authenticated_exports_reach_the_collector_when_oidc_is_enabled() {
         .sessions
         .insert_session(Session {
             token_hash: hash_session_token(token),
-            identity: Identity::api("alice"),
+            identity: Identity {
+                subject: "alice".into(),
+                username: "alice".into(),
+                email: None,
+                display_name: None,
+                groups: Vec::new(),
+            },
             id_token: None,
             created_at: Utc::now(),
             expires_at: Utc::now() + chrono::Duration::hours(1),
@@ -290,10 +300,11 @@ async fn authenticated_exports_reach_the_collector_when_oidc_is_enabled() {
         .unwrap();
     let cookie = format!("{SESSION_COOKIE}={token}");
 
+    let authorization = format!("Bearer {}", relay.token);
     let credentials = [
         ("/otlp/v1/traces", ("cookie", cookie.as_str())),
         ("/otlp/v1/logs", ("cookie", cookie.as_str())),
-        ("/otlp/v1/traces", ("authorization", "Bearer test-token")),
+        ("/otlp/v1/traces", ("authorization", authorization.as_str())),
     ];
     for (index, (path, credential)) in credentials.into_iter().enumerate() {
         let response = relay

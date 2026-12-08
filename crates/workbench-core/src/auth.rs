@@ -4,7 +4,6 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
@@ -16,7 +15,7 @@ pub const SESSION_COOKIE: &str = "workbench_session";
 pub const DEFAULT_LOGIN_TTL_SECS: i64 = 600;
 const MAX_PENDING_LOGINS: usize = 1024;
 
-/// The authenticated principal. API tokens get `api:<name>` as their subject.
+/// The authenticated principal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub subject: String,
@@ -27,19 +26,6 @@ pub struct Identity {
     pub display_name: Option<String>,
     #[serde(default)]
     pub groups: Vec<String>,
-}
-
-impl Identity {
-    pub fn api(name: impl Into<String>) -> Self {
-        let name = name.into();
-        Self {
-            subject: format!("api:{name}"),
-            username: name,
-            email: None,
-            display_name: None,
-            groups: vec!["api".to_string()],
-        }
-    }
 }
 
 /// A persisted browser session. `token_hash` is the SHA-256 hex digest of the
@@ -122,80 +108,6 @@ pub trait SessionStore: Send + Sync {
     async fn get_session(&self, token_hash: &str) -> Result<Option<Session>>;
     async fn delete_session(&self, token_hash: &str) -> Result<()>;
     async fn prune_expired_sessions(&self, now: DateTime<Utc>) -> Result<usize>;
-}
-
-/// A named API token. The value is redacted from `Debug` so configuration can
-/// be logged safely.
-#[derive(Clone)]
-pub struct ApiToken {
-    name: String,
-    token: String,
-}
-
-impl ApiToken {
-    pub fn new(name: impl Into<String>, token: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            token: token.into(),
-        }
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn token(&self) -> &str {
-        &self.token
-    }
-}
-
-impl fmt::Debug for ApiToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ApiToken")
-            .field("name", &self.name)
-            .field("token", &"<redacted>")
-            .finish()
-    }
-}
-
-/// Authenticates `Authorization: Bearer <token>` against configured tokens.
-pub struct BearerAuthenticator {
-    tokens: Vec<ApiToken>,
-}
-
-impl BearerAuthenticator {
-    pub fn new(tokens: Vec<ApiToken>) -> Self {
-        Self { tokens }
-    }
-}
-
-#[async_trait]
-impl Authenticator for BearerAuthenticator {
-    fn name(&self) -> &'static str {
-        "bearer"
-    }
-
-    async fn authenticate(&self, credentials: &RequestCredentials) -> Result<Option<Identity>> {
-        let Some(header) = credentials.authorization.as_deref() else {
-            return Ok(None);
-        };
-        let Some((scheme, value)) = header.split_once(' ') else {
-            return Ok(None);
-        };
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return Ok(None);
-        }
-        let presented = value.trim();
-        if presented.is_empty() {
-            return Ok(None);
-        }
-        for token in &self.tokens {
-            if constant_time_eq(presented.as_bytes(), token.token().as_bytes()) {
-                return Ok(Some(Identity::api(token.name())));
-            }
-        }
-        Ok(None)
-    }
 }
 
 /// Authenticates the session cookie against the session store.
@@ -442,17 +354,6 @@ pub fn hash_session_token(token: &str) -> String {
     out
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (left, right) in left.iter().zip(right) {
-        diff |= left ^ right;
-    }
-    diff == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,25 +459,6 @@ mod tests {
         }
     }
 
-    struct Recorder {
-        calls: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl Authenticator for Recorder {
-        fn name(&self) -> &'static str {
-            "recorder"
-        }
-
-        async fn authenticate(
-            &self,
-            _credentials: &RequestCredentials,
-        ) -> Result<Option<Identity>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(None)
-        }
-    }
-
     fn service_with(
         provider: Arc<ScriptedProvider>,
         sessions: Arc<MemorySessions>,
@@ -643,29 +525,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bearer_wins_before_session_and_stops_the_chain() {
-        let provider = ScriptedProvider::new();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let bearer = Arc::new(BearerAuthenticator::new(vec![ApiToken::new(
-            "ci", "secret",
-        )]));
-        let recorder = Arc::new(Recorder {
-            calls: Arc::clone(&calls),
-        });
-        let service = service_with(provider, MemorySessions::new(), vec![bearer, recorder]);
-        let identity = service
-            .authenticate(&RequestCredentials {
-                authorization: Some("Bearer secret".into()),
-                cookie: None,
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(identity.subject, "api:ci");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
     async fn invalid_bearer_falls_through_and_unknown_credentials_fail() {
         let provider = ScriptedProvider::new();
         let service = service_with(provider, MemorySessions::new(), Vec::new());
@@ -695,7 +554,13 @@ mod tests {
         sessions
             .insert_session(Session {
                 token_hash: hash_session_token("expired"),
-                identity: Identity::api("old"),
+                identity: Identity {
+                    subject: "old".into(),
+                    username: "old".into(),
+                    email: None,
+                    display_name: None,
+                    groups: Vec::new(),
+                },
                 id_token: None,
                 created_at: now - ChronoDuration::hours(2),
                 expires_at: now - ChronoDuration::hours(1),
@@ -759,14 +624,6 @@ mod tests {
         ] {
             assert_eq!(sanitize_return_to(bad), "/", "{bad:?}");
         }
-    }
-
-    #[test]
-    fn api_token_debug_redacts_the_value() {
-        let token = ApiToken::new("ci", "super-secret");
-        let rendered = format!("{token:?}");
-        assert!(!rendered.contains("super-secret"));
-        assert!(rendered.contains("<redacted>"));
     }
 
     #[test]

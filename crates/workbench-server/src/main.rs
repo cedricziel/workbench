@@ -29,7 +29,7 @@ async fn run(telemetry_config: &TelemetryConfig) -> anyhow::Result<()> {
                 .context("WORKBENCH_ADDR must be a socket address, e.g. 127.0.0.1:8787")?;
             web::serve(server.state(), addr).await
         }
-        "mcp" => mcp::serve_stdio(server.factory).await,
+        "mcp" => mcp::serve_stdio(server.factory.clone(), server.stdio_actor().await?).await,
         other => bail!("unknown command `{other}`; expected `serve` or `mcp`"),
     }
 }

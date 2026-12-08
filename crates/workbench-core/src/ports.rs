@@ -172,6 +172,8 @@ pub trait Store: Send + Sync {
     async fn revoke_api_token(&self, subject: &str, id: Uuid) -> Result<bool>;
     /// Looks up an active bearer token by its SHA-256 hash and resolves its actor.
     async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<Actor>>;
+    /// Resolves the memberships for a subject authenticated by a session.
+    async fn actor_for_subject(&self, subject: &str, username: &str) -> Result<Actor>;
 
     /// Writes a project and its initial board stages in one transaction.
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()>;

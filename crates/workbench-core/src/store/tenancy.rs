@@ -4,6 +4,24 @@ use crate::domain::{
 };
 
 impl PostgresStore {
+    pub(super) async fn actor_for_subject(&self, subject: &str, username: &str) -> Result<Actor> {
+        let rows = sqlx::query(
+            "SELECT m.org_id, m.subject, m.username, m.role, m.created_at
+             FROM memberships m JOIN orgs o ON o.id = m.org_id
+             WHERE m.subject = $1 AND o.deleted_at IS NULL
+             ORDER BY m.created_at, m.org_id",
+        )
+        .bind(subject)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(Actor::new(
+            subject,
+            username,
+            rows.iter().map(map_membership).collect::<Result<_>>()?,
+        ))
+    }
+
     pub(super) async fn create_api_token(
         &self,
         subject: &str,
