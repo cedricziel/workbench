@@ -96,7 +96,6 @@ impl Toolset {
                 };
                 match self
                     .factory
-                    .store()
                     .create_org(name, &self.actor.subject, &self.actor.username)
                     .await
                 {
@@ -108,7 +107,7 @@ impl Toolset {
                 if let Err(err) = only_keys(object, &[]) {
                     return Ok(err);
                 }
-                match self.factory.store().list_orgs(&self.actor.subject).await {
+                match self.factory.list_orgs(&self.actor.subject).await {
                     Ok(orgs) => Ok(tool_result(json!(orgs), false)),
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
@@ -121,7 +120,7 @@ impl Toolset {
                     Ok(id) => id,
                     Err(err) => return Ok(err),
                 };
-                match self.factory.store().get_org(id, &self.actor.subject).await {
+                match self.factory.get_org(id, &self.actor.subject).await {
                     Ok(Some(org)) => Ok(tool_result(json!(org), false)),
                     Ok(None) => Ok(tool_error(format!("org not found: {id}"))),
                     Err(err) => Ok(tool_error(err.to_string())),
@@ -141,7 +140,6 @@ impl Toolset {
                 };
                 match self
                     .factory
-                    .store()
                     .rename_org(id, &self.actor.subject, &name)
                     .await
                 {
@@ -158,12 +156,7 @@ impl Toolset {
                     Ok(id) => id,
                     Err(err) => return Ok(err),
                 };
-                match self
-                    .factory
-                    .store()
-                    .soft_delete_org(id, &self.actor.subject)
-                    .await
-                {
+                match self.factory.soft_delete_org(id, &self.actor.subject).await {
                     Ok(true) => Ok(tool_result(json!({"deleted": true}), false)),
                     Ok(false) => Ok(tool_error(format!("org not found: {id}"))),
                     Err(err) => Ok(tool_error(err.to_string())),
@@ -177,12 +170,7 @@ impl Toolset {
                     Ok(id) => id,
                     Err(err) => return Ok(err),
                 };
-                match self
-                    .factory
-                    .store()
-                    .list_memberships(id, &self.actor.subject)
-                    .await
-                {
+                match self.factory.list_memberships(id, &self.actor.subject).await {
                     Ok(members) => Ok(tool_result(json!(members), false)),
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
@@ -208,7 +196,6 @@ impl Toolset {
                 };
                 match self
                     .factory
-                    .store()
                     .change_membership_role(id, &self.actor.subject, &subject, role)
                     .await
                 {
@@ -231,7 +218,6 @@ impl Toolset {
                 };
                 match self
                     .factory
-                    .store()
                     .remove_membership(id, &self.actor.subject, &subject)
                     .await
                 {

@@ -512,7 +512,7 @@ async fn create_org(
         Some(_) => return Err(ApiError::BadRequest("`name` must be a string".into())),
     };
     let org = state
-        .store
+        .factory
         .create_org(name, &actor.subject, &actor.username)
         .await?;
     Ok((StatusCode::CREATED, Json(json!(org))))
@@ -522,7 +522,7 @@ async fn list_orgs(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!(state.store.list_orgs(&actor.subject).await?)))
+    Ok(Json(json!(state.factory.list_orgs(&actor.subject).await?)))
 }
 
 async fn get_org(
@@ -532,7 +532,7 @@ async fn get_org(
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&org_id, "org")?;
     let org = state
-        .store
+        .factory
         .get_org(id, &actor.subject)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("org not found: {id}")))?;
@@ -548,7 +548,7 @@ async fn rename_org(
     let id = parse_uuid(&org_id, "org")?;
     let name = parse_rename_body(extract_body(body)?)?;
     let org = state
-        .store
+        .factory
         .rename_org(id, &actor.subject, &name)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("org not found: {id}")))?;
@@ -561,7 +561,7 @@ async fn delete_org(
     AxumPath(org_id): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&org_id, "org")?;
-    if !state.store.soft_delete_org(id, &actor.subject).await? {
+    if !state.factory.soft_delete_org(id, &actor.subject).await? {
         return Err(ApiError::NotFound(format!("org not found: {id}")));
     }
     Ok(Json(json!({"deleted": true})))
@@ -574,7 +574,7 @@ async fn list_members(
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&org_id, "org")?;
     Ok(Json(json!(
-        state.store.list_memberships(id, &actor.subject).await?
+        state.factory.list_memberships(id, &actor.subject).await?
     )))
 }
 
@@ -590,7 +590,7 @@ async fn update_member(
     let role = required_string(&object, "role")?;
     let role = Role::parse(&role).ok_or_else(|| ApiError::BadRequest("invalid role".into()))?;
     let membership = state
-        .store
+        .factory
         .change_membership_role(id, &actor.subject, &subject, role)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("member not found: {subject}")))?;
@@ -604,7 +604,7 @@ async fn remove_member(
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&org_id, "org")?;
     if !state
-        .store
+        .factory
         .remove_membership(id, &actor.subject, &subject)
         .await?
     {
