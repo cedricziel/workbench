@@ -30,7 +30,7 @@ pub type ToolResult = std::result::Result<Value, (i64, String)>;
 
 impl Toolset {
     pub fn new(factory: Arc<Factory>) -> Self {
-        Self::with_actor(factory, Actor::new("local", "local", Vec::new()))
+        Self::with_actor(factory, Actor::local())
     }
 
     pub fn with_actor(factory: Arc<Factory>, actor: Actor) -> Self {
@@ -62,7 +62,8 @@ impl Toolset {
     /// Dispatches one tool call. `Err` is a protocol-level error such as an
     /// unknown tool; invalid arguments are returned as `isError` results.
     pub async fn call(&self, name: &str, args: Value) -> ToolResult {
-        if self.actor.subject != "local"
+        // Interim guard until projects belong to orgs (tasks 2.2 and 2.5).
+        if !self.actor.local
             && self.actor.memberships.is_empty()
             && matches!(name, "create_project" | "list_projects")
         {
@@ -1217,7 +1218,7 @@ impl WorkbenchHandler {
     /// transport creates a handler per request, so task state cannot live in
     /// the handler itself.
     pub fn with_tasks(factory: Arc<Factory>, tasks: TaskManager) -> Self {
-        Self::with_tasks_and_actor(factory, tasks, Actor::new("local", "local", Vec::new()))
+        Self::with_tasks_and_actor(factory, tasks, Actor::local())
     }
 
     pub fn with_tasks_and_actor(factory: Arc<Factory>, tasks: TaskManager, actor: Actor) -> Self {

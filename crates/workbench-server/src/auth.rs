@@ -146,9 +146,7 @@ pub async fn require_auth(
     next: Next,
 ) -> Response {
     let Some(auth) = state.auth.as_ref() else {
-        request
-            .extensions_mut()
-            .insert(Actor::new("local", "local", Vec::new()));
+        request.extensions_mut().insert(Actor::local());
         return next.run(request).await;
     };
     if is_public(request.uri().path()) {
