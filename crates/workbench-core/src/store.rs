@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+
+mod tenancy;
 use uuid::Uuid;
 
 /// Serializes schema creation across processes starting at the same time.
@@ -26,7 +28,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -155,6 +157,48 @@ CREATE TABLE IF NOT EXISTS sessions (
   id_token     text,
   created_at   timestamptz NOT NULL,
   expires_at   timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS orgs (
+  id         uuid PRIMARY KEY,
+  slug       text NOT NULL UNIQUE,
+  name       text NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL,
+  deleted_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS memberships (
+  org_id     uuid NOT NULL REFERENCES orgs(id),
+  subject    text NOT NULL,
+  username   text NOT NULL,
+  role       text NOT NULL CHECK (role IN ('owner', 'admin', 'member')),
+  created_at timestamptz NOT NULL,
+  PRIMARY KEY (org_id, subject)
+);
+
+CREATE TABLE IF NOT EXISTS invites (
+  id          uuid PRIMARY KEY,
+  org_id      uuid NOT NULL REFERENCES orgs(id),
+  role        text NOT NULL CHECK (role IN ('admin', 'member')),
+  token_hash  text NOT NULL UNIQUE,
+  created_by  text NOT NULL,
+  created_at  timestamptz NOT NULL,
+  expires_at  timestamptz NOT NULL,
+  redeemed_by text,
+  redeemed_at timestamptz,
+  revoked_at  timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+  id         uuid PRIMARY KEY,
+  subject    text NOT NULL,
+  username   text NOT NULL,
+  name       text NOT NULL CHECK (length(name) >= 1),
+  token_hash text NOT NULL UNIQUE,
+  created_at timestamptz NOT NULL,
+  revoked_at timestamptz
 );
 
 CREATE TABLE IF NOT EXISTS approvals (

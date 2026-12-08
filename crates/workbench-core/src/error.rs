@@ -28,6 +28,16 @@ pub enum Error {
     WorkspaceNotFound(Uuid),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("gone: {0}")]
+    Gone(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    #[error("org not found: {0}")]
+    OrgNotFound(Uuid),
+    #[error("invite not found: {0}")]
+    InviteNotFound(Uuid),
+    #[error("invite not found")]
+    InviteTokenNotFound,
     #[error("agent failed: {0}")]
     Agent(String),
     #[error("build failed: {0}")]

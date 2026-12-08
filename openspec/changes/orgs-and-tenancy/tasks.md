@@ -2,8 +2,8 @@
 
 ## 1. Orgs, memberships, invites, actor and tokens (PR 1)
 
-- [ ] 1.1 Add org domain types to `crates/workbench-core/src/domain.rs`: `Org`, `Membership`, `Role`, `Invite`, `ApiToken`, `Actor`; verify unit tests cover construction, role ordering, and serde round-trips.
-- [ ] 1.2 Add the schema: `orgs`, `memberships`, `invites`, `api_tokens`, with unique constraints on org slug, `(org_id, subject)`, and token hash; verify a fresh database creates all four and `USER_VERSION` is bumped.
+- [x] 1.1 Add org domain types to `crates/workbench-core/src/domain.rs`: `Org`, `Membership`, `Role`, `Invite`, `ApiToken`, `Actor`; verify unit tests cover construction, role ordering, and serde round-trips.
+- [x] 1.2 Add the schema: `orgs`, `memberships`, `invites`, `api_tokens`, with unique constraints on org slug, `(org_id, subject)`, and token hash; verify a fresh database creates all four and `USER_VERSION` is bumped.
 - [ ] 1.3 Implement org create, list, read, rename and soft delete in the store, with an owner membership written in the same transaction as creation; verify tests cover slug allocation, the last-owner guard, and the delete-with-projects conflict.
 - [ ] 1.4 Implement membership list, role change and removal with the role rules and the last-owner guard; verify tests cover an admin removing a member, an admin failing to remove an owner, and a self-removal with another owner present.
 - [ ] 1.5 Implement invites: create with a hashed token and 168-hour expiry, list without tokens, revoke, and redeem; verify tests cover a valid redemption, a second acceptance returning `410`, an expired invite, a revoked token, and an existing membership returning `409`.
@@ -16,7 +16,7 @@
 
 ## 2. Projects under orgs (PR 2)
 
-- [ ] 2.1 Add `org_id` to projects and make the slug unique per org instead of globally; verify a fresh database enforces the constraint and the store tests cover the same slug in two orgs.
+- [ ] 2.1 Add `org_id` to projects and make the slug unique per org instead of globally; scope org deletion to live projects owned by that org. Verify a fresh database enforces the constraint, store tests cover the same slug in two orgs, and org deletion ignores projects in other orgs.
 - [ ] 2.2 Move project creation and listing to `/api/orgs/:org_id/projects`, keep item routes by UUID, and check membership from the stored project owner on every project-scoped route; verify a foreign project returns `404` on read, rename, delete and attempt submission.
 - [ ] 2.3 Name repositories `<prefix><org-slug>-<project-slug>` in the Forgejo and local adapters; verify two orgs can create the same project name without a repository collision.
 - [ ] 2.4 Return `org_id` in the project payload and update the registry components and schemas; verify the contract test compares the new keys.
