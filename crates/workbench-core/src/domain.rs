@@ -67,6 +67,7 @@ impl RepositoryOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub id: ProjectId,
+    pub org_id: Uuid,
     pub slug: String,
     pub name: String,
     pub repository_url: String,
@@ -365,6 +366,7 @@ impl Project {
         let now = now();
         Self {
             id: Uuid::new_v4(),
+            org_id: Uuid::nil(),
             url: app_url(&slug),
             slug,
             name: name.into(),
@@ -374,6 +376,18 @@ impl Project {
             updated_at: now,
             deleted_at: None,
         }
+    }
+
+    pub fn with_org(
+        org_id: Uuid,
+        slug: impl Into<String>,
+        name: impl Into<String>,
+        repository_url: impl Into<String>,
+        repository_origin: RepositoryOrigin,
+    ) -> Self {
+        let mut project = Self::with_origin(slug, name, repository_url, repository_origin);
+        project.org_id = org_id;
+        project
     }
 }
 

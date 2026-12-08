@@ -179,10 +179,24 @@ pub trait Store: Send + Sync {
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()>;
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>>;
     async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>>;
+    async fn get_project_by_org_slug(&self, org_id: Uuid, slug: &str) -> Result<Option<Project>> {
+        Ok(self
+            .get_project_by_slug(slug)
+            .await?
+            .filter(|project| project.org_id == org_id))
+    }
     /// Looks up a project by repository URL, including soft-deleted rows, so a
     /// repository cannot be attached twice.
     async fn get_project_by_repository_url(&self, repository_url: &str) -> Result<Option<Project>>;
     async fn list_projects(&self) -> Result<Vec<Project>>;
+    async fn list_projects_for_org(&self, org_id: Uuid) -> Result<Vec<Project>> {
+        Ok(self
+            .list_projects()
+            .await?
+            .into_iter()
+            .filter(|project| project.org_id == org_id)
+            .collect())
+    }
     /// Updates a live project's name and `updated_at`. Slug, repository URL,
     /// deployment URL, and the deletion marker are immutable here. Returns
     /// whether a live row changed.

@@ -4,6 +4,8 @@ use uuid::Uuid;
 pub enum Error {
     #[error("project not found: {0}")]
     ProjectNotFound(Uuid),
+    #[error("project not found: {0}")]
+    ProjectSlugNotFound(String),
     #[error("attempt not found: {0}")]
     AttemptNotFound(Uuid),
     #[error("board stage not found: {0}")]

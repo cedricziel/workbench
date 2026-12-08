@@ -248,14 +248,14 @@ mod tests {
     async fn provision_creates_a_bare_repository_with_a_file_url() {
         let dir = tempfile::tempdir().unwrap();
         let (repository, _, _, _) = layout(dir.path());
-        let url = repository.provision("coffee-shop").await.unwrap();
+        let url = repository.provision("acme-notes").await.unwrap();
 
         assert!(url.starts_with("file://"), "{url}");
-        assert!(url.contains("coffee-shop"), "{url}");
-        let bare = repository.repo_path("coffee-shop");
+        assert!(url.contains("acme-notes"), "{url}");
+        let bare = repository.repo_path("acme-notes");
         assert_eq!(git(&bare, &["rev-parse", "--is-bare-repository"]), "true");
 
-        let err = repository.provision("coffee-shop").await.unwrap_err();
+        let err = repository.provision("acme-notes").await.unwrap_err();
         assert!(matches!(err, Error::Repository(_)));
     }
 

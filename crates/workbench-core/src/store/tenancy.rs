@@ -399,7 +399,7 @@ impl PostgresStore {
     pub(super) async fn soft_delete_org(&self, id: Uuid, actor_subject: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         require_org_role(&mut tx, id, actor_subject, Role::Owner).await?;
-        if org_has_live_projects_placeholder(&mut tx, id).await? {
+        if org_has_live_projects(&mut tx, id).await? {
             return Err(Error::Conflict("org still has live projects".into()));
         }
         let changed = sqlx::query(
@@ -655,16 +655,14 @@ async fn ensure_another_owner(
     Ok(())
 }
 
-/// This global check is temporary until projects gain an `org_id` column.
-async fn org_has_live_projects_placeholder(
-    tx: &mut Transaction<'_, Postgres>,
-    _org_id: Uuid,
-) -> Result<bool> {
-    // Keep deletion blocked while project ownership cannot be checked per org.
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE deleted_at IS NULL)")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(db_err)
+async fn org_has_live_projects(tx: &mut Transaction<'_, Postgres>, org_id: Uuid) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM projects WHERE org_id = $1 AND deleted_at IS NULL)",
+    )
+    .bind(org_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_err)
 }
 
 #[cfg(test)]
@@ -683,6 +681,31 @@ mod tests {
             .create_org(Some("Acme"), "owner-sub", "owner")
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn org_deletion_ignores_projects_owned_by_another_org() {
+        let (_db, store) = store().await;
+        let empty = org(&store).await;
+        let occupied = store
+            .create_org(Some("Beta"), "owner-sub", "owner")
+            .await
+            .unwrap();
+        let project = crate::domain::Project::with_org(
+            occupied.id,
+            "notes",
+            "Notes",
+            "file:///repos/beta-notes.git",
+            crate::domain::RepositoryOrigin::Managed,
+        );
+        store.insert_project(project).await.unwrap();
+
+        assert!(store.soft_delete_org(empty.id, "owner-sub").await.unwrap());
+        assert!(store
+            .get_org(occupied.id, "owner-sub")
+            .await
+            .unwrap()
+            .is_some());
     }
 
     async fn add_membership(store: &PostgresStore, org_id: Uuid, subject: &str, role: Role) {
@@ -798,7 +821,13 @@ mod tests {
             .create_org(Some("Project org"), "project-owner", "owner")
             .await
             .unwrap();
-        let project = Project::new("unassigned", "Unassigned", "file:///repo.git");
+        let project = Project::with_org(
+            live.id,
+            "unassigned",
+            "Unassigned",
+            "file:///repo.git",
+            crate::domain::RepositoryOrigin::Managed,
+        );
         Store::insert_project(
             &store,
             project.clone(),

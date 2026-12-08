@@ -311,7 +311,23 @@ impl Factory {
     /// records the project. Creation is serialized so two projects cannot race
     /// for the same slug; a failed insert deletes the provisioned repository.
     pub async fn create_project(&self, name: Option<&str>) -> Result<Project> {
-        self.create_project_inner(name, None).await
+        self.create_project_inner(Uuid::nil(), "projects", name, None)
+            .await
+    }
+
+    pub async fn create_project_in_org(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        name: Option<&str>,
+    ) -> Result<Project> {
+        let org = self
+            .store
+            .get_org(org_id, subject)
+            .await?
+            .ok_or(Error::OrgNotFound(org_id))?;
+        self.create_project_inner(org.id, &org.slug, name, None)
+            .await
     }
 
     /// Creates a project bound to an existing repository. The active adapter
@@ -321,18 +337,37 @@ impl Factory {
         name: Option<&str>,
         repository_url: &str,
     ) -> Result<Project> {
-        self.create_project_inner(name, Some(repository_url)).await
+        self.create_project_inner(Uuid::nil(), "projects", name, Some(repository_url))
+            .await
+    }
+
+    pub async fn create_project_from_repository_in_org(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        name: Option<&str>,
+        repository_url: &str,
+    ) -> Result<Project> {
+        let org = self
+            .store
+            .get_org(org_id, subject)
+            .await?
+            .ok_or(Error::OrgNotFound(org_id))?;
+        self.create_project_inner(org.id, &org.slug, name, Some(repository_url))
+            .await
     }
 
     async fn create_project_inner(
         &self,
+        org_id: Uuid,
+        org_slug: &str,
         name: Option<&str>,
         attached_repository: Option<&str>,
     ) -> Result<Project> {
         let _guard = self.creation.lock().await;
         let taken: HashSet<String> = self
             .store
-            .list_projects()
+            .list_projects_for_org(org_id)
             .await?
             .into_iter()
             .map(|project| project.slug)
@@ -340,6 +375,7 @@ impl Factory {
         let slug = allocate_slug(name, &taken);
 
         let managed = attached_repository.is_none();
+        let repository_slug = format!("{org_slug}-{slug}");
         let (repository_url, repository_origin) = match attached_repository {
             Some(raw) => {
                 let url = self.repository.validate_attached(raw)?;
@@ -356,7 +392,7 @@ impl Factory {
                 (url, RepositoryOrigin::Attached)
             }
             None => (
-                self.repository.provision(&slug).await?,
+                self.repository.provision(&repository_slug).await?,
                 RepositoryOrigin::Managed,
             ),
         };
@@ -365,7 +401,8 @@ impl Factory {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| slug.clone());
-        let project = Project::with_origin(
+        let project = Project::with_org(
+            org_id,
             slug.clone(),
             display_name,
             repository_url,
@@ -375,7 +412,7 @@ impl Factory {
 
         if let Err(err) = self.store.insert_project(project.clone(), stages).await {
             if managed {
-                if let Err(rollback) = self.repository.remove(&slug).await {
+                if let Err(rollback) = self.repository.remove(&repository_slug).await {
                     tracing::error!(
                         slug = %slug,
                         error = %rollback,
@@ -680,6 +717,13 @@ impl Factory {
         self.store.list_projects().await
     }
 
+    pub async fn list_projects_in_org(&self, org_id: Uuid, subject: &str) -> Result<Vec<Project>> {
+        if self.store.get_org(org_id, subject).await?.is_none() {
+            return Err(Error::OrgNotFound(org_id));
+        }
+        self.store.list_projects_for_org(org_id).await
+    }
+
     pub async fn get_project(&self, id: ProjectId) -> Result<Project> {
         self.store
             .get_project(id)
@@ -691,6 +735,29 @@ impl Factory {
     /// natural lookup for callers that know the app URL but not the UUID.
     pub async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
         self.store.get_project_by_slug(slug).await
+    }
+
+    pub async fn get_project_by_org_slug(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        slug: &str,
+    ) -> Result<Project> {
+        if self.store.get_org(org_id, subject).await?.is_none() {
+            return Err(Error::OrgNotFound(org_id));
+        }
+        self.store
+            .get_project_by_org_slug(org_id, slug)
+            .await?
+            .ok_or_else(|| Error::ProjectSlugNotFound(slug.to_string()))
+    }
+
+    pub async fn get_project_for_subject(&self, id: ProjectId, subject: &str) -> Result<Project> {
+        let project = self.get_project(id).await?;
+        if self.store.get_org(project.org_id, subject).await?.is_none() {
+            return Err(Error::ProjectNotFound(id));
+        }
+        Ok(project)
     }
 
     /// Changes a live project's display name. The slug and deployment URL are
@@ -734,6 +801,13 @@ impl Factory {
             .get_attempt(id)
             .await?
             .ok_or(Error::AttemptNotFound(id))
+    }
+
+    pub async fn get_attempt_for_subject(&self, id: AttemptId, subject: &str) -> Result<Attempt> {
+        let attempt = self.get_attempt(id).await?;
+        self.get_project_for_subject(attempt.project_id, subject)
+            .await?;
+        Ok(attempt)
     }
 
     pub async fn counts(&self) -> Result<Counts> {
@@ -2085,9 +2159,46 @@ mod tests {
         assert_eq!(project.name, "Coffee Shop");
         assert_eq!(project.url, "/apps/projects/coffee-shop/");
         assert_eq!(project.repository_origin, RepositoryOrigin::Managed);
-        assert_eq!(h.repository.provisioned(), vec!["coffee-shop".to_string()]);
+        assert_eq!(
+            h.repository.provisioned(),
+            vec!["projects-coffee-shop".to_string()]
+        );
         assert!(h.repository.provisioned_url().starts_with("file://"));
         assert_eq!(h.factory.list_projects().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn same_project_slug_in_two_orgs_gets_distinct_repository_names() {
+        let h = harness().await;
+        let first = h
+            .factory
+            .create_org(Some("Acme"), "owner", "owner")
+            .await
+            .unwrap();
+        let second = h
+            .factory
+            .create_org(Some("Beta"), "owner", "owner")
+            .await
+            .unwrap();
+
+        let a = h
+            .factory
+            .create_project_in_org(first.id, "owner", Some("notes"))
+            .await
+            .unwrap();
+        let b = h
+            .factory
+            .create_project_in_org(second.id, "owner", Some("notes"))
+            .await
+            .unwrap();
+
+        assert_eq!(a.slug, "notes");
+        assert_eq!(b.slug, "notes");
+        assert_ne!(a.repository_url, b.repository_url);
+        assert_eq!(
+            h.repository.provisioned(),
+            vec!["acme-notes".to_string(), "beta-notes".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -2394,7 +2505,7 @@ mod tests {
         .await;
         let err = h.factory.create_project(Some("notes")).await.unwrap_err();
         assert!(matches!(err, Error::Store(_)), "{err:?}");
-        assert_eq!(h.repository.removed(), vec!["notes".to_string()]);
+        assert_eq!(h.repository.removed(), vec!["projects-notes".to_string()]);
         assert!(h.factory.list_projects().await.unwrap().is_empty());
     }
 
