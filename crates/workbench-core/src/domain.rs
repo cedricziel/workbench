@@ -1,6 +1,7 @@
 use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fmt;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -76,6 +77,252 @@ pub struct Project {
     /// Set when the project is soft-deleted. Deleted projects are hidden from
     /// every read while their rows, repository, and deployments stay on disk.
     pub deleted_at: Option<DateTime<Utc>>,
+}
+
+/// A durable tenant and its globally unique URL slug.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Org {
+    pub id: Uuid,
+    pub slug: String,
+    pub name: String,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub deleted_at: Option<DateTime<Utc>>,
+}
+
+impl Org {
+    /// Builds a live org with a new UUID and matching creation and update times.
+    pub fn new(
+        slug: impl Into<String>,
+        name: impl Into<String>,
+        created_by: impl Into<String>,
+    ) -> Self {
+        let now = now();
+        Self {
+            id: Uuid::new_v4(),
+            slug: slug.into(),
+            name: name.into(),
+            created_by: created_by.into(),
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        }
+    }
+}
+
+/// A subject's role within an org. Ordering follows increasing capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Member,
+    Admin,
+    Owner,
+}
+
+impl Role {
+    /// Returns the stable database and JSON value for this role.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Member => "member",
+            Role::Admin => "admin",
+            Role::Owner => "owner",
+        }
+    }
+
+    /// Parses one of the stable role values, returning `None` for unknown values.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "member" => Role::Member,
+            "admin" => Role::Admin,
+            "owner" => Role::Owner,
+            _ => return None,
+        })
+    }
+}
+
+/// One subject's membership in an org.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Membership {
+    pub org_id: Uuid,
+    pub subject: String,
+    pub username: String,
+    pub role: Role,
+    pub created_at: DateTime<Utc>,
+}
+
+impl Membership {
+    /// Builds a membership with the current creation time.
+    pub fn new(
+        org_id: Uuid,
+        subject: impl Into<String>,
+        username: impl Into<String>,
+        role: Role,
+    ) -> Self {
+        Self {
+            org_id,
+            subject: subject.into(),
+            username: username.into(),
+            role,
+            created_at: now(),
+        }
+    }
+}
+
+/// Invite metadata. The token hash is only used for lookup and is never exposed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invite {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub role: Role,
+    #[serde(skip)]
+    pub token_hash: String,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub redeemed_by: Option<String>,
+    pub redeemed_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl Invite {
+    /// Builds invite metadata; `token_hash` must be a digest, never the raw token.
+    pub fn new(
+        org_id: Uuid,
+        role: Role,
+        created_by: impl Into<String>,
+        token_hash: impl Into<String>,
+        created_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            org_id,
+            role,
+            token_hash: token_hash.into(),
+            created_by: created_by.into(),
+            created_at,
+            expires_at,
+            redeemed_by: None,
+            redeemed_at: None,
+            revoked_at: None,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedInvite {
+    pub invite: Invite,
+    pub token: String,
+}
+
+impl fmt::Debug for CreatedInvite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedInvite")
+            .field("invite", &self.invite)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl fmt::Debug for Invite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Invite")
+            .field("id", &self.id)
+            .field("org_id", &self.org_id)
+            .field("role", &self.role)
+            .field("token_hash", &"<redacted>")
+            .field("created_by", &self.created_by)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("redeemed_by", &self.redeemed_by)
+            .field("redeemed_at", &self.redeemed_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
+}
+
+/// A user's persisted API credential. Its hash is omitted from serialization.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiToken {
+    pub id: Uuid,
+    pub subject: String,
+    pub name: String,
+    #[serde(skip)]
+    pub token_hash: String,
+    pub created_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl ApiToken {
+    /// Builds persisted token metadata; `token_hash` must be a digest, never the raw value.
+    pub fn new(
+        id: impl Into<Uuid>,
+        subject: impl Into<String>,
+        name: impl Into<String>,
+        token_hash: impl Into<String>,
+        created_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            subject: subject.into(),
+            name: name.into(),
+            token_hash: token_hash.into(),
+            created_at,
+            revoked_at: None,
+        }
+    }
+}
+
+impl fmt::Debug for ApiToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiToken")
+            .field("id", &self.id)
+            .field("subject", &self.subject)
+            .field("name", &self.name)
+            .field("token_hash", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedApiToken {
+    pub token: ApiToken,
+    pub value: String,
+}
+
+impl fmt::Debug for CreatedApiToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedApiToken")
+            .field("token", &self.token)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Authenticated caller plus the memberships resolved for that subject.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Actor {
+    pub subject: String,
+    pub username: String,
+    pub memberships: Vec<Membership>,
+}
+
+impl Actor {
+    /// Builds an actor with the memberships already resolved for its subject.
+    pub fn new(
+        subject: impl Into<String>,
+        username: impl Into<String>,
+        memberships: Vec<Membership>,
+    ) -> Self {
+        Self {
+            subject: subject.into(),
+            username: username.into(),
+            memberships,
+        }
+    }
 }
 
 impl Project {
@@ -1090,5 +1337,95 @@ mod chat_tests {
 
         let status = serde_json::to_value(ChatStatus::RequiresAction).unwrap();
         assert_eq!(status, "requires_action");
+    }
+}
+
+#[cfg(test)]
+mod tenancy_domain_tests {
+    use super::*;
+
+    #[test]
+    fn org_construction_sets_live_timestamps_and_uuid() {
+        let org = Org::new("acme", "Acme Labs", "subject-1");
+        assert_eq!(org.slug, "acme");
+        assert_eq!(org.name, "Acme Labs");
+        assert_eq!(org.created_by, "subject-1");
+        assert_eq!(org.updated_at, org.created_at);
+        assert_eq!(org.deleted_at, None);
+    }
+
+    #[test]
+    fn roles_order_from_member_to_owner() {
+        assert!(Role::Member < Role::Admin);
+        assert!(Role::Admin < Role::Owner);
+    }
+
+    #[test]
+    fn tenancy_types_round_trip_through_serde() {
+        let now = now();
+        let org = Org::new("acme", "Acme", "subject-1");
+        let membership = Membership::new(org.id, "subject-1", "alice", Role::Owner);
+        let invite = Invite::new(org.id, Role::Member, "subject-1", "hash", now, now);
+        let token = ApiToken::new(Uuid::new_v4(), "subject-1", "deploy", "hash", now);
+        let actor = Actor::new("subject-1", "alice", vec![membership.clone()]);
+        assert_eq!(membership.role, Role::Owner);
+        assert_eq!(invite.role, Role::Member);
+        assert_eq!(token.subject, "subject-1");
+        assert_eq!(actor.memberships.len(), 1);
+
+        for value in [org]
+            .into_iter()
+            .map(|value| serde_json::to_value(value).unwrap())
+        {
+            let _: Org = serde_json::from_value(value).unwrap();
+        }
+        let membership_value = serde_json::to_value(&membership).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Membership>(membership_value).unwrap(),
+            membership
+        );
+        let invite_value = serde_json::to_value(&invite).unwrap();
+        assert!(invite_value.get("token_hash").is_none());
+        let restored_invite: Invite = serde_json::from_value(invite_value).unwrap();
+        assert_eq!(restored_invite.id, invite.id);
+        assert!(restored_invite.token_hash.is_empty());
+        let token_value = serde_json::to_value(&token).unwrap();
+        assert!(token_value.get("token_hash").is_none());
+        let restored_token: ApiToken = serde_json::from_value(token_value).unwrap();
+        assert_eq!(restored_token.id, token.id);
+        assert!(restored_token.token_hash.is_empty());
+        let actor_value = serde_json::to_value(&actor).unwrap();
+        assert_eq!(serde_json::from_value::<Actor>(actor_value).unwrap(), actor);
+    }
+
+    #[test]
+    fn api_token_debug_and_serialization_redact_token_hash() {
+        let token = ApiToken::new(Uuid::new_v4(), "subject-1", "deploy", "secret-hash", now());
+        assert!(!format!("{token:?}").contains("secret-hash"));
+        assert!(!serde_json::to_string(&token)
+            .unwrap()
+            .contains("secret-hash"));
+        let invite = Invite::new(
+            Uuid::new_v4(),
+            Role::Member,
+            "owner",
+            "secret-invite-hash",
+            now(),
+            now(),
+        );
+        assert!(!format!("{invite:?}").contains("secret-invite-hash"));
+        assert!(!serde_json::to_string(&invite)
+            .unwrap()
+            .contains("secret-invite-hash"));
+        let created_invite = CreatedInvite {
+            invite,
+            token: "secret-invite-token".into(),
+        };
+        assert!(!format!("{created_invite:?}").contains("secret-invite-token"));
+        let created = CreatedApiToken {
+            token,
+            value: "secret-raw-token".into(),
+        };
+        assert!(!format!("{created:?}").contains("secret-raw-token"));
     }
 }
