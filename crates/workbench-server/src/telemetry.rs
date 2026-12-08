@@ -386,6 +386,11 @@ pub async fn instrument_request(
         .extensions()
         .get::<MatchedPath>()
         .map(|path| path.as_str().to_string());
+    // Invite paths carry a bearer secret; record only their route template.
+    let path = match &route {
+        Some(route) if route.starts_with("/api/invites/") => route.clone(),
+        _ => request.uri().path().to_string(),
+    };
     let name = match &route {
         Some(route) => format!("{method} {route}"),
         None => method.clone(),
@@ -397,7 +402,7 @@ pub async fn instrument_request(
         otel.status_code = tracing::field::Empty,
         http.request.method = %method,
         http.route = route.as_deref(),
-        url.path = route.as_deref().unwrap_or("/"),
+        url.path = %path,
         http.response.status_code = tracing::field::Empty,
     );
     let parent = global::get_text_map_propagator(|propagator| {
