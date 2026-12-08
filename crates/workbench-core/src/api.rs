@@ -1,8 +1,9 @@
 //! One registry of factory operations and the OpenAPI / MCP views derived from
-//! it. Adding an operation here publishes it to both surfaces, and the server
-//! contract test proves the HTTP route and MCP tool exist.
+//! it. Adding an operation here publishes every declared surface, and the
+//! server contract test checks the HTTP and MCP inventories.
 
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 /// One MCP tool advertised for an operation.
 pub struct McpTool {
@@ -17,45 +18,30 @@ pub struct McpTool {
     pub input_schema: &'static str,
 }
 
-/// One operation the factory exposes over HTTP and MCP.
+/// One operation the factory exposes over HTTP, MCP, or both.
 pub struct Operation {
     pub id: &'static str,
     pub summary: &'static str,
-    pub method: &'static str,
-    pub path: &'static str,
+    pub method: Option<&'static str>,
+    pub path: Option<&'static str>,
     /// Component schema name for the JSON request body, when there is one.
     pub request: Option<&'static str>,
     /// Component schema name for the JSON success response.
     pub response: &'static str,
-    pub status: u16,
-    pub mcp: McpTool,
+    pub success_statuses: &'static [u16],
+    pub mcp: Option<McpTool>,
 }
-
-/// An MCP tool with no HTTP operation behind it.
-pub struct McpOnlyTool {
-    pub name: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
-}
-
-/// Long-polls an attempt; the server implements it because HTTP clients poll
-/// `get_attempt` instead.
-pub const WAIT_FOR_ATTEMPT: McpOnlyTool = McpOnlyTool {
-    name: "wait_for_attempt",
-    title: "Wait for attempt",
-    description: "Wait for an attempt to finish. Returns its latest state when it reaches a terminal stage or the timeout elapses; a timeout is not an error.",
-};
 
 pub const OPERATIONS: &[Operation] = &[
     Operation {
         id: "get_health",
         summary: "Report factory status, live project/attempt counts, and the build identity.",
-        method: "GET",
-        path: "/api/health",
+        method: Some("GET"),
+        path: Some("/api/health"),
         request: None,
         response: "Health",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_health",
             title: "Get health",
             description: "Report factory status, live project/attempt counts, and the build identity (version, commit, build time).",
@@ -63,17 +49,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "create_project",
         summary: "Create a project with a repository and a stable app URL.",
-        method: "POST",
-        path: "/api/projects",
+        method: Some("POST"),
+        path: Some("/api/projects"),
         request: Some("CreateProject"),
         response: "Project",
-        status: 201,
-        mcp: McpTool {
+        success_statuses: &[201],
+        mcp: Some(McpTool {
             name: "create_project",
             title: "Create project",
             description: "Create a project with a git repository and a stable app URL. Returns the project JSON.",
@@ -81,17 +67,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: false,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Optional display name; the slug is derived from it."},"repository_url":{"type":"string","description":"Optional existing repository URL to attach instead of provisioning one."}},"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "list_projects",
         summary: "List live projects, newest first.",
-        method: "GET",
-        path: "/api/projects",
+        method: Some("GET"),
+        path: Some("/api/projects"),
         request: None,
         response: "ProjectList",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "list_projects",
             title: "List projects",
             description: "List all live projects, newest first.",
@@ -99,17 +85,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "get_project",
         summary: "Read one live project by UUID.",
-        method: "GET",
-        path: "/api/projects/{id}",
+        method: Some("GET"),
+        path: Some("/api/projects/{id}"),
         request: None,
         response: "Project",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_project",
             title: "Get project",
             description: "Fetch one live project by UUID or slug.",
@@ -117,17 +103,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."},"slug":{"type":"string","description":"Project slug, e.g. coffee-shop."}},"oneOf":[{"required":["id"]},{"required":["slug"]}],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "update_project",
         summary: "Rename a live project's display name.",
-        method: "PATCH",
-        path: "/api/projects/{id}",
+        method: Some("PATCH"),
+        path: Some("/api/projects/{id}"),
         request: Some("UpdateProject"),
         response: "Project",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "update_project",
             title: "Update project",
             description: "Rename a live project. The slug and deployment URL do not change.",
@@ -135,17 +121,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."},"name":{"type":"string","description":"New display name."}},"required":["id","name"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "delete_project",
         summary: "Soft-delete a live project, hiding it while keeping its data.",
-        method: "DELETE",
-        path: "/api/projects/{id}",
+        method: Some("DELETE"),
+        path: Some("/api/projects/{id}"),
         request: None,
         response: "Project",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "delete_project",
             title: "Delete project",
             description: "Soft-delete a project. It disappears from reads and its app URL stops serving; records, repository, and deployments remain on disk.",
@@ -153,17 +139,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: true,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "submit_attempt",
         summary: "Start a build attempt on a live project.",
-        method: "POST",
-        path: "/api/projects/{id}/attempts",
+        method: Some("POST"),
+        path: Some("/api/projects/{id}/attempts"),
         request: Some("SubmitAttempt"),
         response: "Attempt",
-        status: 201,
-        mcp: McpTool {
+        success_statuses: &[201],
+        mcp: Some(McpTool {
             name: "submit_attempt",
             title: "Submit attempt",
             description: "Start a build attempt on a project. Returns the queued attempt; wait for it with wait_for_attempt.",
@@ -171,17 +157,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: false,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string","description":"Project UUID to build."},"prompt":{"type":"string","description":"What to build."}},"required":["project_id","prompt"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "list_attempts",
         summary: "List a live project's attempts, newest first.",
-        method: "GET",
-        path: "/api/projects/{id}/attempts",
+        method: Some("GET"),
+        path: Some("/api/projects/{id}/attempts"),
         request: None,
         response: "AttemptList",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "list_attempts",
             title: "List attempts",
             description: "List a project's attempts, newest first.",
@@ -189,17 +175,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "get_attempt",
         summary: "Read one attempt with its stage, logs, error, and deployment.",
-        method: "GET",
-        path: "/api/attempts/{id}",
+        method: Some("GET"),
+        path: Some("/api/attempts/{id}"),
         request: None,
         response: "Attempt",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_attempt",
             title: "Get attempt",
             description: "Fetch one attempt, including stage, logs, error, and deployment.",
@@ -207,17 +193,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Attempt UUID returned by submit_attempt."}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "get_overview",
         summary: "Summarize live work across every project.",
-        method: "GET",
-        path: "/api/overview",
+        method: Some("GET"),
+        path: Some("/api/overview"),
         request: None,
         response: "Overview",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_overview",
             title: "Get overview",
             description: "Summarize every live project's board: stage counts, running cards, and cards that need attention.",
@@ -225,17 +211,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "get_board",
         summary: "Read a project's board with ordered stages and work items.",
-        method: "GET",
-        path: "/api/projects/{id}/board",
+        method: Some("GET"),
+        path: Some("/api/projects/{id}/board"),
         request: None,
         response: "Board",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_board",
             title: "Get board",
             description: "Read a project's board: ordered stages, ordered items, and each item's latest attempt.",
@@ -243,17 +229,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Project UUID."}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "create_stage",
         summary: "Add a stage to a project's board.",
-        method: "POST",
-        path: "/api/projects/{id}/stages",
+        method: Some("POST"),
+        path: Some("/api/projects/{id}/stages"),
         request: Some("CreateStage"),
         response: "BoardStage",
-        status: 201,
-        mcp: McpTool {
+        success_statuses: &[201],
+        mcp: Some(McpTool {
             name: "create_stage",
             title: "Create stage",
             description: "Add a board stage. Position defaults to the end; a success target must stay inside the project and must not close a cycle.",
@@ -261,17 +247,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: false,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string","description":"Project UUID."},"name":{"type":"string","description":"Stage name."},"auto_start":{"type":"boolean","description":"Start work when an item enters this stage."},"on_success_stage_id":{"type":["string","null"],"description":"Stage to move successful items to."},"max_retries":{"type":"integer","minimum":0,"description":"Automatic retry budget; defaults to 3."},"position":{"type":"integer","minimum":0,"description":"Insert index; defaults to the end."}},"required":["project_id","name"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "update_stage",
         summary: "Change a stage's name, order, or policy.",
-        method: "PATCH",
-        path: "/api/projects/{id}/stages/{stage_id}",
+        method: Some("PATCH"),
+        path: Some("/api/projects/{id}/stages/{stage_id}"),
         request: Some("UpdateStage"),
         response: "BoardStage",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "update_stage",
             title: "Update stage",
             description: "Update a board stage's name, position, auto-start flag, success target, or retry budget. A success target that closes a cycle is refused.",
@@ -279,17 +265,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"stage_id":{"type":"string"},"name":{"type":"string"},"position":{"type":"integer","minimum":0},"auto_start":{"type":"boolean"},"on_success_stage_id":{"type":["string","null"]},"max_retries":{"type":"integer","minimum":0}},"required":["project_id","stage_id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "delete_stage",
         summary: "Delete an empty stage from a project's board.",
-        method: "DELETE",
-        path: "/api/projects/{id}/stages/{stage_id}",
+        method: Some("DELETE"),
+        path: Some("/api/projects/{id}/stages/{stage_id}"),
         request: None,
         response: "Deleted",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "delete_stage",
             title: "Delete stage",
             description: "Delete a board stage. It must be empty and must not be the project's last stage.",
@@ -297,17 +283,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: true,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"stage_id":{"type":"string"}},"required":["project_id","stage_id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "create_work_item",
         summary: "Create a work item on a project's board.",
-        method: "POST",
-        path: "/api/projects/{id}/work-items",
+        method: Some("POST"),
+        path: Some("/api/projects/{id}/work-items"),
         request: Some("CreateWorkItem"),
         response: "WorkItem",
-        status: 201,
-        mcp: McpTool {
+        success_statuses: &[201],
+        mcp: Some(McpTool {
             name: "create_work_item",
             title: "Create work item",
             description: "Create a board card. Creating it in an auto-start stage queues an attempt.",
@@ -315,17 +301,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: false,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"board_stage_id":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string","enum":["low","normal","high","urgent"]},"labels":{"type":"array","items":{"type":"string"}},"assignee":{"type":["string","null"]},"position":{"type":"integer","minimum":0}},"required":["project_id","board_stage_id","title"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "get_work_item",
         summary: "Read one work item and its attempt history.",
-        method: "GET",
-        path: "/api/projects/{id}/work-items/{item_id}",
+        method: Some("GET"),
+        path: Some("/api/projects/{id}/work-items/{item_id}"),
         request: None,
         response: "WorkItemDetail",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_work_item",
             title: "Get work item",
             description: "Read a board card and all of its linked attempts, newest first.",
@@ -333,17 +319,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"}},"required":["project_id","item_id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "update_work_item",
         summary: "Edit a work item's fields.",
-        method: "PATCH",
-        path: "/api/projects/{id}/work-items/{item_id}",
+        method: Some("PATCH"),
+        path: Some("/api/projects/{id}/work-items/{item_id}"),
         request: Some("UpdateWorkItem"),
         response: "WorkItem",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "update_work_item",
             title: "Update work item",
             description: "Edit a board card's title, description, priority, labels, or assignee. Moving it is a separate operation.",
@@ -351,17 +337,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string","enum":["low","normal","high","urgent"]},"labels":{"type":"array","items":{"type":"string"}},"assignee":{"type":["string","null"]}},"required":["project_id","item_id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "move_work_item",
         summary: "Move a work item to a stage and position.",
-        method: "POST",
-        path: "/api/projects/{id}/work-items/{item_id}/move",
+        method: Some("POST"),
+        path: Some("/api/projects/{id}/work-items/{item_id}/move"),
         request: Some("MoveWorkItem"),
         response: "WorkItem",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "move_work_item",
             title: "Move work item",
             description: "Move a board card. Entering an auto-start stage queues an attempt; the manual move resets the retry budget.",
@@ -369,17 +355,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"},"board_stage_id":{"type":"string"},"position":{"type":"integer","minimum":0}},"required":["project_id","item_id","board_stage_id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "delete_work_item",
         summary: "Delete a work item with no active attempt.",
-        method: "DELETE",
-        path: "/api/projects/{id}/work-items/{item_id}",
+        method: Some("DELETE"),
+        path: Some("/api/projects/{id}/work-items/{item_id}"),
         request: None,
         response: "Deleted",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "delete_work_item",
             title: "Delete work item",
             description: "Delete a board card. It must have no queued or running attempt.",
@@ -387,17 +373,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: true,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"}},"required":["project_id","item_id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "start_work_item",
         summary: "Start an attempt from a work item.",
-        method: "POST",
-        path: "/api/projects/{id}/work-items/{item_id}/start",
+        method: Some("POST"),
+        path: Some("/api/projects/{id}/work-items/{item_id}/start"),
         request: None,
         response: "Attempt",
-        status: 201,
-        mcp: McpTool {
+        success_statuses: &[201],
+        mcp: Some(McpTool {
             name: "start_work_item",
             title: "Start work item",
             description: "Start a linked attempt from a board card. Uses the description, or the title when the description is empty.",
@@ -405,17 +391,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: false,
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string"},"item_id":{"type":"string"}},"required":["project_id","item_id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "list_deliveries",
         summary: "List webhook deliveries, newest first.",
-        method: "GET",
-        path: "/api/deliveries",
+        method: Some("GET"),
+        path: Some("/api/deliveries"),
         request: None,
         response: "DeliveryList",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "list_deliveries",
             title: "List deliveries",
             description: "List webhook deliveries, newest first.",
@@ -423,17 +409,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "get_delivery",
         summary: "Read one webhook delivery with its status and run link.",
-        method: "GET",
-        path: "/api/deliveries/{id}",
+        method: Some("GET"),
+        path: Some("/api/deliveries/{id}"),
         request: None,
         response: "Delivery",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_delivery",
             title: "Get delivery",
             description: "Fetch one webhook delivery, including its status, reason, and run id.",
@@ -441,17 +427,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Delivery UUID."}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "list_agents",
         summary: "List event-agent definitions.",
-        method: "GET",
-        path: "/api/agents",
+        method: Some("GET"),
+        path: Some("/api/agents"),
         request: None,
         response: "AgentList",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "list_agents",
             title: "List agents",
             description: "List agent definitions, newest first.",
@@ -459,17 +445,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "create_agent",
         summary: "Create an event-agent definition.",
-        method: "POST",
-        path: "/api/agents",
+        method: Some("POST"),
+        path: Some("/api/agents"),
         request: Some("CreateAgent"),
         response: "Agent",
-        status: 201,
-        mcp: McpTool {
+        success_statuses: &[201],
+        mcp: Some(McpTool {
             name: "create_agent",
             title: "Create agent",
             description: "Create an agent definition with a system prompt, tools, and skills.",
@@ -477,17 +463,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: false,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"system_prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"skills":{"type":"array","items":{"type":"string"}},"max_turns":{"type":"integer","minimum":1,"maximum":16}},"required":["name","description","system_prompt","tools","skills"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "get_agent",
         summary: "Read one agent definition.",
-        method: "GET",
-        path: "/api/agents/{name}",
+        method: Some("GET"),
+        path: Some("/api/agents/{name}"),
         request: None,
         response: "Agent",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_agent",
             title: "Get agent",
             description: "Fetch one agent definition by name.",
@@ -495,17 +481,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "update_agent",
         summary: "Update an agent definition.",
-        method: "PATCH",
-        path: "/api/agents/{name}",
+        method: Some("PATCH"),
+        path: Some("/api/agents/{name}"),
         request: Some("UpdateAgent"),
         response: "Agent",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "update_agent",
             title: "Update agent",
             description: "Update an agent's prompt, tools, skills, or turn budget.",
@@ -513,17 +499,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"system_prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"skills":{"type":"array","items":{"type":"string"}},"max_turns":{"type":"integer","minimum":1,"maximum":16}},"required":["name"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "delete_agent",
         summary: "Delete an unreferenced agent definition.",
-        method: "DELETE",
-        path: "/api/agents/{name}",
+        method: Some("DELETE"),
+        path: Some("/api/agents/{name}"),
         request: None,
         response: "Agent",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "delete_agent",
             title: "Delete agent",
             description: "Delete an agent that no trigger references.",
@@ -531,17 +517,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: true,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "list_skills",
         summary: "List reusable skills.",
-        method: "GET",
-        path: "/api/skills",
+        method: Some("GET"),
+        path: Some("/api/skills"),
         request: None,
         response: "SkillList",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "list_skills",
             title: "List skills",
             description: "List skills, newest first.",
@@ -549,17 +535,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "create_skill",
         summary: "Create a reusable skill.",
-        method: "POST",
-        path: "/api/skills",
+        method: Some("POST"),
+        path: Some("/api/skills"),
         request: Some("CreateSkill"),
         response: "Skill",
-        status: 201,
-        mcp: McpTool {
+        success_statuses: &[201],
+        mcp: Some(McpTool {
             name: "create_skill",
             title: "Create skill",
             description: "Create a skill with a description and Markdown body.",
@@ -567,17 +553,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: false,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"}},"required":["name","description","body"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "get_skill",
         summary: "Read one skill.",
-        method: "GET",
-        path: "/api/skills/{name}",
+        method: Some("GET"),
+        path: Some("/api/skills/{name}"),
         request: None,
         response: "Skill",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_skill",
             title: "Get skill",
             description: "Fetch one skill by name.",
@@ -585,17 +571,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "read_skill_file",
         summary: "Read one file of a skill.",
-        method: "GET",
-        path: "/api/skills/{name}/file",
+        method: Some("GET"),
+        path: Some("/api/skills/{name}/file"),
         request: None,
         response: "SkillFileContent",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "read_skill_file",
             title: "Read skill file",
             description: "Read one file of a skill by its path relative to the skill directory, such as SKILL.md or references/tools.md. Absolute paths and `..` are refused.",
@@ -603,17 +589,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string","description":"Relative file path, e.g. SKILL.md."}},"required":["name","path"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "update_skill",
         summary: "Update a skill.",
-        method: "PATCH",
-        path: "/api/skills/{name}",
+        method: Some("PATCH"),
+        path: Some("/api/skills/{name}"),
         request: Some("UpdateSkill"),
         response: "Skill",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "update_skill",
             title: "Update skill",
             description: "Update a skill's description or body.",
@@ -621,17 +607,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "delete_skill",
         summary: "Delete an unreferenced skill.",
-        method: "DELETE",
-        path: "/api/skills/{name}",
+        method: Some("DELETE"),
+        path: Some("/api/skills/{name}"),
         request: None,
         response: "Skill",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "delete_skill",
             title: "Delete skill",
             description: "Delete a skill that no agent references.",
@@ -639,17 +625,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: true,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "list_triggers",
         summary: "List event-to-agent triggers.",
-        method: "GET",
-        path: "/api/triggers",
+        method: Some("GET"),
+        path: Some("/api/triggers"),
         request: None,
         response: "TriggerList",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "list_triggers",
             title: "List triggers",
             description: "List triggers in matching order.",
@@ -657,17 +643,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "create_trigger",
         summary: "Create an event-to-agent trigger.",
-        method: "POST",
-        path: "/api/triggers",
+        method: Some("POST"),
+        path: Some("/api/triggers"),
         request: Some("CreateTrigger"),
         response: "Trigger",
-        status: 201,
-        mcp: McpTool {
+        success_statuses: &[201],
+        mcp: Some(McpTool {
             name: "create_trigger",
             title: "Create trigger",
             description: "Map a provider event and action to an agent and prompt template.",
@@ -675,17 +661,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: false,
             input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"agent":{"type":"string"},"provider":{"type":"string","enum":["forgejo","github"]},"event":{"type":"string","enum":["pull_request","issue","issue_comment","pull_request_comment","push"]},"actions":{"type":"array","items":{"type":"string"}},"repositories":{"type":"array","items":{"type":"string"}},"prompt":{"type":"string"},"enabled":{"type":"boolean"}},"required":["name","agent","provider","event","prompt"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "get_trigger",
         summary: "Read one trigger.",
-        method: "GET",
-        path: "/api/triggers/{id}",
+        method: Some("GET"),
+        path: Some("/api/triggers/{id}"),
         request: None,
         response: "Trigger",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_trigger",
             title: "Get trigger",
             description: "Fetch one trigger by UUID.",
@@ -693,17 +679,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "update_trigger",
         summary: "Update a trigger.",
-        method: "PATCH",
-        path: "/api/triggers/{id}",
+        method: Some("PATCH"),
+        path: Some("/api/triggers/{id}"),
         request: Some("UpdateTrigger"),
         response: "Trigger",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "update_trigger",
             title: "Update trigger",
             description: "Update a trigger's event, agent, actions, repositories, prompt, or flag.",
@@ -711,17 +697,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"agent":{"type":"string"},"provider":{"type":"string","enum":["forgejo","github"]},"event":{"type":"string","enum":["pull_request","issue","issue_comment","pull_request_comment","push"]},"actions":{"type":"array","items":{"type":"string"}},"repositories":{"type":"array","items":{"type":"string"}},"prompt":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "delete_trigger",
         summary: "Delete a trigger.",
-        method: "DELETE",
-        path: "/api/triggers/{id}",
+        method: Some("DELETE"),
+        path: Some("/api/triggers/{id}"),
         request: None,
         response: "Trigger",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "delete_trigger",
             title: "Delete trigger",
             description: "Delete one trigger by UUID.",
@@ -729,17 +715,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: true,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "list_runs",
         summary: "List event-agent runs.",
-        method: "GET",
-        path: "/api/runs",
+        method: Some("GET"),
+        path: Some("/api/runs"),
         request: None,
         response: "RunList",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "list_runs",
             title: "List runs",
             description: "List runs, newest first.",
@@ -747,17 +733,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "get_run",
         summary: "Read one event-agent run.",
-        method: "GET",
-        path: "/api/runs/{id}",
+        method: Some("GET"),
+        path: Some("/api/runs/{id}"),
         request: None,
         response: "Run",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_run",
             title: "Get run",
             description: "Fetch one run with its status, logs, and output.",
@@ -765,17 +751,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "open_workspace",
         summary: "Open the editable checkout for a thread's project.",
-        method: "POST",
-        path: "/api/workspaces",
+        method: Some("POST"),
+        path: Some("/api/workspaces"),
         request: Some("OpenWorkspace"),
         response: "CodeWorkspace",
-        status: 201,
-        mcp: McpTool {
+        success_statuses: &[201],
+        mcp: Some(McpTool {
             name: "open_workspace",
             title: "Open workspace",
             description: "Open an editable checkout of the thread's project repository. Idempotent while the workspace is open. Use the returned id with the other workspace tools.",
@@ -783,17 +769,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"thread_id":{"type":"string","description":"Conversation thread UUID."}},"required":["thread_id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "close_workspace",
         summary: "Close a workspace and remove its checkout.",
-        method: "DELETE",
-        path: "/api/workspaces/{id}",
+        method: Some("DELETE"),
+        path: Some("/api/workspaces/{id}"),
         request: None,
         response: "CodeWorkspace",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "close_workspace",
             title: "Close workspace",
             description: "Close a workspace and remove its checkout. Closing an already closed workspace succeeds.",
@@ -801,17 +787,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"CodeWorkspace UUID."}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "list_workspace_files",
         summary: "List files in a workspace checkout.",
-        method: "GET",
-        path: "/api/workspaces/{id}/files",
+        method: Some("GET"),
+        path: Some("/api/workspaces/{id}/files"),
         request: None,
         response: "CodeWorkspaceListing",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "list_workspace_files",
             title: "List workspace files",
             description: "List files and directories under a path in the workspace checkout. The path is relative to the checkout root and defaults to the root.",
@@ -819,17 +805,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string","description":"Relative directory path; defaults to the root."}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "read_workspace_file",
         summary: "Read a UTF-8 text file from a workspace.",
-        method: "GET",
-        path: "/api/workspaces/{id}/file",
+        method: Some("GET"),
+        path: Some("/api/workspaces/{id}/file"),
         request: None,
         response: "CodeWorkspaceFile",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "read_workspace_file",
             title: "Read workspace file",
             description: "Read a text file from the workspace checkout. Binary, oversized, and out-of-checkout paths are refused.",
@@ -837,17 +823,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string","description":"Relative file path."}},"required":["id","path"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "write_workspace_file",
         summary: "Write a text file into a workspace.",
-        method: "PUT",
-        path: "/api/workspaces/{id}/file",
+        method: Some("PUT"),
+        path: Some("/api/workspaces/{id}/file"),
         request: Some("WriteWorkspaceFile"),
         response: "CodeWorkspaceWriteResult",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "write_workspace_file",
             title: "Write workspace file",
             description: "Write a text file into the workspace checkout, creating parent directories. Refuses paths outside the checkout, .git, symlinks, and oversized content.",
@@ -855,17 +841,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"}},"required":["id","path","content"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "delete_workspace_file",
         summary: "Delete a file or empty directory from a workspace.",
-        method: "DELETE",
-        path: "/api/workspaces/{id}/file",
+        method: Some("DELETE"),
+        path: Some("/api/workspaces/{id}/file"),
         request: None,
         response: "CodeWorkspaceDeletion",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "delete_workspace_file",
             title: "Delete workspace file",
             description: "Delete a file or empty directory from the workspace checkout.",
@@ -873,17 +859,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"required":["id","path"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "get_workspace_diff",
         summary: "Show the workspace changes against its base commit.",
-        method: "GET",
-        path: "/api/workspaces/{id}/diff",
+        method: Some("GET"),
+        path: Some("/api/workspaces/{id}/diff"),
         request: None,
         response: "RepoDiff",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "get_workspace_diff",
             title: "Workspace diff",
             description: "Show modified and untracked paths and a capped unified diff for the workspace checkout. Does not commit or discard anything.",
@@ -891,17 +877,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: true,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "run_workspace_check",
         summary: "Run one bounded check in a workspace.",
-        method: "POST",
-        path: "/api/workspaces/{id}/checks",
+        method: Some("POST"),
+        path: Some("/api/workspaces/{id}/checks"),
         request: Some("RunWorkspaceCheck"),
         response: "CheckResult",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "run_workspace_check",
             title: "Run workspace check",
             description: "Run one of fmt, clippy, or test in the workspace checkout. Returns the exit code and a capped output tail; build output goes outside the checkout.",
@@ -909,17 +895,17 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: false,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"check":{"type":"string","enum":["fmt","clippy","test"]}},"required":["id","check"],"additionalProperties":false}"#,
-        },
+        }),
     },
     Operation {
         id: "publish_workspace",
         summary: "Publish the workspace as a pull request.",
-        method: "POST",
-        path: "/api/workspaces/{id}/publish",
+        method: Some("POST"),
+        path: Some("/api/workspaces/{id}/publish"),
         request: Some("PublishWorkspace"),
         response: "PublishedWorkspace",
-        status: 200,
-        mcp: McpTool {
+        success_statuses: &[200],
+        mcp: Some(McpTool {
             name: "publish_workspace",
             title: "Publish workspace",
             description: "Commit the workspace, push a workbench/ branch, and open or reuse a pull request against main. Never pushes main and never deploys.",
@@ -927,7 +913,25 @@ pub const OPERATIONS: &[Operation] = &[
             destructive: false,
             idempotent: false,
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"body":{"type":"string","description":"Optional pull request body."}},"required":["id","title"],"additionalProperties":false}"#,
-        },
+        }),
+    },
+    Operation {
+        id: "wait_for_attempt",
+        summary: "Wait for an attempt to finish.",
+        method: None,
+        path: None,
+        request: None,
+        response: "Attempt",
+        success_statuses: &[],
+        mcp: Some(McpTool {
+            name: "wait_for_attempt",
+            title: "Wait for attempt",
+            description: "Wait for an attempt to finish. Returns its latest state when it reaches a terminal stage or the timeout elapses; a timeout is not an error.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Attempt UUID returned by submit_attempt."},"timeout_ms":{"type":"integer","minimum":0,"maximum":300000,"description":"Maximum wait in milliseconds; defaults to 60000."}},"required":["id"],"additionalProperties":false}"#,
+        }),
     },
 ];
 
@@ -971,7 +975,8 @@ fn response_schema(name: &str) -> Value {
 }
 
 fn operation_object(operation: &Operation) -> Value {
-    let parameters: Vec<Value> = paths(operation.path)
+    let path = operation.path.expect("HTTP operations have a path");
+    let parameters: Vec<Value> = paths(path)
         .into_iter()
         .map(|name| {
             json!({
@@ -983,29 +988,38 @@ fn operation_object(operation: &Operation) -> Value {
         })
         .collect();
 
-    let mut object = json!({
-        "operationId": operation.id,
-        "summary": operation.summary,
-        "tags": [tag(operation.path)],
-        "parameters": parameters,
-        "responses": {
-            operation.status.to_string(): {
+    let mut responses = Map::new();
+    for status in operation.success_statuses {
+        responses.insert(
+            status.to_string(),
+            json!({
                 "description": "Successful response.",
                 "content": {
                     "application/json": {
                         "schema": response_schema(operation.response),
                     }
                 }
-            },
-            "default": {
-                "description": "Error response.",
-                "content": {
-                    "application/json": {
-                        "schema": response_schema("Error"),
-                    }
+            }),
+        );
+    }
+    responses.insert(
+        "default".into(),
+        json!({
+            "description": "Error response.",
+            "content": {
+                "application/json": {
+                    "schema": response_schema("Error"),
                 }
             }
-        }
+        }),
+    );
+
+    let mut object = json!({
+        "operationId": operation.id,
+        "summary": operation.summary,
+        "tags": [tag(path)],
+        "parameters": parameters,
+        "responses": Value::Object(responses),
     });
 
     if let Some(request) = operation.request {
@@ -1026,10 +1040,13 @@ fn operation_object(operation: &Operation) -> Value {
 pub fn openapi() -> Value {
     let mut document_paths = Map::new();
     for operation in OPERATIONS {
+        let (Some(method), Some(path)) = (operation.method, operation.path) else {
+            continue;
+        };
         let entry = document_paths
-            .entry(operation.path.to_string())
+            .entry(path.to_string())
             .or_insert_with(|| json!({}));
-        entry[operation.method.to_ascii_lowercase()] = operation_object(operation);
+        entry[method.to_ascii_lowercase()] = operation_object(operation);
     }
 
     json!({
@@ -1046,26 +1063,34 @@ pub fn openapi() -> Value {
     })
 }
 
-/// MCP `tools/list` payload derived from [`OPERATIONS`]. The MCP-only
-/// `wait_for_attempt` helper is appended by the server. Every tool carries a
+/// MCP `tools/list` payload derived from [`OPERATIONS`]. Every tool carries a
 /// self-contained output schema and the catalog carries caching hints.
 pub fn mcp_tools() -> Value {
-    let tools: Vec<Value> = OPERATIONS
+    mcp_tools_from(OPERATIONS)
+}
+
+fn mcp_tools_from(operations: &[Operation]) -> Value {
+    let mut names = HashSet::new();
+    let tools: Vec<Value> = operations
         .iter()
-        .map(|operation| {
-            json!({
-                "name": operation.mcp.name,
-                "title": operation.mcp.title,
-                "description": operation.mcp.description,
+        .filter_map(|operation| {
+            let mcp = operation.mcp.as_ref()?;
+            if !names.insert(mcp.name) {
+                return None;
+            }
+            Some(json!({
+                "name": mcp.name,
+                "title": mcp.title,
+                "description": mcp.description,
                 "annotations": {
-                    "readOnlyHint": operation.mcp.read_only,
-                    "destructiveHint": operation.mcp.destructive,
-                    "idempotentHint": operation.mcp.idempotent,
+                    "readOnlyHint": mcp.read_only,
+                    "destructiveHint": mcp.destructive,
+                    "idempotentHint": mcp.idempotent,
                     "openWorldHint": false,
                 },
-                "inputSchema": schema(operation.mcp.input_schema),
+                "inputSchema": schema(mcp.input_schema),
                 "outputSchema": inline_schema(operation.response),
-            })
+            }))
         })
         .collect();
     json!({ "tools": tools, "ttlMs": 300_000, "cacheScope": "public" })
@@ -1924,30 +1949,55 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn operation_ids_methods_paths_and_tools_are_unique() {
+    fn wait_for_attempt_is_declared_in_the_operation_registry() {
+        assert!(
+            OPERATIONS.iter().any(|operation| {
+                operation
+                    .mcp
+                    .as_ref()
+                    .is_some_and(|mcp| mcp.name == "wait_for_attempt")
+            }),
+            "wait_for_attempt must be declared in the shared registry"
+        );
+    }
+
+    #[test]
+    fn operation_ids_and_routes_are_unique_and_surfaces_are_declared() {
         let mut ids = HashSet::new();
         let mut routes = HashSet::new();
-        let mut tools = HashSet::new();
         for operation in OPERATIONS {
             assert!(ids.insert(operation.id), "duplicate id {}", operation.id);
-            assert!(
-                routes.insert((operation.method, operation.path)),
-                "duplicate route {} {}",
-                operation.method,
-                operation.path
-            );
-            assert!(
-                tools.insert(operation.mcp.name),
-                "duplicate tool {}",
-                operation.mcp.name
-            );
             assert!(operation.id.starts_with(|c: char| c.is_ascii_lowercase()));
-            assert!(matches!(
-                operation.method,
-                "GET" | "POST" | "PATCH" | "PUT" | "DELETE"
-            ));
-            assert!(operation.path.starts_with("/api/"));
-            assert!(operation.status >= 200 && operation.status < 300);
+            let has_method = operation.method.is_some();
+            let has_path = operation.path.is_some();
+            assert_eq!(
+                has_method, has_path,
+                "{} must declare both HTTP fields",
+                operation.id
+            );
+            assert!(
+                has_method || operation.mcp.is_some(),
+                "{} has no surface",
+                operation.id
+            );
+            if let (Some(method), Some(path)) = (operation.method, operation.path) {
+                assert!(
+                    routes.insert((method, path)),
+                    "duplicate route {method} {path}"
+                );
+                assert!(matches!(
+                    method,
+                    "GET" | "POST" | "PATCH" | "PUT" | "DELETE"
+                ));
+                assert!(path.starts_with("/api/"));
+                assert!(!operation.success_statuses.is_empty());
+                assert!(operation
+                    .success_statuses
+                    .iter()
+                    .all(|status| (200..300).contains(status)));
+            } else {
+                assert!(operation.success_statuses.is_empty());
+            }
         }
     }
 
@@ -1960,13 +2010,16 @@ mod tests {
             .as_object()
             .expect("components.schemas object");
         for operation in OPERATIONS {
-            let entry = &document["paths"][operation.path];
-            let method = operation.method.to_ascii_lowercase();
+            let (Some(path), Some(http_method)) = (operation.path, operation.method) else {
+                continue;
+            };
+            let entry = &document["paths"][path];
+            let method = http_method.to_ascii_lowercase();
             assert!(
                 entry.get(&method).is_some(),
                 "missing {} {}",
-                operation.method,
-                operation.path
+                http_method,
+                path
             );
             assert_eq!(entry[&method]["operationId"], operation.id);
 
@@ -1979,7 +2032,7 @@ mod tests {
                 assert!(schemas.contains_key(&name), "missing schema {name}");
             }
 
-            let expected_params = paths(operation.path).len();
+            let expected_params = paths(path).len();
             assert_eq!(
                 entry[&method]["parameters"].as_array().unwrap().len(),
                 expected_params
@@ -1989,9 +2042,11 @@ mod tests {
                 assert_eq!(parameter["required"], true);
             }
 
-            assert!(entry[&method]["responses"]
-                .get(operation.status.to_string())
-                .is_some());
+            for status in operation.success_statuses {
+                assert!(entry[&method]["responses"]
+                    .get(status.to_string())
+                    .is_some());
+            }
             if let Some(request) = operation.request {
                 assert_eq!(
                     entry[&method]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
@@ -2007,26 +2062,94 @@ mod tests {
         assert_eq!(tools["ttlMs"], 300_000);
         assert_eq!(tools["cacheScope"], "public");
         let tools = tools["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), OPERATIONS.len());
-        for (tool, operation) in tools.iter().zip(OPERATIONS) {
-            assert_eq!(tool["name"], operation.mcp.name);
-            assert_eq!(tool["title"], operation.mcp.title);
-            assert_eq!(tool["description"], operation.mcp.description);
+        let declared_names: HashSet<_> = OPERATIONS
+            .iter()
+            .filter_map(|operation| operation.mcp.as_ref().map(|mcp| mcp.name))
+            .collect();
+        let listed_names: HashSet<_> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tools.len(), declared_names.len());
+        assert_eq!(listed_names, declared_names);
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            let operation = OPERATIONS
+                .iter()
+                .find(|operation| operation.mcp.as_ref().is_some_and(|mcp| mcp.name == name))
+                .unwrap();
+            let mcp = operation.mcp.as_ref().unwrap();
+            assert_eq!(tool["title"], mcp.title);
+            assert_eq!(tool["description"], mcp.description);
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-            assert_eq!(tool["annotations"]["readOnlyHint"], operation.mcp.read_only);
-            assert_eq!(
-                tool["annotations"]["destructiveHint"],
-                operation.mcp.destructive
-            );
-            assert_eq!(
-                tool["annotations"]["idempotentHint"],
-                operation.mcp.idempotent
-            );
+            assert_eq!(tool["annotations"]["readOnlyHint"], mcp.read_only);
+            assert_eq!(tool["annotations"]["destructiveHint"], mcp.destructive);
+            assert_eq!(tool["annotations"]["idempotentHint"], mcp.idempotent);
             assert_eq!(tool["annotations"]["openWorldHint"], false);
             assert!(tool["outputSchema"].is_object() || tool["outputSchema"].is_array());
             assert_no_component_refs(&tool["outputSchema"]);
         }
+    }
+
+    #[test]
+    fn one_mcp_tool_can_cover_several_operations() {
+        let mcp = || McpTool {
+            name: "shared_tool",
+            title: "Shared tool",
+            description: "One tool covers several operations.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+        };
+        let operations = [
+            Operation {
+                id: "first_operation",
+                summary: "First operation.",
+                method: Some("GET"),
+                path: Some("/api/first"),
+                request: None,
+                response: "Health",
+                success_statuses: &[200],
+                mcp: Some(mcp()),
+            },
+            Operation {
+                id: "second_operation",
+                summary: "Second operation.",
+                method: Some("GET"),
+                path: Some("/api/second"),
+                request: None,
+                response: "Health",
+                success_statuses: &[200],
+                mcp: Some(mcp()),
+            },
+        ];
+        assert_eq!(
+            mcp_tools_from(&operations)["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn operation_object_includes_each_success_status() {
+        let operation = Operation {
+            id: "multi_status",
+            summary: "A response with multiple success statuses.",
+            method: Some("GET"),
+            path: Some("/api/multi-status"),
+            request: None,
+            response: "Health",
+            success_statuses: &[200, 202],
+            mcp: None,
+        };
+        let responses = operation_object(&operation)["responses"].clone();
+        assert!(responses.get("200").is_some());
+        assert!(responses.get("202").is_some());
+        assert!(responses.get("default").is_some());
     }
 
     #[test]

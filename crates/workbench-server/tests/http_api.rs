@@ -831,15 +831,18 @@ async fn openapi_describes_every_registered_operation() {
     assert_eq!(document["info"]["title"], "Workbench API");
 
     for operation in api::OPERATIONS {
-        let method = operation.method.to_ascii_lowercase();
+        let (Some(method), Some(path)) = (operation.method, operation.path) else {
+            continue;
+        };
+        let method = method.to_ascii_lowercase();
         assert!(
-            document["paths"][operation.path].get(&method).is_some(),
+            document["paths"][path].get(&method).is_some(),
             "missing {} {} in openapi",
-            operation.method,
-            operation.path
+            method,
+            path
         );
         assert_eq!(
-            document["paths"][operation.path][&method]["operationId"],
+            document["paths"][path][&method]["operationId"],
             operation.id
         );
     }

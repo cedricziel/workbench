@@ -464,7 +464,7 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
     assert_eq!(messages[1]["id"], 2);
     assert_eq!(
         tools_of(&messages[1]["result"]).len(),
-        api::OPERATIONS.len() + 1
+        api::mcp_tools()["tools"].as_array().unwrap().len()
     );
     assert_eq!(messages[2]["id"], 3);
     assert_eq!(messages[2]["error"]["code"], -32601);
@@ -823,7 +823,10 @@ async fn initialize_is_answered_with_method_not_found_over_http() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(tools_of(&listed["result"]).len(), api::OPERATIONS.len() + 1);
+    assert_eq!(
+        tools_of(&listed["result"]).len(),
+        api::mcp_tools()["tools"].as_array().unwrap().len()
+    );
 }
 
 #[tokio::test]
@@ -861,7 +864,10 @@ async fn http_transport_is_stateless_and_matches_stdio() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(tools_of(&listed["result"]).len(), api::OPERATIONS.len() + 1);
+    assert_eq!(
+        tools_of(&listed["result"]).len(),
+        api::mcp_tools()["tools"].as_array().unwrap().len()
+    );
     assert_eq!(listed["result"]["ttlMs"], 300_000);
     assert_eq!(listed["result"]["cacheScope"], "public");
     let catalog = Toolset::new(server.factory.clone()).tools();
