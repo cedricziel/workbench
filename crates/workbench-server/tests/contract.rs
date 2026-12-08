@@ -3,6 +3,7 @@ mod common;
 use axum::http::{Method, StatusCode};
 use common::*;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use workbench_core::api;
 use workbench_server::mcp::Toolset;
 
@@ -26,12 +27,11 @@ fn operation(id: &str) -> &'static api::Operation {
 }
 
 fn assert_status(actual: StatusCode, operation: &api::Operation) {
-    assert_eq!(
-        actual.as_u16(),
-        operation.status,
+    assert!(
+        operation.success_statuses.contains(&actual.as_u16()),
         "{} {} returned {actual}",
-        operation.method,
-        operation.path
+        operation.method.unwrap(),
+        operation.path.unwrap()
     );
 }
 
@@ -49,33 +49,35 @@ async fn registry_operations_exist_on_http_mcp_and_openapi() {
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect();
 
-    for operation in api::OPERATIONS {
-        let method = operation.method.to_ascii_lowercase();
-        assert!(
-            document["paths"][operation.path].get(&method).is_some(),
-            "operation {} missing from openapi",
-            operation.id
-        );
-        assert!(
-            tool_names.iter().any(|name| name == operation.mcp.name),
-            "operation {} missing from MCP tools",
-            operation.id
-        );
-    }
-
-    let extras: Vec<&String> = tool_names
+    let distinct_tool_names: HashSet<_> = api::OPERATIONS
         .iter()
-        .filter(|name| {
-            !api::OPERATIONS
-                .iter()
-                .any(|op| op.mcp.name == name.as_str())
-        })
+        .filter_map(|operation| operation.mcp.as_ref().map(|mcp| mcp.name))
         .collect();
+    let listed_tool_names: HashSet<_> = tool_names.iter().map(String::as_str).collect();
     assert_eq!(
-        extras,
-        vec!["wait_for_attempt"],
-        "only wait_for_attempt may be MCP-only"
+        tool_names.len(),
+        listed_tool_names.len(),
+        "MCP lists a tool more than once"
     );
+    assert_eq!(listed_tool_names, distinct_tool_names);
+    for operation in api::OPERATIONS {
+        if let (Some(method), Some(path)) = (operation.method, operation.path) {
+            assert!(
+                document["paths"][path]
+                    .get(method.to_ascii_lowercase())
+                    .is_some(),
+                "HTTP operation {} missing from openapi",
+                operation.id
+            );
+        }
+        if let Some(mcp) = operation.mcp.as_ref() {
+            assert!(
+                listed_tool_names.contains(mcp.name),
+                "operation {} missing from MCP tools",
+                operation.id
+            );
+        }
+    }
 }
 
 #[tokio::test]

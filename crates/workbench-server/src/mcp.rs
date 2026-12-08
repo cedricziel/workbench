@@ -2206,30 +2206,5 @@ fn tool_error(message: impl Into<String>) -> Value {
 }
 
 fn tools() -> Value {
-    let mut inventory = api::mcp_tools();
-    let wait = json!({
-        "name": api::WAIT_FOR_ATTEMPT.name,
-        "title": api::WAIT_FOR_ATTEMPT.title,
-        "description": api::WAIT_FOR_ATTEMPT.description,
-        "annotations": {
-            "readOnlyHint": true,
-            "destructiveHint": false,
-            "idempotentHint": true,
-            "openWorldHint": false
-        },
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "id": { "type": "string", "description": "Attempt UUID returned by submit_attempt." },
-                "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Maximum wait in milliseconds; defaults to 60000." }
-            },
-            "required": ["id"],
-            "additionalProperties": false
-        },
-        "outputSchema": api::inline_schema("Attempt")
-    });
-    if let Some(list) = inventory.get_mut("tools").and_then(Value::as_array_mut) {
-        list.push(wait);
-    }
-    inventory
+    api::mcp_tools()
 }

@@ -263,21 +263,18 @@ fn area(path: &str) -> &'static str {
 }
 
 fn render_tools() -> String {
-    let mut entries: Vec<ToolEntry> = api::OPERATIONS
+    let entries: Vec<ToolEntry> = api::OPERATIONS
         .iter()
-        .map(|operation| ToolEntry {
-            name: operation.mcp.name,
-            title: operation.mcp.title,
-            description: operation.mcp.description,
-            area: area(operation.path),
+        .filter_map(|operation| {
+            let mcp = operation.mcp.as_ref()?;
+            Some(ToolEntry {
+                name: mcp.name,
+                title: mcp.title,
+                description: mcp.description,
+                area: operation.path.map(area).unwrap_or("Projects and attempts"),
+            })
         })
         .collect();
-    entries.push(ToolEntry {
-        name: api::WAIT_FOR_ATTEMPT.name,
-        title: api::WAIT_FOR_ATTEMPT.title,
-        description: api::WAIT_FOR_ATTEMPT.description,
-        area: "Projects and attempts",
-    });
 
     let mut out = String::from(
         "# Tool reference\n\nGenerated from the factory's operation registry. Every tool \
@@ -468,13 +465,15 @@ mod tests {
     fn generated_references_cover_the_code_they_describe() {
         let tools = builtin_file(ROUTER, "references/tools.md").unwrap();
         for operation in api::OPERATIONS {
+            let Some(mcp) = operation.mcp.as_ref() else {
+                continue;
+            };
             assert!(
-                tools.contains(&format!("`{}`", operation.mcp.name)),
+                tools.contains(&format!("`{}`", mcp.name)),
                 "{}",
                 operation.id
             );
         }
-        assert!(tools.contains("`wait_for_attempt`"));
 
         let agent_tools = builtin_file("event-agents", "references/agent-tools.md").unwrap();
         for tool in AGENT_TOOLS {
@@ -492,7 +491,13 @@ mod tests {
     #[test]
     fn every_registry_operation_lands_in_a_listed_area() {
         for operation in api::OPERATIONS {
-            assert!(AREAS.contains(&area(operation.path)), "{}", operation.id);
+            if operation.mcp.is_some() {
+                assert!(
+                    AREAS.contains(&operation.path.map(area).unwrap_or("Projects and attempts")),
+                    "{}",
+                    operation.id
+                );
+            }
         }
     }
 
@@ -555,8 +560,7 @@ mod tests {
             for tool in tool_mentions(&text) {
                 let known = api::OPERATIONS
                     .iter()
-                    .any(|operation| operation.mcp.name == tool)
-                    || tool == api::WAIT_FOR_ATTEMPT.name
+                    .any(|operation| operation.mcp.as_ref().is_some_and(|mcp| mcp.name == tool))
                     || AGENT_TOOLS.contains(&tool);
                 assert!(known, "{skill}/{path} mentions unknown tool `{tool}`");
                 mentions += 1;

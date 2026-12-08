@@ -630,9 +630,12 @@ fn text_of(content: &[ChatPart]) -> String {
 }
 
 fn requires_approval(name: &str) -> bool {
-    api::OPERATIONS
-        .iter()
-        .any(|operation| operation.mcp.name == name && !operation.mcp.read_only)
+    api::OPERATIONS.iter().any(|operation| {
+        operation
+            .mcp
+            .as_ref()
+            .is_some_and(|mcp| mcp.name == name && !mcp.read_only)
+    })
 }
 
 fn find_call<'a>(transcript: &'a mut ChatTranscript, call_id: &str) -> Option<&'a mut ChatPart> {
