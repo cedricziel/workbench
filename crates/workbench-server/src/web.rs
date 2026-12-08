@@ -24,10 +24,11 @@ use uuid::Uuid;
 use workbench_core::{
     Actor, AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
     CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
-    CodeWorkspaceWriteResult, ConversationStore, Delivery, Error, Factory, Forge, Manifest,
-    Priority, PublicView, PublishedEvent, PublishedWorkspace, RepoDiff, Role, Run, Skill,
-    SkillFileContent, SkillPatch, StagePatch, Store, Thread, ThreadDetail, ThreadId, Trigger,
-    TriggerPatch, WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch,
+    CodeWorkspaceWriteResult, ConversationStore, CreatedApiToken, CreatedInvite, Delivery, Error,
+    Factory, Forge, Manifest, Priority, PublicView, PublishedEvent, PublishedWorkspace, RepoDiff,
+    Role, Run, Skill, SkillFileContent, SkillPatch, StagePatch, Store, Thread, ThreadDetail,
+    ThreadId, Trigger, TriggerPatch, WebhookEventKind, WebhookProvider, WebhookRequest,
+    WorkItemInput, WorkItemPatch,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -91,6 +92,17 @@ pub fn router(state: AppState) -> Router {
             "/api/orgs/{org_id}/members/{subject}",
             patch(update_member).delete(remove_member),
         )
+        .route(
+            "/api/orgs/{org_id}/invites",
+            post(create_invite).get(list_invites),
+        )
+        .route(
+            "/api/orgs/{org_id}/invites/{invite_id}",
+            delete(delete_invite),
+        )
+        .route("/api/invites/{token}/accept", post(accept_invite))
+        .route("/api/tokens", post(create_token).get(list_tokens))
+        .route("/api/tokens/{id}", delete(delete_token))
         .route("/otlp/v1/traces", post(crate::relay::traces))
         .route("/otlp/v1/logs", post(crate::relay::logs))
         .route("/api/events", get(events))
@@ -609,6 +621,102 @@ async fn remove_member(
         .await?
     {
         return Err(ApiError::NotFound(format!("member not found: {subject}")));
+    }
+    Ok(Json(json!({"deleted": true})))
+}
+
+async fn create_invite(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<CreatedInvite>), ApiError> {
+    let id = parse_uuid(&org_id, "org")?;
+    let object = body_object(extract_body(body)?)?;
+    reject_unknown(&object, &["role"])?;
+    let role = match object.get("role") {
+        None => Role::Member,
+        Some(Value::String(value)) => Role::parse(value)
+            .filter(|role| *role != Role::Owner)
+            .ok_or_else(|| ApiError::BadRequest("invite role must be member or admin".into()))?,
+        Some(_) => return Err(ApiError::BadRequest("`role` must be a string".into())),
+    };
+    let invite = state.store.create_invite(id, &actor.subject, role).await?;
+    Ok((StatusCode::CREATED, Json(invite)))
+}
+
+async fn list_invites(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_uuid(&org_id, "org")?;
+    Ok(Json(json!(
+        state.store.list_invites(id, &actor.subject).await?
+    )))
+}
+
+async fn delete_invite(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath((org_id, invite_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let org_id = parse_uuid(&org_id, "org")?;
+    let invite_id = parse_uuid(&invite_id, "invite")?;
+    if !state
+        .store
+        .revoke_invite(org_id, &actor.subject, invite_id)
+        .await?
+    {
+        return Err(ApiError::NotFound(format!("invite not found: {invite_id}")));
+    }
+    Ok(Json(json!({"deleted": true})))
+}
+
+async fn accept_invite(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(token): AxumPath<String>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let membership = state
+        .store
+        .redeem_invite(&token, &actor.subject, &actor.username)
+        .await?;
+    Ok((StatusCode::CREATED, Json(json!(membership))))
+}
+
+async fn create_token(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<CreatedApiToken>), ApiError> {
+    let object = body_object(extract_body(body)?)?;
+    reject_unknown(&object, &["name"])?;
+    let name = required_string(&object, "name")?;
+    let token = state
+        .store
+        .create_api_token(&actor.subject, &actor.username, &name)
+        .await?;
+    Ok((StatusCode::CREATED, Json(token)))
+}
+
+async fn list_tokens(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!(
+        state.store.list_api_tokens(&actor.subject).await?
+    )))
+}
+
+async fn delete_token(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = parse_uuid(&id, "token")?;
+    if !state.store.revoke_api_token(&actor.subject, id).await? {
+        return Err(ApiError::NotFound(format!("token not found: {id}")));
     }
     Ok(Json(json!({"deleted": true})))
 }
@@ -2113,6 +2221,7 @@ pub enum ApiError {
     NotFound(String),
     Forbidden(String),
     Conflict(String),
+    Gone(String),
     Internal(String),
 }
 
@@ -2136,8 +2245,11 @@ impl From<Error> for ApiError {
                 ApiError::NotFound(format!("workspace not found: {id}"))
             }
             Error::OrgNotFound(id) => ApiError::NotFound(format!("org not found: {id}")),
+            Error::InviteNotFound(id) => ApiError::NotFound(format!("invite not found: {id}")),
+            Error::InviteTokenNotFound => ApiError::NotFound("invite not found".into()),
             Error::Forbidden(message) => ApiError::Forbidden(message),
             Error::Conflict(message) => ApiError::Conflict(message),
+            Error::Gone(message) => ApiError::Gone(message),
             Error::InvalidRequest(message) => ApiError::BadRequest(message),
             other => ApiError::Internal(other.to_string()),
         }
@@ -2151,6 +2263,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
+            ApiError::Gone(message) => (StatusCode::GONE, message),
             ApiError::Internal(message) => {
                 tracing::error!(error = %message, "request failed");
                 (
