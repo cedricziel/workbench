@@ -49,6 +49,7 @@ fn harness() -> Harness {
 
     let router = Router::new()
         .route("/items/{id}", get(|| async { "ok" }))
+        .route("/api/invites/{token}/accept", post(|| async { "ok" }))
         .route("/private", get(|| async { "secret" }))
         .route("/boom", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }))
         .route("/otlp/v1/traces", post(|| async { StatusCode::ACCEPTED }))
@@ -102,7 +103,7 @@ async fn span_is_named_after_the_route_template() {
             .map(|kv| kv.value.to_string())
     };
     assert_eq!(attribute("http.route").as_deref(), Some("/items/{id}"));
-    assert_eq!(attribute("url.path").as_deref(), Some("/items/42"));
+    assert_eq!(attribute("url.path").as_deref(), Some("/items/{id}"));
     assert_eq!(
         attribute("http.response.status_code").as_deref(),
         Some("200")
@@ -199,4 +200,31 @@ async fn request_duration_is_recorded_per_route_and_status() {
     assert!(attributes.contains(&"http.route=/items/{id}".to_string()));
     assert!(attributes.contains(&"http.request.method=GET".to_string()));
     assert!(attributes.contains(&"http.response.status_code=200".to_string()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn invite_token_is_not_recorded_in_http_spans() {
+    let harness = harness();
+    let token = "raw-invite-secret";
+    assert_eq!(
+        harness
+            .send(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/invites/{token}/accept"))
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await,
+        StatusCode::OK
+    );
+
+    let spans = harness.finished();
+    assert_eq!(spans.len(), 1);
+    let span = &spans[0];
+    assert_eq!(span.name, "POST /api/invites/{token}/accept");
+    assert!(span
+        .attributes
+        .iter()
+        .all(|attribute| { !attribute.value.to_string().contains(token) }));
 }
