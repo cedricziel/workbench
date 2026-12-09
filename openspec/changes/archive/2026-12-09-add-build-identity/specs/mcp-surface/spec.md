@@ -7,9 +7,9 @@ The commit and build time come from the `GIT_SHA` and `BUILD_TIME` build
 arguments and SHALL be `unknown` when they are absent or empty. The display
 version SHALL be `<crate version>+<first 7 characters of the commit>`, or the
 plain crate version when the commit is `unknown`. MCP `server_info` and the
-`/mcp/server-card` `version` SHALL report the display version. The `ETag` of
-the Server Card, the AI Catalog, and the protected-resource metadata SHALL be
-the display version in double quotes, so it changes whenever the commit does.
+`/mcp/server-card` `version` SHALL report the display version. The `ETag` of the
+Server Card and AI Catalog SHALL be the display version in double quotes, so it
+changes whenever the commit does.
 
 #### Scenario: The ETag follows the commit
 
@@ -59,8 +59,8 @@ result.
 
 - **WHEN** an MCP client calls `get_health`
 - **THEN** the result is not an error
-- **AND** its text content reports status `ok`, a live project count, an
-  attempt count, and the version, commit, and build time
+- **AND** its text content reports status `ok`, the live project and attempt
+  counts, and the version, commit, and build time
 
 #### Scenario: Read health over HTTP
 
@@ -73,13 +73,15 @@ result.
 The server SHALL publish a Server Card at `GET /mcp/server-card` with media type
 `application/mcp-server-card+json`. The card SHALL include the Server Card
 `$schema`, a reverse-DNS `name`, title, description, the display version,
-repository, and a `streamable-http` remote whose absolute URL is derived from the
-request host and `X-Forwarded-Proto` and whose `supportedProtocolVersions` is
-`["2026-07-28"]`. The card SHALL NOT enumerate primitives. The response SHALL
-include `Access-Control-Allow-Origin: *`, `Cache-Control: public, max-age=3600`,
-and an `ETag`; a matching `If-None-Match` SHALL return `304`. The server SHALL
-also serve `/.well-known/ai-catalog.json` linking to the card. Both endpoints
-SHALL remain public when authentication is enabled.
+repository, and a `streamable-http` remote whose absolute URL is derived from the request host and
+`X-Forwarded-Proto` and whose `supportedProtocolVersions` is `["2026-07-28"]`.
+The card SHALL NOT enumerate primitives. The response SHALL include
+`Access-Control-Allow-Origin: *`, `Cache-Control: public, max-age=3600`, and an
+`ETag`; a matching `If-None-Match` SHALL return `304`. The server SHALL also
+serve `/.well-known/ai-catalog.json` linking to the card. Both endpoints SHALL
+remain public when authentication is enabled. The ETag for each endpoint SHALL
+be the display version in double quotes and SHALL change whenever the commit
+changes.
 
 #### Scenario: Fetch the server card
 
@@ -99,3 +101,5 @@ SHALL remain public when authentication is enabled.
 - **WHEN** a client requests `/.well-known/ai-catalog.json`
 - **THEN** the entry type is `application/mcp-server-card+json`
 - **AND** its URL points at `/mcp/server-card`
+
+
