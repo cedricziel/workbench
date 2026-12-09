@@ -87,6 +87,7 @@ export default function App() {
   const previousOrgId = useRef("");
   const [identity, setIdentity] = useState<Identity | null>(null);
   const [discoveryUnapproved, setDiscoveryUnapproved] = useState(false);
+  const discoveryRefreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [destination, setDestination] = useState<Destination>(
     () => readLocation().destination,
   );
@@ -122,7 +123,23 @@ export default function App() {
     }
   }, [projectId]);
 
+  const refreshDiscoveryAfterChatWrite = useCallback(() => {
+    if (discoveryRefreshTimer.current) clearTimeout(discoveryRefreshTimer.current);
+    discoveryRefreshTimer.current = setTimeout(() => {
+      discoveryRefreshTimer.current = null;
+      void refreshDiscoveryStatus();
+    }, 250);
+  }, [refreshDiscoveryStatus]);
+
+  useEffect(() => () => {
+    if (discoveryRefreshTimer.current) clearTimeout(discoveryRefreshTimer.current);
+  }, []);
+
   useEffect(() => {
+    if (discoveryRefreshTimer.current) {
+      clearTimeout(discoveryRefreshTimer.current);
+      discoveryRefreshTimer.current = null;
+    }
     void refreshDiscoveryStatus();
   }, [refreshDiscoveryStatus]);
 
@@ -376,7 +393,7 @@ export default function App() {
             >
               Discovery
               {discoveryUnapproved ? (
-                <span className="rail-marker" aria-label="unapproved changes" />
+                <span className="rail-marker" title="Unapproved changes">Unapproved</span>
               ) : null}
             </button>
             <button
@@ -448,7 +465,7 @@ export default function App() {
             ) : destination === "attempts" ? (
               <AttemptsPage attemptId={attemptId} />
             ) : (
-              <ChatPage onDiscoveryChanged={() => void refreshDiscoveryStatus()} />
+              <ChatPage onDiscoveryChanged={refreshDiscoveryAfterChatWrite} />
             )}
           </main>
         </div>

@@ -80,6 +80,22 @@ function renderPage(
   return { ...view, fetchMock };
 }
 
+function renderPageForProject(projectId: string) {
+  const selectedProject = { ...project, id: projectId, name: projectId };
+  const live: LiveContextValue = {
+    projects: [], attempts: {}, deleted: new Set(), loaded: true, error: null,
+    connected: true, refreshProjects: async () => {}, rememberProject: () => {},
+    clearError: () => {}, subscribe: () => () => {},
+  };
+  return render(
+    <LiveStateContext.Provider value={live}>
+      <ShellContext.Provider value={{ projectId, projects: [selectedProject], selectProject: () => {} }}>
+        <DiscoveryPage onUnapprovedChange={() => {}} />
+      </ShellContext.Provider>
+    </LiveStateContext.Provider>,
+  );
+}
+
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Discovery destination", () => {
@@ -94,6 +110,17 @@ describe("Discovery destination", () => {
     expect(screen.queryByText("Unapproved changes")).not.toBeInTheDocument();
   });
 
+  it("does not show a missing approver as null", async () => {
+    renderPage({
+      ...approved,
+      newest_approved_revision: { ...revision, approved_by: null },
+      newest_revision: { ...revision, approved_by: null },
+    });
+
+    expect(await screen.findByText(/Revision 1 approved ·/)).toBeInTheDocument();
+    expect(screen.queryByText(/approved by null/)).not.toBeInTheDocument();
+  });
+
   it("marks an edited working set and approves it with the HTTP action", async () => {
     const unapproved = { ...approved, stories: [...approved.stories, { ...story, id: "story-2", title: "Pay by card" }] };
     const { fetchMock } = renderPage(unapproved);
@@ -106,6 +133,109 @@ describe("Discovery destination", () => {
       expect.objectContaining({ method: "POST" }),
     ));
     expect(await screen.findByText("Approved as revision 1")).toBeInTheDocument();
+  });
+
+  it("reloads the working set after approval", async () => {
+    const unapproved = { ...approved, stories: [...approved.stories, { ...story, id: "story-2", title: "Pay by card" }] };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/discovery")) {
+        return new Response(JSON.stringify(fetchMock.mock.calls.filter(([call]) => String(call).endsWith("/discovery")).length === 1 ? unapproved : approved));
+      }
+      if (url.endsWith("/personas")) return new Response(JSON.stringify([persona]));
+      if (url.endsWith("/discovery/revisions") && init?.method === "POST") {
+        return new Response(JSON.stringify(revision), { status: 201 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const live: LiveContextValue = {
+      projects: [], attempts: {}, deleted: new Set(), loaded: true, error: null,
+      connected: true, refreshProjects: async () => {}, rememberProject: () => {},
+      clearError: () => {}, subscribe: () => () => {},
+    };
+    render(
+      <LiveStateContext.Provider value={live}>
+        <ShellContext.Provider value={{ projectId: project.id, projects: [project], selectProject: () => {} }}>
+          <DiscoveryPage onUnapprovedChange={() => {}} />
+        </ShellContext.Provider>
+      </LiveStateContext.Provider>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Approve working set" }));
+
+    await screen.findByText("Approved as revision 1");
+    await waitFor(() => expect(screen.queryByText("Pay by card")).not.toBeInTheDocument());
+    expect(fetchMock.mock.calls.filter(([call]) => String(call).endsWith("/discovery"))).toHaveLength(2);
+  });
+
+  it("ignores a slow response after switching projects", async () => {
+    let resolveFirst!: (response: Response) => void;
+    const firstDiscovery = new Promise<Response>((resolve) => { resolveFirst = resolve; });
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/projects/project-1/discovery") return firstDiscovery;
+      if (url.endsWith("/discovery")) {
+        const secondProject = {
+          ...approved,
+          roster: [{ ...rosterEntry, persona: { ...rosterEntry.persona, name: "Project Two Persona" } }],
+          stories: [], jobs: [], newest_revision: null, newest_approved_revision: null,
+        };
+        return Promise.resolve(new Response(JSON.stringify(secondProject)));
+      }
+      return Promise.resolve(new Response(JSON.stringify([])));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const view = renderPageForProject("project-1");
+    view.rerender(
+      <LiveStateContext.Provider value={{
+        projects: [], attempts: {}, deleted: new Set(), loaded: true, error: null,
+        connected: true, refreshProjects: async () => {}, rememberProject: () => {},
+        clearError: () => {}, subscribe: () => () => {},
+      }}>
+        <ShellContext.Provider value={{ projectId: "project-2", projects: [{ ...project, id: "project-2", name: "project-2" }], selectProject: () => {} }}>
+          <DiscoveryPage onUnapprovedChange={() => {}} />
+        </ShellContext.Provider>
+      </LiveStateContext.Provider>,
+    );
+    expect(await screen.findByText("Project Two Persona")).toBeInTheDocument();
+    resolveFirst(new Response(JSON.stringify(approved)));
+    await waitFor(() => expect(screen.queryByText("Dana pinned")).not.toBeInTheDocument());
+    expect(fetchMock.mock.calls.some(([url]) => url === "/api/projects/project-1/discovery")).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => url === "/api/projects/project-2/discovery")).toBe(true);
+  });
+
+  it("offers retry and keeps approval disabled after a load error", async () => {
+    let discoveryAttempts = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/discovery")) {
+        discoveryAttempts += 1;
+        return discoveryAttempts === 1
+          ? new Response(JSON.stringify({ error: "temporarily unavailable" }), { status: 503 })
+          : new Response(JSON.stringify(approved));
+      }
+      if (url.endsWith("/personas")) return new Response(JSON.stringify([persona]));
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const live: LiveContextValue = {
+      projects: [], attempts: {}, deleted: new Set(), loaded: true, error: null,
+      connected: true, refreshProjects: async () => {}, rememberProject: () => {},
+      clearError: () => {}, subscribe: () => () => {},
+    };
+    render(
+      <LiveStateContext.Provider value={live}>
+        <ShellContext.Provider value={{ projectId: project.id, projects: [project], selectProject: () => {} }}>
+          <DiscoveryPage onUnapprovedChange={() => {}} />
+        </ShellContext.Provider>
+      </LiveStateContext.Provider>,
+    );
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("temporarily unavailable");
+    expect(screen.getByRole("button", { name: "Approve working set" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Open a tab")).toBeInTheDocument();
   });
 
   it("reports when approval reuses an existing revision", async () => {

@@ -380,11 +380,7 @@ function operationRows(args: unknown): { type: string; target: string }[] | null
   if (!isRecord(args) || !Array.isArray(args.operations)) return null;
   const rows = args.operations.map((item) => {
     if (!isRecord(item) || typeof item.type !== "string") return null;
-    const values = isRecord(item.arguments)
-      ? item.arguments
-      : isRecord(item.args)
-        ? item.args
-        : {};
+    const values = isRecord(item.arguments) ? item.arguments : {};
     const target = [values.name, values.title, values.situation, values.id, values.persona_id]
       .find((value) => typeof value === "string" && value.length > 0);
     return { type: item.type, target: typeof target === "string" ? target : "working set" };
@@ -412,6 +408,9 @@ export function DiscoveryTool(props: ToolProps) {
 
   if (props.isError) {
     const decision = props.approval?.approved === false ? "The batch was denied." : null;
+    const failedIndex = isRecord(props.result) && Number.isInteger(props.result.index)
+      ? props.result.index as number
+      : null;
     return (
       <div className="tool-card tool-error" role="alert">
         <div className="tool-head">
@@ -420,13 +419,15 @@ export function DiscoveryTool(props: ToolProps) {
         </div>
         {decision ? <p>{decision}</p> : null}
         <p className="failure">{errorMessage(props.result) ?? "The discovery tool failed."}</p>
-        {rows ? <OperationList rows={rows} /> : null}
+        {rows ? <OperationList rows={rows} failedIndex={failedIndex} /> : null}
       </div>
     );
   }
   if (props.result === undefined && props.toolName !== "write_discovery") {
     return <RunningCard toolName={props.toolName} args={props.args} />;
   }
+  const pending = props.approval && props.approval.approved === undefined && props.result === undefined;
+  if (pending && !rows) return <ApprovalCard {...props} />;
   if (readTool) {
     if (props.result === undefined) return <RunningCard toolName={props.toolName} args={props.args} />;
     if (props.toolName === "get_discovery" && isRecord(props.result)) {
@@ -444,7 +445,6 @@ export function DiscoveryTool(props: ToolProps) {
   }
 
   if (!rows) return <ToolFallback {...props} />;
-  const pending = props.approval && props.approval.approved === undefined && props.result === undefined;
   if (pending) {
     return (
       <Card title="Approve write_discovery" tone="running">
@@ -456,14 +456,6 @@ export function DiscoveryTool(props: ToolProps) {
             <button type="button" className="stop" onClick={() => props.respondToApproval?.({ approved: false })}>Deny</button>
           </div>
         ) : null}
-      </Card>
-    );
-  }
-  if (props.approval?.approved === false && props.result === undefined) {
-    return (
-      <Card title="write_discovery" tone="denied">
-        <p>Denied. No changes were applied.</p>
-        <OperationList rows={rows} />
       </Card>
     );
   }
@@ -484,10 +476,22 @@ export function DiscoveryTool(props: ToolProps) {
   );
 }
 
-function OperationList({ rows }: { rows: { type: string; target: string }[] }) {
+function OperationList({
+  rows,
+  failedIndex = null,
+}: {
+  rows: { type: string; target: string }[];
+  failedIndex?: number | null;
+}) {
   return (
     <ul className="discovery-operation-list">
-      {rows.map((row, index) => <li key={`${row.type}-${index}`}><strong>{row.type.replaceAll("_", " ")}</strong><span>{row.target}</span></li>)}
+      {rows.map((row, index) => (
+        <li key={`${row.type}-${index}`}>
+          <strong>{row.type.replaceAll("_", " ")}</strong>
+          <span>{row.target}</span>
+          {failedIndex === index ? <span className="stage failed">failed</span> : null}
+        </li>
+      ))}
     </ul>
   );
 }

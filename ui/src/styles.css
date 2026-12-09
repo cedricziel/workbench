@@ -651,14 +651,24 @@ main {
 }
 
 .stage.deployed,
-.stage.running {
+.stage.running,
+.stage.allowed {
   color: var(--accent);
   border-color: var(--accent);
 }
 
-.stage.failed {
+.stage.allowed {
+  background: var(--accent-soft);
+}
+
+.stage.failed,
+.stage.denied {
   color: var(--danger);
   border-color: var(--danger);
+}
+
+.stage.denied {
+  background: var(--st-failed-bg);
 }
 
 .stage.queued,
@@ -1072,12 +1082,14 @@ pre {
 
 .rail-marker {
   display: inline-block;
-  width: 0.45rem;
-  height: 0.45rem;
   margin-left: 0.45rem;
+  padding: 0.08rem 0.3rem;
   vertical-align: middle;
-  border-radius: 50%;
+  border-radius: var(--r-pill);
   background: var(--accent);
+  color: var(--accent-text);
+  font-size: var(--fs-label);
+  font-weight: 600;
 }
 
 .discovery-page {

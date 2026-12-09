@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   approveDiscovery,
   getDiscovery,
@@ -27,11 +27,18 @@ export function DiscoveryPage({
   const [loading, setLoading] = useState(false);
   const [approving, setApproving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const requestId = useRef(0);
+  const approvingRef = useRef(false);
+  const currentProjectId = useRef(projectId);
+  currentProjectId.current = projectId;
 
   const load = useCallback(async () => {
+    const loadId = ++requestId.current;
     if (!projectId) {
       setDiscovery(null);
       setPersonas([]);
+      setError(null);
+      setLoading(false);
       onUnapprovedChange?.(false);
       return;
     }
@@ -41,21 +48,35 @@ export function DiscoveryPage({
         getDiscovery(projectId),
         project?.org_id ? listPersonas(project.org_id).catch(() => []) : [],
       ]);
+      if (requestId.current !== loadId) return;
       setDiscovery(current);
       setPersonas(currentPersonas);
       setError(null);
       onUnapprovedChange?.(isUnapproved(current));
     } catch (failure) {
+      if (requestId.current !== loadId) return;
       setError(
         failure instanceof Error ? failure.message : "failed to load discovery",
       );
     } finally {
-      setLoading(false);
+      if (requestId.current === loadId) setLoading(false);
     }
   }, [onUnapprovedChange, project?.org_id, projectId]);
 
   useEffect(() => {
+    requestId.current += 1;
+    setDiscovery(null);
+    setPersonas([]);
+    setError(null);
+    setNotice(null);
+    setLoading(Boolean(projectId));
+    setApproving(false);
+    approvingRef.current = false;
+    if (!projectId) onUnapprovedChange?.(false);
     void load();
+    return () => {
+      requestId.current += 1;
+    };
   }, [load]);
 
   const latestVersions = useMemo(
@@ -77,26 +98,27 @@ export function DiscoveryPage({
   const approvedRevision = discovery?.newest_approved_revision ?? null;
 
   const approve = async () => {
-    if (!projectId || !hasRecords) return;
+    if (!projectId || !hasRecords || error || loading || approvingRef.current) return;
+    const approvedProjectId = projectId;
+    approvingRef.current = true;
     setApproving(true);
     setNotice(null);
     try {
       const result = await approveDiscovery(projectId);
-      setNotice(
-        result.created
-          ? `Approved as revision ${result.revision.counter}`
-          : `Already approved as revision ${result.revision.counter}`,
-      );
-      setDiscovery((current) => current ? {
-        ...current,
-        newest_revision: result.revision,
-        newest_approved_revision: result.revision,
-      } : current);
-      setError(null);
-      onUnapprovedChange?.(false);
+      if (currentProjectId.current === approvedProjectId) {
+        setNotice(
+          result.created
+            ? `Approved as revision ${result.revision.counter}`
+            : `Already approved as revision ${result.revision.counter}`,
+        );
+        await load();
+      }
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "approval failed");
+      if (currentProjectId.current === approvedProjectId) {
+        setError(failure instanceof Error ? failure.message : "approval failed");
+      }
     } finally {
+      approvingRef.current = false;
       setApproving(false);
     }
   };
@@ -128,13 +150,18 @@ export function DiscoveryPage({
           type="button"
           className="primary"
           onClick={() => void approve()}
-          disabled={!hasRecords || !unapproved || approving || loading}
+          disabled={!hasRecords || !unapproved || approving || loading || Boolean(error)}
         >
           {approving ? "Approving…" : "Approve working set"}
         </button>
       </div>
 
-      {error ? <p className="banner" role="alert">{error}</p> : null}
+      {error ? (
+        <div className="banner" role="alert">
+          <span>{error}</span>
+          <button type="button" className="ghost" onClick={() => void load()}>Retry</button>
+        </div>
+      ) : null}
       {notice ? <p className="discovery-notice" role="status">{notice}</p> : null}
 
       {loading && !discovery ? <p className="muted">Loading discovery…</p> : null}
@@ -153,7 +180,7 @@ export function DiscoveryPage({
               </>
             ) : approvedRevision ? (
               <span>
-                Revision {approvedRevision.counter} approved by {approvedRevision.approved_by} · {formatTime(approvedRevision.approved_at ?? approvedRevision.created_at)}
+                Revision {approvedRevision.counter} approved{approvedRevision.approved_by ? ` by ${approvedRevision.approved_by}` : ""} · {formatTime(approvedRevision.approved_at ?? approvedRevision.created_at)}
               </span>
             ) : (
               <span>No approved revision yet.</span>
