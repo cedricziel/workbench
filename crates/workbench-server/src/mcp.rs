@@ -62,6 +62,12 @@ impl Toolset {
     /// Dispatches one tool call. `Err` is a protocol-level error such as an
     /// unknown tool; invalid arguments are returned as `isError` results.
     pub async fn call(&self, name: &str, args: Value) -> ToolResult {
+        if !api::OPERATIONS
+            .iter()
+            .any(|operation| operation.mcp.as_ref().is_some_and(|tool| tool.name == name))
+        {
+            return Err((-32602, format!("unknown tool: {name}")));
+        }
         let project_id = args.get("project_id").and_then(Value::as_str).or_else(|| {
             matches!(name, "get_board" | "list_attempts")
                 .then(|| args.get("id").and_then(Value::as_str))
@@ -413,6 +419,109 @@ impl Toolset {
                         false,
                     )),
                     Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_discovery" => {
+                if let Err(err) = only_keys(object, &["project_id"]) {
+                    return Ok(err);
+                }
+                let project = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let working = match self.factory.get_discovery(project).await {
+                    Ok(working) => working,
+                    Err(err) => return Ok(tool_error(err.to_string())),
+                };
+                let digest = working.canonical_digest();
+                let revisions = match self.factory.list_discovery_revisions(project).await {
+                    Ok(revisions) => revisions,
+                    Err(err) => return Ok(tool_error(err.to_string())),
+                };
+                let newest_revision = revisions.first().cloned();
+                let newest_approved_revision = revisions
+                    .into_iter()
+                    .find(|revision| revision.approved_at.is_some());
+                Ok(tool_result(
+                    json!({
+                        "roster": working.roster,
+                        "stories": working.stories,
+                        "jobs": working.jobs,
+                        "digest": digest,
+                        "newest_revision": newest_revision,
+                        "newest_approved_revision": newest_approved_revision,
+                    }),
+                    false,
+                ))
+            }
+            "search_personas" => {
+                if let Err(err) = only_keys(object, &["query", "limit", "include_archived"]) {
+                    return Ok(err);
+                }
+                let query = match object.get("query") {
+                    None => None,
+                    Some(Value::String(query)) => Some(query.as_str()),
+                    Some(_) => return Ok(tool_error("`query` must be a string")),
+                };
+                let limit = match object.get("limit") {
+                    None => 20,
+                    Some(Value::Number(limit)) => {
+                        let Some(limit) = limit
+                            .as_i64()
+                            .map(|limit| limit.clamp(1, 50) as usize)
+                            .or_else(|| limit.as_u64().map(|limit| limit.clamp(1, 50) as usize))
+                        else {
+                            return Ok(tool_error("`limit` must be an integer"));
+                        };
+                        limit
+                    }
+                    Some(_) => return Ok(tool_error("`limit` must be an integer")),
+                };
+                let include_archived = match object.get("include_archived") {
+                    None => false,
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Ok(tool_error("`include_archived` must be a boolean")),
+                };
+                let orgs = match self.factory.list_orgs(&self.actor.subject).await {
+                    Ok(orgs) => orgs,
+                    Err(err) => return Ok(tool_error(err.to_string())),
+                };
+                let mut personas = Vec::new();
+                for org in orgs {
+                    match self
+                        .factory
+                        .search_personas(org.id, query, include_archived)
+                        .await
+                    {
+                        Ok(found) => personas.extend(found),
+                        Err(err) => return Ok(tool_error(err.to_string())),
+                    }
+                }
+                personas.sort_by(|left, right| (&left.name, left.id).cmp(&(&right.name, right.id)));
+                personas.truncate(limit);
+                Ok(tool_result(json!(personas), false))
+            }
+            "write_discovery" => {
+                if let Err(err) = only_keys(object, &["project_id", "operations"]) {
+                    return Ok(err);
+                }
+                let project = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let Some(operations) = object.get("operations").and_then(Value::as_array) else {
+                    return Ok(tool_error("`operations` must be an array"));
+                };
+                match crate::web::apply_discovery_batch(
+                    &self.factory,
+                    &self.actor,
+                    project,
+                    json!({ "operations": operations }),
+                )
+                .await
+                {
+                    Ok(result) => Ok(tool_result(result, false)),
+                    Err(err) => Ok(tool_error(err.message())),
                 }
             }
             "submit_attempt" => {

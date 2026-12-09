@@ -1418,6 +1418,17 @@ async fn write_discovery_batch(
 ) -> Result<Json<Value>, ApiError> {
     let project = parse_uuid(&id, "project")?;
     let value = extract_body(body)?;
+    Ok(Json(
+        apply_discovery_batch(&s.factory, &actor, project, value).await?,
+    ))
+}
+
+pub(crate) async fn apply_discovery_batch(
+    factory: &Factory,
+    actor: &Actor,
+    project: Uuid,
+    value: Value,
+) -> Result<Value, ApiError> {
     let object = body_object(value)?;
     reject_unknown(&object, &["operations"])?;
     let items = object
@@ -1429,7 +1440,7 @@ async fn write_discovery_batch(
             "`operations` must not be empty".into(),
         ));
     }
-    let project_record = s.factory.get_project(project).await?;
+    let project_record = factory.get_project(project).await?;
     let now = workbench_core::domain::now();
     let mut operations = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
@@ -1648,10 +1659,10 @@ async fn write_discovery_batch(
         })();
         operations.push(parsed.map_err(|error| batch_operation_error(index, error))?);
     }
-    s.factory.apply_discovery_batch(&operations).await?;
-    let working = s.factory.get_discovery(project).await?;
+    factory.apply_discovery_batch(&operations).await?;
+    let working = factory.get_discovery(project).await?;
     let digest = working.canonical_digest();
-    let revisions = s.factory.list_discovery_revisions(project).await?;
+    let revisions = factory.list_discovery_revisions(project).await?;
     let view = DiscoveryView {
         roster: working.roster,
         stories: working.stories,
@@ -1661,9 +1672,7 @@ async fn write_discovery_batch(
             .into_iter()
             .find(|revision| revision.approved_at.is_some()),
     };
-    Ok(Json(
-        json!({ "applied": operations.len(), "digest": digest, "working_set": view }),
-    ))
+    Ok(json!({ "applied": operations.len(), "digest": digest, "working_set": view }))
 }
 
 async fn create_project(
@@ -3184,6 +3193,23 @@ pub enum ApiError {
     PersonaConflict(Box<Persona>),
     Gone(String),
     Internal(String),
+}
+
+impl ApiError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::BadRequest(message)
+            | Self::NotFound(message)
+            | Self::Forbidden(message)
+            | Self::Conflict(message)
+            | Self::Gone(message) => message,
+            Self::Internal(_) => "internal server error".into(),
+            Self::BatchOperation { index, error, .. } => {
+                format!("discovery operation {index} failed: {error}")
+            }
+            Self::PersonaConflict(_) => "persona version conflict".into(),
+        }
+    }
 }
 
 impl From<Error> for ApiError {

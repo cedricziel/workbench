@@ -53,6 +53,11 @@ const fn http_operation(
     }
 }
 
+const fn with_mcp(mut operation: Operation, tool: McpTool) -> Operation {
+    operation.mcp = Some(tool);
+    operation
+}
+
 pub const OPERATIONS: &[Operation] = &[
     Operation {
         id: "get_health",
@@ -1168,9 +1173,18 @@ pub const OPERATIONS: &[Operation] = &[
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Attempt UUID returned by submit_attempt."},"timeout_ms":{"type":"integer","minimum":0,"maximum":300000,"description":"Maximum wait in milliseconds; defaults to 60000."}},"required":["id"],"additionalProperties":false}"#,
         }),
     },
-    http_operation(
+    with_mcp(http_operation(
         "list_personas", "List or search personas in an org.", "GET",
         "/api/orgs/{org_id}/personas", None, "PersonaList", &[200],
+    ), McpTool {
+            name: "search_personas",
+            title: "Search personas",
+            description: "Search the caller's org persona library by name or role. Archived personas are excluded unless explicitly requested.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"include_archived":{"type":"boolean"}},"additionalProperties":false}"#,
+        },
     ),
     http_operation(
         "create_persona", "Create an org persona.", "POST",
@@ -1236,9 +1250,18 @@ pub const OPERATIONS: &[Operation] = &[
         "archive_job", "Archive a project job.", "DELETE",
         "/api/projects/{id}/jobs/{job_id}", None, "Deleted", &[200],
     ),
-    http_operation(
+    with_mcp(http_operation(
         "get_discovery", "Read a project's working set and revision summaries.", "GET",
         "/api/projects/{id}/discovery", None, "DiscoveryView", &[200],
+    ), McpTool {
+            name: "get_discovery",
+            title: "Get discovery",
+            description: "Read a project's roster, stories, jobs, digest, and revision summaries.",
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string","format":"uuid"}},"required":["project_id"],"additionalProperties":false}"#,
+        },
     ),
     http_operation(
         "list_discovery_revisions", "List immutable discovery revisions.", "GET",
@@ -1252,9 +1275,18 @@ pub const OPERATIONS: &[Operation] = &[
         "approve_discovery_revision", "Approve the current discovery working set.", "POST",
         "/api/projects/{id}/discovery/revisions", None, "DiscoveryRevision", &[200, 201],
     ),
-    http_operation(
+    with_mcp(http_operation(
         "write_discovery_batch", "Apply an ordered discovery batch atomically.", "POST",
         "/api/projects/{id}/discovery/operations", Some("DiscoveryBatch"), "DiscoveryBatchResult", &[200],
+    ), McpTool {
+            name: "write_discovery",
+            title: "Write discovery",
+            description: "Apply an ordered batch of discovery changes atomically to a project.",
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string","format":"uuid"},"operations":{"type":"array","items":{"type":"object","properties":{"type":{"type":"string","enum":["create_persona","update_persona","archive_persona","attach_persona","detach_persona","create_story","update_story","archive_story","create_job","update_job","archive_job"]},"arguments":{"type":"object"}},"required":["type","arguments"],"additionalProperties":false}}},"required":["project_id","operations"],"additionalProperties":false}"#,
+        },
     ),
 ];
 

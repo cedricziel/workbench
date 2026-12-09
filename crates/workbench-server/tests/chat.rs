@@ -10,8 +10,8 @@ use axum::http::Method;
 use axum::Router;
 use serde_json::{json, Value};
 use workbench_core::{
-    api, Actor, ChatDelta, ChatMessage, ChatModel, ChatToolCall, ChatTurn, Error, Result,
-    ToolDefinition,
+    api, Actor, ChatDelta, ChatMessage, ChatModel, ChatToolCall, ChatTurn, Error, Origin,
+    PersonaContent, Result, ToolDefinition,
 };
 use workbench_server::chat::ChatService;
 use workbench_server::web;
@@ -288,10 +288,226 @@ async fn chat_executes_mcp_tools_and_streams_results() {
     assert!(names.contains(&"delete_project"));
     assert!(names.contains(&"wait_for_attempt"));
     assert!(names.contains(&"get_board"));
+    assert!(names.contains(&"get_discovery"));
+    assert!(names.contains(&"search_personas"));
+    assert!(names.contains(&"write_discovery"));
+    assert!(!names.contains(&"approve_discovery"));
     assert_eq!(
         names.len(),
         api::mcp_tools()["tools"].as_array().unwrap().len()
     );
+}
+
+#[tokio::test]
+async fn selected_project_prompt_contains_only_its_roster() {
+    let (server, _dir, _db) = common::test_server().await;
+    let org_id = local_org_id(&server).await;
+    let project = server
+        .factory
+        .create_project(org_id, "local", Some("Prompt Shop"))
+        .await
+        .unwrap();
+    let attached = server
+        .factory
+        .create_persona(
+            org_id,
+            PersonaContent {
+                name: "Project Persona".into(),
+                role: "regular customer".into(),
+                goals: vec![],
+                pains: vec![],
+                constraints: vec![],
+            },
+            "local",
+            Origin::Human,
+        )
+        .await
+        .unwrap();
+    server
+        .factory
+        .attach_persona(project.id, attached.id, None)
+        .await
+        .unwrap();
+    server
+        .factory
+        .create_persona(
+            org_id,
+            PersonaContent {
+                name: "Off Roster Persona".into(),
+                role: "other project user".into(),
+                goals: vec![],
+                pains: vec![],
+                constraints: vec![],
+            },
+            "local",
+            Origin::Human,
+        )
+        .await
+        .unwrap();
+    let model = ScriptedModel::new(vec![text_turn("ready")]);
+    let router = router_with(&server, model.clone());
+    let thread_id = thread(&server, Some(project.id)).await;
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(user_message("summarize the project", &thread_id)),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let _ = sse_frames(response).await;
+    let prompt = &model.seen_messages()[0][0].text;
+    assert!(
+        prompt.contains("Project Persona: regular customer"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("Off Roster Persona"), "{prompt}");
+    for tool in ["get_discovery", "search_personas", "write_discovery"] {
+        assert!(prompt.contains(tool), "{prompt}");
+    }
+    assert!(
+        prompt.contains("in one `write_discovery` batch"),
+        "{prompt}"
+    );
+}
+
+#[tokio::test]
+async fn scripted_chat_writes_two_discovery_operations_in_one_call() {
+    let (server, _dir, _db) = common::test_server().await;
+    let org_id = local_org_id(&server).await;
+    let project = server
+        .factory
+        .create_project(org_id, "local", Some("Discovery Shop"))
+        .await
+        .unwrap();
+    let persona = server
+        .factory
+        .create_persona(
+            org_id,
+            PersonaContent {
+                name: "Commuter".into(),
+                role: "morning customer".into(),
+                goals: vec!["get coffee quickly".into()],
+                pains: vec![],
+                constraints: vec![],
+            },
+            "local",
+            Origin::Human,
+        )
+        .await
+        .unwrap();
+    server
+        .factory
+        .attach_persona(project.id, persona.id, None)
+        .await
+        .unwrap();
+    let model = ScriptedModel::new(vec![
+        call_turn(
+            "write_discovery",
+            json!({
+                "project_id": project.id,
+                "operations": [
+                    { "type": "update_persona", "arguments": {
+                        "persona_id": persona.id, "base_version": 1,
+                        "name": "Commuter", "role": "morning customer",
+                        "goals": ["get coffee quickly", "keep the commute moving"],
+                        "pains": [], "constraints": []
+                    }},
+                    { "type": "create_story", "arguments": {
+                        "persona_id": persona.id, "title": "Order ahead", "as_a": "commuter",
+                        "i_want": "order ahead", "so_that": "I can avoid the queue",
+                        "acceptance_criteria": ["The order is ready at pickup"]
+                    }}
+                ]
+            }),
+        ),
+        text_turn("I saved the updated persona and story."),
+    ]);
+    let router = router_with(&server, model.clone());
+    let thread_id = thread(&server, Some(project.id)).await;
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(user_message(
+            "I learned more about our commuter",
+            &thread_id,
+        )),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    assert!(sse_frames(response)
+        .await
+        .join("\n")
+        .contains("requires_action"));
+    let frames = resume_stored(&server, &router, &thread_id, true).await;
+    assert!(frames
+        .join("\n")
+        .contains("I saved the updated persona and story."));
+    let parts = stored_reply(&server, &thread_id).await;
+    let write = parts
+        .iter()
+        .find_map(|part| match part {
+            workbench_core::ChatPart::ToolCall {
+                tool_name,
+                args,
+                is_error,
+                result,
+                ..
+            } if tool_name == "write_discovery" => Some((args, is_error, result)),
+            _ => None,
+        })
+        .expect("discovery write call");
+    assert_eq!(write.0["operations"].as_array().unwrap().len(), 2);
+    assert!(!*write.1);
+    assert_eq!(write.2.as_ref().unwrap()["applied"], 2);
+    assert_eq!(model.calls(), 2);
+}
+
+#[tokio::test]
+async fn failed_discovery_batch_is_reported_without_a_success_claim() {
+    let (server, _dir, _db) = common::test_server().await;
+    let org_id = local_org_id(&server).await;
+    let project = server
+        .factory
+        .create_project(org_id, "local", Some("Failed Discovery Shop"))
+        .await
+        .unwrap();
+    let model = ScriptedModel::new(vec![
+        call_turn(
+            "write_discovery",
+            json!({
+                "project_id": project.id,
+                "operations": [{ "type": "create_story", "arguments": {
+                    "persona_id": uuid::Uuid::new_v4(), "title": "Unattached", "as_a": "visitor",
+                    "i_want": "browse", "so_that": "I can decide",
+                    "acceptance_criteria": ["The page loads"]
+                }}]
+            }),
+        ),
+        text_turn("The discovery write failed because that persona is not on the roster. Nothing was saved."),
+    ]);
+    let router = router_with(&server, model.clone());
+    let thread_id = thread(&server, Some(project.id)).await;
+    let response = common::call(
+        &router,
+        Method::POST,
+        "/api/chat",
+        Some(user_message("Record this story", &thread_id)),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let _ = sse_frames(response).await;
+    let frames = resume_stored(&server, &router, &thread_id, true).await;
+    let text = frames.join("\n");
+    assert!(text.contains("write failed"), "{text}");
+    assert!(text.contains("Nothing was saved"), "{text}");
+    assert!(!text.contains("successfully saved"), "{text}");
+    let parts = stored_reply(&server, &thread_id).await;
+    assert!(parts.iter().any(|part| matches!(part,
+        workbench_core::ChatPart::ToolCall { tool_name, is_error: true, .. }
+        if tool_name == "write_discovery"
+    )));
 }
 
 #[tokio::test]

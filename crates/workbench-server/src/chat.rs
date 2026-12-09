@@ -81,14 +81,22 @@ impl ChatService {
         frames: &mpsc::Sender<ChatFrame>,
         actor: Actor,
     ) -> Result<()> {
-        let toolset = Toolset::with_actor(Arc::clone(&self.factory), actor);
+        let toolset = Toolset::with_actor(Arc::clone(&self.factory), actor.clone());
         let thread = self
             .conversations
             .get_thread(request.thread_id)
             .await?
             .ok_or(Error::ThreadNotFound(request.thread_id))?;
         let project = match thread.project_id {
-            Some(id) => Some(self.factory.get_project(id).await?),
+            Some(id) => Some(
+                self.factory
+                    .get_project_for_subject(id, &actor.subject)
+                    .await?,
+            ),
+            None => None,
+        };
+        let discovery = match project.as_ref() {
+            Some(project) => Some(self.factory.get_discovery(project.id).await?),
             None => None,
         };
         self.maybe_title(&thread, &request.messages).await?;
@@ -104,7 +112,10 @@ impl ChatService {
             _ => None,
         };
         let prior_messages = thread_messages(&prior);
-        let mut prior_history = vec![ChatMessage::system(system_prompt(project.as_ref())?)];
+        let mut prior_history = vec![ChatMessage::system(system_prompt(
+            project.as_ref(),
+            discovery.as_ref(),
+        )?)];
         prior_history.extend(convert_history(prior)?);
         let tools = toolset.definitions();
 
@@ -565,14 +576,38 @@ impl ChatService {
     }
 }
 
-fn system_prompt(project: Option<&Project>) -> Result<String> {
+fn system_prompt(
+    project: Option<&Project>,
+    discovery: Option<&workbench_core::DiscoveryWorkingSet>,
+) -> Result<String> {
     let mut prompt = workbench_core::skills::guidance()?;
     match project {
-        Some(project) => prompt.push_str(&format!(
-            "\n\nThe selected project is {} ({}). Submit attempts to this project \
-             unless the user explicitly asks for a different one.",
-            project.slug, project.id
-        )),
+        Some(project) => {
+            prompt.push_str(&format!(
+                "\n\nThe selected project is {} ({}). Submit attempts to this project \
+                 unless the user explicitly asks for a different one.",
+                project.slug, project.id
+            ));
+            prompt.push_str(
+                "\n\nMaintain product discovery with `get_discovery`, `search_personas`, \
+                 and `write_discovery`. Read the selected project's working set with \
+                 `get_discovery`, search the org library with `search_personas` when a \
+                 needed persona is not on the roster, and record related changes together \
+                 in one `write_discovery` batch. Report a change as saved only after that \
+                 tool succeeds. The selected project's roster is:",
+            );
+            match discovery {
+                Some(discovery) if !discovery.roster.is_empty() => {
+                    for entry in &discovery.roster {
+                        prompt.push_str(&format!(
+                            "\n- {}: {}",
+                            entry.persona.name, entry.persona.role
+                        ));
+                    }
+                }
+                _ => prompt.push_str("\n- No personas are attached."),
+            }
+        }
         None => prompt.push_str(
             "\n\nNo project is selected. Resolve one with list_projects or get_project, \
              or create one with create_project, before submitting an attempt.",
@@ -740,7 +775,7 @@ mod tests {
 
     #[test]
     fn the_prompt_carries_the_factory_guidance() {
-        let prompt = system_prompt(None).unwrap();
+        let prompt = system_prompt(None, None).unwrap();
         assert!(prompt.contains("`wait_for_attempt`"), "{prompt}");
         assert!(
             prompt.contains("- changing-code: Change real code"),
@@ -752,8 +787,12 @@ mod tests {
     #[test]
     fn the_prompt_names_the_selected_project() {
         let project = Project::new("coffee-shop", "Coffee Shop", "file:///repo.git");
-        let prompt = system_prompt(Some(&project)).unwrap();
+        let prompt = system_prompt(Some(&project), None).unwrap();
         assert!(prompt.contains(&format!("coffee-shop ({})", project.id)));
         assert!(prompt.contains("- changing-code:"));
+        for tool in ["get_discovery", "search_personas", "write_discovery"] {
+            assert!(prompt.contains(tool));
+        }
+        assert!(prompt.contains("in one `write_discovery` batch"));
     }
 }
