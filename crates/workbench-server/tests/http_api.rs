@@ -58,6 +58,351 @@ async fn ui_serves_the_shell_and_rejects_unknown_assets() {
 }
 
 #[tokio::test]
+async fn discovery_http_routes_cover_library_roster_stories_jobs_and_revisions() {
+    let (server, _dir, _db) = common::test_server().await;
+    let router = server.router();
+    let project = create_project(&router, "Discovery").await;
+    let project_id = project["id"].as_str().unwrap();
+    let org_id = default_org_id(&router).await;
+
+    let response = call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/personas"),
+        Some(json!({
+            "name":"Alex", "role":"shop owner", "goals":["sell online"]
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let persona = json(response).await;
+    let persona_id = persona["id"].as_str().unwrap();
+    assert_eq!(persona["version"], 1);
+    assert_eq!(
+        json(
+            call(
+                &router,
+                Method::GET,
+                &format!("/api/orgs/{org_id}/personas?query=alex"),
+                None
+            )
+            .await
+        )
+        .await
+        .as_array()
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/personas/{persona_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/personas/{persona_id}/versions/1"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    let stale = call(
+        &router,
+        Method::PATCH,
+        &format!("/api/orgs/{org_id}/personas/{persona_id}"),
+        Some(json!({
+            "name":"Alex", "role":"shop owner", "base_version":0
+        })),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(json(stale).await["current"]["version"], 1);
+    let updated = call(
+        &router,
+        Method::PATCH,
+        &format!("/api/orgs/{org_id}/personas/{persona_id}"),
+        Some(json!({
+            "name":"Alex", "role":"shop owner", "base_version":1
+        })),
+    )
+    .await;
+    assert_eq!(json(updated).await["version"], 2);
+
+    let roster = call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/roster"),
+        Some(json!({
+            "persona_id":persona_id, "version":2
+        })),
+    )
+    .await;
+    assert_eq!(roster.status(), StatusCode::CREATED);
+    assert_eq!(
+        json(
+            call(
+                &router,
+                Method::GET,
+                &format!("/api/projects/{project_id}/roster"),
+                None
+            )
+            .await
+        )
+        .await
+        .as_array()
+        .unwrap()
+        .len(),
+        1
+    );
+
+    let story = call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/stories"),
+        Some(json!({
+            "persona_id":persona_id, "title":"Sell", "as_a":"shop owner", "i_want":"sell online",
+            "so_that":"reach customers", "acceptance_criteria":["checkout works"]
+        })),
+    )
+    .await;
+    assert_eq!(story.status(), StatusCode::CREATED);
+    let story = json(story).await;
+    assert_eq!(story["priority"], "should");
+    let story_id = story["id"].as_str().unwrap();
+    assert_eq!(
+        call(
+            &router,
+            Method::DELETE,
+            &format!("/api/projects/{project_id}/roster/{persona_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(call(&router, Method::PATCH, &format!("/api/projects/{project_id}/stories/{story_id}"), Some(json!({
+        "persona_id":persona_id,"title":"Sell","as_a":"shop owner","i_want":"sell online","so_that":"reach customers","acceptance_criteria":["checkout works"],"priority":"must"
+    }))).await.status(), StatusCode::OK);
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/stories"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    let job = call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/jobs"),
+        Some(json!({
+            "situation":"need to sell", "motivation":"grow revenue", "outcome":"complete checkout"
+        })),
+    )
+    .await;
+    assert_eq!(job.status(), StatusCode::CREATED);
+    let job_id = json(job).await["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/jobs"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(call(&router, Method::PATCH, &format!("/api/projects/{project_id}/jobs/{job_id}"), Some(json!({
+        "situation":"need to sell", "motivation":"grow revenue", "outcome":"complete checkout"
+    }))).await.status(), StatusCode::OK);
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/discovery"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    let revision = call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/discovery/revisions"),
+        None,
+    )
+    .await;
+    assert_eq!(revision.status(), StatusCode::CREATED);
+    let revision = json(revision).await;
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/discovery/revisions"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!(
+                "/api/projects/{project_id}/discovery/revisions/{}",
+                revision["counter"].as_i64().unwrap()
+            ),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::POST,
+            &format!("/api/projects/{project_id}/discovery/revisions"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        call(
+            &router,
+            Method::POST,
+            &format!("/api/projects/{project_id}/discovery/operations"),
+            Some(json!({"operations":[]}))
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::DELETE,
+            &format!("/api/projects/{project_id}/jobs/{job_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::DELETE,
+            &format!("/api/projects/{project_id}/stories/{story_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::DELETE,
+            &format!("/api/projects/{project_id}/roster/{persona_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::DELETE,
+            &format!("/api/orgs/{org_id}/personas/{persona_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn discovery_batch_commits_all_operations_or_rolls_back() {
+    let (server, _dir, _db) = common::test_server().await;
+    let router = server.router();
+    let project = create_project(&router, "Discovery Batch").await;
+    let project_id = project["id"].as_str().unwrap();
+    let org_id = default_org_id(&router).await;
+    let persona_id = Uuid::new_v4();
+
+    let result = call(&router, Method::POST, &format!("/api/projects/{project_id}/discovery/operations"), Some(json!({
+        "operations": [
+            {"type":"create_persona","arguments":{"id":persona_id,"name":"Riley","role":"customer"}},
+            {"type":"attach_persona","arguments":{"persona_id":persona_id}},
+            {"type":"create_story","arguments":{"persona_id":persona_id,"title":"Browse","as_a":"customer","i_want":"browse products","so_that":"find a match","acceptance_criteria":["results load"]}}
+        ]
+    }))).await;
+    assert_eq!(result.status(), StatusCode::OK);
+    let result = json(result).await;
+    assert_eq!(result["applied"], 3);
+    assert_eq!(
+        result["working_set"]["stories"].as_array().unwrap().len(),
+        1
+    );
+    let persona = json(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/personas/{persona_id}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(persona["origin"], "assistant");
+
+    let rollback_id = Uuid::new_v4();
+    let failed = call(&router, Method::POST, &format!("/api/projects/{project_id}/discovery/operations"), Some(json!({
+        "operations": [
+            {"type":"create_persona","arguments":{"id":rollback_id,"name":"Morgan","role":"customer"}},
+            {"type":"create_story","arguments":{"persona_id":Uuid::new_v4(),"title":"Invalid","as_a":"customer","i_want":"browse","so_that":"discover","acceptance_criteria":["loads"]}}
+        ]
+    }))).await;
+    assert_eq!(failed.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/personas/{rollback_id}"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn projects_can_attach_an_existing_repository() {
     let (server, dir, _db) = common::test_server().await;
     let router = server.router();

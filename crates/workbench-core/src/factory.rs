@@ -227,6 +227,198 @@ impl Factory {
         self.store.list_memberships(id, subject).await
     }
 
+    pub async fn get_discovery(
+        &self,
+        project: ProjectId,
+    ) -> Result<crate::domain::DiscoveryWorkingSet> {
+        self.store.get_discovery(project).await
+    }
+    pub async fn create_discovery_revision(
+        &self,
+        project: ProjectId,
+        subject: &str,
+    ) -> Result<crate::domain::DiscoveryRevision> {
+        self.store.create_discovery_revision(project, subject).await
+    }
+    pub async fn approve_discovery_revision(
+        &self,
+        project: ProjectId,
+        subject: &str,
+    ) -> Result<crate::domain::DiscoveryRevision> {
+        self.store
+            .approve_discovery_revision(project, subject)
+            .await
+    }
+    pub async fn get_discovery_revision(
+        &self,
+        project: ProjectId,
+        counter: i64,
+    ) -> Result<Option<crate::domain::DiscoveryRevision>> {
+        self.store.get_discovery_revision(project, counter).await
+    }
+    pub async fn list_discovery_revisions(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<crate::domain::DiscoveryRevision>> {
+        self.store.list_discovery_revisions(project).await
+    }
+    pub async fn create_persona(
+        &self,
+        org: Uuid,
+        content: crate::domain::PersonaContent,
+        subject: &str,
+        origin: crate::domain::Origin,
+    ) -> Result<crate::domain::Persona> {
+        self.store
+            .create_persona(org, content, subject, origin)
+            .await
+    }
+    pub async fn get_persona(
+        &self,
+        org: Uuid,
+        persona: crate::domain::PersonaId,
+    ) -> Result<Option<crate::domain::Persona>> {
+        self.store.get_persona(org, persona).await
+    }
+    pub async fn list_personas(&self, org: Uuid) -> Result<Vec<crate::domain::Persona>> {
+        self.store.list_personas(org).await
+    }
+    pub async fn search_personas(
+        &self,
+        org: Uuid,
+        query: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<crate::domain::Persona>> {
+        self.store
+            .search_personas(org, query, include_archived)
+            .await
+    }
+    pub async fn get_persona_version(
+        &self,
+        org: Uuid,
+        persona: crate::domain::PersonaId,
+        version: i32,
+    ) -> Result<Option<crate::domain::PersonaVersion>> {
+        self.store.get_persona_version(org, persona, version).await
+    }
+    pub async fn update_persona(
+        &self,
+        org: Uuid,
+        persona: crate::domain::PersonaId,
+        base_version: i32,
+        content: crate::domain::PersonaContent,
+        subject: &str,
+    ) -> Result<crate::domain::Persona> {
+        self.store
+            .update_persona(org, persona, base_version, content, subject)
+            .await
+    }
+    pub async fn archive_persona(
+        &self,
+        org: Uuid,
+        persona: crate::domain::PersonaId,
+        subject: &str,
+    ) -> Result<()> {
+        self.store.archive_persona(org, persona, subject).await
+    }
+    pub async fn attach_persona(
+        &self,
+        project: ProjectId,
+        persona: crate::domain::PersonaId,
+        version: Option<i32>,
+    ) -> Result<crate::domain::RosterEntry> {
+        self.store.attach_persona(project, persona, version).await
+    }
+    pub async fn get_roster_entry(
+        &self,
+        project: ProjectId,
+        persona: crate::domain::PersonaId,
+    ) -> Result<Option<crate::domain::RosterEntry>> {
+        self.store.get_roster_entry(project, persona).await
+    }
+    pub async fn list_project_roster(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<crate::domain::RosterEntry>> {
+        self.store.list_project_roster(project).await
+    }
+    pub async fn detach_persona(
+        &self,
+        project: ProjectId,
+        persona: crate::domain::PersonaId,
+    ) -> Result<()> {
+        self.store.detach_persona(project, persona).await
+    }
+    pub async fn create_user_story(
+        &self,
+        project: ProjectId,
+        content: crate::domain::UserStoryContent,
+        subject: &str,
+    ) -> Result<crate::domain::UserStory> {
+        self.store
+            .create_user_story(project, content, subject)
+            .await
+    }
+    pub async fn list_user_stories(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<crate::domain::UserStory>> {
+        self.store.list_user_stories(project).await
+    }
+    pub async fn update_user_story(
+        &self,
+        project: ProjectId,
+        story: crate::domain::UserStoryId,
+        content: crate::domain::UserStoryContent,
+        subject: &str,
+    ) -> Result<crate::domain::UserStory> {
+        self.store
+            .update_user_story(project, story, content, subject)
+            .await
+    }
+    pub async fn archive_user_story(
+        &self,
+        project: ProjectId,
+        story: crate::domain::UserStoryId,
+        subject: &str,
+    ) -> Result<()> {
+        self.store.archive_user_story(project, story, subject).await
+    }
+    pub async fn create_job(
+        &self,
+        project: ProjectId,
+        content: crate::domain::JobContent,
+        subject: &str,
+    ) -> Result<crate::domain::Job> {
+        self.store.create_job(project, content, subject).await
+    }
+    pub async fn list_jobs(&self, project: ProjectId) -> Result<Vec<crate::domain::Job>> {
+        self.store.list_jobs(project).await
+    }
+    pub async fn update_job(
+        &self,
+        project: ProjectId,
+        job: crate::domain::JobId,
+        content: crate::domain::JobContent,
+        subject: &str,
+    ) -> Result<crate::domain::Job> {
+        self.store.update_job(project, job, content, subject).await
+    }
+    pub async fn archive_job(
+        &self,
+        project: ProjectId,
+        job: crate::domain::JobId,
+        subject: &str,
+    ) -> Result<()> {
+        self.store.archive_job(project, job, subject).await
+    }
+    pub async fn apply_discovery_batch(
+        &self,
+        operations: &[crate::store::DiscoveryBatchOperation],
+    ) -> Result<()> {
+        self.store.apply_discovery_batch(operations).await
+    }
+
     pub async fn change_membership_role(
         &self,
         id: Uuid,

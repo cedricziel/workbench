@@ -213,6 +213,52 @@ async fn registry_operations_exist_on_http_mcp_and_openapi() {
 }
 
 #[tokio::test]
+async fn discovery_routes_hide_foreign_orgs_and_projects() {
+    let (server, _dir, db) = test_server().await;
+    let (router, store, tokens) =
+        authenticated_router(&server, db.url(), &["member-a", "member-b"]).await;
+    let foreign_org = store
+        .create_org(Some("Foreign"), "member-b", "member-b")
+        .await
+        .unwrap();
+    let created = authenticated_call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{}/projects", foreign_org.id),
+        Some(json!({"name":"Private"})),
+        &tokens["member-b"],
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let project_id = json(created).await["id"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/discovery"),
+            None,
+            &tokens["member-a"]
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        authenticated_call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{}/personas", foreign_org.id),
+            None,
+            &tokens["member-a"]
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn org_and_member_http_routes_enforce_membership_and_roles() {
     let (server, _dir, db) = test_server().await;
     let (router, store, tokens) =

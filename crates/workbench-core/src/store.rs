@@ -709,6 +709,184 @@ impl Store for PostgresStore {
         PostgresStore::actor_for_subject(self, subject, username).await
     }
 
+    async fn get_discovery(
+        &self,
+        project: ProjectId,
+    ) -> Result<crate::domain::DiscoveryWorkingSet> {
+        PostgresStore::get_discovery(self, project).await
+    }
+    async fn create_discovery_revision(
+        &self,
+        project: ProjectId,
+        subject: &str,
+    ) -> Result<crate::domain::DiscoveryRevision> {
+        PostgresStore::create_discovery_revision(self, project, subject).await
+    }
+    async fn approve_discovery_revision(
+        &self,
+        project: ProjectId,
+        subject: &str,
+    ) -> Result<crate::domain::DiscoveryRevision> {
+        PostgresStore::approve_discovery_revision(self, project, subject)
+            .await
+            .map(|(revision, _)| revision)
+    }
+    async fn get_discovery_revision(
+        &self,
+        project: ProjectId,
+        counter: i64,
+    ) -> Result<Option<crate::domain::DiscoveryRevision>> {
+        PostgresStore::get_discovery_revision(self, project, counter).await
+    }
+    async fn list_discovery_revisions(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<crate::domain::DiscoveryRevision>> {
+        PostgresStore::list_discovery_revisions(self, project).await
+    }
+    async fn create_persona(
+        &self,
+        org: Uuid,
+        content: crate::domain::PersonaContent,
+        subject: &str,
+        origin: crate::domain::Origin,
+    ) -> Result<crate::domain::Persona> {
+        PostgresStore::create_persona(self, org, content, subject, origin).await
+    }
+    async fn get_persona(
+        &self,
+        org: Uuid,
+        persona: crate::domain::PersonaId,
+    ) -> Result<Option<crate::domain::Persona>> {
+        PostgresStore::get_persona(self, org, persona).await
+    }
+    async fn list_personas(&self, org: Uuid) -> Result<Vec<crate::domain::Persona>> {
+        PostgresStore::list_personas(self, org).await
+    }
+    async fn search_personas(
+        &self,
+        org: Uuid,
+        query: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<crate::domain::Persona>> {
+        PostgresStore::search_personas(self, org, query, include_archived).await
+    }
+    async fn get_persona_version(
+        &self,
+        org: Uuid,
+        persona: crate::domain::PersonaId,
+        version: i32,
+    ) -> Result<Option<crate::domain::PersonaVersion>> {
+        PostgresStore::get_persona_version(self, org, persona, version).await
+    }
+    async fn update_persona(
+        &self,
+        org: Uuid,
+        persona: crate::domain::PersonaId,
+        base_version: i32,
+        content: crate::domain::PersonaContent,
+        subject: &str,
+    ) -> Result<crate::domain::Persona> {
+        PostgresStore::update_persona(self, org, persona, base_version, content, subject).await
+    }
+    async fn archive_persona(
+        &self,
+        org: Uuid,
+        persona: crate::domain::PersonaId,
+        subject: &str,
+    ) -> Result<()> {
+        PostgresStore::archive_persona(self, org, persona, subject)
+            .await
+            .map(|_| ())
+    }
+    async fn attach_persona(
+        &self,
+        project: ProjectId,
+        persona: crate::domain::PersonaId,
+        version: Option<i32>,
+    ) -> Result<crate::domain::RosterEntry> {
+        PostgresStore::attach_persona(self, project, persona, version).await
+    }
+    async fn get_roster_entry(
+        &self,
+        project: ProjectId,
+        persona: crate::domain::PersonaId,
+    ) -> Result<Option<crate::domain::RosterEntry>> {
+        PostgresStore::get_roster_entry(self, project, persona).await
+    }
+    async fn list_project_roster(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<crate::domain::RosterEntry>> {
+        PostgresStore::list_project_roster(self, project).await
+    }
+    async fn detach_persona(
+        &self,
+        project: ProjectId,
+        persona: crate::domain::PersonaId,
+    ) -> Result<()> {
+        PostgresStore::detach_persona(self, project, persona).await
+    }
+    async fn create_user_story(
+        &self,
+        project: ProjectId,
+        content: crate::domain::UserStoryContent,
+        subject: &str,
+    ) -> Result<crate::domain::UserStory> {
+        PostgresStore::create_user_story(self, project, content, subject).await
+    }
+    async fn list_user_stories(&self, project: ProjectId) -> Result<Vec<crate::domain::UserStory>> {
+        PostgresStore::list_user_stories(self, project).await
+    }
+    async fn update_user_story(
+        &self,
+        project: ProjectId,
+        story: crate::domain::UserStoryId,
+        content: crate::domain::UserStoryContent,
+        subject: &str,
+    ) -> Result<crate::domain::UserStory> {
+        PostgresStore::update_user_story(self, project, story, content, subject).await
+    }
+    async fn archive_user_story(
+        &self,
+        project: ProjectId,
+        story: crate::domain::UserStoryId,
+        subject: &str,
+    ) -> Result<()> {
+        PostgresStore::archive_user_story(self, project, story, subject).await
+    }
+    async fn create_job(
+        &self,
+        project: ProjectId,
+        content: crate::domain::JobContent,
+        subject: &str,
+    ) -> Result<crate::domain::Job> {
+        PostgresStore::create_job(self, project, content, subject).await
+    }
+    async fn list_jobs(&self, project: ProjectId) -> Result<Vec<crate::domain::Job>> {
+        PostgresStore::list_jobs(self, project).await
+    }
+    async fn update_job(
+        &self,
+        project: ProjectId,
+        job: crate::domain::JobId,
+        content: crate::domain::JobContent,
+        subject: &str,
+    ) -> Result<crate::domain::Job> {
+        PostgresStore::update_job(self, project, job, content, subject).await
+    }
+    async fn archive_job(
+        &self,
+        project: ProjectId,
+        job: crate::domain::JobId,
+        subject: &str,
+    ) -> Result<()> {
+        PostgresStore::archive_job(self, project, job, subject).await
+    }
+    async fn apply_discovery_batch(&self, operations: &[DiscoveryBatchOperation]) -> Result<()> {
+        PostgresStore::apply_discovery_batch(self, operations).await
+    }
+
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(

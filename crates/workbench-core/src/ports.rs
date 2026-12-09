@@ -2,9 +2,11 @@ use crate::agents::{AgentDefinition, Run, Skill, Trigger};
 use crate::domain::{
     Actor, ApiToken, Approval, Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId,
     ChatDelta, ChatMessage, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId,
-    Counts, CreatedApiToken, CreatedInvite, Deployment, GeneratedProject, GenerationRequest,
-    Invite, Membership, NewPullRequest, NewThreadMessage, Org, Overview, Project, ProjectId,
-    PullRequest, RepoDiff, Role, Thread, ThreadDetail, ThreadId, ToolDefinition, WorkItem,
+    Counts, CreatedApiToken, CreatedInvite, Deployment, DiscoveryRevision, DiscoveryWorkingSet,
+    GeneratedProject, GenerationRequest, Invite, Job, JobContent, JobId, Membership,
+    NewPullRequest, NewThreadMessage, Org, Overview, Persona, PersonaContent, PersonaId,
+    PersonaVersion, Project, ProjectId, PullRequest, RepoDiff, Role, RosterEntry, Thread,
+    ThreadDetail, ThreadId, ToolDefinition, UserStory, UserStoryContent, UserStoryId, WorkItem,
     WorkItemDetail, WorkItemId,
 };
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
@@ -174,6 +176,123 @@ pub trait Store: Send + Sync {
     async fn lookup_api_token(&self, token_hash: &str) -> Result<Option<Actor>>;
     /// Resolves the memberships for a subject authenticated by a session.
     async fn actor_for_subject(&self, subject: &str, username: &str) -> Result<Actor>;
+
+    async fn get_discovery(&self, _: ProjectId) -> Result<DiscoveryWorkingSet> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn create_discovery_revision(&self, _: ProjectId, _: &str) -> Result<DiscoveryRevision> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn approve_discovery_revision(&self, _: ProjectId, _: &str) -> Result<DiscoveryRevision> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn get_discovery_revision(
+        &self,
+        _: ProjectId,
+        _: i64,
+    ) -> Result<Option<DiscoveryRevision>> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn list_discovery_revisions(&self, _: ProjectId) -> Result<Vec<DiscoveryRevision>> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn create_persona(
+        &self,
+        _: Uuid,
+        _: PersonaContent,
+        _: &str,
+        _: crate::domain::Origin,
+    ) -> Result<Persona> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn get_persona(&self, _: Uuid, _: PersonaId) -> Result<Option<Persona>> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn list_personas(&self, _: Uuid) -> Result<Vec<Persona>> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn search_personas(&self, _: Uuid, _: Option<&str>, _: bool) -> Result<Vec<Persona>> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn get_persona_version(
+        &self,
+        _: Uuid,
+        _: PersonaId,
+        _: i32,
+    ) -> Result<Option<PersonaVersion>> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn update_persona(
+        &self,
+        _: Uuid,
+        _: PersonaId,
+        _: i32,
+        _: PersonaContent,
+        _: &str,
+    ) -> Result<Persona> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn archive_persona(&self, _: Uuid, _: PersonaId, _: &str) -> Result<()> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn attach_persona(
+        &self,
+        _: ProjectId,
+        _: PersonaId,
+        _: Option<i32>,
+    ) -> Result<RosterEntry> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn get_roster_entry(&self, _: ProjectId, _: PersonaId) -> Result<Option<RosterEntry>> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn list_project_roster(&self, _: ProjectId) -> Result<Vec<RosterEntry>> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn detach_persona(&self, _: ProjectId, _: PersonaId) -> Result<()> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn create_user_story(
+        &self,
+        _: ProjectId,
+        _: UserStoryContent,
+        _: &str,
+    ) -> Result<UserStory> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn list_user_stories(&self, _: ProjectId) -> Result<Vec<UserStory>> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn update_user_story(
+        &self,
+        _: ProjectId,
+        _: UserStoryId,
+        _: UserStoryContent,
+        _: &str,
+    ) -> Result<UserStory> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn archive_user_story(&self, _: ProjectId, _: UserStoryId, _: &str) -> Result<()> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn create_job(&self, _: ProjectId, _: JobContent, _: &str) -> Result<Job> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn list_jobs(&self, _: ProjectId) -> Result<Vec<Job>> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn update_job(&self, _: ProjectId, _: JobId, _: JobContent, _: &str) -> Result<Job> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn archive_job(&self, _: ProjectId, _: JobId, _: &str) -> Result<()> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
+    async fn apply_discovery_batch(
+        &self,
+        _: &[crate::store::DiscoveryBatchOperation],
+    ) -> Result<()> {
+        Err(crate::Error::Store("discovery storage unavailable".into()))
+    }
 
     /// Writes a project and its initial board stages in one transaction.
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()>;
