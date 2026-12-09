@@ -2,15 +2,15 @@
 
 ## 0. Prerequisite
 
-- [ ] 0.1 Confirm `orgs-and-tenancy` is merged: `Org` and `Membership` exist, HTTP handlers resolve an authenticated actor, and the MCP toolset can read it. If any is missing, stop; do not build a parallel identity path.
+- [x] 0.1 Confirm `orgs-and-tenancy` is merged: `Org` and `Membership` exist, HTTP handlers resolve an authenticated actor, and the MCP toolset can read it. If any is missing, stop; do not build a parallel identity path.
 
 ## 1. Discovery storage, HTTP surface and registry (PR 1)
 
-- [ ] 1.1 Add the discovery domain types to `crates/workbench-core/src/domain.rs`: `Persona`, `PersonaVersion`, `RosterEntry`, `UserStory`, `Job`, `DiscoveryRevision`, `DiscoveryWorkingSet`, ids, `Origin`, `Priority`, and the snapshot digest; verify unit tests cover construction and serde round-trips.
-- [ ] 1.2 Add the schema to `crates/workbench-core/src/store.rs`: `personas`, `persona_versions`, `project_roster`, `user_stories`, `jobs`, `discovery_revisions`, with foreign keys to `orgs` and `projects`, creator and editor columns, and a unique constraint on `(project_id, counter)`; verify a fresh database creates all tables and `USER_VERSION` is bumped.
-- [ ] 1.3 Add a store transaction or batch method so one call applies every operation and rolls back together; verify a failing operation leaves no row behind.
-- [ ] 1.4 Implement persona create, read, list, update and archive with version increments, `409` on a stale `base_version`, attribution, and the archive guard that ignores soft-deleted projects; verify store tests cover each case.
-- [ ] 1.5 Implement roster attach, re-pin and detach with the referenced-persona guard; verify tests cover a pinned attach, an idempotent re-attach, detach with a live story returning `409`, and detach after the referencing project is soft-deleted.
+- [x] 1.1 Add the discovery domain types to `crates/workbench-core/src/domain.rs`: `Persona`, `PersonaVersion`, `RosterEntry`, `UserStory`, `Job`, `DiscoveryRevision`, `DiscoveryWorkingSet`, ids, `Origin`, `Priority`, and the snapshot digest; verify unit tests cover construction and serde round-trips.
+- [x] 1.2 Add the schema to `crates/workbench-core/src/store.rs`: `personas`, `persona_versions`, `project_roster`, `user_stories`, `jobs`, `discovery_revisions`, with foreign keys to `orgs` and `projects`, creator and editor columns, and a unique constraint on `(project_id, counter)`; verify a fresh database creates all tables and `SCHEMA_VERSION` is bumped.
+- [x] 1.3 Add a store transaction or batch method so one call applies every operation and rolls back together; verify a failing operation leaves no row behind.
+- [x] 1.4 Implement persona create, read, list, update and archive with version increments, `409` on a stale `base_version`, attribution, and the archive guard that ignores soft-deleted projects; verify store tests cover each case.
+- [x] 1.5 Implement roster attach, re-pin and detach with the referenced-persona guard; verify tests cover a pinned attach, an idempotent re-attach, detach with a live story returning `409`, and detach after the referencing project is soft-deleted.
 - [ ] 1.6 Implement story and job CRUD with validation, roster membership checks, attribution and archive semantics; verify tests cover a missing criterion, an off-roster persona, and an archive keeping the row.
 - [ ] 1.7 Implement the working set read, the canonical digest, revision snapshots at attempt creation and approval, idempotent approval by digest, and the `409` on a counter race; verify tests cover no revision on edit, an identical-digest approval returning the existing revision, and two concurrent creations yielding one row.
 - [ ] 1.8 Add the limits from `WORKBENCH_MAX_PERSONAS_PER_ORG`, `WORKBENCH_MAX_STORIES_PER_PROJECT` and `WORKBENCH_MAX_JOBS_PER_PROJECT` to `config.rs` with defaults and startup validation; verify tests cover defaults, a custom value, and a zero value failing startup.
