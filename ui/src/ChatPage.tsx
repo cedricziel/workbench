@@ -1,6 +1,9 @@
 import {
   Component,
+  createContext,
   useEffect,
+  useContext,
+  useRef,
   useState,
   type ComponentProps,
   type ReactElement,
@@ -371,6 +374,128 @@ export function AttemptsTool({ toolName, args, result, isError }: ToolProps) {
   );
 }
 
+const DiscoveryChangeContext = createContext<(() => void) | null>(null);
+
+function operationRows(args: unknown): { type: string; target: string }[] | null {
+  if (!isRecord(args) || !Array.isArray(args.operations)) return null;
+  const rows = args.operations.map((item) => {
+    if (!isRecord(item) || typeof item.type !== "string") return null;
+    const values = isRecord(item.arguments) ? item.arguments : {};
+    const target = [values.name, values.title, values.situation, values.id, values.persona_id]
+      .find((value) => typeof value === "string" && value.length > 0);
+    return { type: item.type, target: typeof target === "string" ? target : "working set" };
+  });
+  return rows.every((row) => row !== null) ? rows as { type: string; target: string }[] : null;
+}
+
+export function DiscoveryTool(props: ToolProps) {
+  const changed = useContext(DiscoveryChangeContext);
+  const notified = useRef(false);
+  const rows = operationRows(props.args);
+  const readTool = props.toolName === "get_discovery" || props.toolName === "search_personas";
+
+  useEffect(() => {
+    if (
+      props.toolName === "write_discovery" &&
+      props.result !== undefined &&
+      !props.isError &&
+      !notified.current
+    ) {
+      notified.current = true;
+      changed?.();
+    }
+  }, [changed, props.isError, props.result, props.toolName]);
+
+  if (props.isError) {
+    const decision = props.approval?.approved === false ? "The batch was denied." : null;
+    const failedIndex = isRecord(props.result) && Number.isInteger(props.result.index)
+      ? props.result.index as number
+      : null;
+    return (
+      <div className="tool-card tool-error" role="alert">
+        <div className="tool-head">
+          <span className="tool-title">{props.toolName}</span>
+          <span className="stage failed">{decision ? "denied" : "error"}</span>
+        </div>
+        {decision ? <p>{decision}</p> : null}
+        <p className="failure">{errorMessage(props.result) ?? "The discovery tool failed."}</p>
+        {rows ? <OperationList rows={rows} failedIndex={failedIndex} /> : null}
+      </div>
+    );
+  }
+  if (props.result === undefined && props.toolName !== "write_discovery") {
+    return <RunningCard toolName={props.toolName} args={props.args} />;
+  }
+  const pending = props.approval && props.approval.approved === undefined && props.result === undefined;
+  if (pending && !rows) return <ApprovalCard {...props} />;
+  if (readTool) {
+    if (props.result === undefined) return <RunningCard toolName={props.toolName} args={props.args} />;
+    if (props.toolName === "get_discovery" && isRecord(props.result)) {
+      const roster = Array.isArray(props.result.roster) ? props.result.roster.length : null;
+      const stories = Array.isArray(props.result.stories) ? props.result.stories.length : null;
+      const jobs = Array.isArray(props.result.jobs) ? props.result.jobs.length : null;
+      if (roster !== null && stories !== null && jobs !== null) {
+        return <Card title="Project discovery"><p>{roster} roster · {stories} stories · {jobs} jobs</p></Card>;
+      }
+    }
+    if (props.toolName === "search_personas" && Array.isArray(props.result)) {
+      return <Card title="Persona search"><p>{props.result.length} matching personas</p></Card>;
+    }
+    return <ToolFallback {...props} />;
+  }
+
+  if (!rows) return <ToolFallback {...props} />;
+  if (pending) {
+    return (
+      <Card title="Approve write_discovery" tone="running">
+        <p>Allow or deny this batch. Allowed records become an unapproved working set.</p>
+        <OperationList rows={rows} />
+        {props.respondToApproval ? (
+          <div className="composer-actions">
+            <button type="button" onClick={() => props.respondToApproval?.({ approved: true })}>Allow</button>
+            <button type="button" className="stop" onClick={() => props.respondToApproval?.({ approved: false })}>Deny</button>
+          </div>
+        ) : null}
+      </Card>
+    );
+  }
+  if (props.approval?.approved === true && props.result === undefined) {
+    return (
+      <Card title="write_discovery" tone="running">
+        <p>Allowed. Applying this batch. Successful records become an unapproved working set.</p>
+        <OperationList rows={rows} />
+      </Card>
+    );
+  }
+  const allowed = props.approval?.approved === true;
+  return (
+    <Card title="write_discovery" tone={allowed ? "allowed" : "complete"}>
+      <p>{allowed ? "Allowed" : "Completed"}. These records are in the unapproved working set.</p>
+      <OperationList rows={rows} />
+    </Card>
+  );
+}
+
+function OperationList({
+  rows,
+  failedIndex = null,
+}: {
+  rows: { type: string; target: string }[];
+  failedIndex?: number | null;
+}) {
+  return (
+    <ul className="discovery-operation-list">
+      {rows.map((row, index) => (
+        <li key={`${row.type}-${index}`}>
+          <strong>{row.type.replaceAll("_", " ")}</strong>
+          <span>{row.target}</span>
+          {failedIndex === index ? <span className="stage failed">failed</span> : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function ToolFallback({ toolName, args, result, isError }: ToolProps) {
   if (isError) {
     return (
@@ -410,6 +535,16 @@ function safeTool(
   };
 }
 
+function safeDiscoveryTool(name: string): (props: ToolProps) => ReactElement {
+  return function SafeDiscoveryTool(props: ToolProps) {
+    return (
+      <ToolBoundary toolName={name}>
+        <DiscoveryTool {...props} />
+      </ToolBoundary>
+    );
+  };
+}
+
 const toolComponents = {
   by_name: {
     create_project: safeTool("create_project", CreateProjectTool),
@@ -419,6 +554,9 @@ const toolComponents = {
     get_attempt: safeTool("get_attempt", AttemptTool),
     wait_for_attempt: safeTool("wait_for_attempt", AttemptTool),
     list_attempts: safeTool("list_attempts", AttemptsTool),
+    get_discovery: safeDiscoveryTool("get_discovery"),
+    search_personas: safeDiscoveryTool("search_personas"),
+    write_discovery: safeDiscoveryTool("write_discovery"),
   },
   Fallback: safeTool("tool", ToolFallback),
 };
@@ -669,7 +807,7 @@ function ThreadListItem() {
   );
 }
 
-export function ChatPage() {
+export function ChatPage({ onDiscoveryChanged }: { onDiscoveryChanged?: () => void }) {
   const { projectId } = useShell();
   const adapter = useThreadListAdapter(projectId);
   const runtime = useRemoteThreadListRuntime({
@@ -678,16 +816,18 @@ export function ChatPage() {
   });
 
   return (
-    <AssistantRuntimeProvider runtime={runtime}>
-      <div className="chat-page">
-        <ThreadListPrimitive.Root className="thread-bar">
-          <ThreadListPrimitive.New>New</ThreadListPrimitive.New>
-          <ThreadListPrimitive.Items components={{ ThreadListItem }} />
-        </ThreadListPrimitive.Root>
-        <ThreadPrimitive.Root className="thread">
-          <ThreadViewport />
-        </ThreadPrimitive.Root>
-      </div>
-    </AssistantRuntimeProvider>
+    <DiscoveryChangeContext.Provider value={onDiscoveryChanged ?? null}>
+      <AssistantRuntimeProvider runtime={runtime}>
+        <div className="chat-page">
+          <ThreadListPrimitive.Root className="thread-bar">
+            <ThreadListPrimitive.New>New</ThreadListPrimitive.New>
+            <ThreadListPrimitive.Items components={{ ThreadListItem }} />
+          </ThreadListPrimitive.Root>
+          <ThreadPrimitive.Root className="thread">
+            <ThreadViewport />
+          </ThreadPrimitive.Root>
+        </div>
+      </AssistantRuntimeProvider>
+    </DiscoveryChangeContext.Provider>
   );
 }

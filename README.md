@@ -241,6 +241,18 @@ reads are also MCP tools.
 Webhook routes are public in the auth middleware because the signature is the
 credential. A session cookie or bearer token does not substitute for it.
 
+## Product discovery
+
+Project conversations maintain product discovery with three MCP tools:
+`get_discovery` reads the project's roster, stories, jobs, and revision status;
+`search_personas` finds personas in the organization's library; and
+`write_discovery` applies a batch of changes to the working set. The chat
+approval prompt applies to the write call. A person approves the resulting
+working set in the console; there is no MCP approval tool. Approval uses
+`POST /api/projects/<project-id>/discovery/revisions` and records an approved
+revision. HTTP clients can apply batches with `write_discovery_batch` at
+`POST /api/projects/<project-id>/discovery/operations`.
+
 ## Configuration
 
 | Variable                                  | Default                       | Purpose                                                                                                         |

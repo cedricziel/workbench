@@ -651,14 +651,24 @@ main {
 }
 
 .stage.deployed,
-.stage.running {
+.stage.running,
+.stage.allowed {
   color: var(--accent);
   border-color: var(--accent);
 }
 
-.stage.failed {
+.stage.allowed {
+  background: var(--accent-soft);
+}
+
+.stage.failed,
+.stage.denied {
   color: var(--danger);
   border-color: var(--danger);
+}
+
+.stage.denied {
+  background: var(--st-failed-bg);
 }
 
 .stage.queued,
@@ -1068,6 +1078,134 @@ pre {
   padding: 0 1rem 1rem;
   min-height: 0;
   overflow: hidden;
+}
+
+.rail-marker {
+  display: inline-block;
+  margin-left: 0.45rem;
+  padding: 0.08rem 0.3rem;
+  vertical-align: middle;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: var(--fs-label);
+  font-weight: 600;
+}
+
+.discovery-page {
+  max-width: 76rem;
+  margin: 0 auto;
+}
+
+.revision-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+  margin: 0 0 1rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--panel-2);
+  font-size: var(--fs-small);
+}
+
+.revision-strip.unapproved {
+  border-color: var(--warning);
+}
+
+.discovery-notice {
+  color: var(--accent);
+  font-size: var(--fs-small);
+}
+
+.discovery-empty {
+  max-width: 40rem;
+  margin: 3rem auto;
+}
+
+.discovery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.discovery-section h3 {
+  margin: 0 0 0.65rem;
+}
+
+.discovery-list,
+.discovery-operation-list,
+.criteria-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.discovery-card {
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--panel-2);
+  font-size: var(--fs-small);
+}
+
+.discovery-card p {
+  margin: 0.4rem 0 0;
+}
+
+.discovery-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+
+.version-marker,
+.priority {
+  color: var(--accent);
+  font-size: var(--fs-small);
+}
+
+.discovery-group + .discovery-group {
+  margin-top: 0.8rem;
+}
+
+.discovery-group h4 {
+  margin: 0 0 0.4rem;
+  color: var(--muted);
+  font-size: var(--fs-small);
+}
+
+.criteria-list {
+  margin-top: 0.55rem;
+  padding-left: 1.2rem;
+  list-style: disc;
+}
+
+.discovery-jobs {
+  grid-column: 1 / -1;
+}
+
+.discovery-jobs .discovery-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+}
+
+.discovery-operation-list {
+  margin-top: 0.65rem;
+}
+
+.discovery-operation-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.6rem;
+  align-items: baseline;
+  font-size: var(--fs-small);
 }
 
 .page {

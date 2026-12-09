@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AttemptTool,
   AttemptsTool,
+  DiscoveryTool,
   ProjectTool,
   ProjectsTool,
   ToolBoundary,
@@ -51,6 +52,57 @@ function liveValue(
 }
 
 describe("tool cards", () => {
+  it("asks for a decision on the batch and lists its targets", () => {
+    const respondToApproval = vi.fn();
+    render(
+      <DiscoveryTool
+        toolName="write_discovery"
+        args={{ operations: [{ type: "create_story", arguments: { title: "Open a tab" } }] }}
+        approval={{ id: "approval-pending" }}
+        respondToApproval={respondToApproval}
+      />,
+    );
+
+    expect(screen.getByText("Open a tab")).toBeInTheDocument();
+    screen.getByRole("button", { name: "Allow" }).click();
+    expect(respondToApproval).toHaveBeenCalledWith({ approved: true });
+  });
+
+  it("keeps generic approval controls when batch operations are malformed", () => {
+    const respondToApproval = vi.fn();
+    render(
+      <DiscoveryTool
+        toolName="write_discovery"
+        args={{ operations: [{ arguments: { title: "Open a tab" } }] }}
+        approval={{ id: "approval-pending" }}
+        respondToApproval={respondToApproval}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Allow" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeInTheDocument();
+  });
+
+  it("marks the failed operation in a batch error", () => {
+    render(
+      <DiscoveryTool
+        toolName="write_discovery"
+        args={{
+          operations: [
+            { type: "create_persona", arguments: { name: "Dana" } },
+            { type: "create_story", arguments: { title: "Open a tab" } },
+          ],
+        }}
+        isError
+        result={{ index: 1, status: 409, error: "persona is not on roster" }}
+      />,
+    );
+
+    const failedOperation = screen.getByText("create story").closest("li");
+    expect(failedOperation).toHaveTextContent("failed");
+    expect(failedOperation).toHaveTextContent("Open a tab");
+  });
+
   it("renders a failed attempt as an error card", () => {
     render(
       <AttemptTool

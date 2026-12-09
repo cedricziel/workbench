@@ -34,7 +34,7 @@ describe("navigation rail", () => {
 });
 
 describe("navigation rail on a phone", () => {
-  const labels = ["Overview", "Board", "Chat", "Attempts"];
+  const labels = ["Overview", "Board", "Discovery", "Chat", "Attempts"];
 
   beforeEach(() => {
     vi.stubGlobal(
