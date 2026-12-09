@@ -232,6 +232,120 @@ pub struct DiscoveryWorkingSet {
     pub jobs: Vec<Job>,
 }
 
+impl DiscoveryWorkingSet {
+    /// Returns this snapshot in its stable storage order.
+    pub fn canonicalized(mut self) -> Self {
+        self.roster.sort_by(|left, right| {
+            (&left.persona.name, left.persona_id).cmp(&(&right.persona.name, right.persona_id))
+        });
+        self.stories.sort_by(|left, right| {
+            let priority_order = |priority| match priority {
+                Priority::Must => 0,
+                Priority::Should => 1,
+                Priority::Could => 2,
+                _ => 3,
+            };
+            (priority_order(left.priority), &left.title, left.id).cmp(&(
+                priority_order(right.priority),
+                &right.title,
+                right.id,
+            ))
+        });
+        self.jobs.sort_by(|left, right| {
+            (left.persona_id, &left.situation, left.id).cmp(&(
+                right.persona_id,
+                &right.situation,
+                right.id,
+            ))
+        });
+        self
+    }
+
+    /// Hashes only content fields after sorting collections into a stable order.
+    pub fn canonical_digest(&self) -> SnapshotDigest {
+        #[derive(Serialize)]
+        struct Content<'a> {
+            roster: Vec<RosterContent<'a>>,
+            stories: Vec<StoryContent<'a>>,
+            jobs: Vec<JobContentHash<'a>>,
+        }
+        #[derive(Serialize)]
+        struct RosterContent<'a> {
+            persona_id: PersonaId,
+            version: i32,
+            name: &'a str,
+            role: &'a str,
+            goals: &'a [String],
+            pains: &'a [String],
+            constraints: &'a [String],
+        }
+        #[derive(Serialize)]
+        struct StoryContent<'a> {
+            id: UserStoryId,
+            persona_id: PersonaId,
+            title: &'a str,
+            as_a: &'a str,
+            i_want: &'a str,
+            so_that: &'a str,
+            acceptance_criteria: &'a [String],
+            priority: Priority,
+        }
+        #[derive(Serialize)]
+        struct JobContentHash<'a> {
+            id: JobId,
+            persona_id: Option<PersonaId>,
+            situation: &'a str,
+            motivation: &'a str,
+            outcome: &'a str,
+            workaround: Option<&'a str>,
+        }
+        let snapshot = self.clone().canonicalized();
+        let content = Content {
+            roster: snapshot
+                .roster
+                .iter()
+                .map(|entry| RosterContent {
+                    persona_id: entry.persona_id,
+                    version: entry.persona_version,
+                    name: &entry.persona.name,
+                    role: &entry.persona.role,
+                    goals: &entry.persona.goals,
+                    pains: &entry.persona.pains,
+                    constraints: &entry.persona.constraints,
+                })
+                .collect(),
+            stories: snapshot
+                .stories
+                .iter()
+                .map(|story| StoryContent {
+                    id: story.id,
+                    persona_id: story.persona_id,
+                    title: &story.title,
+                    as_a: &story.as_a,
+                    i_want: &story.i_want,
+                    so_that: &story.so_that,
+                    acceptance_criteria: &story.acceptance_criteria,
+                    priority: story.priority,
+                })
+                .collect(),
+            jobs: snapshot
+                .jobs
+                .iter()
+                .map(|job| JobContentHash {
+                    id: job.id,
+                    persona_id: job.persona_id,
+                    situation: &job.situation,
+                    motivation: &job.motivation,
+                    outcome: &job.outcome,
+                    workaround: job.workaround.as_deref(),
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&content).expect("working set serialization is infallible");
+        format!("sha256:{}", crate::webhook::sha256_hex(&bytes))
+    }
+}
+
 /// One immutable snapshot of a project's discovery working set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryRevision {
@@ -1513,11 +1627,45 @@ mod tests {
             updated_at: at,
             archived_at: None,
         };
-        let snapshot = DiscoveryWorkingSet {
+        let mut snapshot = DiscoveryWorkingSet {
             roster: vec![entry],
             stories: vec![story],
             jobs: vec![job],
         };
+        let mut other_roster_entry = snapshot.roster[0].clone();
+        other_roster_entry.persona_id = Uuid::new_v4();
+        other_roster_entry.persona.id = other_roster_entry.persona_id;
+        other_roster_entry.persona.name = "Riley".into();
+        snapshot.roster.push(other_roster_entry);
+        let mut other_story = snapshot.stories[0].clone();
+        other_story.id = Uuid::new_v4();
+        other_story.title = "Browse products".into();
+        snapshot.stories.push(other_story);
+        let mut other_job = snapshot.jobs[0].clone();
+        other_job.id = Uuid::new_v4();
+        other_job.situation = "when a customer visits".into();
+        snapshot.jobs.push(other_job);
+        let digest = snapshot.canonical_digest();
+        let mut metadata_changed = snapshot.clone();
+        metadata_changed.roster[0].attached_at = at + chrono::Duration::seconds(1);
+        metadata_changed.roster[0].persona.created_by = "someone-else".into();
+        metadata_changed.roster[0].persona.updated_by = "someone-else".into();
+        metadata_changed.roster[0].persona.created_at = at + chrono::Duration::seconds(1);
+        metadata_changed.roster[0].persona.updated_at = at + chrono::Duration::seconds(1);
+        metadata_changed.stories[0].created_by = "someone-else".into();
+        metadata_changed.stories[0].updated_by = "someone-else".into();
+        metadata_changed.stories[0].created_at = at + chrono::Duration::seconds(1);
+        metadata_changed.stories[0].updated_at = at + chrono::Duration::seconds(1);
+        metadata_changed.jobs[0].created_by = "someone-else".into();
+        metadata_changed.jobs[0].updated_by = "someone-else".into();
+        metadata_changed.jobs[0].created_at = at + chrono::Duration::seconds(1);
+        metadata_changed.jobs[0].updated_at = at + chrono::Duration::seconds(1);
+        assert_eq!(digest, metadata_changed.canonical_digest());
+        let mut reordered = snapshot.clone();
+        reordered.roster.reverse();
+        reordered.stories.reverse();
+        reordered.jobs.reverse();
+        assert_eq!(digest, reordered.canonical_digest());
         let revision = DiscoveryRevision {
             id: Uuid::new_v4(),
             project_id: snapshot.roster[0].project_id,
