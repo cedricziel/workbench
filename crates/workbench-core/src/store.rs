@@ -2,9 +2,10 @@ use crate::auth::{Identity, Session, SessionStore};
 use crate::domain::{
     Approval, ApprovalStatus, Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn,
     BoardStageId, ChatRole, CodeWorkspace, CodeWorkspaceId, CodeWorkspaceStatus, Counts,
-    Deployment, LogLine, MessageStatus, NewThreadMessage, Overview, Priority, Project, ProjectId,
-    ProjectOverview, RepositoryOrigin, Stage, StageCount, Thread, ThreadDetail, ThreadId,
-    ThreadMessage, WorkItem, WorkItemDetail, WorkItemId,
+    Deployment, LogLine, MessageStatus, NewThreadMessage, Origin, Overview, Persona,
+    PersonaVersion, Priority, Project, ProjectId, ProjectOverview, RepositoryOrigin, RosterEntry,
+    Stage, StageCount, Thread, ThreadDetail, ThreadId, ThreadMessage, WorkItem, WorkItemDetail,
+    WorkItemId,
 };
 use crate::ports::{BoardStore, ConversationStore, Store};
 use crate::{Error, Result};
@@ -21,14 +22,16 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod discovery;
 mod tenancy;
+pub use discovery::DiscoveryBatchOperation;
 
 /// Serializes schema creation across processes starting at the same time.
 const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -203,6 +206,94 @@ CREATE TABLE IF NOT EXISTS api_tokens (
   token_hash text NOT NULL UNIQUE,
   created_at timestamptz NOT NULL,
   revoked_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS personas (
+  id           uuid PRIMARY KEY,
+  org_id       uuid NOT NULL REFERENCES orgs(id),
+  name         text NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+  role         text NOT NULL CHECK (length(role) BETWEEN 1 AND 120),
+  goals        jsonb NOT NULL DEFAULT '[]'::jsonb,
+  pains        jsonb NOT NULL DEFAULT '[]'::jsonb,
+  constraints  jsonb NOT NULL DEFAULT '[]'::jsonb,
+  version      integer NOT NULL CHECK (version >= 1),
+  origin       text NOT NULL CHECK (origin IN ('human', 'assistant', 'imported')),
+  created_by   text NOT NULL,
+  updated_by   text NOT NULL,
+  created_at   timestamptz NOT NULL,
+  updated_at   timestamptz NOT NULL,
+  archived_at  timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS persona_versions (
+  persona_id   uuid NOT NULL REFERENCES personas(id),
+  version      integer NOT NULL CHECK (version >= 1),
+  name         text NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+  role         text NOT NULL CHECK (length(role) BETWEEN 1 AND 120),
+  goals        jsonb NOT NULL,
+  pains        jsonb NOT NULL,
+  constraints  jsonb NOT NULL,
+  origin       text NOT NULL CHECK (origin IN ('human', 'assistant', 'imported')),
+  created_by   text NOT NULL,
+  updated_by   text NOT NULL,
+  created_at   timestamptz NOT NULL,
+  PRIMARY KEY (persona_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS project_roster (
+  project_id      uuid NOT NULL REFERENCES projects(id),
+  persona_id      uuid NOT NULL,
+  persona_version integer NOT NULL,
+  attached_at     timestamptz NOT NULL,
+  PRIMARY KEY (project_id, persona_id),
+  FOREIGN KEY (persona_id, persona_version)
+    REFERENCES persona_versions(persona_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS user_stories (
+  id                   uuid PRIMARY KEY,
+  project_id           uuid NOT NULL REFERENCES projects(id),
+  persona_id           uuid NOT NULL REFERENCES personas(id),
+  title                text NOT NULL CHECK (length(title) BETWEEN 1 AND 120),
+  as_a                 text NOT NULL CHECK (length(as_a) > 0),
+  i_want               text NOT NULL CHECK (length(i_want) > 0),
+  so_that              text NOT NULL CHECK (length(so_that) > 0),
+  acceptance_criteria  jsonb NOT NULL,
+  priority             text NOT NULL CHECK (priority IN ('must', 'should', 'could')),
+  created_by           text NOT NULL,
+  updated_by           text NOT NULL,
+  created_at           timestamptz NOT NULL,
+  updated_at           timestamptz NOT NULL,
+  archived_at          timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id          uuid PRIMARY KEY,
+  project_id  uuid NOT NULL REFERENCES projects(id),
+  persona_id  uuid REFERENCES personas(id),
+  situation   text NOT NULL CHECK (length(situation) > 0),
+  motivation  text NOT NULL CHECK (length(motivation) > 0),
+  outcome     text NOT NULL CHECK (length(outcome) > 0),
+  workaround  text,
+  created_by  text NOT NULL,
+  updated_by  text NOT NULL,
+  created_at  timestamptz NOT NULL,
+  updated_at  timestamptz NOT NULL,
+  archived_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS discovery_revisions (
+  id                       uuid PRIMARY KEY,
+  project_id               uuid NOT NULL REFERENCES projects(id),
+  counter                  bigint NOT NULL CHECK (counter >= 1),
+  snapshot                 jsonb NOT NULL,
+  digest                   text NOT NULL,
+  pinned_persona_versions jsonb NOT NULL,
+  created_by               text NOT NULL,
+  created_at               timestamptz NOT NULL,
+  approved_by              text,
+  approved_at              timestamptz,
+  UNIQUE (project_id, counter)
 );
 
 CREATE TABLE IF NOT EXISTS approvals (
@@ -1565,6 +1656,11 @@ fn ensure_stage_fields(stage: &BoardStage) -> Result<()> {
 }
 
 fn ensure_work_item_fields(item: &WorkItem) -> Result<()> {
+    if !item.priority.is_work_item() {
+        return Err(Error::InvalidRequest(
+            "work item priority must be low, normal, high, or urgent".into(),
+        ));
+    }
     if item.title.trim().is_empty() {
         return Err(Error::InvalidRequest("title must not be empty".into()));
     }

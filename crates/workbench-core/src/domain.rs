@@ -7,6 +7,11 @@ use uuid::Uuid;
 
 pub type ProjectId = Uuid;
 pub type AttemptId = Uuid;
+pub type PersonaId = Uuid;
+pub type UserStoryId = Uuid;
+pub type JobId = Uuid;
+pub type DiscoveryRevisionId = Uuid;
+pub type SnapshotDigest = String;
 
 /// Default branch of a repository workbench provisions. Provisioning creates it
 /// so it exists before the first attempt; attempts never move it.
@@ -19,6 +24,34 @@ pub fn attempt_branch(attempt: AttemptId) -> String {
 }
 pub type ThreadId = Uuid;
 pub type CodeWorkspaceId = Uuid;
+
+/// How a persona version entered the org library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Human,
+    Assistant,
+    Imported,
+}
+
+impl Origin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Assistant => "assistant",
+            Self::Imported => "imported",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "human" => Self::Human,
+            "assistant" => Self::Assistant,
+            "imported" => Self::Imported,
+            _ => return None,
+        })
+    }
+}
 
 /// Wall-clock time at microsecond precision.
 ///
@@ -78,6 +111,120 @@ pub struct Project {
     /// Set when the project is soft-deleted. Deleted projects are hidden from
     /// every read while their rows, repository, and deployments stay on disk.
     pub deleted_at: Option<DateTime<Utc>>,
+}
+
+/// Current org-library persona content and its immutable version number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Persona {
+    pub id: PersonaId,
+    pub org_id: Uuid,
+    pub name: String,
+    pub role: String,
+    pub goals: Vec<String>,
+    pub pains: Vec<String>,
+    pub constraints: Vec<String>,
+    pub version: i32,
+    pub origin: Origin,
+    pub created_by: String,
+    pub updated_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub archived_at: Option<DateTime<Utc>>,
+}
+
+/// Mutable content submitted when creating or updating a persona.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonaContent {
+    pub name: String,
+    pub role: String,
+    pub goals: Vec<String>,
+    pub pains: Vec<String>,
+    pub constraints: Vec<String>,
+}
+
+/// Immutable content and attribution for one persona version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonaVersion {
+    pub persona_id: PersonaId,
+    pub version: i32,
+    pub name: String,
+    pub role: String,
+    pub goals: Vec<String>,
+    pub pains: Vec<String>,
+    pub constraints: Vec<String>,
+    pub origin: Origin,
+    pub created_by: String,
+    pub updated_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A project's pin to one version of an org persona.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterEntry {
+    pub project_id: ProjectId,
+    pub persona_id: PersonaId,
+    pub persona_version: i32,
+    pub persona: Persona,
+    pub attached_at: DateTime<Utc>,
+}
+
+/// One project story describing a user goal and its completion criteria.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserStory {
+    pub id: UserStoryId,
+    pub project_id: ProjectId,
+    pub persona_id: PersonaId,
+    pub title: String,
+    pub as_a: String,
+    pub i_want: String,
+    pub so_that: String,
+    pub acceptance_criteria: Vec<String>,
+    pub priority: Priority,
+    pub created_by: String,
+    pub updated_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub archived_at: Option<DateTime<Utc>>,
+}
+
+/// A project job-to-be-done record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Job {
+    pub id: JobId,
+    pub project_id: ProjectId,
+    pub persona_id: Option<PersonaId>,
+    pub situation: String,
+    pub motivation: String,
+    pub outcome: String,
+    pub workaround: Option<String>,
+    pub created_by: String,
+    pub updated_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub archived_at: Option<DateTime<Utc>>,
+}
+
+/// A project's current roster, live stories and live jobs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryWorkingSet {
+    pub roster: Vec<RosterEntry>,
+    pub stories: Vec<UserStory>,
+    pub jobs: Vec<Job>,
+}
+
+/// One immutable snapshot of a project's discovery working set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveryRevision {
+    pub id: DiscoveryRevisionId,
+    pub project_id: ProjectId,
+    pub counter: i64,
+    pub snapshot: DiscoveryWorkingSet,
+    pub digest: SnapshotDigest,
+    pub pinned_persona_versions: Vec<(PersonaId, i32)>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub approved_by: Option<String>,
+    pub approved_at: Option<DateTime<Utc>>,
 }
 
 /// A durable tenant and its globally unique URL slug.
@@ -607,15 +754,26 @@ pub enum Priority {
     Normal,
     High,
     Urgent,
+    Must,
+    Should,
+    Could,
 }
 
 impl Priority {
+    /// Returns whether this value is one of the priorities allowed on board work items.
+    pub fn is_work_item(self) -> bool {
+        matches!(self, Self::Low | Self::Normal | Self::High | Self::Urgent)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Priority::Low => "low",
             Priority::Normal => "normal",
             Priority::High => "high",
             Priority::Urgent => "urgent",
+            Priority::Must => "must",
+            Priority::Should => "should",
+            Priority::Could => "could",
         }
     }
 
@@ -625,6 +783,9 @@ impl Priority {
             "normal" => Priority::Normal,
             "high" => Priority::High,
             "urgent" => Priority::Urgent,
+            "must" => Priority::Must,
+            "should" => Priority::Should,
+            "could" => Priority::Could,
             _ => return None,
         })
     }
@@ -1246,6 +1407,116 @@ mod tests {
         assert_eq!(project.repository_origin, RepositoryOrigin::Managed);
         assert_eq!(project.created_at, project.updated_at);
         assert!(project.deleted_at.is_none());
+    }
+
+    #[test]
+    fn discovery_types_round_trip_with_stable_wire_values() {
+        let at = now();
+        let persona_id = Uuid::new_v4();
+        let persona = Persona {
+            id: persona_id,
+            org_id: Uuid::new_v4(),
+            name: "Alex".into(),
+            role: "shop owner".into(),
+            goals: vec!["sell more".into()],
+            pains: vec![],
+            constraints: vec![],
+            version: 1,
+            origin: Origin::Human,
+            created_by: "member-1".into(),
+            updated_by: "member-1".into(),
+            created_at: at,
+            updated_at: at,
+            archived_at: None,
+        };
+        let entry = RosterEntry {
+            project_id: Uuid::new_v4(),
+            persona_id,
+            persona_version: 1,
+            persona: persona.clone(),
+            attached_at: at,
+        };
+        let round_trip: RosterEntry =
+            serde_json::from_slice(&serde_json::to_vec(&entry).unwrap()).unwrap();
+        assert_eq!(round_trip, entry);
+        assert_eq!(serde_json::to_value(Origin::Human).unwrap(), "human");
+        assert_eq!(serde_json::to_value(Priority::Must).unwrap(), "must");
+        assert_eq!(Priority::parse("should"), Some(Priority::Should));
+        assert!(!Priority::Must.is_work_item());
+        let version = PersonaVersion {
+            persona_id,
+            version: 1,
+            name: persona.name.clone(),
+            role: persona.role.clone(),
+            goals: persona.goals.clone(),
+            pains: persona.pains.clone(),
+            constraints: persona.constraints.clone(),
+            origin: persona.origin,
+            created_by: persona.created_by.clone(),
+            updated_by: persona.updated_by.clone(),
+            created_at: at,
+        };
+        assert_eq!(
+            serde_json::from_value::<PersonaVersion>(
+                serde_json::to_value(version.clone()).unwrap()
+            )
+            .unwrap(),
+            version
+        );
+        let story = UserStory {
+            id: Uuid::new_v4(),
+            project_id: entry.project_id,
+            persona_id,
+            title: "Place an order".into(),
+            as_a: "shop owner".into(),
+            i_want: "place an order".into(),
+            so_that: "restock supplies".into(),
+            acceptance_criteria: vec!["order is confirmed".into()],
+            priority: Priority::Must,
+            created_by: "member-1".into(),
+            updated_by: "member-1".into(),
+            created_at: at,
+            updated_at: at,
+            archived_at: None,
+        };
+        let job = Job {
+            id: Uuid::new_v4(),
+            project_id: entry.project_id,
+            persona_id: Some(persona_id),
+            situation: "when stock is low".into(),
+            motivation: "avoid selling out".into(),
+            outcome: "reorder quickly".into(),
+            workaround: None,
+            created_by: "member-1".into(),
+            updated_by: "member-1".into(),
+            created_at: at,
+            updated_at: at,
+            archived_at: None,
+        };
+        let snapshot = DiscoveryWorkingSet {
+            roster: vec![entry],
+            stories: vec![story],
+            jobs: vec![job],
+        };
+        let revision = DiscoveryRevision {
+            id: Uuid::new_v4(),
+            project_id: snapshot.roster[0].project_id,
+            counter: 1,
+            snapshot,
+            digest: "sha256:test".into(),
+            pinned_persona_versions: vec![(persona_id, 1)],
+            created_by: "member-1".into(),
+            created_at: at,
+            approved_by: None,
+            approved_at: None,
+        };
+        assert_eq!(
+            serde_json::from_value::<DiscoveryRevision>(
+                serde_json::to_value(revision.clone()).unwrap()
+            )
+            .unwrap(),
+            revision
+        );
     }
 
     #[test]

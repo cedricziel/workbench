@@ -25,10 +25,10 @@ use workbench_core::{
     Actor, AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
     CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
     CodeWorkspaceWriteResult, ConversationStore, CreatedApiToken, CreatedInvite, Delivery, Error,
-    Factory, Forge, Manifest, Priority, PublicView, PublishedEvent, PublishedWorkspace, RepoDiff,
-    Role, Run, Skill, SkillFileContent, SkillPatch, StagePatch, Store, Thread, ThreadDetail,
-    ThreadId, Trigger, TriggerPatch, WebhookEventKind, WebhookProvider, WebhookRequest,
-    WorkItemInput, WorkItemPatch,
+    Factory, Forge, Manifest, Persona, Priority, PublicView, PublishedEvent, PublishedWorkspace,
+    RepoDiff, Role, Run, Skill, SkillFileContent, SkillPatch, StagePatch, Store, Thread,
+    ThreadDetail, ThreadId, Trigger, TriggerPatch, WebhookEventKind, WebhookProvider,
+    WebhookRequest, WorkItemInput, WorkItemPatch,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -2358,6 +2358,7 @@ pub enum ApiError {
     NotFound(String),
     Forbidden(String),
     Conflict(String),
+    PersonaConflict(Box<Persona>),
     Gone(String),
     Internal(String),
 }
@@ -2381,6 +2382,20 @@ impl From<Error> for ApiError {
             Error::WorkspaceNotFound(id) => {
                 ApiError::NotFound(format!("workspace not found: {id}"))
             }
+            Error::PersonaNotFound(id) => ApiError::NotFound(format!("persona not found: {id}")),
+            Error::PersonaVersionNotFound {
+                persona_id,
+                version,
+            } => ApiError::NotFound(format!(
+                "persona version not found: {persona_id} version {version}"
+            )),
+            Error::RosterEntryNotFound {
+                project_id,
+                persona_id,
+            } => ApiError::NotFound(format!(
+                "roster entry not found for project {project_id} and persona {persona_id}"
+            )),
+            Error::PersonaConflict { current } => ApiError::PersonaConflict(current),
             Error::OrgNotFound(id) => ApiError::NotFound(format!("org not found: {id}")),
             Error::ProjectSlugNotFound(slug) => {
                 ApiError::NotFound(format!("project not found: {slug}"))
@@ -2403,6 +2418,13 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
+            ApiError::PersonaConflict(current) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": "persona version conflict", "current": current})),
+                )
+                    .into_response();
+            }
             ApiError::Gone(message) => (StatusCode::GONE, message),
             ApiError::Internal(message) => {
                 tracing::error!(error = %message, "request failed");
@@ -2430,6 +2452,51 @@ mod tests {
             DirEntry::File(File::new("assets/index-abc.js", b"1")),
         ],
     );
+
+    #[tokio::test]
+    async fn discovery_not_found_errors_map_to_404_and_persona_conflicts_to_409() {
+        for error in [
+            Error::PersonaNotFound(Uuid::nil()),
+            Error::PersonaVersionNotFound {
+                persona_id: Uuid::nil(),
+                version: 1,
+            },
+            Error::RosterEntryNotFound {
+                project_id: Uuid::nil(),
+                persona_id: Uuid::nil(),
+            },
+        ] {
+            let response = ApiError::from(error).into_response();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+
+        let current = workbench_core::Persona {
+            id: Uuid::nil(),
+            org_id: Uuid::nil(),
+            name: "Alex".into(),
+            role: "shop owner".into(),
+            goals: vec![],
+            pains: vec![],
+            constraints: vec![],
+            version: 2,
+            origin: workbench_core::Origin::Human,
+            created_by: "member-1".into(),
+            updated_by: "member-2".into(),
+            created_at: workbench_core::domain::now(),
+            updated_at: workbench_core::domain::now(),
+            archived_at: None,
+        };
+        let response = ApiError::from(Error::PersonaConflict {
+            current: Box::new(current),
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["current"]["version"], 2);
+    }
 
     fn cache_control(response: &Response) -> Option<&str> {
         response
