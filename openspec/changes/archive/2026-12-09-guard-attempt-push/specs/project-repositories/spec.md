@@ -4,19 +4,22 @@
 
 Creating a project SHALL provision a git repository for it and record the
 repository URL on the project. The repository name SHALL be the configured
-prefix followed by the project slug. The provisioned repository SHALL have a
-default branch named `main` from the moment it is created, before any attempt
-runs; the Forgejo adapter SHALL create it with `auto_init` and
-`default_branch`, and the local adapter SHALL point `main` at a commit over the
-empty tree. If repository provisioning fails, project creation SHALL fail and
-no project SHALL be recorded.
+prefix followed by the org slug and the project slug, joined by a hyphen, so it
+stays globally unique. A provisioned repository SHALL have a default branch
+named `main` from the moment it is created, before any attempt runs. The
+Forgejo adapter SHALL create it with `auto_init` and `default_branch`, and the
+local adapter SHALL point `main` at a commit over the empty tree. If repository
+provisioning fails, project creation SHALL fail and no project SHALL be
+recorded.
 
 #### Scenario: Project creation provisions a repository
 
-- **WHEN** a project with slug `coffee-shop` is created
+- **WHEN** a project with slug `coffee-shop` is created in org `acme`
 - **THEN** a repository exists for that project
 - **AND** the project response contains a non-empty `repository_url` that
   identifies that repository
+- **AND** two orgs may each create a project named `coffee-shop` without
+  colliding on a repository
 
 #### Scenario: Provisioning failure creates no project
 
@@ -59,8 +62,8 @@ Build artifacts, deployment output, and database files SHALL NOT be committed.
 
 #### Scenario: A default branch with any name is left alone
 
-- **WHEN** an attempt succeeds on an attached repository whose default branch is
-  `trunk`
+- **WHEN** an attempt succeeds on an attached repository whose default branch
+  is `trunk`
 - **THEN** `trunk` points at the same commit as before the attempt
 - **AND** the attempt branch's commit has that commit as its parent
 
