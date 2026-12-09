@@ -429,10 +429,19 @@ async fn logout_deletes_the_session_and_expires_the_cookie() {
 #[tokio::test]
 async fn deployed_apps_require_a_session() {
     let fixture = auth_fixture().await;
+    let org = fixture
+        .server
+        .factory
+        .list_orgs("user-1")
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
     let project = fixture
         .server
         .factory
-        .create_project(Some("Gated App"))
+        .create_project(org.id, "user-1", Some("Gated App"))
         .await
         .unwrap();
     let attempt = fixture
@@ -442,9 +451,20 @@ async fn deployed_apps_require_a_session() {
         .await
         .unwrap();
     wait_for_deployed(&fixture.server.factory, attempt.id).await;
-    let slug = project.slug.as_str();
+    let app_url = project.url.as_str();
 
-    let anonymous = get(&fixture.router, &format!("/apps/projects/{slug}/"), &[]).await;
+    let foreign = get(
+        &fixture.router,
+        app_url,
+        &[(
+            "authorization",
+            &format!("Bearer {}", fixture.unmember_token),
+        )],
+    )
+    .await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+
+    let anonymous = get(&fixture.router, app_url, &[]).await;
     assert_eq!(anonymous.status(), StatusCode::FOUND);
     assert!(location(&anonymous).starts_with("/auth/login?return_to="));
 
@@ -454,12 +474,7 @@ async fn deployed_apps_require_a_session() {
     // attempt reaches `deployed`; retry until the version is servable.
     let mut authenticated = None;
     for _ in 0..50 {
-        let response = get(
-            &fixture.router,
-            &format!("/apps/projects/{slug}/"),
-            &[("cookie", &cookie)],
-        )
-        .await;
+        let response = get(&fixture.router, app_url, &[("cookie", &cookie)]).await;
         if response.status() == StatusCode::OK {
             authenticated = Some(response);
             break;

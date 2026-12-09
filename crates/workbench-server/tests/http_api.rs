@@ -350,7 +350,7 @@ async fn route_status_matrix() {
     let project = create_project(&router, "Coffee Shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
     assert_eq!(project["slug"], "coffee-shop");
-    assert_eq!(project["url"], "/apps/projects/coffee-shop/");
+    assert_eq!(project["url"], "/apps/test-org/coffee-shop/");
 
     let health = call(&router, Method::GET, "/api/health", None).await;
     assert_eq!(health.status(), StatusCode::OK);
@@ -462,14 +462,14 @@ async fn route_status_matrix() {
     .await;
     assert_eq!(unknown_list.status(), StatusCode::NOT_FOUND);
 
-    let redirect = call(&router, Method::GET, "/apps/projects/coffee-shop", None).await;
+    let redirect = call(&router, Method::GET, "/apps/test-org/coffee-shop", None).await;
     assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT);
     assert_eq!(
         redirect.headers()["location"],
-        "/apps/projects/coffee-shop/"
+        "/apps/test-org/coffee-shop/"
     );
 
-    let unknown_slug = call(&router, Method::GET, "/apps/projects/nope/", None).await;
+    let unknown_slug = call(&router, Method::GET, "/apps/test-org/nope/", None).await;
     assert_eq!(unknown_slug.status(), StatusCode::NOT_FOUND);
 }
 
@@ -479,7 +479,7 @@ async fn app_url_explains_why_it_is_not_serving() {
     let router = server.router();
     create_project(&router, "coffee-shop").await;
 
-    let undeployed = call(&router, Method::GET, "/apps/projects/coffee-shop/", None).await;
+    let undeployed = call(&router, Method::GET, "/apps/test-org/coffee-shop/", None).await;
     assert_eq!(undeployed.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         undeployed.headers()[header::CONTENT_TYPE],
@@ -505,7 +505,7 @@ async fn app_url_explains_why_it_is_not_serving() {
         assert!(body.contains(styled), "missing `{styled}` in {body}");
     }
 
-    let unknown = call(&router, Method::GET, "/apps/projects/nope/", None).await;
+    let unknown = call(&router, Method::GET, "/apps/test-org/nope/", None).await;
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         unknown.headers()[header::CONTENT_TYPE],
@@ -517,7 +517,7 @@ async fn app_url_explains_why_it_is_not_serving() {
     assert!(body.contains(r#"href="/""#), "{body}");
 
     // HEAD is what the console probes with; it must carry the same status.
-    let head = call(&router, Method::HEAD, "/apps/projects/coffee-shop/", None).await;
+    let head = call(&router, Method::HEAD, "/apps/test-org/coffee-shop/", None).await;
     assert_eq!(head.status(), StatusCode::NOT_FOUND);
 }
 
@@ -529,7 +529,7 @@ async fn app_url_error_pages_escape_the_slug() {
     let response = call(
         &router,
         Method::GET,
-        "/apps/projects/%3Cscript%3Ealert(1)%3C%2Fscript%3E/",
+        "/apps/test-org/%3Cscript%3Ealert(1)%3C%2Fscript%3E/",
         None,
     )
     .await;
@@ -578,7 +578,7 @@ async fn project_creation_parses_and_validates_the_body() {
     let named = create_project(&router, "Coffee Shop").await;
     assert_eq!(named["slug"], "coffee-shop");
     assert_eq!(named["name"], "Coffee Shop");
-    assert_eq!(named["url"], "/apps/projects/coffee-shop/");
+    assert_eq!(named["url"], "/apps/test-org/coffee-shop/");
     assert!(!named["repository_url"].as_str().unwrap().is_empty());
 
     for body in [
@@ -876,7 +876,7 @@ async fn project_management_renames_and_soft_deletes() {
     let renamed = json(renamed).await;
     assert_eq!(renamed["name"], "Roastery");
     assert_eq!(renamed["slug"], "coffee-shop");
-    assert_eq!(renamed["url"], "/apps/projects/coffee-shop/");
+    assert_eq!(renamed["url"], "/apps/test-org/coffee-shop/");
     assert!(renamed["deleted_at"].is_null());
 
     for body in [

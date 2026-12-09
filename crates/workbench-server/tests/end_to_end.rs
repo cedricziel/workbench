@@ -72,7 +72,7 @@ async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
         "commit messages should name the second attempt: {subjects:?}"
     );
 
-    let page = text(call(&router, Method::GET, "/apps/projects/coffee-shop/", None).await).await;
+    let page = text(call(&router, Method::GET, "/apps/test-org/coffee-shop/", None).await).await;
     assert!(page.contains("second prompt adds opening hours"));
     assert!(!page.contains("first prompt builds the shop"));
 
@@ -98,7 +98,7 @@ async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
     assert_eq!(health["attempts"], 2);
 
     assert_eq!(
-        call(&router, Method::GET, "/apps/projects/coffee-shop", None)
+        call(&router, Method::GET, "/apps/test-org/coffee-shop", None)
             .await
             .status(),
         StatusCode::PERMANENT_REDIRECT

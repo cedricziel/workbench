@@ -4,14 +4,14 @@ Terms as the tools and JSON use them.
 
 ## Project
 
-A durable app. It has a UUID `id`, a unique `slug`, a `name`, a repository URL,
-and a `url` for the deployed app.
+A durable app in one organization. It has a UUID `id`, an org-scoped `slug`, a
+`name`, a repository URL, and a `url` for the deployed app.
 
 - The slug is lowercase ASCII, hyphen-separated, at most 48 characters. A
   duplicate gets the smallest free numeric suffix (`-2`, `-3`).
-- `url` is `/apps/projects/<slug>/`. It is set at creation and never changes.
+- `url` is `/apps/<org-slug>/<project-slug>/`. It is set at creation and never changes.
   Renaming with `update_project` changes the name only.
-- `create_project` takes an optional `name` and an optional `repository_url`.
+- `create_project` takes an org id, an optional `name`, and an optional `repository_url`.
   Without `repository_url` the factory provisions a repository. An attached
   repository can belong to only one project.
 - `delete_project` is a soft delete. Reads hide the project and its app URL

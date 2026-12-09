@@ -374,6 +374,7 @@ pub async fn forge_server(
         .expect("org");
     let project = Project::with_org(
         org.id,
+        &org.slug,
         "demo",
         "Demo",
         INTERNAL_CLONE_URL,

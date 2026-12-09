@@ -185,9 +185,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/workspaces/{id}/diff", get(get_workspace_diff))
         .route("/api/workspaces/{id}/checks", post(run_workspace_check))
         .route("/api/workspaces/{id}/publish", post(publish_workspace))
-        .route("/apps/projects/{slug}", get(redirect_app))
-        .route("/apps/projects/{slug}/", get(serve_app_index))
-        .route("/apps/projects/{slug}/{*path}", get(serve_app_file))
+        .route("/apps/{org_slug}/{project_slug}", get(redirect_app))
+        .route("/apps/{org_slug}/{project_slug}/", get(serve_app_index))
+        .route(
+            "/apps/{org_slug}/{project_slug}/{*path}",
+            get(serve_app_file),
+        )
         .layer(axum::middleware::from_fn(mcp_guard))
         .layer(axum::middleware::from_fn_with_state(
             middleware_state.clone(),
@@ -221,7 +224,11 @@ async fn authorize_project_access(
     let attempt_id = path
         .strip_prefix("/api/attempts/")
         .filter(|tail| !tail.contains('/'));
-    if scoped_id.is_none() && attempt_id.is_none() {
+    let app_scope = path.strip_prefix("/apps/").and_then(|tail| {
+        let mut segments = tail.split('/');
+        Some((segments.next()?, segments.next()?))
+    });
+    if scoped_id.is_none() && attempt_id.is_none() && app_scope.is_none() {
         return next.run(request).await;
     }
     let Some(actor) = request.extensions().get::<Actor>() else {
@@ -238,20 +245,39 @@ async fn authorize_project_access(
             .get_project_for_subject(id, &actor.subject)
             .await
             .map(|_| ())
-    } else {
-        if let Some(raw_id) = attempt_id {
-            let id = match parse_uuid(raw_id, "attempt") {
-                Ok(id) => id,
-                Err(error) => return error.into_response(),
-            };
-            state
-                .factory
-                .get_attempt_for_subject(id, &actor.subject)
-                .await
-                .map(|_| ())
-        } else {
-            Ok(())
+    } else if let Some(raw_id) = attempt_id {
+        let id = match parse_uuid(raw_id, "attempt") {
+            Ok(id) => id,
+            Err(error) => return error.into_response(),
+        };
+        state
+            .factory
+            .get_attempt_for_subject(id, &actor.subject)
+            .await
+            .map(|_| ())
+    } else if let Some((org_slug, project_slug)) = app_scope {
+        match state
+            .factory
+            .get_project_by_org_and_slug(org_slug, project_slug)
+            .await
+        {
+            Ok(Some(project))
+                if actor.local
+                    || actor
+                        .memberships
+                        .iter()
+                        .any(|membership| membership.org_id == project.org_id) =>
+            {
+                Ok(())
+            }
+            Ok(None) if actor.local => Ok(()),
+            Ok(_) => Err(Error::ProjectSlugNotFound(format!(
+                "{org_slug}/{project_slug}"
+            ))),
+            Err(error) => Err(error),
         }
+    } else {
+        Ok(())
     };
     if let Err(error) = access {
         return ApiError::from(error).into_response();
@@ -855,13 +881,13 @@ async fn create_project(
         Some(url) => {
             state
                 .factory
-                .create_project_from_repository_in_org(org_id, &actor.subject, Some(&name), url)
+                .create_project_from_repository(org_id, &actor.subject, Some(&name), url)
                 .await?
         }
         None => {
             state
                 .factory
-                .create_project_in_org(org_id, &actor.subject, Some(&name))
+                .create_project(org_id, &actor.subject, Some(&name))
                 .await?
         }
     };
@@ -1706,28 +1732,42 @@ async fn publish_workspace(
     ))
 }
 
-async fn redirect_app(AxumPath(slug): AxumPath<String>) -> Redirect {
-    Redirect::permanent(&format!("/apps/projects/{slug}/"))
+async fn redirect_app(
+    State(state): State<AppState>,
+    AxumPath((org_slug, project_slug)): AxumPath<(String, String)>,
+) -> Response {
+    let exists = state
+        .factory
+        .get_project_by_org_and_slug(&org_slug, &project_slug)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    if exists {
+        Redirect::permanent(&format!("/apps/{org_slug}/{project_slug}/")).into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
 }
 
 async fn serve_app_index(
     State(state): State<AppState>,
-    AxumPath(slug): AxumPath<String>,
+    AxumPath((org_slug, project_slug)): AxumPath<(String, String)>,
 ) -> Response {
-    serve_app(&state, &slug, "").await
+    serve_app(&state, &org_slug, &project_slug, "").await
 }
 
 async fn serve_app_file(
     State(state): State<AppState>,
-    AxumPath((slug, path)): AxumPath<(String, String)>,
+    AxumPath((org_slug, project_slug, path)): AxumPath<(String, String, String)>,
 ) -> Response {
-    serve_app(&state, &slug, &path).await
+    serve_app(&state, &org_slug, &project_slug, &path).await
 }
 
 /// Resolves `slug` through the store, then the project's `current` pointer, and
 /// serves the requested file from that immutable version tree.
-async fn serve_app(state: &AppState, slug: &str, path: &str) -> Response {
-    let version = match current_version(state, slug).await {
+async fn serve_app(state: &AppState, org_slug: &str, slug: &str, path: &str) -> Response {
+    let version = match current_version(state, org_slug, slug).await {
         Ok(version) => version,
         Err(missing) => return missing.into_response(),
     };
@@ -1766,10 +1806,14 @@ async fn serve_app(state: &AppState, slug: &str, path: &str) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// Why `/apps/projects/<slug>/` has nothing to serve.
+/// Why an app URL has nothing to serve.
 enum AppMissing {
     UnknownProject(String),
-    NoDeployment { slug: String, name: String },
+    NoDeployment {
+        org_slug: String,
+        slug: String,
+        name: String,
+    },
 }
 
 impl IntoResponse for AppMissing {
@@ -1784,13 +1828,18 @@ impl IntoResponse for AppMissing {
                 "/",
                 "Back to the console",
             ),
-            Self::NoDeployment { slug, name } => {
+            Self::NoDeployment {
+                org_slug,
+                slug,
+                name,
+            } => {
                 let slug = escape_html(&slug);
+                let org_slug = escape_html(&org_slug);
                 error_page(
                     "No deployment yet",
                     &format!(
                         "<strong>{}</strong> has not been deployed. \
-                         <code>/apps/projects/{slug}/</code> starts serving after the \
+                         <code>/apps/{org_slug}/{slug}/</code> starts serving after the \
                          project's first successful deployment.",
                         escape_html(&name),
                     ),
@@ -1849,11 +1898,24 @@ fn escape_html(text: &str) -> String {
 }
 
 /// The version directory the project currently serves, or why it has none.
-async fn current_version(state: &AppState, slug: &str) -> Result<PathBuf, AppMissing> {
-    let Some(project) = state.factory.get_project_by_slug(slug).await.ok().flatten() else {
-        return Err(AppMissing::UnknownProject(slug.to_string()));
+async fn current_version(
+    state: &AppState,
+    org_slug: &str,
+    project_slug: &str,
+) -> Result<PathBuf, AppMissing> {
+    let Some(project) = state
+        .factory
+        .get_project_by_org_and_slug(org_slug, project_slug)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return Err(AppMissing::UnknownProject(format!(
+            "{org_slug}/{project_slug}"
+        )));
     };
     let no_deployment = || AppMissing::NoDeployment {
+        org_slug: org_slug.to_string(),
         slug: project.slug.clone(),
         name: project.name.clone(),
     };
@@ -2403,7 +2465,7 @@ mod tests {
             event: Event::DeploymentActivated {
                 project_id: Uuid::new_v4(),
                 attempt_id: Uuid::new_v4(),
-                url: format!("/apps/projects/lag-{seq}/"),
+                url: format!("/apps/test/lag-{seq}/"),
             },
         }
     }

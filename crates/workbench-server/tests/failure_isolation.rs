@@ -25,7 +25,7 @@ async fn a_repository_failure_does_not_disturb_the_published_app() {
 
     let first = submit_attempt(&router, &project_id, "content A is published").await;
     wait_for_deployed_and_live(&server, uuid(&first["id"])).await;
-    let page = text(call(&router, Method::GET, "/apps/projects/coffee-shop/", None).await).await;
+    let page = text(call(&router, Method::GET, "/apps/test-org/coffee-shop/", None).await).await;
     assert!(page.contains("content A is published"));
 
     // Break the repository: the next clone and/or push cannot succeed.
@@ -56,7 +56,7 @@ async fn a_repository_failure_does_not_disturb_the_published_app() {
     assert_eq!(read.status(), StatusCode::OK);
     assert_eq!(json(read).await["slug"], slug);
 
-    let intact = text(call(&router, Method::GET, "/apps/projects/coffee-shop/", None).await).await;
+    let intact = text(call(&router, Method::GET, "/apps/test-org/coffee-shop/", None).await).await;
     assert!(intact.contains("content A is published"));
     assert!(!intact.contains("content B must fail"));
 

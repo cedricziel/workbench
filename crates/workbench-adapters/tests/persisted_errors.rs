@@ -56,10 +56,17 @@ async fn a_failed_clone_persists_a_self_authored_error_and_log() {
         paths,
     ));
 
-    let project = Project::new(
+    let org = store
+        .create_org(Some("Test"), "test", "test")
+        .await
+        .unwrap();
+    let project = Project::with_org(
+        org.id,
+        &org.slug,
         "notes",
         "notes",
         "https://127.0.0.1:1/sk-ant-api03-XXXXXXXX.git",
+        workbench_core::RepositoryOrigin::Managed,
     );
     store.insert_project(project.clone()).await.unwrap();
     let submitted = factory

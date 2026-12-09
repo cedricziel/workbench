@@ -380,6 +380,7 @@ impl Project {
 
     pub fn with_org(
         org_id: Uuid,
+        org_slug: &str,
         slug: impl Into<String>,
         name: impl Into<String>,
         repository_url: impl Into<String>,
@@ -387,13 +388,19 @@ impl Project {
     ) -> Self {
         let mut project = Self::with_origin(slug, name, repository_url, repository_origin);
         project.org_id = org_id;
+        project.url = org_app_url(org_slug, &project.slug);
         project
     }
 }
 
-/// Stable app URL for a project slug.
+/// URL used by standalone project values that have no org context.
 pub fn app_url(slug: &str) -> String {
     format!("/apps/projects/{slug}/")
+}
+
+/// Stable app URL for a project within an org.
+pub fn org_app_url(org_slug: &str, project_slug: &str) -> String {
+    format!("/apps/{org_slug}/{project_slug}/")
 }
 
 /// What a caller asks the agent to generate.

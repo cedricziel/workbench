@@ -123,6 +123,9 @@ impl Repository for FakeRepository {
         if state.fail_provision {
             return Err(Error::Repository("provision rejected".into()));
         }
+        if state.provisioned.iter().any(|existing| existing == slug) {
+            return Err(Error::Repository("repository name already exists".into()));
+        }
         state.provisioned.push(slug.to_string());
         Ok(format!("file:///fake/{slug}.git"))
     }
@@ -554,8 +557,21 @@ impl Store for NoWakeupStore {
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>> {
         self.inner.get_project(id).await
     }
-    async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
-        self.inner.get_project_by_slug(slug).await
+    async fn get_project_by_org_slug(
+        &self,
+        org_id: uuid::Uuid,
+        slug: &str,
+    ) -> Result<Option<Project>> {
+        self.inner.get_project_by_org_slug(org_id, slug).await
+    }
+    async fn get_project_by_org_and_slug(
+        &self,
+        org_slug: &str,
+        project_slug: &str,
+    ) -> Result<Option<Project>> {
+        self.inner
+            .get_project_by_org_and_slug(org_slug, project_slug)
+            .await
     }
     async fn get_project_by_repository_url(&self, repository_url: &str) -> Result<Option<Project>> {
         self.inner
@@ -737,8 +753,21 @@ impl Store for InsertFailingStore {
         self.inner.get_project(id).await
     }
 
-    async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
-        self.inner.get_project_by_slug(slug).await
+    async fn get_project_by_org_slug(
+        &self,
+        org_id: uuid::Uuid,
+        slug: &str,
+    ) -> Result<Option<Project>> {
+        self.inner.get_project_by_org_slug(org_id, slug).await
+    }
+    async fn get_project_by_org_and_slug(
+        &self,
+        org_slug: &str,
+        project_slug: &str,
+    ) -> Result<Option<Project>> {
+        self.inner
+            .get_project_by_org_and_slug(org_slug, project_slug)
+            .await
     }
     async fn get_project_by_repository_url(&self, repository_url: &str) -> Result<Option<Project>> {
         self.inner

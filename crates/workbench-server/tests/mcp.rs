@@ -215,7 +215,7 @@ async fn create_and_list_projects() {
     assert_eq!(created["isError"], false);
     let project = payload(&created);
     assert_eq!(project["slug"], "coffee-shop");
-    assert_eq!(project["url"], "/apps/projects/coffee-shop/");
+    assert_eq!(project["url"], "/apps/test-org/coffee-shop/");
     assert!(Uuid::parse_str(project["id"].as_str().unwrap()).is_ok());
     assert!(!project["repository_url"].as_str().unwrap().is_empty());
 
@@ -279,7 +279,7 @@ async fn project_tools_reject_non_members_and_ambiguous_project_lookups() {
         .unwrap();
     let project = server
         .factory
-        .create_project_in_org(org.id, "owner", Some("notes"))
+        .create_project(org.id, "owner", Some("notes"))
         .await
         .unwrap();
     let outsider = Toolset::with_actor(
@@ -1042,6 +1042,7 @@ async fn resources_expose_projects_attempts_and_logs() {
     let project =
         payload(&tool_call(&server, "create_project", json!({ "name": "Resources" })).await);
     let slug = project["slug"].as_str().unwrap();
+    let org_id = project["org_id"].as_str().unwrap();
     let attempt = payload(
         &tool_call(
             &server,
@@ -1068,7 +1069,7 @@ async fn resources_expose_projects_attempts_and_logs() {
         .iter()
         .map(|resource| resource["uri"].as_str().unwrap())
         .collect();
-    assert!(uris.contains(&"workbench://projects"), "{uris:?}");
+    assert!(uris.contains(&"workbench://orgs"), "{uris:?}");
     assert!(
         uris.iter().all(|uri| !uri.contains("skills")),
         "no skills root: {uris:?}"
@@ -1093,7 +1094,7 @@ async fn resources_expose_projects_attempts_and_logs() {
         .map(|template| template["uriTemplate"].as_str().unwrap())
         .collect();
     assert!(
-        templates.contains(&"workbench://projects/{slug}/board"),
+        templates.contains(&"workbench://orgs/{org_id}/projects/{slug}/board"),
         "{templates:?}"
     );
     assert!(
@@ -1115,7 +1116,7 @@ async fn resources_expose_projects_attempts_and_logs() {
     .await;
     assert_eq!(removed["error"]["code"], -32602);
 
-    let project_uri = format!("workbench://projects/{slug}");
+    let project_uri = format!("workbench://orgs/{org_id}/projects/{slug}");
     let (status, read) = http_post(
         &server,
         json!({
@@ -1162,7 +1163,7 @@ async fn resources_expose_projects_attempts_and_logs() {
             "jsonrpc": "2.0",
             "id": 5,
             "method": "resources/read",
-            "params": { "uri": "workbench://projects/missing", "_meta": modern_meta() }
+            "params": { "uri": format!("workbench://orgs/{org_id}/projects/missing"), "_meta": modern_meta() }
         }),
     )
     .await;
@@ -1209,7 +1210,7 @@ async fn prompts_describe_factory_workflows() {
             "method": "prompts/get",
             "params": {
                 "name": "ship_feature",
-                "arguments": { "description": "add a contact page", "project_slug": "shop" },
+                "arguments": { "description": "add a contact page", "project_slug": "shop", "org_id": Uuid::new_v4().to_string() },
                 "_meta": modern_meta()
             }
         }),
@@ -1220,7 +1221,7 @@ async fn prompts_describe_factory_workflows() {
         .as_str()
         .unwrap();
     assert!(text.contains("add a contact page"), "{text}");
-    assert!(text.contains("workbench://projects/shop"), "{text}");
+    assert!(text.contains("workbench://orgs/"), "{text}");
     assert_eq!(
         prompt["result"]["description"],
         "Ship a feature through the factory"
@@ -1240,12 +1241,12 @@ async fn prompts_describe_factory_workflows() {
         ),
         (
             "triage_board",
-            json!({ "project_slug": "shop" }),
+            json!({ "org_id": Uuid::new_v4().to_string(), "project_slug": "shop" }),
             "working-the-board",
         ),
         (
             "review_deployment",
-            json!({ "project_slug": "shop" }),
+            json!({ "org_id": Uuid::new_v4().to_string(), "project_slug": "shop" }),
             "shipping-attempts",
         ),
     ] {
