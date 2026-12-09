@@ -37,6 +37,6 @@
 - [x] 3.3 Implement the deterministic `## Product intent` renderer with total ordering, numbered criteria, the approval line and the empty-set line; verify a golden test asserts the exact block for a fixture revision and that two renders are byte-identical.
 - [x] 3.4 Add the `SpecWriter` port and an adapter with its own prompt that turns the pinned revision plus the request into the remainder of `SPEC.md`; verify a mock adapter test covers success and a model failure failing the attempt at `specifying`.
 - [x] 3.5 Write `SPEC.md` to the working tree and commit it through the `Repository` port before generation; verify an integration test asserts the file exists in the tree the agent receives and is committed.
-- [ ] 3.6 Update the `verify` skill with a discovery smoke test: create a persona, attach it, create a story, start an attempt, inspect `SPEC.md` and the attempt's revision; verify the skill runs end to end against a local instance.
-- [ ] 3.7 Update `docs/factory-design.md` where the implementation settled a detail and `docs/architecture.md` with the new stage; verify the documents name the stage order and the new tables.
-- [ ] 3.8 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.
+- [x] 3.6 Update the `verify` skill with a discovery smoke test: create a persona, attach it, create a story, start an attempt, inspect `SPEC.md` and the attempt's revision; verify the skill runs end to end against a local instance.
+- [x] 3.7 Update `docs/factory-design.md` where the implementation settled a detail and `docs/architecture.md` with the new stage; verify the documents name the stage order and the new tables.
+- [x] 3.8 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.

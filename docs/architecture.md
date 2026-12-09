@@ -38,29 +38,36 @@ client (web / HTTP / MCP / chat)
       │
       │  per-project FIFO queue
       ▼
-  attempt: generating ─► building ─► deploying ─► deployed
-      │         │            │            │
-      │         │            │            └─ Deployer::stage  (immutable version)
-      │         │            └─ Builder     (artifact tree)
-      │         └─ Repository::checkout + Agent, then commit and push attempt/<id>
-      └─ on any error: failed (no deployment, published app untouched)
+  attempt: queued ─► specifying ─► generating ─► building ─► deploying ─► deployed
+                       │               │             │            │
+                       │               │             │            └─ Deployer::stage (immutable version)
+                       │               │             └─ Builder (artifact tree)
+                       │               └─ Agent edits the checkout, then commits attempt/<id>
+                       └─ write and commit SPEC.md before the agent starts
+      on any error: failed (no deployment, published app untouched)
 ```
 
-An attempt moves `queued → generating → building → deploying → deployed`, or
-ends in `failed` with the error recorded. `deployed` and `failed` are terminal.
-Each transition appends a log line and updates `updated_at`, so any surface sees
-the same progress. `Factory` records the attempt as `deployed` before the
-deployment pointer is switched; content is never served before that point.
+An attempt moves `queued → specifying → generating → building → deploying → deployed`,
+or ends in `failed` with the error recorded. `deployed` and `failed` are
+terminal. Each transition appends a log line and updates `updated_at`, so any
+surface sees the same progress. `Factory` records the attempt as `deployed`
+before the deployment pointer is switched; content is never served before that
+point.
 
 Queue membership is the attempt row itself: a worker claims the oldest `queued`
 attempt whose project has nothing running, with `FOR UPDATE SKIP LOCKED`, and the
-claim moves it to `generating` in the same statement. A partial unique index
+claim moves it to `specifying` in the same statement. A partial unique index
 enforces one running attempt per project, so the invariant holds with any number
 of workers or processes. Attempts on one project run one at a time in submission
 order; attempts on different projects share a pool bounded by
 `WORKBENCH_CONCURRENCY`. A queued attempt survives a restart and runs when
 dispatch starts; only an attempt interrupted mid-stage is marked `failed`. See
 _Startup and recovery_.
+
+`specifying` reads the immutable `discovery_revision` pinned when the attempt
+was created. It renders that snapshot into the Product intent section, asks the
+`SpecWriter` port for the rest of `SPEC.md`, then commits the file through the
+`Repository` port before `Agent::generate` runs.
 
 The pipeline lives in `workbench-core::Factory`; surfaces never call adapters
 directly. That is what makes the standard path enforceable: adding a new
@@ -157,6 +164,11 @@ defaults to `50`, `WORKBENCH_MAX_STORIES_PER_PROJECT` to `100`, and
 integer. Reaching a limit rejects the write with `409` and names the configured
 limit.
 
+Postgres stores discovery in `personas`, `persona_versions`, `project_roster`,
+`user_stories`, `jobs`, and `discovery_revisions`. `attempts.discovery_revision`
+records the revision counter used by each attempt. Revisions store the
+discovery snapshot, its digest, and the pinned persona versions.
+
 ### App contract
 
 Every generated project contains `app.json`:
@@ -204,6 +216,16 @@ pub trait Agent {
 }
 
 #[async_trait]
+pub trait SpecWriter: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn write_spec(
+        &self,
+        revision: &DiscoveryRevision,
+        request: &GenerationRequest,
+    ) -> Result<String>;
+}
+
+#[async_trait]
 pub trait Builder {
     fn name(&self) -> &'static str;
     async fn build(&self, project: &GeneratedProject) -> Result<Artifact>;
@@ -223,7 +245,7 @@ pub trait ChatModel: Send + Sync {
         &self,
         messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
-        deltas: mpsc::Sender<String>,
+        deltas: mpsc::Sender<ChatDelta>,
     ) -> Result<ChatTurn>;
 }
 ```
@@ -240,6 +262,8 @@ Current adapters:
 | `Repository`      | `LocalRepository`                 | Bare repos under `$DATA/repos/`; no credentials or network.                |
 | `Repository`      | `ForgejoRepository`               | Forgejo HTTP API for creation/delete, git CLI for clone/commit/push.       |
 | `Agent`           | `TemplateAgent`                   | Writes a static page from the prompt. Deterministic, no API key.           |
+| `SpecWriter`      | `ModelSpecWriter`                  | Uses the configured chat model to write requirements after Product intent. |
+| `SpecWriter`      | `TemplateSpecWriter`               | Writes the request as requirements when no model is configured.            |
 | `Builder`         | `StaticBuilder`                   | Copies to a clean artifact tree, validates `app.json` + entry.             |
 | `Deployer`        | `LocalDeployer`                   | Stages `$DATA/deployments/<project-id>/<attempt-id>/`, switches `current`. |
 | `ChatModel`       | `OpenAiChatModel`                 | OpenAI-compatible streaming chat completions with tool calls.              |

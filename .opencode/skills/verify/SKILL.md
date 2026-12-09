@@ -34,9 +34,18 @@ process, container, and directory even on failure.
 
 ```sh
 set -euo pipefail
-PORT=18787
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-verify.XXXXXX")
 DB=workbench-verify-$$
+PID=
+EVENTS_PID=
+cleanup() {
+  if [ -n "$EVENTS_PID" ]; then kill "$EVENTS_PID" 2>/dev/null || true; fi
+  if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi
+  docker rm -f "$DB" >/dev/null 2>&1 || true
+  rm -rf "$DATA"
+}
+trap cleanup EXIT
 docker run -d --name "$DB" -p 127.0.0.1::5432 \
   -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench \
   -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
@@ -54,7 +63,6 @@ WORKBENCH_MODEL="${WORKBENCH_MODEL:-}" \
 WORKBENCH_MODEL_API_KEY="${WORKBENCH_MODEL_API_KEY:-}" \
   ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
 PID=$!
-trap 'kill $PID 2>/dev/null || true; docker rm -f "$DB" >/dev/null 2>&1 || true; rm -rf "$DATA"' EXIT
 for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break; sleep 0.2; done
 
 # Subscribe before mutating so project.created and project.updated are captured.
@@ -74,6 +82,23 @@ SLUG=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys
 # Provisioning creates main; no attempt below may move it.
 BARE="$DATA/repos/$ORG_SLUG-$SLUG.git"
 MAIN_BEFORE=$(git -C "$BARE" rev-parse refs/heads/main)
+
+# Add approved discovery over HTTP. With no model configured, the server uses
+# TemplateSpecWriter and TemplateAgent so this smoke test stays offline.
+PERSONA=$(curl -fsS -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/personas" \
+  -H 'content-type: application/json' \
+  -d '{"name":"Smoke customer","role":"café owner","goals":["serve customers"],"pains":[],"constraints":[]}')
+PERSONA_ID=$(printf '%s' "$PERSONA" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+PERSONA_VERSION=$(printf '%s' "$PERSONA" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+curl -fsS -X POST "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/roster" \
+  -H 'content-type: application/json' \
+  -d "{\"persona_id\":\"$PERSONA_ID\",\"version\":$PERSONA_VERSION}" >/dev/null
+STORY=$(curl -fsS -X POST "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/stories" \
+  -H 'content-type: application/json' \
+  -d "{\"persona_id\":\"$PERSONA_ID\",\"title\":\"Browse the menu\",\"as_a\":\"café owner\",\"i_want\":\"to publish today's menu\",\"so_that\":\"customers can choose before visiting\",\"acceptance_criteria\":[\"The menu is visible\"],\"priority\":\"must\"}")
+printf '%s' "$STORY" | python3 -c 'import json,sys; assert json.load(sys.stdin)["title"] == "Browse the menu"'
+REVISION=$(curl -fsS -X POST "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/discovery/revisions")
+DISCOVERY_REVISION=$(printf '%s' "$REVISION" | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["approved_by"]; print(r["counter"])')
 
 # Before the first deployment the app URL answers a readable 404, for HEAD too.
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/$ORG_SLUG/$SLUG/")" = "404" ]
@@ -128,6 +153,8 @@ ATTEMPT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID/atte
   -H 'content-type: application/json' \
   -d '{"prompt":"smoke test page"}')
 ATTEMPT_ID=$(printf '%s' "$ATTEMPT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+ATTEMPT_REVISION=$(printf '%s' "$ATTEMPT" | python3 -c 'import json,sys; a=json.load(sys.stdin); assert a["stage"] == "queued"; print(a["discovery_revision"])')
+[ "$ATTEMPT_REVISION" -gt "$DISCOVERY_REVISION" ]
 
 for _ in $(seq 1 100); do
   STAGE=$(curl -sS "http://127.0.0.1:$PORT/api/attempts/$ATTEMPT_ID" \
@@ -144,6 +171,10 @@ done
 git -C "$BARE" show-ref --verify --quiet "refs/heads/attempt/$ATTEMPT_ID"
 ! git -C "$BARE" for-each-ref --format='%(refname)' | grep -v -e '^refs/heads/main$' -e '^refs/heads/attempt/'
 git -C "$BARE" show "attempt/$ATTEMPT_ID:index.html" | grep -q "smoke test page"
+git -C "$BARE" show "attempt/$ATTEMPT_ID:SPEC.md" \
+  | python3 -c 'import sys; spec=sys.stdin.read(); assert "## Product intent" in spec; assert "Revision: " + sys.argv[1] in spec; assert "Smoke customer" in spec; assert "Browse the menu" in spec' "$ATTEMPT_REVISION"
+ATTEMPT_RESULT=$(curl -fsS "http://127.0.0.1:$PORT/api/attempts/$ATTEMPT_ID")
+printf '%s' "$ATTEMPT_RESULT" | python3 -c 'import json,sys; a=json.load(sys.stdin); assert a["stage"] == "deployed" and a["discovery_revision"] == int(sys.argv[1]), a' "$ATTEMPT_REVISION"
 
 THREAD=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/threads" \
   -H 'content-type: application/json' \
@@ -252,7 +283,7 @@ else
 fi
 ```
 
-`/api/health` must report `status: ok` with one project and one attempt. `main` is created when
+`/api/health` must report `status: ok` with one project and two attempts. `main` is created when
 the project is provisioned; the attempt must leave it at the same commit and
 push only `attempt/<id>`, which carries the generated files.
 `GET /apps/<org-slug>/<project-slug>/` must serve the generated page. `/` must serve the
