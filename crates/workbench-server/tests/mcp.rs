@@ -126,6 +126,9 @@ async fn tool_inventory_is_project_first() {
             "run_workspace_check",
             "publish_workspace",
             "wait_for_attempt",
+            "search_personas",
+            "get_discovery",
+            "write_discovery",
         ]
     );
 
@@ -167,6 +170,213 @@ async fn tool_inventory_is_project_first() {
     assert_eq!(required("get_workspace_diff"), json!(["id"]));
     assert_eq!(required("run_workspace_check"), json!(["id", "check"]));
     assert_eq!(required("publish_workspace"), json!(["id", "title"]));
+    let approval = Toolset::new(server.factory.clone())
+        .call("approve_discovery", json!({ "project_id": Uuid::new_v4() }))
+        .await;
+    assert_eq!(approval.unwrap_err().0, -32602);
+}
+
+#[tokio::test]
+async fn discovery_tools_read_search_and_write_atomically() {
+    let (server, _dir, _db) = test_server().await;
+    let project =
+        payload(&tool_call(&server, "create_project", json!({ "name": "Discovery" })).await);
+    let project_id = project["id"].as_str().unwrap();
+    let persona_id = Uuid::new_v4();
+    let result = tool_call(
+        &server,
+        "write_discovery",
+        json!({
+            "project_id": project_id,
+            "operations": [
+                { "type": "create_persona", "arguments": {
+                    "id": persona_id, "name": "Cafe Owner", "role": "Owner",
+                    "goals": ["serve customers"], "pains": [], "constraints": []
+                }},
+                { "type": "attach_persona", "arguments": { "persona_id": persona_id } },
+                { "type": "create_story", "arguments": {
+                    "persona_id": persona_id, "title": "Open early", "as_a": "owner",
+                    "i_want": "open early", "so_that": "I can serve commuters",
+                    "acceptance_criteria": ["Hours are visible"]
+                }}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(result["isError"], false);
+    let result = payload(&result);
+    assert_eq!(result["applied"], 3);
+    assert!(!result["digest"].as_str().unwrap().is_empty());
+
+    let read = tool_call(
+        &server,
+        "get_discovery",
+        json!({ "project_id": project_id }),
+    )
+    .await;
+    assert_eq!(read["isError"], false);
+    let read = payload(&read);
+    assert_eq!(read["roster"].as_array().unwrap().len(), 1);
+    assert_eq!(read["stories"].as_array().unwrap().len(), 1);
+    assert!(!read["digest"].as_str().unwrap().is_empty());
+
+    let search = tool_call(
+        &server,
+        "search_personas",
+        json!({ "project_id": project_id, "query": "Cafe", "limit": -5 }),
+    )
+    .await;
+    assert_eq!(search["isError"], false);
+    assert_eq!(payload(&search).as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn persona_search_is_project_scoped_and_clamps_limits_in_storage() {
+    let (server, _dir, _db) = test_server().await;
+    let org_a = server
+        .factory
+        .create_org(Some("Org A"), "owner", "owner")
+        .await
+        .unwrap();
+    let org_b = server
+        .factory
+        .create_org(Some("Org B"), "owner", "owner")
+        .await
+        .unwrap();
+    let project = server
+        .factory
+        .create_project(org_a.id, "owner", Some("Org A Project"))
+        .await
+        .unwrap();
+
+    for index in 1..=50 {
+        server
+            .factory
+            .create_persona(
+                org_a.id,
+                workbench_core::PersonaContent {
+                    name: format!("Matching {index:02}"),
+                    role: "shop owner".into(),
+                    goals: Vec::new(),
+                    pains: Vec::new(),
+                    constraints: Vec::new(),
+                },
+                "owner",
+                workbench_core::Origin::Human,
+            )
+            .await
+            .unwrap();
+    }
+    for name in ["Matching 00 from Org B", "Matching 00x from Org B"] {
+        server
+            .factory
+            .create_persona(
+                org_b.id,
+                workbench_core::PersonaContent {
+                    name: name.into(),
+                    role: "shop owner".into(),
+                    goals: Vec::new(),
+                    pains: Vec::new(),
+                    constraints: Vec::new(),
+                },
+                "owner",
+                workbench_core::Origin::Human,
+            )
+            .await
+            .unwrap();
+    }
+
+    let tools = Toolset::with_actor(
+        server.factory.clone(),
+        workbench_core::Actor::new("owner", "owner", Vec::new()),
+    );
+    for limit in [0, -5] {
+        let result = tools
+            .call(
+                "search_personas",
+                json!({ "project_id": project.id, "query": "Matching", "limit": limit }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(payload(&result).as_array().unwrap().len(), 1);
+    }
+
+    let result = tools
+        .call(
+            "search_personas",
+            json!({ "project_id": project.id, "query": "Matching", "limit": 500 }),
+        )
+        .await
+        .unwrap();
+    let payload = payload(&result);
+    let personas = payload.as_array().unwrap();
+    assert_eq!(personas.len(), 50);
+    let org_a_id = org_a.id.to_string();
+    assert!(personas
+        .iter()
+        .all(|persona| persona["org_id"].as_str() == Some(org_a_id.as_str())));
+}
+
+#[tokio::test]
+async fn discovery_tool_rejects_foreign_projects_and_rolls_back_failed_batches() {
+    let (server, _dir, _db) = test_server().await;
+    let project =
+        payload(&tool_call(&server, "create_project", json!({ "name": "Private" })).await);
+    let project_id = project["id"].as_str().unwrap();
+    let foreign = Toolset::with_actor(
+        server.factory.clone(),
+        workbench_core::Actor::new("stranger", "stranger", Vec::new()),
+    )
+    .call("get_discovery", json!({ "project_id": project_id }))
+    .await
+    .unwrap();
+    assert_eq!(foreign["isError"], true);
+    assert!(foreign["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("project not found"));
+    let unknown = tool_call(
+        &server,
+        "get_discovery",
+        json!({ "project_id": Uuid::new_v4() }),
+    )
+    .await;
+    assert_eq!(unknown["isError"], true);
+    assert!(unknown["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("project not found"));
+
+    let persona_id = Uuid::new_v4();
+    let failed = tool_call(
+        &server,
+        "write_discovery",
+        json!({
+            "project_id": project_id,
+            "operations": [
+                { "type": "create_persona", "arguments": {
+                    "id": persona_id, "name": "Temporary", "role": "Visitor"
+                }},
+                { "type": "create_story", "arguments": {
+                    "persona_id": Uuid::new_v4(), "title": "Invalid", "as_a": "visitor",
+                    "i_want": "browse", "so_that": "I can decide", "acceptance_criteria": ["works"]
+                }}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(failed["isError"], true);
+    assert!(failed["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("operation 1"));
+    let search = tool_call(
+        &server,
+        "search_personas",
+        json!({ "project_id": project["id"], "query": "Temporary" }),
+    )
+    .await;
+    assert_eq!(payload(&search).as_array().unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -545,6 +755,7 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
         "workbench"
     );
     assert_eq!(messages[1]["id"], 2);
+    assert_eq!(messages[1]["result"]["tools"], api::mcp_tools()["tools"]);
     assert_eq!(
         tools_of(&messages[1]["result"]).len(),
         api::mcp_tools()["tools"].as_array().unwrap().len()
@@ -916,6 +1127,7 @@ async fn initialize_is_answered_with_method_not_found_over_http() {
         tools_of(&listed["result"]).len(),
         api::mcp_tools()["tools"].as_array().unwrap().len()
     );
+    assert_eq!(listed["result"]["tools"], api::mcp_tools()["tools"]);
 }
 
 #[tokio::test]

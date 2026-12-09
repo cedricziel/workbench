@@ -62,6 +62,12 @@ impl Toolset {
     /// Dispatches one tool call. `Err` is a protocol-level error such as an
     /// unknown tool; invalid arguments are returned as `isError` results.
     pub async fn call(&self, name: &str, args: Value) -> ToolResult {
+        if !api::OPERATIONS
+            .iter()
+            .any(|operation| operation.mcp.as_ref().is_some_and(|tool| tool.name == name))
+        {
+            return Err((-32602, format!("unknown tool: {name}")));
+        }
         let project_id = args.get("project_id").and_then(Value::as_str).or_else(|| {
             matches!(name, "get_board" | "list_attempts")
                 .then(|| args.get("id").and_then(Value::as_str))
@@ -413,6 +419,102 @@ impl Toolset {
                         false,
                     )),
                     Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_discovery" => {
+                if let Err(err) = only_keys(object, &["project_id"]) {
+                    return Ok(err);
+                }
+                let project = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let (view, digest) =
+                    match crate::discovery::discovery_view(&self.factory, project).await {
+                        Ok(result) => result,
+                        Err(err) => return Ok(tool_error(err.to_string())),
+                    };
+                Ok(tool_result(
+                    json!({
+                        "roster": view.roster,
+                        "stories": view.stories,
+                        "jobs": view.jobs,
+                        "digest": digest,
+                        "newest_revision": view.newest_revision,
+                        "newest_approved_revision": view.newest_approved_revision,
+                    }),
+                    false,
+                ))
+            }
+            "search_personas" => {
+                if let Err(err) = only_keys(
+                    object,
+                    &["project_id", "query", "limit", "include_archived"],
+                ) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let project = match self.factory.get_project(project_id).await {
+                    Ok(project) => project,
+                    Err(_) => return Ok(tool_error(format!("project not found: {project_id}"))),
+                };
+                let query = match object.get("query") {
+                    None => None,
+                    Some(Value::String(query)) => Some(query.as_str()),
+                    Some(_) => return Ok(tool_error("`query` must be a string")),
+                };
+                let limit = match object.get("limit") {
+                    None => 20,
+                    Some(Value::Number(limit)) => {
+                        let Some(limit) = limit
+                            .as_i64()
+                            .map(|limit| limit.clamp(1, 50) as usize)
+                            .or_else(|| limit.as_u64().map(|limit| limit.clamp(1, 50) as usize))
+                        else {
+                            return Ok(tool_error("`limit` must be an integer"));
+                        };
+                        limit
+                    }
+                    Some(_) => return Ok(tool_error("`limit` must be an integer")),
+                };
+                let include_archived = match object.get("include_archived") {
+                    None => false,
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return Ok(tool_error("`include_archived` must be a boolean")),
+                };
+                match self
+                    .factory
+                    .search_personas(project.org_id, query, include_archived, limit as i64)
+                    .await
+                {
+                    Ok(personas) => Ok(tool_result(json!(personas), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "write_discovery" => {
+                if let Err(err) = only_keys(object, &["project_id", "operations"]) {
+                    return Ok(err);
+                }
+                let project = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let Some(operations) = object.get("operations").and_then(Value::as_array) else {
+                    return Ok(tool_error("`operations` must be an array"));
+                };
+                match crate::discovery::apply_discovery_batch(
+                    &self.factory,
+                    &self.actor,
+                    project,
+                    json!({ "operations": operations }),
+                )
+                .await
+                {
+                    Ok(result) => Ok(tool_result(result, false)),
+                    Err(err) => Ok(tool_error(err.message())),
                 }
             }
             "submit_attempt" => {
