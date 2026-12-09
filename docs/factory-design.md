@@ -89,6 +89,14 @@ queued
 any stage → failed | rejected | cancelled
 ```
 
+The current attempt path implements `queued → specifying → generating →
+building → deploying → deployed`, with `failed` as its error outcome. The
+`specifying` stage commits `SPEC.md` before the code agent runs. It combines the
+pinned Product intent block with requirements from the `SpecWriter` port. The
+server uses `ModelSpecWriter` when a chat model is configured and
+`TemplateSpecWriter` otherwise. Spec approval, preview, promotion, and operator
+review remain target workflow stages.
+
 Rules:
 
 - `specifying` always runs and always renders the attempt's discovery revision,
