@@ -21,14 +21,14 @@
 
 ## 2. Assistant tools, prompt and console (PR 2)
 
-- [ ] 2.1 Add `get_discovery`, `search_personas` and `write_discovery` to the MCP toolset from the registry, and assert `approve_discovery` is not callable; verify MCP tests cover the happy path, an unknown project, an atomic batch rollback, the `search_personas` limit clamp, and the rejected approval call.
-- [ ] 2.2 Assert the updated inventory in the MCP and chat contract tests; verify stdio and HTTP still return the same list.
-- [ ] 2.3 Assemble the assistant prompt from the base rules plus a roster summary for the selected project, naming the three tools and the read-write loop; verify a chat test asserts the prompt names the tools and omits off-roster personas.
-- [ ] 2.4 Add a scripted-model test that reveals a persona and a story and asserts one `write_discovery` call with two operations; verify a failing batch produces a reply that reports the failure and no success claim.
+- [x] 2.1 Add `get_discovery`, `search_personas` and `write_discovery` to the MCP toolset from the registry, and assert `approve_discovery` is not callable; verify MCP tests cover the happy path, an unknown project, an atomic batch rollback, the `search_personas` limit clamp, and the rejected approval call.
+- [x] 2.2 Assert the updated inventory in the MCP and chat contract tests; verify stdio and HTTP still return the same list.
+- [x] 2.3 Assemble the assistant prompt from the base rules plus a roster summary for the selected project, naming the three tools and the read-write loop; verify a chat test asserts the prompt names the tools and omits off-roster personas.
+- [x] 2.4 Add a scripted-model test that reveals a persona and a story and asserts one `write_discovery` call with two operations; verify a failing batch produces a reply that reports the failure and no success claim.
 - [x] 2.5 Render a discovery card in the console for `write_discovery` listing each operation and its target and carrying the write-tool approval decision, and a compact card for the read tools; verify a mocked thread renders an allowed batch, a denied batch and an error batch.
 - [x] 2.6 Add the Discovery destination to the console with the roster, stories, jobs, the revision strip, the unapproved marker, the newer-version marker, the approve action and the empty state, and add it to the navigation rail; verify a UI test covers approved, unapproved and empty projects.
 - [x] 2.7 Document the tools, the approval boundary and the configuration variables in `docs/architecture.md` and `README.md`; verify the names match the code.
-- [ ] 2.8 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.
+- [x] 2.8 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.
 
 ## 3. Specifying stage and render (PR 3)
 

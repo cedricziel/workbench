@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod build_info;
 pub mod chat;
+pub mod discovery;
 pub mod mcp;
 pub mod relay;
 pub mod telemetry;

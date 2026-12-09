@@ -215,7 +215,13 @@ pub trait Store: Send + Sync {
     async fn list_personas(&self, _: Uuid) -> Result<Vec<Persona>> {
         Err(crate::Error::Store("discovery storage unavailable".into()))
     }
-    async fn search_personas(&self, _: Uuid, _: Option<&str>, _: bool) -> Result<Vec<Persona>> {
+    async fn search_personas(
+        &self,
+        _: Uuid,
+        _: Option<&str>,
+        _: bool,
+        _: i64,
+    ) -> Result<Vec<Persona>> {
         Err(crate::Error::Store("discovery storage unavailable".into()))
     }
     async fn get_persona_version(
