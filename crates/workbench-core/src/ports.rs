@@ -23,6 +23,18 @@ pub trait Agent: Send + Sync {
     async fn generate(&self, request: &GenerationRequest, dir: &Path) -> Result<GeneratedProject>;
 }
 
+/// Writes the requirements that follow the deterministic product-intent block
+/// in an attempt's `SPEC.md`.
+#[async_trait]
+pub trait SpecWriter: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn write_spec(
+        &self,
+        revision: &DiscoveryRevision,
+        request: &GenerationRequest,
+    ) -> Result<String>;
+}
+
 /// Drives the conversational control plane: one streaming model turn against
 /// the MCP tool definitions. Text deltas are sent on `deltas` as they arrive;
 /// the complete turn (text plus any tool calls) is returned at the end.

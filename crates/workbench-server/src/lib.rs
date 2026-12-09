@@ -14,12 +14,13 @@ use std::sync::Arc;
 use workbench_adapters::{
     write_askpass_script, CargoChecker, ForgejoClient, ForgejoPullRequests, ForgejoRepository,
     ForgejoWebhook, GitWorkspace, GithubClient, GithubWebhook, LocalDeployer, LocalRepository,
-    OidcProvider, OpenAiChatModel, StaticBuilder, TemplateAgent, DEFAULT_CHECK_TIMEOUT,
+    ModelSpecWriter, OidcProvider, OpenAiChatModel, StaticBuilder, TemplateAgent,
+    TemplateSpecWriter, DEFAULT_CHECK_TIMEOUT,
 };
 use workbench_core::{
     Actor, AgentRunner, AuthService, BoardStore, ChatModel, Config, ConversationStore, EventStore,
     Factory, Forge, ForgeClient, PostgresStore, PublicView, PullRequests, Repository,
-    SessionAuthenticator, SessionStore, Store, WebhookProvider,
+    SessionAuthenticator, SessionStore, SpecWriter, Store, WebhookProvider,
 };
 
 /// Composition root: everything the surfaces need, built once at startup.
@@ -134,6 +135,10 @@ impl Server {
             Some(model) => Some(Arc::new(OpenAiChatModel::new(model)?)),
             None => None,
         };
+        let spec_writer: Arc<dyn SpecWriter> = match model.as_ref() {
+            Some(model) => Arc::new(ModelSpecWriter::new(Arc::clone(model))),
+            None => Arc::new(TemplateSpecWriter),
+        };
 
         let mut forges: HashMap<Forge, Arc<dyn ForgeClient>> = HashMap::new();
         if let Some(forgejo) = config.forgejo() {
@@ -172,6 +177,7 @@ impl Server {
             board,
             repository,
             agent,
+            spec_writer,
             builder,
             deployer,
             Arc::clone(&conversations),

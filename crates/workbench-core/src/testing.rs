@@ -6,10 +6,11 @@ use crate::auth::{
 };
 use crate::domain::{
     AppKind, Artifact, Attempt, AttemptId, ChatDelta, ChatMessage, ChatToolCall, ChatTurn,
-    CodeWorkspace, CodeWorkspaceId, Counts, Deployment, GeneratedProject, GenerationRequest,
-    Manifest, NewPullRequest, Project, ProjectId, PullRequest, RepoDiff, ThreadId, ToolDefinition,
+    CodeWorkspace, CodeWorkspaceId, Counts, Deployment, DiscoveryRevision, GeneratedProject,
+    GenerationRequest, Manifest, NewPullRequest, Project, ProjectId, PullRequest, RepoDiff,
+    ThreadId, ToolDefinition,
 };
-use crate::ports::{Agent, Builder, ChatModel, Deployer, Repository, Store};
+use crate::ports::{Agent, Builder, ChatModel, Deployer, Repository, SpecWriter, Store};
 use crate::{Error, Result};
 use async_trait::async_trait;
 use std::collections::VecDeque;
@@ -26,6 +27,7 @@ struct RepositoryState {
     attached: Vec<String>,
     checkouts: Vec<(String, PathBuf)>,
     commits: Vec<(AttemptId, String)>,
+    committed_specs: Vec<Option<String>>,
     published: Vec<(String, String)>,
     diff: RepoDiff,
     fail_provision: bool,
@@ -110,6 +112,10 @@ impl FakeRepository {
     pub fn commits(&self) -> usize {
         self.state().commits.len()
     }
+
+    pub fn committed_specs(&self) -> Vec<Option<String>> {
+        self.state().committed_specs.clone()
+    }
 }
 
 #[async_trait]
@@ -179,14 +185,16 @@ impl Repository for FakeRepository {
         &self,
         _project: &Project,
         attempt: AttemptId,
-        _dir: &Path,
+        dir: &Path,
         summary: &str,
     ) -> Result<()> {
+        let spec = tokio::fs::read_to_string(dir.join("SPEC.md")).await.ok();
         let mut state = self.state();
         if state.fail_push {
             return Err(Error::Repository("push rejected".into()));
         }
         state.commits.push((attempt, summary.to_string()));
+        state.committed_specs.push(spec);
         Ok(())
     }
 
@@ -199,6 +207,9 @@ impl Repository for FakeRepository {
 #[derive(Default)]
 struct AgentState {
     prompts: Vec<String>,
+    specs_seen: Vec<Option<String>>,
+    commits_at_generate: Vec<usize>,
+    repository: Option<Arc<FakeRepository>>,
     gate: Option<Arc<Notify>>,
     barrier: Option<Arc<Barrier>>,
     hold: Option<Duration>,
@@ -233,6 +244,10 @@ impl FakeAgent {
         self.fail.store(true, Ordering::SeqCst);
     }
 
+    pub fn observe_repository(&self, repository: Arc<FakeRepository>) {
+        self.state().repository = Some(repository);
+    }
+
     /// Blocks the first `generate` call until the returned permit is used.
     pub fn gate(&self) -> Arc<Notify> {
         let notify = Arc::new(Notify::new());
@@ -250,6 +265,14 @@ impl FakeAgent {
 
     pub fn prompts(&self) -> Vec<String> {
         self.state().prompts.clone()
+    }
+
+    pub fn specs_seen(&self) -> Vec<Option<String>> {
+        self.state().specs_seen.clone()
+    }
+
+    pub fn commits_at_generate(&self) -> Vec<usize> {
+        self.state().commits_at_generate.clone()
     }
 
     pub fn calls(&self) -> usize {
@@ -282,11 +305,22 @@ impl Agent for FakeAgent {
         self.max_concurrent.fetch_max(active, Ordering::SeqCst);
         self.calls.fetch_add(1, Ordering::SeqCst);
 
-        let (gate, barrier, hold) = {
+        let spec = tokio::fs::read_to_string(dir.join("SPEC.md")).await.ok();
+        let (gate, barrier, hold, repository) = {
             let mut state = self.state();
             state.prompts.push(request.prompt.clone());
-            (state.gate.take(), state.barrier.clone(), state.hold)
+            state.specs_seen.push(spec);
+            let repository = state.repository.clone();
+            (
+                state.gate.take(),
+                state.barrier.clone(),
+                state.hold,
+                repository,
+            )
         };
+        if let Some(repository) = repository {
+            self.state().commits_at_generate.push(repository.commits());
+        }
         if let Some(gate) = gate {
             gate.notified().await;
         }
@@ -313,6 +347,49 @@ impl Agent for FakeAgent {
                 description: Some(request.prompt.clone()),
             },
         })
+    }
+}
+
+pub struct FakeSpecWriter {
+    failure: AtomicBool,
+    output: Mutex<Option<String>>,
+}
+
+impl FakeSpecWriter {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            failure: AtomicBool::new(false),
+            output: Mutex::new(None),
+        })
+    }
+
+    pub fn fail(&self) {
+        self.failure.store(true, Ordering::SeqCst);
+    }
+
+    pub fn set_output(&self, output: impl Into<String>) {
+        *self.output.lock().unwrap() = Some(output.into());
+    }
+}
+
+#[async_trait]
+impl SpecWriter for FakeSpecWriter {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    async fn write_spec(
+        &self,
+        _revision: &DiscoveryRevision,
+        request: &GenerationRequest,
+    ) -> Result<String> {
+        if self.failure.load(Ordering::SeqCst) {
+            return Err(Error::Chat("model unavailable".into()));
+        }
+        if let Some(output) = self.output.lock().unwrap().clone() {
+            return Ok(output);
+        }
+        Ok(request.prompt.clone())
     }
 }
 
@@ -617,6 +694,13 @@ impl Store for NoWakeupStore {
         self.inner
             .insert_attempt_with_revision(attempt, created_by)
             .await
+    }
+    async fn get_discovery_revision(
+        &self,
+        project: ProjectId,
+        counter: i64,
+    ) -> Result<Option<DiscoveryRevision>> {
+        self.inner.get_discovery_revision(project, counter).await
     }
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
         self.inner.get_attempt(id).await
