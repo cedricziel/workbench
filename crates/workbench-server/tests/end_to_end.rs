@@ -3,8 +3,8 @@ mod common;
 use axum::http::{Method, StatusCode};
 use common::*;
 
-/// Offline end-to-end: two attempts on one project produce two commits on two
-/// `attempt/<id>` branches in the local bare repository, and the stable URL serves the newer prompt.
+/// Offline end-to-end: each attempt commits its spec before generated files,
+/// and the stable URL serves the newer prompt.
 #[tokio::test]
 async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
     let (server, dir, _db) = test_server().await;
@@ -32,7 +32,7 @@ async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
     let second = wait_for_deployed_and_live(&server, uuid(&second["id"])).await;
     assert_eq!(second.deployment.as_ref().unwrap().url, project_url);
 
-    assert_eq!(git_rev_list_count(&bare).await, 3);
+    assert_eq!(git_rev_list_count(&bare).await, 5);
     let subjects = git_log_subjects(&bare).await;
     let first_id = first["id"].as_str().unwrap();
     let second_id = second.id.to_string();
@@ -55,9 +55,12 @@ async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
     );
     for id in [first_id, second_id.as_str()] {
         assert_eq!(
-            git_rev_parse(&bare, &format!("refs/heads/attempt/{id}^")).await,
+            git_rev_parse(&bare, &format!("refs/heads/attempt/{id}^^")).await,
             main_head
         );
+        let spec = git_show(&bare, &format!("refs/heads/attempt/{id}:SPEC.md")).await;
+        assert!(spec.starts_with("## Product intent\n"), "{spec}");
+        assert!(spec.contains("## Request\n"), "{spec}");
     }
     assert!(
         subjects.iter().any(|subject| subject == "initial commit"),
@@ -103,6 +106,22 @@ async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
             .status(),
         StatusCode::PERMANENT_REDIRECT
     );
+}
+
+async fn git_show(repo: &std::path::Path, revision: &str) -> String {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["show", revision])
+        .output()
+        .await
+        .expect("git should run");
+    assert!(
+        output.status.success(),
+        "git show {revision} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("utf-8")
 }
 
 /// A managed project that has only ever run attempts still has its default
