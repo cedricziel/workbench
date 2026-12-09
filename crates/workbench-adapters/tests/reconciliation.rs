@@ -31,7 +31,18 @@ async fn reconciliation_repairs_actual_deployment_pointers() {
     let store = PostgresStore::connect(db.url()).await.unwrap();
     let deployer = LocalDeployer::new(&deployments);
 
-    let project = Project::new("notes", "notes", "file:///repos/notes.git");
+    let org = store
+        .create_org(Some("Test"), "test", "test")
+        .await
+        .unwrap();
+    let project = Project::with_org(
+        org.id,
+        &org.slug,
+        "notes",
+        "notes",
+        "file:///repos/notes.git",
+        workbench_core::RepositoryOrigin::Managed,
+    );
     store.insert_project(project.clone()).await.unwrap();
 
     let older = AttemptId::new_v4();
@@ -72,7 +83,14 @@ async fn reconciliation_repairs_actual_deployment_pointers() {
     );
 
     // A project without a deployed attempt loses its pointer.
-    let empty = Project::new("empty", "empty", "file:///repos/empty.git");
+    let empty = Project::with_org(
+        org.id,
+        &org.slug,
+        "empty",
+        "empty",
+        "file:///repos/empty.git",
+        workbench_core::RepositoryOrigin::Managed,
+    );
     store.insert_project(empty.clone()).await.unwrap();
     store
         .insert_attempt(Attempt::new(&empty, "queued"))

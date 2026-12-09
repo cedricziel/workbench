@@ -57,8 +57,10 @@ file list for a reference file.
 ## Resources
 
 Read-only state is also available without a tool call:
-`workbench://projects`, `workbench://projects/{slug}`,
-`workbench://projects/{slug}/board`, `workbench://projects/{slug}/attempts`,
+`workbench://orgs`, `workbench://orgs/{org_id}/projects`,
+`workbench://orgs/{org_id}/projects/{slug}`,
+`workbench://orgs/{org_id}/projects/{slug}/board`,
+`workbench://orgs/{org_id}/projects/{slug}/attempts`,
 `workbench://attempts/{id}`, and `workbench://attempts/{id}/logs`. Logs are
 Markdown. Other reads return JSON.
 

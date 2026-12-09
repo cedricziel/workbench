@@ -23,7 +23,7 @@ async fn restart_preserves_projects_attempts_and_the_served_page() {
     wait_for_deployed_and_live(&server, attempt_id).await;
 
     let page_before =
-        text(call(&router, Method::GET, "/apps/projects/coffee-shop/", None).await).await;
+        text(call(&router, Method::GET, "/apps/test-org/coffee-shop/", None).await).await;
     assert!(page_before.contains("first prompt survives restart"));
 
     // Simulate a process that died mid-attempt.
@@ -62,7 +62,7 @@ async fn restart_preserves_projects_attempts_and_the_served_page() {
     )
     .await;
     assert_eq!(restored["stage"], "deployed");
-    assert_eq!(restored["deployment"]["url"], "/apps/projects/coffee-shop/");
+    assert_eq!(restored["deployment"]["url"], "/apps/test-org/coffee-shop/");
     assert!(!restored["logs"].as_array().unwrap().is_empty());
 
     let failed = json(
@@ -88,7 +88,7 @@ async fn restart_preserves_projects_attempts_and_the_served_page() {
         .any(|line| line["message"].as_str().unwrap().contains("restart")));
 
     let page_after =
-        text(call(&router, Method::GET, "/apps/projects/coffee-shop/", None).await).await;
+        text(call(&router, Method::GET, "/apps/test-org/coffee-shop/", None).await).await;
     assert_eq!(page_after, page_before);
 
     let health = json(call(&router, Method::GET, "/api/health", None).await).await;

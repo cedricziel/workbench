@@ -62,13 +62,17 @@ curl -sS -N --max-time 4 "http://127.0.0.1:$PORT/api/events" >"$DATA/events.sse"
 EVENTS_PID=$!
 sleep 0.3
 
-PROJECT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/projects" \
+ORG=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/orgs" \
+  -H 'content-type: application/json' -d '{"name":"Smoke Org"}')
+ORG_ID=$(printf '%s' "$ORG" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+ORG_SLUG=$(printf '%s' "$ORG" | python3 -c 'import json,sys; print(json.load(sys.stdin)["slug"])')
+PROJECT=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/projects" \
   -H 'content-type: application/json' \
   -d '{"name":"Smoke Test"}')
 PROJECT_ID=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 SLUG=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["slug"])')
 # Provisioning creates main; no attempt below may move it.
-BARE="$DATA/repos/$SLUG.git"
+BARE="$DATA/repos/$ORG_SLUG-$SLUG.git"
 MAIN_BEFORE=$(git -C "$BARE" rev-parse refs/heads/main)
 
 # Before the first deployment the app URL answers a readable 404, for HEAD too.
@@ -79,7 +83,7 @@ curl -sS "http://127.0.0.1:$PORT/apps/projects/nope/" | grep -q "No such project
 curl -fsS "http://127.0.0.1:$PORT/projects/$SLUG/attempts" | grep -q 'id="root"'
 
 curl -fsS "http://127.0.0.1:$PORT/openapi.json" \
-  | python3 -c 'import json,sys; doc=json.load(sys.stdin); assert doc["openapi"].startswith("3.1"); assert "/api/projects/{id}" in doc["paths"]; print(sorted(doc["paths"]))'
+  | python3 -c 'import json,sys; doc=json.load(sys.stdin); assert doc["openapi"].startswith("3.1"); assert "/api/orgs/{org_id}/projects" in doc["paths"]; assert "/api/projects/{id}" in doc["paths"]; print(sorted(doc["paths"]))'
 
 RENAMED=$(curl -sS -X PATCH "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID" \
   -H 'content-type: application/json' -d '{"name":"Smoke Renamed"}')
@@ -298,14 +302,14 @@ SQL
 
 # Public health, protected API, protected console.
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/health")" = "200" ]
-[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/projects")" = "401" ]
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/orgs")" = "401" ]
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")" = "302" ]
 
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/.well-known/oauth-protected-resource")" = "404" ]
 [ "$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/otlp/v1/traces")" = "401" ]
 
 # A stored bearer token works for the API, MCP, and identity endpoint.
-curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/api/projects"
+curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/api/orgs"
 curl -fsS -H 'authorization: Bearer smoke-token' \
   -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
@@ -425,7 +429,9 @@ legacy = call("initialize", {
 assert legacy["code"] == -32601 and legacy["data"] == {"supported": ["2026-07-28"]}, legacy
 names = sorted(item["name"] for item in call("tools/list")["result"]["tools"])
 EXPECTED_TOOLS = [
-    "get_health", "create_project", "list_projects", "get_project",
+    "get_health", "create_org", "list_orgs", "get_org", "update_org",
+    "delete_org", "list_members", "update_member", "remove_member",
+    "create_project", "list_projects", "get_project",
     "update_project", "delete_project", "submit_attempt", "list_attempts",
     "get_attempt", "get_overview", "get_board", "create_stage",
     "update_stage", "delete_stage", "create_work_item", "get_work_item",
@@ -441,15 +447,16 @@ EXPECTED_TOOLS = [
 ]
 assert names == sorted(EXPECTED_TOOLS), names
 
-project = tool("create_project", {"name": "MCP Smoke"})
+org = tool("create_org", {"name": "MCP Smoke Org"})
+project = tool("create_project", {"org_id": org["id"], "name": "MCP Smoke"})
 assert project["url"] == "/apps/projects/mcp-smoke/", project
 attempt = tool("submit_attempt", {"project_id": project["id"], "prompt": "mcp smoke"})
 assert attempt["stage"] == "queued", attempt
 assert tool("get_project", {"id": project["id"]})["slug"] == "mcp-smoke"
-assert tool("get_project", {"slug": "mcp-smoke"})["id"] == project["id"]
+assert tool("get_project", {"org_id": org["id"], "slug": "mcp-smoke"})["id"] == project["id"]
 assert [a["id"] for a in tool("list_attempts", {"id": project["id"]})] == [attempt["id"]]
 assert tool("get_attempt", {"id": attempt["id"]})["project_id"] == project["id"]
-assert tool("list_projects", {})[0]["id"] == project["id"]
+assert tool("list_projects", {"org_id": org["id"]})[0]["id"] == project["id"]
 renamed = tool("update_project", {"id": project["id"], "name": "MCP Renamed"})
 assert renamed["name"] == "MCP Renamed" and renamed["slug"] == "mcp-smoke"
 health = tool("get_health", {})
@@ -458,7 +465,7 @@ waited = tool("wait_for_attempt", {"id": attempt["id"], "timeout_ms": 5000})
 assert waited["id"] == attempt["id"], waited
 deleted = tool("delete_project", {"id": project["id"]})
 assert deleted["deleted_at"], deleted
-assert tool("list_projects", {}) == []
+assert tool("list_projects", {"org_id": org["id"]}) == []
 
 skills = call("skills/list")["result"]["skills"]
 assert skills[0]["uri"] == "skill://workbench-factory/SKILL.md", skills

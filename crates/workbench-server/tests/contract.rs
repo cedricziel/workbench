@@ -482,7 +482,7 @@ async fn org_and_member_http_routes_enforce_membership_and_roles() {
     let project = authenticated_call(
         &router,
         Method::POST,
-        "/api/projects",
+        &format!("/api/orgs/{org_id}/projects"),
         Some(json!({"name":"Delete conflict"})),
         owner_token,
     )
@@ -561,6 +561,64 @@ async fn org_and_member_http_routes_enforce_membership_and_roles() {
         .status(),
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn foreign_project_is_hidden_for_every_project_item_route() {
+    let (server, _dir, db) = test_server().await;
+    let (router, store, tokens) =
+        authenticated_router(&server, db.url(), &["owner", "outsider"]).await;
+    let org_a = store
+        .create_org(Some("Acme"), "owner", "owner")
+        .await
+        .unwrap();
+    let org_b = store
+        .create_org(Some("Beta"), "outsider", "outsider")
+        .await
+        .unwrap();
+    let created = authenticated_call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{}/projects", org_a.id),
+        Some(json!({"name":"Private project"})),
+        &tokens["owner"],
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let project = json(created).await;
+    let id = project["id"].as_str().unwrap();
+
+    for (method, path, body) in [
+        (Method::GET, format!("/api/projects/{id}"), None),
+        (
+            Method::PATCH,
+            format!("/api/projects/{id}"),
+            Some(json!({"name":"Stolen"})),
+        ),
+        (Method::DELETE, format!("/api/projects/{id}"), None),
+        (
+            Method::POST,
+            format!("/api/projects/{id}/attempts"),
+            Some(json!({"prompt":"must not run"})),
+        ),
+    ] {
+        let response =
+            authenticated_call(&router, method.clone(), &path, body, &tokens["outsider"]).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+    }
+
+    assert!(store.get_org(org_b.id, "outsider").await.unwrap().is_some());
+    assert_eq!(server.factory.counts().await.unwrap().attempts, 0);
+    let owner_view = authenticated_call(
+        &router,
+        Method::GET,
+        &format!("/api/projects/{id}"),
+        None,
+        &tokens["owner"],
+    )
+    .await;
+    assert_eq!(owner_view.status(), StatusCode::OK);
+    assert_eq!(json(owner_view).await["name"], "Private project");
 }
 
 #[tokio::test]
@@ -997,8 +1055,18 @@ async fn every_registry_operation_answers_over_http() {
 #[tokio::test]
 async fn every_registry_operation_is_callable_over_mcp() {
     let (server, _dir, _db) = test_server().await;
+    let org = server
+        .factory
+        .create_org(Some("MCP Contract Org"), "local", "local")
+        .await
+        .unwrap();
 
-    let created = tool(&server, "create_project", json!({ "name": "MCP Contract" })).await;
+    let created = tool(
+        &server,
+        "create_project",
+        json!({ "org_id": org.id, "name": "MCP Contract" }),
+    )
+    .await;
     assert_eq!(created["isError"], false);
     let project = payload(&created);
     let project_id = project["id"].as_str().unwrap().to_string();
@@ -1014,7 +1082,7 @@ async fn every_registry_operation_is_callable_over_mcp() {
 
     for (name, arguments) in [
         ("get_health", json!({})),
-        ("list_projects", json!({})),
+        ("list_projects", json!({ "org_id": org.id })),
         ("get_project", json!({ "id": project_id })),
         (
             "update_project",

@@ -17,7 +17,7 @@ async fn deployed_project() -> (
     let router = server.router();
     let project = create_project(&router, "coffee-shop").await;
     let project_id = project["id"].as_str().unwrap().to_string();
-    assert_eq!(project["url"], "/apps/projects/coffee-shop/");
+    assert_eq!(project["url"], "/apps/test-org/coffee-shop/");
 
     let attempt = submit_attempt(
         &router,
@@ -36,14 +36,14 @@ async fn serves_the_deployed_index_and_nested_files() {
     let (server, _dir, _db, _project_id, version) = deployed_project().await;
     let router = server.router();
 
-    let redirect = call(&router, Method::GET, "/apps/projects/coffee-shop", None).await;
+    let redirect = call(&router, Method::GET, "/apps/test-org/coffee-shop", None).await;
     assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT);
     assert_eq!(
         redirect.headers()[header::LOCATION],
-        "/apps/projects/coffee-shop/"
+        "/apps/test-org/coffee-shop/"
     );
 
-    let index = call(&router, Method::GET, "/apps/projects/coffee-shop/", None).await;
+    let index = call(&router, Method::GET, "/apps/test-org/coffee-shop/", None).await;
     assert_eq!(index.status(), StatusCode::OK);
     assert!(index.headers()[header::CONTENT_TYPE]
         .to_str()
@@ -68,7 +68,7 @@ async fn serves_the_deployed_index_and_nested_files() {
     let script = call(
         &router,
         Method::GET,
-        "/apps/projects/coffee-shop/assets/app.js",
+        "/apps/test-org/coffee-shop/assets/app.js",
         None,
     )
     .await;
@@ -82,7 +82,7 @@ async fn serves_the_deployed_index_and_nested_files() {
     let nested_index = call(
         &router,
         Method::GET,
-        "/apps/projects/coffee-shop/docs/",
+        "/apps/test-org/coffee-shop/docs/",
         None,
     )
     .await;
@@ -92,7 +92,7 @@ async fn serves_the_deployed_index_and_nested_files() {
     let missing = call(
         &router,
         Method::GET,
-        "/apps/projects/coffee-shop/nope.txt",
+        "/apps/test-org/coffee-shop/nope.txt",
         None,
     )
     .await;
@@ -109,10 +109,10 @@ async fn rejects_traversal_and_symlink_escapes() {
     tokio::fs::write(&secret, "top secret").await.unwrap();
 
     for uri in [
-        "/apps/projects/coffee-shop/../secret.txt",
-        "/apps/projects/coffee-shop/%2e%2e/secret.txt",
-        "/apps/projects/coffee-shop/..%2Fsecret.txt",
-        "/apps/projects/coffee-shop//etc/passwd",
+        "/apps/test-org/coffee-shop/../secret.txt",
+        "/apps/test-org/coffee-shop/%2e%2e/secret.txt",
+        "/apps/test-org/coffee-shop/..%2Fsecret.txt",
+        "/apps/test-org/coffee-shop//etc/passwd",
     ] {
         let response = call(&router, Method::GET, uri, None).await;
         assert_eq!(
@@ -129,7 +129,7 @@ async fn rejects_traversal_and_symlink_escapes() {
         let response = call(
             &router,
             Method::GET,
-            "/apps/projects/coffee-shop/leak.txt",
+            "/apps/test-org/coffee-shop/leak.txt",
             None,
         )
         .await;
@@ -146,16 +146,16 @@ async fn unknown_slugs_and_missing_pointers_are_not_found() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
 
-    let unknown = call(&router, Method::GET, "/apps/projects/nope/", None).await;
+    let unknown = call(&router, Method::GET, "/apps/test-org/nope/", None).await;
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 
-    let unknown_asset = call(&router, Method::GET, "/apps/projects/nope/app.js", None).await;
+    let unknown_asset = call(&router, Method::GET, "/apps/test-org/nope/app.js", None).await;
     assert_eq!(unknown_asset.status(), StatusCode::NOT_FOUND);
 
     // A project exists but has no deployed attempt yet.
     let project = create_project(&router, "draft").await;
-    assert_eq!(project["url"], "/apps/projects/draft/");
-    let not_deployed = call(&router, Method::GET, "/apps/projects/draft/", None).await;
+    assert_eq!(project["url"], "/apps/test-org/draft/");
+    let not_deployed = call(&router, Method::GET, "/apps/test-org/draft/", None).await;
     assert_eq!(not_deployed.status(), StatusCode::NOT_FOUND);
 
     let health = json(call(&router, Method::GET, "/api/health", None).await).await;
@@ -174,7 +174,7 @@ async fn deleting_a_project_stops_serving_it_but_not_siblings() {
         call(
             &router,
             Method::GET,
-            "/apps/projects/coffee-shop/asset.txt",
+            "/apps/test-org/coffee-shop/asset.txt",
             None
         )
         .await
@@ -187,7 +187,7 @@ async fn deleting_a_project_stops_serving_it_but_not_siblings() {
     let attempt = submit_attempt(&router, &tea_id, "a landing page for a tea shop").await;
     wait_for_deployed_and_live(&server, uuid(&attempt["id"])).await;
     assert_eq!(
-        call(&router, Method::GET, "/apps/projects/tea-shop/", None)
+        call(&router, Method::GET, "/apps/test-org/tea-shop/", None)
             .await
             .status(),
         StatusCode::OK
@@ -203,8 +203,8 @@ async fn deleting_a_project_stops_serving_it_but_not_siblings() {
     assert_eq!(deleted.status(), StatusCode::OK);
 
     for uri in [
-        "/apps/projects/coffee-shop/",
-        "/apps/projects/coffee-shop/asset.txt",
+        "/apps/test-org/coffee-shop/",
+        "/apps/test-org/coffee-shop/asset.txt",
     ] {
         assert_eq!(
             call(&router, Method::GET, uri, None).await.status(),
@@ -213,7 +213,7 @@ async fn deleting_a_project_stops_serving_it_but_not_siblings() {
         );
     }
     assert_eq!(
-        call(&router, Method::GET, "/apps/projects/tea-shop/", None)
+        call(&router, Method::GET, "/apps/test-org/tea-shop/", None)
             .await
             .status(),
         StatusCode::OK

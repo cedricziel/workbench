@@ -142,10 +142,11 @@ through `subscriptions/listen`.
 
 | URI                                    | Content                      |
 | -------------------------------------- | ---------------------------- |
-| `workbench://projects`                 | Project list                 |
-| `workbench://projects/{slug}`          | Project                      |
-| `workbench://projects/{slug}/board`    | Board                        |
-| `workbench://projects/{slug}/attempts` | Attempt list                 |
+| `workbench://orgs`                     | Organization list            |
+| `workbench://orgs/{org_id}/projects`   | Org project list             |
+| `workbench://orgs/{org_id}/projects/{slug}` | Project                    |
+| `workbench://orgs/{org_id}/projects/{slug}/board` | Board               |
+| `workbench://orgs/{org_id}/projects/{slug}/attempts` | Attempt list       |
 | `workbench://attempts/{id}`            | Attempt                      |
 | `workbench://attempts/{id}/logs`       | Log lines as `text/markdown` |
 | `workbench://attempts/{id}/manifest`   | `app.json`                   |

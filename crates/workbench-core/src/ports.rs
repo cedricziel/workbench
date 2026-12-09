@@ -178,13 +178,12 @@ pub trait Store: Send + Sync {
     /// Writes a project and its initial board stages in one transaction.
     async fn insert_project(&self, project: Project, stages: Vec<BoardStage>) -> Result<()>;
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>>;
-    async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>>;
-    async fn get_project_by_org_slug(&self, org_id: Uuid, slug: &str) -> Result<Option<Project>> {
-        Ok(self
-            .get_project_by_slug(slug)
-            .await?
-            .filter(|project| project.org_id == org_id))
-    }
+    async fn get_project_by_org_slug(&self, org_id: Uuid, slug: &str) -> Result<Option<Project>>;
+    async fn get_project_by_org_and_slug(
+        &self,
+        org_slug: &str,
+        project_slug: &str,
+    ) -> Result<Option<Project>>;
     /// Looks up a project by repository URL, including soft-deleted rows, so a
     /// repository cannot be attached twice.
     async fn get_project_by_repository_url(&self, repository_url: &str) -> Result<Option<Project>>;

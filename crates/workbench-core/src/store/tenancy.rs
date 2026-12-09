@@ -693,6 +693,7 @@ mod tests {
             .unwrap();
         let project = crate::domain::Project::with_org(
             occupied.id,
+            "beta",
             "notes",
             "Notes",
             "file:///repos/beta-notes.git",
@@ -823,6 +824,7 @@ mod tests {
             .unwrap();
         let project = Project::with_org(
             live.id,
+            "project-org",
             "unassigned",
             "Unassigned",
             "file:///repo.git",

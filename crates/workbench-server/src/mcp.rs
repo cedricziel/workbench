@@ -62,12 +62,41 @@ impl Toolset {
     /// Dispatches one tool call. `Err` is a protocol-level error such as an
     /// unknown tool; invalid arguments are returned as `isError` results.
     pub async fn call(&self, name: &str, args: Value) -> ToolResult {
-        // Interim guard until projects belong to orgs (tasks 2.2 and 2.5).
-        if !self.actor.local
-            && self.actor.memberships.is_empty()
-            && matches!(name, "create_project" | "list_projects")
-        {
-            return Ok(tool_error("an organization membership is required"));
+        let project_id = args.get("project_id").and_then(Value::as_str).or_else(|| {
+            matches!(name, "get_board" | "list_attempts")
+                .then(|| args.get("id").and_then(Value::as_str))
+                .flatten()
+        });
+        let project_item_id = (matches!(name, "update_project" | "delete_project"))
+            .then(|| args.get("id").and_then(Value::as_str))
+            .flatten();
+        if let Some(raw_id) = project_id.or(project_item_id) {
+            let Ok(id) = Uuid::parse_str(raw_id) else {
+                return Ok(tool_error("invalid project UUID"));
+            };
+            if self
+                .factory
+                .get_project_for_subject(id, &self.actor.subject)
+                .await
+                .is_err()
+            {
+                return Ok(tool_error(format!("project not found: {id}")));
+            }
+        }
+        if matches!(name, "get_attempt" | "wait_for_attempt") {
+            if let Some(raw_id) = args.get("id").and_then(Value::as_str) {
+                let Ok(id) = Uuid::parse_str(raw_id) else {
+                    return Ok(tool_error("invalid attempt UUID"));
+                };
+                if self
+                    .factory
+                    .get_attempt_for_subject(id, &self.actor.subject)
+                    .await
+                    .is_err()
+                {
+                    return Ok(tool_error(format!("attempt not found: {id}")));
+                }
+            }
         }
         let public = self.factory.public();
         match self.dispatch(name, args).await {
@@ -227,9 +256,13 @@ impl Toolset {
                 }
             }
             "create_project" => {
-                if let Err(err) = only_keys(object, &["name", "repository_url"]) {
+                if let Err(err) = only_keys(object, &["org_id", "name", "repository_url"]) {
                     return Ok(err);
                 }
+                let org_id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
                 let name = match object.get("name") {
                     None => None,
                     Some(Value::String(name)) => Some(name.clone()),
@@ -243,10 +276,19 @@ impl Toolset {
                 let created = match repository_url.as_deref() {
                     Some(url) => {
                         self.factory
-                            .create_project_from_repository(name.as_deref(), url)
+                            .create_project_from_repository(
+                                org_id,
+                                &self.actor.subject,
+                                name.as_deref(),
+                                url,
+                            )
                             .await
                     }
-                    None => self.factory.create_project(name.as_deref()).await,
+                    None => {
+                        self.factory
+                            .create_project(org_id, &self.actor.subject, name.as_deref())
+                            .await
+                    }
                 };
                 match created {
                     Ok(project) => Ok(tool_result(
@@ -257,10 +299,18 @@ impl Toolset {
                 }
             }
             "list_projects" => {
-                if let Err(err) = only_keys(object, &[]) {
+                if let Err(err) = only_keys(object, &["org_id"]) {
                     return Ok(err);
                 }
-                match self.factory.list_projects().await {
+                let org_id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .list_projects_in_org(org_id, &self.actor.subject)
+                    .await
+                {
                     Ok(projects) => Ok(tool_result(
                         json!(self.factory.public().projects(&projects)),
                         false,
@@ -278,18 +328,24 @@ impl Toolset {
                 }
             }
             "get_project" => {
-                if let Err(err) = only_keys(object, &["id", "slug"]) {
+                if let Err(err) = only_keys(object, &["id", "org_id", "slug"]) {
                     return Ok(err);
                 }
-                match (object.get("id"), object.get("slug")) {
-                    (Some(_), Some(_)) => Ok(tool_error("provide exactly one of `id` or `slug`")),
-                    (None, None) => Ok(tool_error("provide `id` or `slug`")),
-                    (Some(_), None) => {
+                match (object.get("id"), object.get("org_id"), object.get("slug")) {
+                    (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+                        Ok(tool_error("provide `id` or `org_id` with `slug`, not both"))
+                    }
+                    (None, None, None) => Ok(tool_error("provide `id` or `org_id` with `slug`")),
+                    (Some(_), None, None) => {
                         let id = match uuid_arg(object, "id") {
                             Ok(id) => id,
                             Err(err) => return Ok(err),
                         };
-                        match self.factory.get_project(id).await {
+                        match self
+                            .factory
+                            .get_project_for_subject(id, &self.actor.subject)
+                            .await
+                        {
                             Ok(project) => Ok(tool_result(
                                 json!(self.factory.public().project(&project)),
                                 false,
@@ -297,17 +353,26 @@ impl Toolset {
                             Err(err) => Ok(tool_error(err.to_string())),
                         }
                     }
-                    (None, Some(Value::String(slug))) => {
-                        match self.factory.get_project_by_slug(slug).await {
-                            Ok(Some(project)) => Ok(tool_result(
+                    (None, Some(_), Some(Value::String(slug))) => {
+                        let org_id = match uuid_arg(object, "org_id") {
+                            Ok(id) => id,
+                            Err(err) => return Ok(err),
+                        };
+                        match self
+                            .factory
+                            .get_project_by_org_slug(org_id, &self.actor.subject, slug)
+                            .await
+                        {
+                            Ok(project) => Ok(tool_result(
                                 json!(self.factory.public().project(&project)),
                                 false,
                             )),
-                            Ok(None) => Ok(tool_error(format!("project not found: {slug}"))),
                             Err(err) => Ok(tool_error(err.to_string())),
                         }
                     }
-                    (None, Some(_)) => Ok(tool_error("`slug` must be a string")),
+                    (None, Some(_), Some(_)) => Ok(tool_error("`slug` must be a string")),
+                    (None, Some(_), None) => Ok(tool_error("`org_id` requires `slug`")),
+                    (None, None, Some(_)) => Ok(tool_error("`slug` requires `org_id`")),
                 }
             }
             "update_project" => {
@@ -1680,13 +1745,19 @@ impl WorkbenchHandler {
             rmcp::model::Prompt::new(
                 "triage_board",
                 Some("Summarize a project's board and suggest moves."),
-                Some(vec![argument("project_slug", "Project to triage.", true)]),
+                Some(vec![
+                    argument("org_id", "Org UUID that owns the project.", true),
+                    argument("project_slug", "Project to triage.", true),
+                ]),
             )
             .with_title("Triage the board"),
             rmcp::model::Prompt::new(
                 "review_deployment",
                 Some("Verify a project's deployed app and report."),
-                Some(vec![argument("project_slug", "Project to review.", true)]),
+                Some(vec![
+                    argument("org_id", "Org UUID that owns the project.", true),
+                    argument("project_slug", "Project to review.", true),
+                ]),
             )
             .with_title("Review a deployment"),
         ]
@@ -1711,10 +1782,15 @@ impl WorkbenchHandler {
                     )
                 })
         };
-        let project_line = |slug: Option<&str>| {
-            match slug {
-            Some(slug) => format!("Use project `{slug}` (resource: workbench://projects/{slug})."),
-            None => "Find an existing project with `list_projects` or `get_project`, or create one with `create_project`.".to_string(),
+        let project_line = |slug: Option<&str>, org_id: Option<&str>| {
+            match (slug, org_id) {
+            (Some(slug), Some(org_id)) => format!(
+                "Use project `{slug}` (resource: workbench://orgs/{org_id}/projects/{slug})."
+            ),
+            (Some(slug), None) => format!(
+                "Choose an org with `list_orgs`, then read the project at `workbench://orgs/{{org_id}}/projects/{slug}`."
+            ),
+            (None, _) => "Find an existing project with `list_projects` or `get_project`, or create one with `create_project`.".to_string(),
         }
         };
         let skill_line = |name: &str| {
@@ -1726,12 +1802,13 @@ impl WorkbenchHandler {
             "ship_feature" => {
                 let description = required("description")?;
                 let slug = arguments.get("project_slug").and_then(Value::as_str);
+                let org_id = arguments.get("org_id").and_then(Value::as_str);
                 (
                     "Ship a feature through the factory",
                     format!(
                         "Ship this feature with the workbench factory.\n\n{}\n\n{}\n\n1. Call `submit_attempt` with the project id and this prompt: {description}\n2. Call `wait_for_attempt` until the attempt is deployed or failed.\n3. Report the deployment URL, or the error if it failed.",
                         skill_line("shipping-attempts"),
-                        project_line(slug)
+                        project_line(slug, org_id)
                     ),
                 )
             }
@@ -1747,20 +1824,22 @@ impl WorkbenchHandler {
             }
             "triage_board" => {
                 let slug = required("project_slug")?;
+                let org_id = required("org_id")?;
                 (
                     "Triage a project's board",
                     format!(
-                        "Triage project `{slug}`.\n\n{}\n\n1. Read `workbench://projects/{slug}/board` and call `get_overview`.\n2. Summarize what is running and what needs attention.\n3. Recommend the next moves. Do not change state unless asked.",
+                        "Triage project `{slug}`.\n\n{}\n\n1. Read `workbench://orgs/{org_id}/projects/{slug}/board` and call `get_overview`.\n2. Summarize what is running and what needs attention.\n3. Recommend the next moves. Do not change state unless asked.",
                         skill_line("working-the-board")
                     ),
                 )
             }
             "review_deployment" => {
                 let slug = required("project_slug")?;
+                let org_id = required("org_id")?;
                 (
                     "Review a deployed project",
                     format!(
-                        "Review project `{slug}`.\n\n{}\n\n1. Read `workbench://projects/{slug}` and `workbench://projects/{slug}/board`.\n2. Fetch the project's app URL and check that it serves the deployed page.\n3. Report the URL, the latest attempt stage, and any mismatch.",
+                        "Review project `{slug}`.\n\n{}\n\n1. Read `workbench://orgs/{org_id}/projects/{slug}` and `workbench://orgs/{org_id}/projects/{slug}/board`.\n2. Fetch the project's app URL and check that it serves the deployed page.\n3. Report the URL, the latest attempt stage, and any mismatch.",
                         skill_line("shipping-attempts")
                     ),
                 )
@@ -1783,7 +1862,7 @@ impl WorkbenchHandler {
 
     fn root_resources(&self) -> Vec<rmcp::model::Resource> {
         let entries = [
-            ("workbench://projects", "projects", "Live projects"),
+            ("workbench://orgs", "orgs", "Your orgs"),
             ("workbench://deliveries", "deliveries", "Webhook deliveries"),
             ("workbench://agents", "agents", "Agent definitions"),
             ("workbench://triggers", "triggers", "Event triggers"),
@@ -1802,14 +1881,23 @@ impl WorkbenchHandler {
 
     fn resource_templates(&self) -> Vec<rmcp::model::ResourceTemplate> {
         let entries = [
-            ("workbench://projects/{slug}", "project", "One project"),
             (
-                "workbench://projects/{slug}/board",
+                "workbench://orgs/{org_id}/projects",
+                "org-projects",
+                "Projects in one org",
+            ),
+            (
+                "workbench://orgs/{org_id}/projects/{slug}",
+                "project",
+                "One project",
+            ),
+            (
+                "workbench://orgs/{org_id}/projects/{slug}/board",
                 "project-board",
                 "A project's board",
             ),
             (
-                "workbench://projects/{slug}/attempts",
+                "workbench://orgs/{org_id}/projects/{slug}/attempts",
                 "project-attempts",
                 "A project's attempts",
             ),
@@ -1849,34 +1937,50 @@ impl WorkbenchHandler {
             return Err(resource_not_found(uri));
         }
         match segments.as_slice() {
-            ["projects"] => {
-                let projects = self.toolset.factory.list_projects().await;
+            ["orgs"] => {
+                self.json(
+                    self.toolset
+                        .factory
+                        .list_orgs(&self.toolset.actor.subject)
+                        .await,
+                )
+                .await
+            }
+            ["orgs", org_id, "projects"] => {
+                let org_id = uuid(org_id).ok_or_else(|| resource_not_found(uri))?;
+                let projects = self
+                    .toolset
+                    .factory
+                    .list_projects_in_org(org_id, &self.toolset.actor.subject)
+                    .await;
                 let public = self.toolset.factory.public();
                 self.json(projects.map(|projects| public.projects(&projects)))
                     .await
             }
-            ["projects", slug] => {
+            ["orgs", org_id, "projects", slug] => {
+                let org_id = uuid(org_id).ok_or_else(|| resource_not_found(uri))?;
                 let project = self
                     .toolset
                     .factory
-                    .get_project_by_slug(slug)
+                    .get_project_by_org_slug(org_id, &self.toolset.actor.subject, slug)
                     .await
-                    .map_err(|err| ErrorData::internal_error(err.to_string(), None))?
-                    .ok_or_else(|| resource_not_found(uri))?;
+                    .map_err(|_| resource_not_found(uri))?;
                 self.json(Ok(self.toolset.factory.public().project(&project)))
                     .await
             }
-            ["projects", slug, "board"] => {
+            ["orgs", org_id, "projects", slug, "board"] => {
+                let org_id = uuid(org_id).ok_or_else(|| resource_not_found(uri))?;
                 let project = self
-                    .project_by_slug(slug)
+                    .project_by_org_slug(org_id, slug)
                     .await
                     .ok_or_else(|| resource_not_found(uri))?;
                 self.json(self.toolset.factory.board(project.id).await)
                     .await
             }
-            ["projects", slug, "attempts"] => {
+            ["orgs", org_id, "projects", slug, "attempts"] => {
+                let org_id = uuid(org_id).ok_or_else(|| resource_not_found(uri))?;
                 let project = self
-                    .project_by_slug(slug)
+                    .project_by_org_slug(org_id, slug)
                     .await
                     .ok_or_else(|| resource_not_found(uri))?;
                 self.json(self.toolset.factory.list_attempts(project.id).await)
@@ -1942,13 +2046,16 @@ impl WorkbenchHandler {
         Ok((file.media_type, file.text))
     }
 
-    async fn project_by_slug(&self, slug: &str) -> Option<workbench_core::Project> {
+    async fn project_by_org_slug(
+        &self,
+        org_id: uuid::Uuid,
+        slug: &str,
+    ) -> Option<workbench_core::Project> {
         self.toolset
             .factory
-            .get_project_by_slug(slug)
+            .get_project_by_org_slug(org_id, &self.toolset.actor.subject, slug)
             .await
             .ok()
-            .flatten()
     }
 
     async fn json<T: serde::Serialize>(

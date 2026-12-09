@@ -36,10 +36,14 @@ docker build -t workbench .
 docker run --rm -p 8787:8787 -v workbench-data:/data workbench
 ```
 
-Create a project, then submit an attempt to it:
+Create an organization, create a project under it, then submit an attempt:
 
 ```sh
-PROJECT=$(curl -sS -X POST http://127.0.0.1:8787/api/projects \
+ORG=$(curl -sS -X POST http://127.0.0.1:8787/api/orgs \
+  -H 'content-type: application/json' \
+  -d '{"name":"Acme"}')
+ORG_ID=$(printf '%s' "$ORG" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+PROJECT=$(curl -sS -X POST "http://127.0.0.1:8787/api/orgs/$ORG_ID/projects" \
   -H 'content-type: application/json' \
   -d '{"name":"Coffee Shop"}')
 echo "$PROJECT"
@@ -52,22 +56,23 @@ ATTEMPT_ID=$(printf '%s' "$ATTEMPT" | python3 -c 'import json,sys; print(json.lo
 ```
 
 Poll the attempt until its `stage` is `deployed`, then open
-`/apps/projects/coffee-shop/`:
+the app URL returned in the project response (for this example,
+`/apps/acme/coffee-shop/`):
 
 ```sh
 curl -sS "http://127.0.0.1:8787/api/attempts/$ATTEMPT_ID"
 ```
 
-A project's slug is derived from its name and stays fixed. Two projects named
-`Coffee Shop` get `coffee-shop` and `coffee-shop-2`, with separate repositories
-and URLs. Rename with `PATCH /api/projects/<id>`; delete with
-`DELETE /api/projects/<id>`, which hides the project without erasing its data.
+Each project belongs to an organization. Its slug is unique within that org,
+and its app URL includes both slugs. Rename with `PATCH /api/projects/<id>`;
+delete with `DELETE /api/projects/<id>`, which hides the project without
+erasing its data.
 
 Without `WORKBENCH_FORGEJO_HOST`, repositories are bare git repositories under
 `$WORKBENCH_DATA_DIR/repos/`, so development and tests need no credentials.
 
 A project can also attach a repository that already exists instead of
-provisioning one: `POST /api/projects` with `repository_url`. The active adapter
+provisioning one: `POST /api/orgs/<org-id>/projects` with `repository_url`. The active adapter
 validates the URL — the configured forge host, or an absolute local path when no
 forge is configured — and the project records `repository_origin: "attached"`.
 Attempts never write the repository's default branch; each pushes `attempt/<id>`
@@ -120,7 +125,7 @@ When a client declares the `io.modelcontextprotocol/tasks` extension, `submit_at
 
 Four prompts encode the factory's workflows: `ship_feature`, `fix_failed_attempt`, `triage_board`, and `review_deployment`. Each names the built-in skill to load for that workflow.
 
-Factory state is also exposed as MCP resources: `workbench://projects`, per-project boards and attempts, attempts and their logs, deliveries, agents, triggers, and runs. Templates describe the parameterized URIs, and unknown resources return `-32602`.
+Factory state is also exposed as MCP resources: `workbench://orgs`, org-scoped projects, boards and attempts, attempts and their logs, deliveries, agents, triggers, and runs. Templates describe the parameterized URIs, and unknown resources return `-32602`.
 
 The server also implements the Skills extension (`io.modelcontextprotocol/skills`). `skills/list` returns six built-in skills (`workbench-factory`, `shipping-attempts`, `working-the-board`, `changing-code`, `diagnosing-failures`, and `event-agents`) followed by stored skills, each at `skill://<name>/SKILL.md` with a manifest of file digests and sizes. Read a file with `resources/read` and browse a skill with `resources/directory/read`. The `instructions` that `server/discover` returns are the `workbench-factory` skill plus an index of the others, the same text the console operator starts from. Clients without the extension load skills with the `get_skill` and `read_skill_file` tools. Built-in skills are read-only.
 

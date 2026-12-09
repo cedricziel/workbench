@@ -649,6 +649,21 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_repository_name_collision_is_not_deleted_as_rollback() {
+        let mock = MockForgejo::start(vec![(409, r#"{"message":"already exists"}"#.into())]).await;
+        let (_dir, repository) = repository(&mock.host);
+
+        let err = repository.provision("a-b-c").await.unwrap_err();
+
+        assert!(matches!(err, Error::Repository(_)), "{err:?}");
+        assert!(err.to_string().contains("409 Conflict"));
+        let requests = mock.requests().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/v1/orgs/acme/repos");
+    }
+
+    #[tokio::test]
     async fn an_unreachable_forge_is_reported_without_its_address() {
         let (host, port) = refused_host().await;
         let (_dir, repository) = repository(&host);

@@ -16,12 +16,12 @@
 
 ## 2. Projects under orgs (PR 2)
 
-- [ ] 2.1 Add `org_id` to projects and make the slug unique per org instead of globally; scope org deletion to live projects owned by that org. Verify a fresh database enforces the constraint, store tests cover the same slug in two orgs, and org deletion ignores projects in other orgs.
-- [ ] 2.2 Move project creation and listing to `/api/orgs/:org_id/projects`, keep item routes by UUID, and check membership from the stored project owner on every project-scoped route; verify a foreign project returns `404` on read, rename, delete and attempt submission.
-- [ ] 2.3 Name repositories `<prefix><org-slug>-<project-slug>` in the Forgejo and local adapters; verify two orgs can create the same project name without a repository collision.
-- [ ] 2.4 Return `org_id` in the project payload and update the registry components and schemas; verify the contract test compares the new keys.
-- [ ] 2.5 Update the project tools: `create_project` and `list_projects` take `org_id`, `get_project` accepts `id` or `org_id` and `slug`; verify the tool errors for a non-member and for an ambiguous lookup.
-- [ ] 2.6 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.
+- [x] 2.1 Add `org_id` to projects and make the slug unique per org instead of globally; scope org deletion to live projects owned by that org. Verify a fresh database enforces the constraint, store tests cover the same slug in two orgs, and org deletion ignores projects in other orgs.
+- [x] 2.2 Move project creation and listing to `/api/orgs/:org_id/projects`, keep item routes by UUID, and check membership from the stored project owner on every project-scoped route; verify a foreign project returns `404` on read, rename, delete and attempt submission.
+- [x] 2.3 Name repositories `<prefix><org-slug>-<project-slug>` in the Forgejo and local adapters; verify two orgs can create the same project name without a repository collision.
+- [x] 2.4 Return `org_id` in the project payload and update the registry components and schemas; verify the contract test compares the new keys.
+- [x] 2.5 Update the project tools: `create_project` and `list_projects` take `org_id`, `get_project` accepts `id` or `org_id` and `slug`; verify the tool errors for a non-member and for an ambiguous lookup.
+- [x] 2.6 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.
 
 ## 3. App URLs, console and docs (PR 3)
 
