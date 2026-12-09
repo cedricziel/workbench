@@ -9,10 +9,13 @@ stable deployment URL, and the HTTP contract for creating and reading them.
 ### Requirement: Project creation endpoint
 
 The system SHALL expose `POST /api/orgs/:org_id/projects` accepting a JSON
-object with an optional `name` string. The caller SHALL be a member of the org;
-a non-member SHALL receive `404`. A successful request SHALL return `201` with
-the created project, including its `id`, `org_id`, `slug`, `repository_url`,
-deployment `url`, and `created_at`/`updated_at` timestamps.
+object with a required `name` string and an optional `repository_url` string.
+The `name` SHALL contain at least one non-whitespace character after trimming.
+The caller SHALL be a member of the org; a non-member SHALL receive `404`. A
+successful request SHALL return `201` with the created project, including its
+`id`, `org_id`, `slug`, `repository_url`, deployment `url`, and
+`created_at`/`updated_at` timestamps. A request rejected for a missing or blank
+name SHALL create no project or repository.
 
 #### Scenario: Create a named project
 
@@ -24,11 +27,10 @@ deployment `url`, and `created_at`/`updated_at` timestamps.
 
 #### Scenario: Create a project without a name
 
-- **WHEN** a member posts `{}` to the org's project collection
-- **THEN** the response is `201` with a project whose slug is `project`, or a
-  numeric suffix of it when `project` is already taken in that org
-- **AND** the project still has a UUID `id`, a non-empty `repository_url`, and a
-  deployment `url`
+- **WHEN** a member posts `{}`, `{"name":""}`, or `{"name":"   "}` to the
+  org's project collection
+- **THEN** the response is `400` with a JSON `error` field
+- **AND** no project or repository is created
 
 #### Scenario: Reject a malformed creation body
 

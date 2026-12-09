@@ -77,11 +77,13 @@ person, never by the assistant.
 
 ### Requirement: create_project tool
 
-`create_project` SHALL accept a required `org_id` and an optional `name`. The
-caller SHALL be a member of that org; a non-member SHALL produce a tool error.
-It SHALL create a project with the same identity, slug, repository, and
-deployment URL rules as the HTTP creation endpoint and SHALL return the project
-JSON as text content.
+`create_project` SHALL accept a required `org_id`, an optional `name`, and an
+optional `repository_url`. The caller SHALL be a member of that org; a
+non-member SHALL produce a tool error. It SHALL create a project with the same
+identity, slug, repository, and deployment URL rules as the HTTP project
+creation endpoint. It SHALL return the project JSON as text content, with
+`repository_url` as the client-visible repository reference and never the
+internal forge address.
 
 #### Scenario: Create a project over MCP
 
@@ -89,7 +91,8 @@ JSON as text content.
   `{"org_id":"<acme-id>","name":"Coffee Shop"}`
 - **THEN** the result is not an error
 - **AND** its text content is a project JSON object with slug `coffee-shop`, the
-  org id, a UUID id, a repository URL, and the `/apps/acme/coffee-shop/` URL
+  org id, a UUID id, a client-visible repository URL, and the
+  `/apps/acme/coffee-shop/` URL
 
 #### Scenario: Invalid project arguments are tool errors
 
@@ -190,8 +193,10 @@ return that attempt, including stage, logs, error, and deployment.
 `update_project` SHALL accept a project `id` and a non-empty `name` and return
 the updated project. `delete_project` SHALL accept a project `id` and return the
 soft-deleted project with a non-null `deleted_at`. `get_health` SHALL take no
-arguments and return the same status and counts as `GET /api/health`. Arguments
-outside each tool's schema SHALL produce an `isError` result.
+arguments and return the same body as `GET /api/health`: `status`, the live
+`projects` and `attempts` counts, and the build identity `version`, `commit`,
+and `built_at`. Arguments outside each tool's schema SHALL produce an `isError`
+result.
 
 #### Scenario: Rename a project over MCP
 
@@ -218,8 +223,14 @@ outside each tool's schema SHALL produce an `isError` result.
 
 - **WHEN** an MCP client calls `get_health`
 - **THEN** the result is not an error
-- **AND** its text content reports status `ok`, a live project count, and an
-  attempt count
+- **AND** its text content reports status `ok`, the live project and attempt
+  counts, and the version, commit, and build time
+
+#### Scenario: Read health over HTTP
+
+- **WHEN** a client requests `GET /api/health`
+- **THEN** the body has `status`, `projects`, `attempts`, `version`, `commit`,
+  and `built_at`
 
 ### Requirement: Wait for attempt tool
 
@@ -558,7 +569,8 @@ notification. It SHALL NOT require HTTP metadata headers on stdio.
 The MCP surface SHALL expose the event-agent management operations from the
 shared registry: `list_deliveries`, `get_delivery`, `list_agents`,
 `create_agent`, `get_agent`, `update_agent`, `delete_agent`, `list_skills`,
-`create_skill`, `get_skill`, `update_skill`, `delete_skill`, `list_triggers`,
+`create_skill`, `get_skill`, `read_skill_file`, `update_skill`,
+`delete_skill`, `list_triggers`,
 `create_trigger`, `get_trigger`, `update_trigger`, `delete_trigger`, `list_runs`,
 and `get_run`. Each SHALL accept the same arguments as its HTTP operation and
 return the same JSON. Referenced agents, skills, and triggers SHALL NOT be
@@ -576,16 +588,22 @@ deleted while another definition references them.
   `get_run` for an existing record
 - **THEN** the result is the same JSON as the HTTP endpoint
 
+#### Scenario: Read a skill file over MCP
+
+- **WHEN** a client calls `read_skill_file` for `workbench-factory` and
+  `references/tools.md`
+- **THEN** the result is the same JSON as the HTTP endpoint
+
 ### Requirement: Factory resources
 
 The server SHALL declare the `resources` capability and expose factory state at
 `workbench://` URIs. It SHALL list the roots `workbench://projects`,
-`workbench://deliveries`, `workbench://agents`, `workbench://skills`,
+`workbench://deliveries`, `workbench://agents`,
 `workbench://triggers`, and `workbench://runs`, and SHALL publish templates for
 `workbench://projects/{slug}`, `workbench://projects/{slug}/board`,
 `workbench://projects/{slug}/attempts`, `workbench://attempts/{id}`,
 `workbench://attempts/{id}/logs`, and one entity URI for deliveries, agents,
-skills, triggers, and runs. Reads SHALL return `application/json`, except
+triggers, and runs. Skills SHALL be served only at `skill://` URIs. Reads SHALL return `application/json`, except
 attempt logs which SHALL return `text/markdown`. Resource reads SHALL be
 cache-scoped `private` and SHALL return error `-32602` for an unknown or
 deleted resource.
@@ -595,6 +613,7 @@ deleted resource.
 - **WHEN** a client calls `resources/list` and `resources/templates/list`
 - **THEN** the roots include `workbench://projects`
 - **AND** the templates include `workbench://projects/{slug}/board`
+- **AND** neither result lists a `workbench://skills` URI
 - **AND** both results carry caching hints
 
 #### Scenario: Read a project and its board
@@ -680,14 +699,16 @@ without the extension.
 
 The server SHALL publish a Server Card at `GET /mcp/server-card` with media type
 `application/mcp-server-card+json`. The card SHALL include the Server Card
-`$schema`, a reverse-DNS `name`, title, description, version, repository, and a
-`streamable-http` remote whose absolute URL is derived from the request host and
+`$schema`, a reverse-DNS `name`, title, description, the display version,
+repository, and a `streamable-http` remote whose absolute URL is derived from the request host and
 `X-Forwarded-Proto` and whose `supportedProtocolVersions` is `["2026-07-28"]`.
 The card SHALL NOT enumerate primitives. The response SHALL include
 `Access-Control-Allow-Origin: *`, `Cache-Control: public, max-age=3600`, and an
 `ETag`; a matching `If-None-Match` SHALL return `304`. The server SHALL also
 serve `/.well-known/ai-catalog.json` linking to the card. Both endpoints SHALL
-remain public when authentication is enabled.
+remain public when authentication is enabled. The ETag for each endpoint SHALL
+be the display version in double quotes and SHALL change whenever the commit
+changes.
 
 #### Scenario: Fetch the server card
 
@@ -695,6 +716,7 @@ remain public when authentication is enabled.
 - **THEN** the response is `200` with the card media type
 - **AND** the remote URL is `https://<host>/mcp`
 - **AND** the supported versions are `["2026-07-28"]`
+- **AND** the card version is the display version
 
 #### Scenario: Cache validation
 
@@ -706,26 +728,6 @@ remain public when authentication is enabled.
 - **WHEN** a client requests `/.well-known/ai-catalog.json`
 - **THEN** the entry type is `application/mcp-server-card+json`
 - **AND** its URL points at `/mcp/server-card`
-
-### Requirement: Protected-resource metadata
-
-When OIDC authentication is enabled, the server SHALL serve RFC 9728
-protected-resource metadata at `GET /.well-known/oauth-protected-resource` with
-the MCP `resource` (`<base>/mcp`), the configured `authorization_servers`, and
-`bearer_methods_supported` containing `header`. The endpoint SHALL be public.
-When authentication is disabled it SHALL return `404`.
-
-#### Scenario: Discover the authorization server
-
-- **WHEN** a client requests `/.well-known/oauth-protected-resource` with auth
-  enabled
-- **THEN** the response names the MCP resource and the OIDC issuer
-- **AND** it advertises header bearer tokens
-
-#### Scenario: Disabled auth has no metadata
-
-- **WHEN** a client requests the endpoint with auth disabled
-- **THEN** the response is `404`
 
 ### Requirement: Org tools
 
@@ -817,3 +819,100 @@ and an error naming the failed operation.
   roster
 - **THEN** the result has `isError` true
 - **AND** the persona from the first operation does not exist
+
+### Requirement: No protected-resource metadata
+
+`GET /.well-known/oauth-protected-resource` SHALL answer `404` in every auth
+mode (disabled, local, and OIDC). The route SHALL stay registered and public, so
+an unauthenticated discovery probe receives `404` and not a redirect to the
+login page. The `WWW-Authenticate` challenge SHALL stay a plain `Bearer`, with
+no `resource_metadata` parameter.
+
+#### Scenario: Discovery probe without a credential
+
+- **WHEN** OIDC is enabled and a client calls
+  `GET /.well-known/oauth-protected-resource` without a credential
+- **THEN** the response is `404`
+- **AND** it is not a redirect to `/auth/login`
+
+#### Scenario: Auth disabled
+
+- **WHEN** auth is disabled and a client calls
+  `GET /.well-known/oauth-protected-resource`
+- **THEN** the response is `404`
+
+#### Scenario: Challenge carries no metadata pointer
+
+- **WHEN** an unauthenticated client calls `/mcp` with OIDC enabled
+- **THEN** the response is `401` with `WWW-Authenticate: Bearer`
+- **AND** the header has no `resource_metadata` parameter
+
+### Requirement: Skills extension
+
+The server SHALL declare the `io.modelcontextprotocol/skills` extension with
+directory reads. `skills/list` SHALL return every skill from the factory
+catalog in catalog order, each at `skill://<name>/SKILL.md` with frontmatter
+`name` and `description` and a manifest of every file: its
+`skill://<name>/<path>` URI, `sha256:` digest, and size in bytes. `skills/get`
+SHALL return the same entry for one skill URI and error `-32602` for an
+unknown skill. `resources/read` of a skill file URI SHALL return the same text
+and media type as `read_skill_file`. `resources/directory/read` SHALL list the
+direct children of `skill://<name>/` and its subdirectories, marking
+directories `inode/directory`. `skills/list`, `skills/get`, and skill reads
+SHALL carry `ttlMs` and cache scope `private`.
+
+#### Scenario: List skills
+
+- **WHEN** a client calls `skills/list`
+- **THEN** the first skill is `skill://workbench-factory/SKILL.md`
+- **AND** stored skills follow with their own URIs
+
+#### Scenario: Read a skill file and verify it
+
+- **WHEN** a client calls `skills/get` for `shipping-attempts` and reads each
+  manifest URI
+- **THEN** each file's size and digest match the manifest entry
+
+#### Scenario: Browse a skill directory
+
+- **WHEN** a client reads the directory `skill://shipping-attempts/`
+- **THEN** the children include `SKILL.md` and the directory `references/`
+
+#### Scenario: Unknown skill
+
+- **WHEN** a client calls `skills/get` for `skill://missing/SKILL.md`
+- **THEN** the response is error `-32602`
+
+### Requirement: Instructions carry the factory guidance
+
+The `server/discover` instructions SHALL be the shared factory guidance, the
+same text the console operator receives, so they name `create_project`,
+`submit_attempt`, `wait_for_attempt`, and `skill://workbench-factory/SKILL.md`.
+Each workflow prompt SHALL name the built-in skill for its workflow.
+
+#### Scenario: Discover the guidance
+
+- **WHEN** a client calls `server/discover`
+- **THEN** the instructions equal the console operator's guidance text
+
+### Requirement: Build identity
+
+The server SHALL know the version, commit, and build time it was built from.
+The commit and build time come from the `GIT_SHA` and `BUILD_TIME` build
+arguments and SHALL be `unknown` when they are absent or empty. The display
+version SHALL be `<crate version>+<first 7 characters of the commit>`, or the
+plain crate version when the commit is `unknown`. MCP `server_info` and the
+`/mcp/server-card` `version` SHALL report the display version. The `ETag` of the
+Server Card and AI Catalog SHALL be the display version in double quotes, so it
+changes whenever the commit does.
+
+#### Scenario: The ETag follows the commit
+
+- **WHEN** two builds differ only in their commit
+- **THEN** their display versions and ETags differ
+
+#### Scenario: A local build reports unknown
+
+- **WHEN** the server is built without `GIT_SHA` or `BUILD_TIME`
+- **THEN** its commit and build time are `unknown`
+- **AND** its display version is the plain crate version
