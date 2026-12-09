@@ -62,18 +62,23 @@ pub async fn call_raw(
 }
 
 pub async fn call(router: &Router, method: Method, uri: &str, body: Option<Value>) -> Response {
+    let scoped_uri = if uri == "/api/projects" {
+        format!("/api/orgs/{}/projects", default_org_id(router).await)
+    } else {
+        uri.to_string()
+    };
     match body {
         Some(value) => {
             call_raw(
                 router,
                 method,
-                uri,
+                &scoped_uri,
                 Some("application/json"),
                 Body::from(value.to_string()),
             )
             .await
         }
-        None => call_raw(router, method, uri, None, Body::empty()).await,
+        None => call_raw(router, method, &scoped_uri, None, Body::empty()).await,
     }
 }
 
@@ -97,11 +102,33 @@ pub async fn text(response: Response) -> String {
     String::from_utf8(bytes.to_vec()).expect("utf-8 body")
 }
 
+pub async fn default_org_id(router: &Router) -> String {
+    let orgs = json(call_raw(router, Method::GET, "/api/orgs", None, Body::empty()).await).await;
+    if let Some(org) = orgs.as_array().and_then(|items| items.first()) {
+        org["id"].as_str().expect("org id").to_string()
+    } else {
+        let response = call_raw(
+            router,
+            Method::POST,
+            "/api/orgs",
+            Some("application/json"),
+            Body::from(json!({"name":"Test Org"}).to_string()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED, "create test org");
+        json(response).await["id"]
+            .as_str()
+            .expect("org id")
+            .to_string()
+    }
+}
+
 pub async fn create_project(router: &Router, name: &str) -> Value {
+    let org_id = default_org_id(router).await;
     let response = call(
         router,
         Method::POST,
-        "/api/projects",
+        &format!("/api/orgs/{org_id}/projects"),
         Some(json!({ "name": name })),
     )
     .await;
@@ -340,13 +367,24 @@ pub async fn forge_server(
     let dir = tempfile::tempdir().expect("temp dir");
     let db = TestDatabase::start().await;
 
-    let project = Project::new("demo", "Demo", INTERNAL_CLONE_URL);
+    let store = PostgresStore::connect(db.url()).await.expect("store");
+    let org = store
+        .create_org(Some("Local"), "local", "local")
+        .await
+        .expect("org");
+    let project = Project::with_org(
+        org.id,
+        &org.slug,
+        "demo",
+        "Demo",
+        INTERNAL_CLONE_URL,
+        workbench_core::RepositoryOrigin::Managed,
+    );
     let mut attempt = Attempt::new(&project, "build it");
     attempt.log(format!("committed and pushed to {INTERNAL_CLONE_URL}"));
     attempt.error = Some(format!(
         "repository failed: could not reach {INTERNAL_FORGE}/api/v1/repos"
     ));
-    let store = PostgresStore::connect(db.url()).await.expect("store");
     store
         .insert_project(project.clone())
         .await

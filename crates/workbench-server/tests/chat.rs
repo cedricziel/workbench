@@ -165,6 +165,20 @@ async fn thread(server: &Server, project: Option<uuid::Uuid>) -> String {
         .to_string()
 }
 
+async fn local_org_id(server: &Server) -> uuid::Uuid {
+    match server.factory.list_orgs("local").await.unwrap().first() {
+        Some(org) => org.id,
+        None => {
+            server
+                .factory
+                .create_org(Some("Chat Test Org"), "local", "local")
+                .await
+                .unwrap()
+                .id
+        }
+    }
+}
+
 fn user_message(text: &str, thread_id: &str) -> Value {
     json!({
         "thread_id": thread_id,
@@ -357,9 +371,10 @@ async fn chat_stops_after_eight_turns() {
 #[tokio::test]
 async fn a_write_tool_pauses_for_approval() {
     let (server, _dir, _db) = common::test_server().await;
+    let org_id = local_org_id(&server).await;
     let model = ScriptedModel::new(vec![call_turn(
         "create_project",
-        json!({ "name": "Pending Shop" }),
+        json!({ "org_id": org_id, "name": "Pending Shop" }),
     )]);
     let router = router_with(&server, model.clone());
     let thread_id = thread(&server, None).await;
@@ -402,7 +417,11 @@ async fn decide(
 ) {
     let (server, _dir, _db) = common::test_server().await;
     let thread_id = thread(&server, None).await;
-    let first = ScriptedModel::new(vec![call_turn("create_project", json!({ "name": name }))]);
+    let org_id = local_org_id(&server).await;
+    let first = ScriptedModel::new(vec![call_turn(
+        "create_project",
+        json!({ "org_id": org_id, "name": name }),
+    )]);
     let router = router_with(&server, first.clone());
     let response = common::call(
         &router,
@@ -424,14 +443,20 @@ async fn decide(
 
     let second = ScriptedModel::new(vec![text_turn("reported")]);
     let router = router_with(&server, second.clone());
-    let body = resume_body(&thread_id, name, &approval.id.to_string(), approved);
+    let body = resume_body(&thread_id, name, &approval.id.to_string(), approved, org_id);
     let response = common::call(&router, Method::POST, "/api/chat", Some(body)).await;
     assert_eq!(response.status(), 200);
     let frames = sse_frames(response).await;
     (server, thread_id, second, frames)
 }
 
-fn resume_body(thread_id: &str, name: &str, approval: &str, approved: bool) -> Value {
+fn resume_body(
+    thread_id: &str,
+    name: &str,
+    approval: &str,
+    approved: bool,
+    org_id: uuid::Uuid,
+) -> Value {
     json!({
         "thread_id": thread_id,
         "messages": [
@@ -440,7 +465,7 @@ fn resume_body(thread_id: &str, name: &str, approval: &str, approved: bool) -> V
                 "type": "tool-call",
                 "toolCallId": "call-create_project",
                 "toolName": "create_project",
-                "args": { "name": name },
+                "args": { "org_id": org_id, "name": name },
                 "approval": { "id": approval, "approved": approved }
             }]}
         ]
@@ -498,7 +523,13 @@ async fn a_replayed_allow_executes_once() {
         .unwrap()
         .unwrap();
     let router = router_with(&server, ScriptedModel::new(vec![text_turn("again")]));
-    let body = resume_body(&thread_id, "Replayed Shop", &approval.id.to_string(), true);
+    let body = resume_body(
+        &thread_id,
+        "Replayed Shop",
+        &approval.id.to_string(),
+        true,
+        local_org_id(&server).await,
+    );
     let response = common::call(&router, Method::POST, "/api/chat", Some(body)).await;
     let body = sse_frames(response).await.join("\n");
     assert!(body.contains("already decided"), "{body}");
@@ -735,14 +766,15 @@ fn settled(parts: &[workbench_core::ChatPart]) -> Vec<(String, bool)> {
 async fn a_resumed_reply_runs_the_rest_of_its_turn() {
     let (server, _dir, _db) = common::test_server().await;
     let thread_id = thread(&server, None).await;
+    let org_id = local_org_id(&server).await;
     let model = ScriptedModel::new(vec![
         calls_turn(&[
             (
                 "call-write",
                 "create_project",
-                json!({ "name": "Rest Shop" }),
+                json!({ "org_id": org_id, "name": "Rest Shop" }),
             ),
-            ("call-read", "list_projects", json!({})),
+            ("call-read", "list_projects", json!({ "org_id": org_id })),
         ]),
         text_turn("reported"),
     ]);
@@ -781,10 +813,19 @@ async fn a_resumed_reply_runs_the_rest_of_its_turn() {
 async fn a_second_write_in_the_same_turn_pauses_again() {
     let (server, _dir, _db) = common::test_server().await;
     let thread_id = thread(&server, None).await;
+    let org_id = local_org_id(&server).await;
     let model = ScriptedModel::new(vec![
         calls_turn(&[
-            ("call-a", "create_project", json!({ "name": "First Shop" })),
-            ("call-b", "create_project", json!({ "name": "Second Shop" })),
+            (
+                "call-a",
+                "create_project",
+                json!({ "org_id": org_id, "name": "First Shop" }),
+            ),
+            (
+                "call-b",
+                "create_project",
+                json!({ "org_id": org_id, "name": "Second Shop" }),
+            ),
         ]),
         text_turn("reported"),
     ]);

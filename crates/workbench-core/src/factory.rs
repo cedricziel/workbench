@@ -308,31 +308,54 @@ impl Factory {
     }
 
     /// Validates the name, allocates a slug, provisions the repository, and
-    /// records the project. Creation is serialized so two projects cannot race
-    /// for the same slug; a failed insert deletes the provisioned repository.
-    pub async fn create_project(&self, name: Option<&str>) -> Result<Project> {
-        self.create_project_inner(name, None).await
+    /// records the project under a member org. Creation is serialized so two
+    /// projects cannot race for the same slug; a failed insert deletes the
+    /// provisioned repository.
+    pub async fn create_project(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        name: Option<&str>,
+    ) -> Result<Project> {
+        let org = self
+            .store
+            .get_org(org_id, subject)
+            .await?
+            .ok_or(Error::OrgNotFound(org_id))?;
+        self.create_project_inner(org.id, &org.slug, name, None)
+            .await
     }
 
-    /// Creates a project bound to an existing repository. The active adapter
-    /// validates the URL and no repository is provisioned or deleted.
+    /// Creates a project under a member org and binds it to an existing
+    /// repository. The active adapter validates the URL; it is not provisioned
+    /// or deleted by this factory.
     pub async fn create_project_from_repository(
         &self,
+        org_id: Uuid,
+        subject: &str,
         name: Option<&str>,
         repository_url: &str,
     ) -> Result<Project> {
-        self.create_project_inner(name, Some(repository_url)).await
+        let org = self
+            .store
+            .get_org(org_id, subject)
+            .await?
+            .ok_or(Error::OrgNotFound(org_id))?;
+        self.create_project_inner(org.id, &org.slug, name, Some(repository_url))
+            .await
     }
 
     async fn create_project_inner(
         &self,
+        org_id: Uuid,
+        org_slug: &str,
         name: Option<&str>,
         attached_repository: Option<&str>,
     ) -> Result<Project> {
         let _guard = self.creation.lock().await;
         let taken: HashSet<String> = self
             .store
-            .list_projects()
+            .list_projects_for_org(org_id)
             .await?
             .into_iter()
             .map(|project| project.slug)
@@ -340,6 +363,7 @@ impl Factory {
         let slug = allocate_slug(name, &taken);
 
         let managed = attached_repository.is_none();
+        let repository_slug = format!("{org_slug}-{slug}");
         let (repository_url, repository_origin) = match attached_repository {
             Some(raw) => {
                 let url = self.repository.validate_attached(raw)?;
@@ -356,7 +380,7 @@ impl Factory {
                 (url, RepositoryOrigin::Attached)
             }
             None => (
-                self.repository.provision(&slug).await?,
+                self.repository.provision(&repository_slug).await?,
                 RepositoryOrigin::Managed,
             ),
         };
@@ -365,7 +389,9 @@ impl Factory {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| slug.clone());
-        let project = Project::with_origin(
+        let project = Project::with_org(
+            org_id,
+            org_slug,
             slug.clone(),
             display_name,
             repository_url,
@@ -375,7 +401,7 @@ impl Factory {
 
         if let Err(err) = self.store.insert_project(project.clone(), stages).await {
             if managed {
-                if let Err(rollback) = self.repository.remove(&slug).await {
+                if let Err(rollback) = self.repository.remove(&repository_slug).await {
                     tracing::error!(
                         slug = %slug,
                         error = %rollback,
@@ -680,6 +706,13 @@ impl Factory {
         self.store.list_projects().await
     }
 
+    pub async fn list_projects_in_org(&self, org_id: Uuid, subject: &str) -> Result<Vec<Project>> {
+        if self.store.get_org(org_id, subject).await?.is_none() {
+            return Err(Error::OrgNotFound(org_id));
+        }
+        self.store.list_projects_for_org(org_id).await
+    }
+
     pub async fn get_project(&self, id: ProjectId) -> Result<Project> {
         self.store
             .get_project(id)
@@ -687,10 +720,38 @@ impl Factory {
             .ok_or(Error::ProjectNotFound(id))
     }
 
-    /// Resolves a project by its stable slug. Slugs are unique, so this is the
-    /// natural lookup for callers that know the app URL but not the UUID.
-    pub async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
-        self.store.get_project_by_slug(slug).await
+    pub async fn get_project_by_org_slug(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        slug: &str,
+    ) -> Result<Project> {
+        if self.store.get_org(org_id, subject).await?.is_none() {
+            return Err(Error::OrgNotFound(org_id));
+        }
+        self.store
+            .get_project_by_org_slug(org_id, slug)
+            .await?
+            .ok_or_else(|| Error::ProjectSlugNotFound(slug.to_string()))
+    }
+
+    /// Resolves a live project from its org and project slugs.
+    pub async fn get_project_by_org_and_slug(
+        &self,
+        org_slug: &str,
+        project_slug: &str,
+    ) -> Result<Option<Project>> {
+        self.store
+            .get_project_by_org_and_slug(org_slug, project_slug)
+            .await
+    }
+
+    pub async fn get_project_for_subject(&self, id: ProjectId, subject: &str) -> Result<Project> {
+        let project = self.get_project(id).await?;
+        if self.store.get_org(project.org_id, subject).await?.is_none() {
+            return Err(Error::ProjectNotFound(id));
+        }
+        Ok(project)
     }
 
     /// Changes a live project's display name. The slug and deployment URL are
@@ -734,6 +795,13 @@ impl Factory {
             .get_attempt(id)
             .await?
             .ok_or(Error::AttemptNotFound(id))
+    }
+
+    pub async fn get_attempt_for_subject(&self, id: AttemptId, subject: &str) -> Result<Attempt> {
+        let attempt = self.get_attempt(id).await?;
+        self.get_project_for_subject(attempt.project_id, subject)
+            .await?;
+        Ok(attempt)
     }
 
     pub async fn counts(&self) -> Result<Counts> {
@@ -1868,6 +1936,25 @@ mod tests {
         deployer: Arc<FakeDeployer>,
         pull_requests: Arc<FakePullRequests>,
         factory: Arc<Factory>,
+        project_org_id: Uuid,
+    }
+
+    impl Harness {
+        async fn create_project(&self, name: Option<&str>) -> Result<Project> {
+            self.factory
+                .create_project(self.project_org_id, "owner", name)
+                .await
+        }
+
+        async fn create_project_from_repository(
+            &self,
+            name: Option<&str>,
+            repository_url: &str,
+        ) -> Result<Project> {
+            self.factory
+                .create_project_from_repository(self.project_org_id, "owner", name, repository_url)
+                .await
+        }
     }
 
     async fn harness() -> Harness {
@@ -1940,6 +2027,11 @@ mod tests {
             factory.set_meter(meter);
         }
         let factory = Arc::new(factory);
+        let project_org_id = factory
+            .create_org(Some("Test Org"), "owner", "owner")
+            .await
+            .unwrap()
+            .id;
         Harness {
             _dir: dir,
             _db: db,
@@ -1950,6 +2042,7 @@ mod tests {
             deployer,
             pull_requests,
             factory,
+            project_org_id,
         }
     }
 
@@ -2080,21 +2173,110 @@ mod tests {
     #[tokio::test]
     async fn create_project_allocates_a_slug_and_provisions() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("Coffee Shop")).await.unwrap();
+        let project = h.create_project(Some("Coffee Shop")).await.unwrap();
         assert_eq!(project.slug, "coffee-shop");
         assert_eq!(project.name, "Coffee Shop");
-        assert_eq!(project.url, "/apps/projects/coffee-shop/");
+        assert_eq!(project.url, "/apps/test-org/coffee-shop/");
         assert_eq!(project.repository_origin, RepositoryOrigin::Managed);
-        assert_eq!(h.repository.provisioned(), vec!["coffee-shop".to_string()]);
+        assert_eq!(
+            h.repository.provisioned(),
+            vec!["test-org-coffee-shop".to_string()]
+        );
         assert!(h.repository.provisioned_url().starts_with("file://"));
         assert_eq!(h.factory.list_projects().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn same_project_slug_in_two_orgs_gets_distinct_repository_names() {
+        let h = harness().await;
+        let first = h
+            .factory
+            .create_org(Some("Acme"), "owner", "owner")
+            .await
+            .unwrap();
+        let second = h
+            .factory
+            .create_org(Some("Beta"), "owner", "owner")
+            .await
+            .unwrap();
+
+        let a = h
+            .factory
+            .create_project(first.id, "owner", Some("notes"))
+            .await
+            .unwrap();
+        let b = h
+            .factory
+            .create_project(second.id, "owner", Some("notes"))
+            .await
+            .unwrap();
+
+        assert_eq!(a.slug, "notes");
+        assert_eq!(b.slug, "notes");
+        assert_eq!(a.url, "/apps/acme/notes/");
+        assert_eq!(b.url, "/apps/beta/notes/");
+        assert_eq!(
+            h.factory
+                .get_project_by_org_and_slug("acme", "notes")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            a.id
+        );
+        assert_eq!(
+            h.factory
+                .get_project_by_org_and_slug("beta", "notes")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            b.id
+        );
+        assert_ne!(a.repository_url, b.repository_url);
+        assert_eq!(
+            h.repository.provisioned(),
+            vec!["acme-notes".to_string(), "beta-notes".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn colliding_repository_names_fail_without_an_orphan_or_rollback_delete() {
+        let h = harness().await;
+        let hyphenated_org = h
+            .factory
+            .create_org(Some("A B"), "owner", "owner")
+            .await
+            .unwrap();
+        let short_org = h
+            .factory
+            .create_org(Some("A"), "owner", "owner")
+            .await
+            .unwrap();
+        let first = h
+            .factory
+            .create_project(hyphenated_org.id, "owner", Some("C"))
+            .await
+            .unwrap();
+
+        let error = h
+            .factory
+            .create_project(short_org.id, "owner", Some("B C"))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::Repository(_)), "{error:?}");
+        let projects = h.factory.list_projects().await.unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, first.id);
+        assert_eq!(h.repository.provisioned(), vec!["a-b-c".to_string()]);
+        assert!(h.repository.removed().is_empty());
     }
 
     #[tokio::test]
     async fn attaching_a_repository_skips_provisioning() {
         let h = harness().await;
         let project = h
-            .factory
             .create_project_from_repository(Some("Workbench"), "file:///repos/workbench.git")
             .await
             .unwrap();
@@ -2113,13 +2295,11 @@ mod tests {
     #[tokio::test]
     async fn attaching_the_same_repository_twice_conflicts() {
         let h = harness().await;
-        h.factory
-            .create_project_from_repository(Some("Workbench"), "file:///repos/workbench.git")
+        h.create_project_from_repository(Some("Workbench"), "file:///repos/workbench.git")
             .await
             .unwrap();
 
         let err = h
-            .factory
             .create_project_from_repository(Some("Again"), "file:///repos/workbench.git")
             .await
             .unwrap_err();
@@ -2131,7 +2311,6 @@ mod tests {
     async fn an_invalid_attachment_creates_no_project() {
         let h = harness().await;
         let err = h
-            .factory
             .create_project_from_repository(Some("Workbench"), "https://example.com/repo.git")
             .await
             .unwrap_err();
@@ -2150,7 +2329,6 @@ mod tests {
         .await;
 
         let err = h
-            .factory
             .create_project_from_repository(Some("Workbench"), "file:///repos/workbench.git")
             .await
             .unwrap_err();
@@ -2161,7 +2339,7 @@ mod tests {
     #[tokio::test]
     async fn opening_a_workspace_checks_out_the_thread_project() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let project = h.create_project(Some("Workbench")).await.unwrap();
         let thread = h
             .store
             .create_thread("Work", Some(project.id))
@@ -2190,7 +2368,7 @@ mod tests {
     #[tokio::test]
     async fn workspace_files_are_edited_and_closed() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let project = h.create_project(Some("Workbench")).await.unwrap();
         let thread = h
             .store
             .create_thread("Work", Some(project.id))
@@ -2252,7 +2430,7 @@ mod tests {
     #[tokio::test]
     async fn publishing_commits_a_branch_and_opens_one_pull_request() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let project = h.create_project(Some("Workbench")).await.unwrap();
         let thread = h
             .store
             .create_thread("Work", Some(project.id))
@@ -2300,7 +2478,7 @@ mod tests {
     #[tokio::test]
     async fn publishing_an_unchanged_workspace_is_refused() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let project = h.create_project(Some("Workbench")).await.unwrap();
         let thread = h
             .store
             .create_thread("Work", Some(project.id))
@@ -2321,7 +2499,7 @@ mod tests {
     #[tokio::test]
     async fn publishing_without_a_forge_pushes_nothing() {
         let h = harness_without_pull_requests().await;
-        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let project = h.create_project(Some("Workbench")).await.unwrap();
         let thread = h
             .store
             .create_thread("Work", Some(project.id))
@@ -2342,7 +2520,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_checkout_is_recreated() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("Workbench")).await.unwrap();
+        let project = h.create_project(Some("Workbench")).await.unwrap();
         let thread = h
             .store
             .create_thread("Work", Some(project.id))
@@ -2364,20 +2542,20 @@ mod tests {
     #[tokio::test]
     async fn create_project_defaults_the_slug_to_project() {
         let h = harness().await;
-        let first = h.factory.create_project(None).await.unwrap();
+        let first = h.create_project(None).await.unwrap();
         assert_eq!(first.slug, "project");
         assert_eq!(first.name, "project");
 
-        let second = h.factory.create_project(Some("   ")).await.unwrap();
+        let second = h.create_project(Some("   ")).await.unwrap();
         assert_eq!(second.slug, "project-2");
-        assert_eq!(second.url, "/apps/projects/project-2/");
+        assert_eq!(second.url, "/apps/test-org/project-2/");
     }
 
     #[tokio::test]
     async fn duplicate_names_get_numeric_suffixes() {
         let h = harness().await;
-        let first = h.factory.create_project(Some("notes")).await.unwrap();
-        let second = h.factory.create_project(Some("notes")).await.unwrap();
+        let first = h.create_project(Some("notes")).await.unwrap();
+        let second = h.create_project(Some("notes")).await.unwrap();
         assert_eq!(first.slug, "notes");
         assert_eq!(second.slug, "notes-2");
         assert_ne!(first.id, second.id);
@@ -2392,9 +2570,9 @@ mod tests {
             })
         })
         .await;
-        let err = h.factory.create_project(Some("notes")).await.unwrap_err();
+        let err = h.create_project(Some("notes")).await.unwrap_err();
         assert!(matches!(err, Error::Store(_)), "{err:?}");
-        assert_eq!(h.repository.removed(), vec!["notes".to_string()]);
+        assert_eq!(h.repository.removed(), vec!["test-org-notes".to_string()]);
         assert!(h.factory.list_projects().await.unwrap().is_empty());
     }
 
@@ -2402,7 +2580,7 @@ mod tests {
     async fn provisioning_failure_records_no_project() {
         let h = harness().await;
         h.repository.fail_provision();
-        let err = h.factory.create_project(Some("notes")).await.unwrap_err();
+        let err = h.create_project(Some("notes")).await.unwrap_err();
         assert!(matches!(err, Error::Repository(_)), "{err:?}");
         assert!(h.factory.list_projects().await.unwrap().is_empty());
         assert!(h.repository.removed().is_empty());
@@ -2411,7 +2589,7 @@ mod tests {
     #[tokio::test]
     async fn push_failure_fails_the_attempt_without_deploying() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         h.repository.fail_push();
         let submitted = h
             .factory
@@ -2436,10 +2614,13 @@ mod tests {
                 "http://192.168.178.6:30142",
                 Some("https://code.example.test"),
             ));
-        let project = Project::new(
+        let project = Project::with_org(
+            h.project_org_id,
+            "test-org",
             "notes",
             "Notes",
             "http://192.168.178.6:30142/workbench/workbench-notes.git",
+            RepositoryOrigin::Managed,
         );
         h.store.insert_project(project.clone()).await.unwrap();
         let submitted = h
@@ -2471,7 +2652,7 @@ mod tests {
     #[tokio::test]
     async fn empty_prompt_is_rejected_without_an_attempt() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         let err = h
             .factory
             .submit_attempt(project.id, "   \n ")
@@ -2497,7 +2678,7 @@ mod tests {
     #[tokio::test]
     async fn submit_returns_while_the_attempt_is_still_queued() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         let gate = h.agent.gate();
         let attempt = h
             .factory
@@ -2522,7 +2703,7 @@ mod tests {
     #[tokio::test]
     async fn same_project_attempts_run_in_submission_order() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         let gate = h.agent.gate();
 
         let first = h.factory.submit_attempt(project.id, "one").await.unwrap();
@@ -2546,7 +2727,7 @@ mod tests {
     #[tokio::test]
     async fn successful_attempt_reaches_deployed_with_one_log_per_transition() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         let submitted = h
             .factory
             .submit_attempt(project.id, "add a page")
@@ -2585,7 +2766,7 @@ mod tests {
     #[tokio::test]
     async fn checkout_failure_fails_the_attempt_and_skips_later_stages() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         h.repository.fail_checkout();
         let submitted = h
             .factory
@@ -2605,7 +2786,7 @@ mod tests {
     #[tokio::test]
     async fn a_remote_rejection_persists_only_the_self_authored_text() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         h.repository
             .fail_checkout_with(&crate::util::remote_failure(
                 "forgejo",
@@ -2644,7 +2825,7 @@ mod tests {
     #[tokio::test]
     async fn generate_failure_fails_the_attempt_and_skips_later_stages() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         h.agent.fail();
         let submitted = h
             .factory
@@ -2663,7 +2844,7 @@ mod tests {
     #[tokio::test]
     async fn build_failure_fails_the_attempt_and_skips_deploy() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         h.builder.fail();
         let submitted = h
             .factory
@@ -2681,7 +2862,7 @@ mod tests {
     #[tokio::test]
     async fn stage_failure_fails_the_attempt_without_activating() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         h.deployer.fail_stage();
         let submitted = h
             .factory
@@ -2699,8 +2880,8 @@ mod tests {
     #[tokio::test]
     async fn different_projects_run_concurrently() {
         let h = harness().await;
-        let first = h.factory.create_project(Some("one")).await.unwrap();
-        let second = h.factory.create_project(Some("two")).await.unwrap();
+        let first = h.create_project(Some("one")).await.unwrap();
+        let second = h.create_project(Some("two")).await.unwrap();
         h.agent.barrier(2);
 
         let a = h.factory.submit_attempt(first.id, "one").await.unwrap();
@@ -2721,7 +2902,7 @@ mod tests {
     #[tokio::test]
     async fn same_project_attempts_never_overlap_and_newer_wins() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         h.agent.hold_for(Duration::from_millis(20));
 
         let first = h.factory.submit_attempt(project.id, "older").await.unwrap();
@@ -2739,7 +2920,7 @@ mod tests {
     #[tokio::test]
     async fn terminal_transitions_touch_the_project() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
         let submitted = h
             .factory
@@ -2758,7 +2939,7 @@ mod tests {
     #[tokio::test]
     async fn failure_touches_the_project_too() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
         h.agent.fail();
         let submitted = h
@@ -2778,8 +2959,8 @@ mod tests {
     #[tokio::test]
     async fn reads_are_project_scoped() {
         let h = harness().await;
-        let first = h.factory.create_project(Some("one")).await.unwrap();
-        let second = h.factory.create_project(Some("two")).await.unwrap();
+        let first = h.create_project(Some("one")).await.unwrap();
+        let second = h.create_project(Some("two")).await.unwrap();
         let a = h.factory.submit_attempt(first.id, "one").await.unwrap();
         let b = h.factory.submit_attempt(second.id, "two").await.unwrap();
         wait_terminal(h.store.as_ref(), a.id).await;
@@ -2795,7 +2976,7 @@ mod tests {
     #[tokio::test]
     async fn rename_changes_only_the_display_name() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("Coffee Shop")).await.unwrap();
+        let project = h.create_project(Some("Coffee Shop")).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
 
         let renamed = h
@@ -2820,7 +3001,7 @@ mod tests {
     #[tokio::test]
     async fn delete_hides_the_project_and_its_attempts() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         let attempt = h
             .factory
             .submit_attempt(project.id, "add a page")
@@ -2837,8 +3018,8 @@ mod tests {
         ));
         assert!(h.factory.list_projects().await.unwrap().is_empty());
         assert!(h
-            .factory
-            .get_project_by_slug("notes")
+            .store
+            .get_project_by_org_slug(h.project_org_id, "notes")
             .await
             .unwrap()
             .is_none());
@@ -2885,7 +3066,7 @@ mod tests {
         let h = harness().await;
         let mut receiver = h.factory.subscribe();
 
-        let project = h.factory.create_project(Some("Coffee Shop")).await.unwrap();
+        let project = h.create_project(Some("Coffee Shop")).await.unwrap();
         let created = next_event(&mut receiver).await;
         assert_eq!(created.name(), "project.created");
         assert_eq!(created.seq, 1);
@@ -2915,7 +3096,7 @@ mod tests {
         let mut receiver = h.factory.subscribe();
 
         h.repository.fail_provision();
-        assert!(h.factory.create_project(Some("Broken")).await.is_err());
+        assert!(h.create_project(Some("Broken")).await.is_err());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), receiver.recv())
                 .await
@@ -2940,7 +3121,7 @@ mod tests {
     async fn attempt_pipeline_publishes_queued_then_each_stage() {
         let h = harness().await;
         let mut receiver = h.factory.subscribe();
-        let project = h.factory.create_project(Some("Pipeline")).await.unwrap();
+        let project = h.create_project(Some("Pipeline")).await.unwrap();
         assert_eq!(next_event(&mut receiver).await.name(), "project.created");
 
         let attempt = h
@@ -2997,7 +3178,7 @@ mod tests {
         let h = harness().await;
         h.builder.fail();
         let mut receiver = h.factory.subscribe();
-        let project = h.factory.create_project(Some("Failing")).await.unwrap();
+        let project = h.create_project(Some("Failing")).await.unwrap();
         assert_eq!(next_event(&mut receiver).await.name(), "project.created");
 
         h.factory
@@ -3034,7 +3215,7 @@ mod tests {
     async fn failed_auto_start_retries_to_the_cap_then_stops() {
         let h = harness().await;
         h.agent.fail();
-        let project = h.factory.create_project(Some("retry")).await.unwrap();
+        let project = h.create_project(Some("retry")).await.unwrap();
         let board = h.factory.board(project.id).await.unwrap();
         let progress = board.stages[1].stage.id;
         let item = h
@@ -3070,11 +3251,7 @@ mod tests {
     async fn board_writes_publish_board_updated() {
         let h = harness().await;
         let mut receiver = h.factory.subscribe();
-        let project = h
-            .factory
-            .create_project(Some("board events"))
-            .await
-            .unwrap();
+        let project = h.create_project(Some("board events")).await.unwrap();
         assert_eq!(next_event(&mut receiver).await.name(), "project.created");
         let board = h.factory.board(project.id).await.unwrap();
         let backlog = board.stages[0].stage.id;
@@ -3091,7 +3268,7 @@ mod tests {
     async fn a_manual_move_during_a_run_wins_over_success_routing() {
         let h = harness().await;
         h.agent.hold_for(Duration::from_millis(500));
-        let project = h.factory.create_project(Some("manual")).await.unwrap();
+        let project = h.create_project(Some("manual")).await.unwrap();
         let board = h.factory.board(project.id).await.unwrap();
         let backlog = board.stages[0].stage.id;
         let progress = board.stages[1].stage.id;
@@ -3140,11 +3317,7 @@ mod tests {
 
         let mut submitted = Vec::new();
         for index in 0..5 {
-            let project = h
-                .factory
-                .create_project(Some(&format!("p{index}")))
-                .await
-                .unwrap();
+            let project = h.create_project(Some(&format!("p{index}"))).await.unwrap();
             submitted.push(h.factory.submit_attempt(project.id, "work").await.unwrap());
         }
         for attempt in &submitted {
@@ -3160,7 +3333,7 @@ mod tests {
     #[tokio::test]
     async fn a_queued_attempt_left_by_a_previous_process_runs() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         // A queued attempt from before the restart: written directly, so no
         // submission wakes dispatch and the store signal is the only cue.
         let attempt = Attempt::new(&project, "survived the restart");
@@ -3174,7 +3347,7 @@ mod tests {
     #[tokio::test]
     async fn a_missed_wakeup_is_recovered_by_the_poll() {
         let h = harness_with_store(|store| Arc::new(NoWakeupStore { inner: store })).await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         let attempt = Attempt::new(&project, "polled");
         h.store.insert_attempt(attempt.clone()).await.unwrap();
 
@@ -3187,7 +3360,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_attempt_is_never_claimed_again() {
         let h = harness().await;
-        let project = h.factory.create_project(Some("notes")).await.unwrap();
+        let project = h.create_project(Some("notes")).await.unwrap();
         let mut attempt = Attempt::new(&project, "interrupted");
         attempt.stage = Stage::Generating;
         h.store.insert_attempt(attempt.clone()).await.unwrap();
@@ -3501,7 +3674,7 @@ mod tests {
         }
 
         async fn run(h: &Harness) -> AttemptId {
-            let project = h.factory.create_project(Some("notes")).await.unwrap();
+            let project = h.create_project(Some("notes")).await.unwrap();
             let attempt = Attempt::new(&project, "add a page");
             h.store.insert_attempt(attempt.clone()).await.unwrap();
             let _ = h.factory.run_attempt(attempt.id).await;

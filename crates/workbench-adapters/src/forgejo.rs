@@ -586,13 +586,13 @@ pub(crate) mod tests {
     async fn provisioning_uses_the_org_endpoint_and_verifies_full_name() {
         let mock = MockForgejo::start(vec![(
             201,
-            r#"{"full_name":"acme/workbench-demo"}"#.to_string(),
+            r#"{"full_name":"acme/workbench-acme-notes"}"#.to_string(),
         )])
         .await;
         let (_dir, repository) = repository(&mock.host);
 
-        let url = repository.provision("demo").await.unwrap();
-        assert_eq!(url, format!("{}/acme/workbench-demo.git", mock.host));
+        let url = repository.provision("acme-notes").await.unwrap();
+        assert_eq!(url, format!("{}/acme/workbench-acme-notes.git", mock.host));
 
         let requests = mock.requests().await;
         assert_eq!(requests.len(), 1);
@@ -603,7 +603,7 @@ pub(crate) mod tests {
             Some("token secret-token")
         );
         let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
-        assert_eq!(body["name"], "workbench-demo");
+        assert_eq!(body["name"], "workbench-acme-notes");
         assert_eq!(body["auto_init"], true);
         assert_eq!(body["default_branch"], DEFAULT_BRANCH);
         assert_eq!(body["private"], true);
@@ -646,6 +646,21 @@ pub(crate) mod tests {
             &err.to_string(),
             "forgejo create repository rejected with 422 Unprocessable Entity",
         );
+    }
+
+    #[tokio::test]
+    async fn a_repository_name_collision_is_not_deleted_as_rollback() {
+        let mock = MockForgejo::start(vec![(409, r#"{"message":"already exists"}"#.into())]).await;
+        let (_dir, repository) = repository(&mock.host);
+
+        let err = repository.provision("a-b-c").await.unwrap_err();
+
+        assert!(matches!(err, Error::Repository(_)), "{err:?}");
+        assert!(err.to_string().contains("409 Conflict"));
+        let requests = mock.requests().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/v1/orgs/acme/repos");
     }
 
     #[tokio::test]

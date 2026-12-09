@@ -28,7 +28,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -50,10 +50,21 @@ CREATE TABLE IF NOT EXISTS workbench_schema (
   applied_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS orgs (
+  id         uuid PRIMARY KEY,
+  slug       text NOT NULL UNIQUE,
+  name       text NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL,
+  deleted_at timestamptz
+);
+
 CREATE TABLE IF NOT EXISTS projects (
   seq            bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
   id             uuid PRIMARY KEY,
-  slug           text NOT NULL UNIQUE,
+  org_id         uuid NOT NULL REFERENCES orgs(id),
+  slug           text NOT NULL,
   name           text NOT NULL,
   repository_url text NOT NULL,
   repository_origin text NOT NULL
@@ -63,6 +74,9 @@ CREATE TABLE IF NOT EXISTS projects (
   updated_at     timestamptz NOT NULL,
   deleted_at     timestamptz
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS projects_org_slug_key
+  ON projects (org_id, slug);
 
 CREATE UNIQUE INDEX IF NOT EXISTS projects_repository_url_key
   ON projects (repository_url);
@@ -157,16 +171,6 @@ CREATE TABLE IF NOT EXISTS sessions (
   id_token     text,
   created_at   timestamptz NOT NULL,
   expires_at   timestamptz NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS orgs (
-  id         uuid PRIMARY KEY,
-  slug       text NOT NULL UNIQUE,
-  name       text NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
-  created_by text NOT NULL,
-  created_at timestamptz NOT NULL,
-  updated_at timestamptz NOT NULL,
-  deleted_at timestamptz
 );
 
 CREATE TABLE IF NOT EXISTS memberships (
@@ -603,10 +607,11 @@ impl Store for PostgresStore {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             "INSERT INTO projects
-             (id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+             (id, org_id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(project.id)
+        .bind(project.org_id)
         .bind(&project.slug)
         .bind(&project.name)
         .bind(&project.repository_url)
@@ -654,7 +659,7 @@ impl Store for PostgresStore {
 
     async fn get_project(&self, id: ProjectId) -> Result<Option<Project>> {
         let row = sqlx::query(
-            "SELECT id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
+            "SELECT id, org_id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
              FROM projects WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(id)
@@ -664,12 +669,33 @@ impl Store for PostgresStore {
         row.as_ref().map(project_from_row).transpose()
     }
 
-    async fn get_project_by_slug(&self, slug: &str) -> Result<Option<Project>> {
+    async fn get_project_by_org_slug(&self, org_id: Uuid, slug: &str) -> Result<Option<Project>> {
         let row = sqlx::query(
-            "SELECT id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
-             FROM projects WHERE slug = $1 AND deleted_at IS NULL",
+            "SELECT id, org_id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
+             FROM projects WHERE org_id = $1 AND slug = $2 AND deleted_at IS NULL",
         )
+        .bind(org_id)
         .bind(slug)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.as_ref().map(project_from_row).transpose()
+    }
+
+    async fn get_project_by_org_and_slug(
+        &self,
+        org_slug: &str,
+        project_slug: &str,
+    ) -> Result<Option<Project>> {
+        let row = sqlx::query(
+            "SELECT p.id, p.org_id, p.slug, p.name, p.repository_url,
+                    p.repository_origin, p.url, p.created_at, p.updated_at, p.deleted_at
+             FROM projects p JOIN orgs o ON o.id = p.org_id
+             WHERE o.slug = $1 AND p.slug = $2 AND p.deleted_at IS NULL
+               AND o.deleted_at IS NULL",
+        )
+        .bind(org_slug)
+        .bind(project_slug)
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
@@ -678,7 +704,7 @@ impl Store for PostgresStore {
 
     async fn get_project_by_repository_url(&self, repository_url: &str) -> Result<Option<Project>> {
         let row = sqlx::query(
-            "SELECT id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
+            "SELECT id, org_id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
              FROM projects WHERE repository_url = $1",
         )
         .bind(repository_url)
@@ -690,9 +716,21 @@ impl Store for PostgresStore {
 
     async fn list_projects(&self) -> Result<Vec<Project>> {
         let rows = sqlx::query(
-            "SELECT id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
+            "SELECT id, org_id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
              FROM projects WHERE deleted_at IS NULL ORDER BY seq DESC",
         )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.iter().map(project_from_row).collect()
+    }
+
+    async fn list_projects_for_org(&self, org_id: Uuid) -> Result<Vec<Project>> {
+        let rows = sqlx::query(
+            "SELECT id, org_id, slug, name, repository_url, repository_origin, url, created_at, updated_at, deleted_at
+             FROM projects WHERE org_id = $1 AND deleted_at IS NULL ORDER BY seq DESC",
+        )
+        .bind(org_id)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -2085,6 +2123,7 @@ fn project_from_row(row: &PgRow) -> Result<Project> {
     })?;
     Ok(Project {
         id: row.try_get("id").map_err(db_err)?,
+        org_id: row.try_get("org_id").map_err(db_err)?,
         slug: row.try_get("slug").map_err(db_err)?,
         name: row.try_get("name").map_err(db_err)?,
         repository_url: row.try_get("repository_url").map_err(db_err)?,
@@ -2180,11 +2219,57 @@ mod tests {
     async fn store() -> (TestDatabase, PostgresStore) {
         let db = TestDatabase::start().await;
         let store = PostgresStore::connect(db.url()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO orgs (id, slug, name, created_by, created_at, updated_at)
+             VALUES ($1, 'test', 'Test', 'test', now(), now())",
+        )
+        .bind(Uuid::from_u128(1))
+        .execute(&store.pool)
+        .await
+        .unwrap();
         (db, store)
     }
 
+    #[tokio::test]
+    async fn project_slugs_are_unique_within_each_org() {
+        let (_db, store) = store().await;
+        let first = store
+            .create_org(Some("Acme"), "owner-sub", "owner")
+            .await
+            .unwrap();
+        let second = store
+            .create_org(Some("Beta"), "owner-sub", "owner")
+            .await
+            .unwrap();
+        let now = crate::domain::now();
+
+        for org_id in [first.id, second.id] {
+            sqlx::query(
+                "INSERT INTO projects
+                 (id, org_id, slug, name, repository_url, repository_origin, url, created_at, updated_at)
+                 VALUES ($1, $2, 'notes', 'notes', $3, 'managed', '/apps/acme/notes/', $4, $4)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(org_id)
+            .bind(format!("file:///repos/{org_id}.git"))
+            .bind(now)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE slug = 'notes'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
     fn new_project(slug: &str) -> Project {
-        Project::new(slug, slug, format!("file:///repos/{slug}.git"))
+        let mut project = Project::new(slug, slug, format!("file:///repos/{slug}.git"));
+        project.org_id = Uuid::from_u128(1);
+        project.url = crate::domain::org_app_url("test", slug);
+        project
     }
 
     fn deployment() -> Deployment {
@@ -2235,7 +2320,9 @@ mod tests {
     #[tokio::test]
     async fn projects_round_trip_origin_and_reject_duplicate_repository_urls() {
         let (_db, store) = store().await;
-        let attached = Project::attached("workbench", "Workbench", "file:///repos/workbench.git");
+        let mut attached =
+            Project::attached("workbench", "Workbench", "file:///repos/workbench.git");
+        attached.org_id = Uuid::from_u128(1);
         store.insert_project(attached.clone()).await.unwrap();
 
         let loaded = store
@@ -2246,7 +2333,8 @@ mod tests {
         assert_eq!(loaded.id, attached.id);
         assert_eq!(loaded.repository_origin, RepositoryOrigin::Attached);
 
-        let duplicate = Project::new("other", "Other", "file:///repos/workbench.git");
+        let mut duplicate = Project::new("other", "Other", "file:///repos/workbench.git");
+        duplicate.org_id = Uuid::from_u128(1);
         let err = store.insert_project(duplicate).await.unwrap_err();
         assert!(matches!(err, Error::Store(_)), "{err:?}");
 
@@ -2309,7 +2397,13 @@ mod tests {
     async fn schema_upgrades_an_existing_projects_table() {
         let db = TestDatabase::start().await;
         let store = PostgresStore::connect(db.url()).await.unwrap();
-        let project = new_project("legacy");
+        let org = store
+            .create_org(Some("Legacy"), "owner", "owner")
+            .await
+            .unwrap();
+        let mut project = new_project("legacy");
+        project.org_id = org.id;
+        project.url = crate::domain::org_app_url(&org.slug, &project.slug);
         store.insert_project(project.clone()).await.unwrap();
         sqlx::query("ALTER TABLE projects DROP COLUMN repository_origin")
             .execute(store.pool())
@@ -2342,18 +2436,30 @@ mod tests {
 
         let by_id = store.get_project(project.id).await.unwrap().unwrap();
         let by_slug = store
-            .get_project_by_slug("coffee-shop")
+            .get_project_by_org_slug(project.org_id, "coffee-shop")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(by_id.slug, by_slug.slug);
         assert_eq!(by_id.name, "coffee-shop");
         assert_eq!(by_id.repository_url, project.repository_url);
-        assert_eq!(by_id.url, "/apps/projects/coffee-shop/");
+        assert_eq!(by_id.url, "/apps/test/coffee-shop/");
         assert_eq!(by_id.created_at, project.created_at);
         assert_eq!(by_id.updated_at, project.updated_at);
 
         assert!(store.get_project(Uuid::new_v4()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn project_requires_an_existing_org() {
+        let (_db, store) = store().await;
+        let mut project = Project::new("orphan", "Orphan", "file:///repos/orphan.git");
+        project.org_id = Uuid::new_v4();
+
+        let err = store.insert_project(project).await.unwrap_err();
+
+        assert!(matches!(err, Error::Store(message) if message.contains("foreign key")));
+        assert_eq!(store.counts().await.unwrap().projects, 0);
     }
 
     #[tokio::test]
@@ -3086,7 +3192,7 @@ mod tests {
 
         assert!(store.get_project(deleted.id).await.unwrap().is_none());
         assert!(store
-            .get_project_by_slug("deleted")
+            .get_project_by_org_slug(deleted.org_id, "deleted")
             .await
             .unwrap()
             .is_none());

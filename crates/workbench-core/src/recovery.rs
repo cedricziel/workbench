@@ -50,12 +50,19 @@ mod tests {
     use std::sync::Arc;
 
     fn project(slug: &str) -> Project {
-        Project::new(slug, slug, format!("file:///repos/{slug}.git"))
+        Project::with_org(
+            uuid::Uuid::from_u128(1),
+            "test",
+            slug,
+            slug,
+            format!("file:///repos/{slug}.git"),
+            crate::domain::RepositoryOrigin::Managed,
+        )
     }
 
     fn deployment() -> Deployment {
         Deployment {
-            url: "/apps/projects/notes/".into(),
+            url: "/apps/test/notes/".into(),
             target: "/data/deployments/x".into(),
             adapter: "local".into(),
         }
@@ -64,6 +71,14 @@ mod tests {
     async fn setup() -> (TestDatabase, Arc<PostgresStore>) {
         let db = TestDatabase::start().await;
         let store = PostgresStore::connect(db.url()).await.unwrap();
+        sqlx::query(
+            "INSERT INTO orgs (id, slug, name, created_by, created_at, updated_at)
+             VALUES ($1, 'test', 'Test', 'test', now(), now())",
+        )
+        .bind(uuid::Uuid::from_u128(1))
+        .execute(store.pool())
+        .await
+        .unwrap();
         (db, Arc::new(store))
     }
 

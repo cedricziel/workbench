@@ -17,6 +17,29 @@ use workbench_server::mcp::{Toolset, WorkbenchHandler};
 use workbench_server::Server;
 
 async fn tool_call(server: &Server, name: &str, arguments: Value) -> Value {
+    let mut arguments = arguments;
+    if matches!(name, "create_project" | "list_projects")
+        || (name == "get_project"
+            && arguments.get("slug").is_some()
+            && arguments.get("org_id").is_none())
+    {
+        let org_id = match server.factory.list_orgs("local").await.unwrap().first() {
+            Some(org) => org.id,
+            None => {
+                server
+                    .factory
+                    .create_org(Some("Test Org"), "local", "local")
+                    .await
+                    .unwrap()
+                    .id
+            }
+        };
+        arguments
+            .as_object_mut()
+            .expect("project tool arguments must be an object")
+            .entry("org_id")
+            .or_insert_with(|| json!(org_id));
+    }
     Toolset::new(server.factory.clone())
         .call(name, arguments)
         .await
@@ -129,8 +152,8 @@ async fn tool_inventory_is_project_first() {
     assert_eq!(required("wait_for_attempt"), json!(["id"]));
     assert_eq!(required("update_project"), json!(["id", "name"]));
     assert_eq!(required("delete_project"), json!(["id"]));
-    assert!(required("create_project").is_null());
-    assert!(required("list_projects").is_null());
+    assert_eq!(required("create_project"), json!(["org_id"]));
+    assert_eq!(required("list_projects"), json!(["org_id"]));
     assert!(required("get_project").is_null());
     assert!(required("get_health").is_null());
     assert_eq!(required("read_skill_file"), json!(["name", "path"]));
@@ -192,7 +215,7 @@ async fn create_and_list_projects() {
     assert_eq!(created["isError"], false);
     let project = payload(&created);
     assert_eq!(project["slug"], "coffee-shop");
-    assert_eq!(project["url"], "/apps/projects/coffee-shop/");
+    assert_eq!(project["url"], "/apps/test-org/coffee-shop/");
     assert!(Uuid::parse_str(project["id"].as_str().unwrap()).is_ok());
     assert!(!project["repository_url"].as_str().unwrap().is_empty());
 
@@ -244,6 +267,47 @@ async fn get_project_requires_a_known_uuid() {
     .await;
     assert_eq!(found["isError"], false);
     assert_eq!(payload(&found)["slug"], "project");
+}
+
+#[tokio::test]
+async fn project_tools_reject_non_members_and_ambiguous_project_lookups() {
+    let (server, _dir, _db) = test_server().await;
+    let org = server
+        .factory
+        .create_org(Some("Acme"), "owner", "owner")
+        .await
+        .unwrap();
+    let project = server
+        .factory
+        .create_project(org.id, "owner", Some("notes"))
+        .await
+        .unwrap();
+    let outsider = Toolset::with_actor(
+        server.factory.clone(),
+        workbench_core::Actor::new("outsider", "outsider", Vec::new()),
+    );
+
+    let denied = outsider
+        .call("list_projects", json!({"org_id": org.id}))
+        .await
+        .unwrap();
+    assert_eq!(denied["isError"], true);
+    let denied_create = outsider
+        .call(
+            "create_project",
+            json!({"org_id": org.id, "name": "private"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_create["isError"], true);
+
+    let ambiguous = tool_call(
+        &server,
+        "get_project",
+        json!({"id": project.id, "org_id": org.id, "slug": project.slug}),
+    )
+    .await;
+    assert_eq!(ambiguous["isError"], true);
 }
 
 #[tokio::test]
@@ -496,7 +560,7 @@ async fn stdio_writes_only_json_rpc_on_stdout() {
     assert!(messages[3]["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("organization membership"));
+        .contains("org_id"));
     assert!(
         !output.stderr.is_empty(),
         "logs belong on stderr, not stdout"
@@ -898,6 +962,12 @@ async fn http_transport_is_stateless_and_matches_stdio() {
     let catalog = Toolset::new(server.factory.clone()).tools();
     assert_eq!(listed["result"]["tools"], catalog["tools"]);
 
+    let org_id = server
+        .factory
+        .create_org(Some("HTTP Org"), "local", "local")
+        .await
+        .unwrap()
+        .id;
     let (status, created) = http_post(
         &server,
         json!({
@@ -906,7 +976,7 @@ async fn http_transport_is_stateless_and_matches_stdio() {
             "method": "tools/call",
             "params": {
                 "name": "create_project",
-                "arguments": { "name": "HTTP Shop" },
+                "arguments": { "org_id": org_id, "name": "HTTP Shop" },
                 "_meta": modern_meta()
             }
         }),
@@ -972,6 +1042,7 @@ async fn resources_expose_projects_attempts_and_logs() {
     let project =
         payload(&tool_call(&server, "create_project", json!({ "name": "Resources" })).await);
     let slug = project["slug"].as_str().unwrap();
+    let org_id = project["org_id"].as_str().unwrap();
     let attempt = payload(
         &tool_call(
             &server,
@@ -998,7 +1069,7 @@ async fn resources_expose_projects_attempts_and_logs() {
         .iter()
         .map(|resource| resource["uri"].as_str().unwrap())
         .collect();
-    assert!(uris.contains(&"workbench://projects"), "{uris:?}");
+    assert!(uris.contains(&"workbench://orgs"), "{uris:?}");
     assert!(
         uris.iter().all(|uri| !uri.contains("skills")),
         "no skills root: {uris:?}"
@@ -1023,7 +1094,7 @@ async fn resources_expose_projects_attempts_and_logs() {
         .map(|template| template["uriTemplate"].as_str().unwrap())
         .collect();
     assert!(
-        templates.contains(&"workbench://projects/{slug}/board"),
+        templates.contains(&"workbench://orgs/{org_id}/projects/{slug}/board"),
         "{templates:?}"
     );
     assert!(
@@ -1045,7 +1116,7 @@ async fn resources_expose_projects_attempts_and_logs() {
     .await;
     assert_eq!(removed["error"]["code"], -32602);
 
-    let project_uri = format!("workbench://projects/{slug}");
+    let project_uri = format!("workbench://orgs/{org_id}/projects/{slug}");
     let (status, read) = http_post(
         &server,
         json!({
@@ -1092,7 +1163,7 @@ async fn resources_expose_projects_attempts_and_logs() {
             "jsonrpc": "2.0",
             "id": 5,
             "method": "resources/read",
-            "params": { "uri": "workbench://projects/missing", "_meta": modern_meta() }
+            "params": { "uri": format!("workbench://orgs/{org_id}/projects/missing"), "_meta": modern_meta() }
         }),
     )
     .await;
@@ -1139,7 +1210,7 @@ async fn prompts_describe_factory_workflows() {
             "method": "prompts/get",
             "params": {
                 "name": "ship_feature",
-                "arguments": { "description": "add a contact page", "project_slug": "shop" },
+                "arguments": { "description": "add a contact page", "project_slug": "shop", "org_id": Uuid::new_v4().to_string() },
                 "_meta": modern_meta()
             }
         }),
@@ -1150,7 +1221,7 @@ async fn prompts_describe_factory_workflows() {
         .as_str()
         .unwrap();
     assert!(text.contains("add a contact page"), "{text}");
-    assert!(text.contains("workbench://projects/shop"), "{text}");
+    assert!(text.contains("workbench://orgs/"), "{text}");
     assert_eq!(
         prompt["result"]["description"],
         "Ship a feature through the factory"
@@ -1170,12 +1241,12 @@ async fn prompts_describe_factory_workflows() {
         ),
         (
             "triage_board",
-            json!({ "project_slug": "shop" }),
+            json!({ "org_id": Uuid::new_v4().to_string(), "project_slug": "shop" }),
             "working-the-board",
         ),
         (
             "review_deployment",
-            json!({ "project_slug": "shop" }),
+            json!({ "org_id": Uuid::new_v4().to_string(), "project_slug": "shop" }),
             "shipping-attempts",
         ),
     ] {

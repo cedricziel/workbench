@@ -70,7 +70,7 @@ surface cannot skip stages.
 
 | Type                | Meaning                                                                                                  |
 | ------------------- | -------------------------------------------------------------------------------------------------------- |
-| `Project`           | Stable UUID, unique slug, repository URL and origin, deployment URL, timestamps, and soft-delete marker. The stored repository URL is the internal clone URL; clients are shown a derived reference (see below). |
+| `Project`           | Stable UUID, organization-scoped slug, repository URL and origin, deployment URL, timestamps, and soft-delete marker. The stored repository URL is the internal clone URL; clients are shown a derived reference (see below). |
 | `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment, optional work item.              |
 | `BoardStage`        | Ordered project column: name, position, auto-start, success target, retry budget.                        |
 | `WorkItem`          | Durable board card: title, description, priority, labels, assignee, stage, retry count.                  |
@@ -82,9 +82,10 @@ surface cannot skip stages.
 | `Artifact`          | Build output: immutable directory + manifest.                                                            |
 | `Deployment`        | URL, adapter-specific target, adapter name.                                                              |
 
-A project's `url` is assigned at creation as `/apps/projects/<slug>/` and never
-changes. Slugs are lowercase ASCII, hyphen-separated, at most 48 characters;
-duplicates get the smallest free numeric suffix (`-2`, `-3`, …).
+A project's `url` is assigned at creation as
+`/apps/<org-slug>/<project-slug>/` and never changes. Project slugs are unique
+within an organization. Slugs are lowercase ASCII, hyphen-separated, at most
+48 characters; duplicates get the smallest free numeric suffix (`-2`, `-3`, …).
 
 ### Work board
 
@@ -249,7 +250,7 @@ redacted at the source by `PublicView` (`scrub_value`, `event_payload`), and an
 HTTP middleware redacts every response whose content type starts with
 `application/json`, so a `+json` type passes through untouched. The domain
 `Project` is never rewritten, so the store keeps the clone URL.
-`POST /api/projects` still accepts `repository_url`; the Forgejo adapter takes
+`POST /api/orgs/:org_id/projects` still accepts `repository_url`; the Forgejo adapter takes
 either the internal or the public host and stores the internal form.
 
 A project can attach an existing repository (`repository_origin: "attached"`).
@@ -339,7 +340,7 @@ routes. Browser navigation redirects to `/auth/login?return_to=<path>`; API,
 MCP, and `/otlp/` requests get `401` with `WWW-Authenticate: Bearer` and a JSON
 error. Both credential types
 run through the same middleware; handlers only see an `Identity` extension.
-Deployed apps under `/apps/projects/*` are behind the same check.
+Deployed apps under `/apps/:org_slug/:project_slug/*` are behind the same check.
 
 Sessions are opaque 64-character tokens; only their SHA-256 digests are stored.
 The cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` by default. Pending login
@@ -378,8 +379,8 @@ and write every project. That remains on the roadmap.
 | DELETE | `/api/threads/:id`                                                 | Delete a thread and its messages.                    |
 | GET    | `/api/events`                                                      | Factory changes as an SSE stream.                    |
 | GET    | `/openapi.json`                                                    | OpenAPI 3.1 document for the API.                    |
-| POST   | `/api/projects`                                                    | `{ "name", "repository_url"? }` → `201` project; `repository_url` is the public reference. |
-| GET    | `/api/projects`                                                    | Live projects, newest first.                         |
+| POST   | `/api/orgs/:org_id/projects`                                       | `{ "name", "repository_url"? }` → `201` project; `repository_url` is the public reference. |
+| GET    | `/api/orgs/:org_id/projects`                                       | That org's live projects, newest first.              |
 | GET    | `/api/projects/:id`                                                | One live project.                                    |
 | PATCH  | `/api/projects/:id`                                                | `{ "name" }` → renamed project.                      |
 | DELETE | `/api/projects/:id`                                                | Soft-delete; returns the deleted project.            |
@@ -416,8 +417,8 @@ and write every project. That remains on the roadmap.
 | POST   | `/api/workspaces/:id/checks`                                       | `{ check }` → bounded check result.                  |
 | POST   | `/api/workspaces/:id/publish`                                      | `{ title, body? }` → branch and pull-request URL.    |
 | GET    | `/projects/:slug`, `/projects/:slug/board`, `/projects/:slug/chat` | Console routes served by the SPA shell.              |
-| GET    | `/apps/projects/:slug`                                             | `308` to the trailing-slash URL.                     |
-| GET    | `/apps/projects/:slug/`, `/apps/projects/:slug/{*path}`            | Serve the current deployment, or `404`.              |
+| GET    | `/apps/:org_slug/:project_slug`                                    | `308` to the trailing-slash URL.                     |
+| GET    | `/apps/:org_slug/:project_slug/`, `/apps/:org_slug/:project_slug/{*path}` | Serve the current deployment, or `404`.              |
 
 There is no projectless request endpoint and no per-attempt app URL. Former
 request-shaped routes and UUID app paths return `404`. A deleted project keeps
@@ -609,9 +610,9 @@ the same registry. Webhook ingress has no MCP tool.
 
 `GET /.well-known/oauth-protected-resource` is public and always returns `404`; the route stays registered so a discovery probe gets a clean `404` instead of the login redirect. `GET /mcp/server-card` publishes the Server Card and `/.well-known/ai-catalog.json` points at it; both are public, cacheable, and derived from the request host. When a client declares `io.modelcontextprotocol/tasks`, `submit_attempt` and `start_work_item` materialize an in-process task backed by the durable attempt; `tasks/get` polls it, `tasks/cancel` is cooperative, and `wait_for_attempt` remains the fallback. Prompts (`ship_feature`, `fix_failed_attempt`, `triage_board`, `review_deployment`) are user-invoked workflows over the same tools and resources.
 
-Resources mirror the same state without a tool call. `workbench://projects`,
+Resources mirror the same state without a tool call. `workbench://orgs`,
 `workbench://deliveries`, `workbench://agents`, `workbench://triggers`, and
-`workbench://runs` list the roots; templates cover one project, its board and
+`workbench://runs` list the roots; templates cover an org's projects, one project, its board and
 attempts, one attempt and its logs, and one of each other entity. Reads return
 JSON, or Markdown for logs, with `cacheScope` `private`. Unknown resources are
 `-32602`. Skills are not under `workbench://`; they are served by the Skills

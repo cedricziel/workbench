@@ -154,14 +154,17 @@ async fn mcp_results_never_carry_the_internal_host() {
     );
 
     for (tool, arguments) in [
-        ("list_projects", json!({})),
-        ("get_project", json!({ "slug": "demo" })),
+        ("list_projects", json!({ "org_id": project.org_id })),
+        (
+            "get_project",
+            json!({ "org_id": project.org_id, "slug": "demo" }),
+        ),
         ("list_attempts", json!({ "project_id": project.id })),
         ("get_attempt", json!({ "id": attempt.id })),
         ("get_board", json!({ "project_id": project.id })),
         (
             "create_project",
-            json!({ "repository_url": PUBLIC_CLONE_URL }),
+            json!({ "org_id": project.org_id, "repository_url": PUBLIC_CLONE_URL }),
         ),
     ] {
         let result = toolset.call(tool, arguments).await.unwrap();
