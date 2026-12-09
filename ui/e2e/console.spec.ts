@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { org, stubOrganizations } from "./api";
+import { org, stubDiscoveryRoutes, stubOrganizations } from "./api";
 
 const project = {
   id: "project-1",
@@ -33,6 +33,11 @@ const chat = [
   JSON.stringify(attempt),
   "},",
   '{"type":"tool-call","toolCallId":"call-2","toolName":"submit_attempt","args":{},"result":{"error":"attempt not found"},"isError":true}',
+  ',{"type":"tool-call","toolCallId":"call-3","toolName":"write_discovery","args":{"operations":[{"type":"create_persona","arguments":{"name":"Dana"}},{"type":"create_story","arguments":{"title":"Open a tab"}}]},"result":{"applied":2},"approval":{"id":"appr-allowed","approved":true}}',
+  ',{"type":"tool-call","toolCallId":"call-4","toolName":"write_discovery","args":{"operations":[{"type":"create_persona","arguments":{"name":"Denied persona"}}]},"result":{"error":"write declined"},"isError":true,"approval":{"id":"appr-denied","approved":false}}',
+  ',{"type":"tool-call","toolCallId":"call-5","toolName":"write_discovery","args":{"operations":[{"type":"create_story","arguments":{"title":"Broken story"}}]},"result":{"error":"persona is not on the roster"},"isError":true,"approval":{"id":"appr-error","approved":true}}',
+  ',{"type":"tool-call","toolCallId":"call-6","toolName":"get_discovery","args":{"project_id":"project-1"},"result":{"roster":[{}],"stories":[{},{}],"jobs":[]}}',
+  ',{"type":"tool-call","toolCallId":"call-7","toolName":"search_personas","args":{"query":"cafe"},"result":[{}]}',
   '],"status":"complete"}',
 ].join("");
 
@@ -45,6 +50,12 @@ test("renders the console, a tool card, and an error card", async ({
     }),
   );
   await stubOrganizations(page, [project]);
+  await page.route(`**/api/projects/${project.id}/discovery`, (route) =>
+    route.fulfill({ json: {
+      roster: [], stories: [], jobs: [], newest_revision: null,
+      newest_approved_revision: null,
+    } }),
+  );
   const thread = {
     id: "thread-1",
     title: "Coffee Shop",
@@ -92,7 +103,55 @@ test("renders the console, a tool card, and an error card", async ({
   await page.getByRole("button", { name: "Send" }).click();
 
   await expect(page.getByText("Attempt deployed")).toBeVisible();
-  await expect(page.getByRole("alert")).toContainText("attempt not found");
+  await expect(page.getByRole("alert").filter({ hasText: "attempt not found" })).toBeVisible();
+  await expect(page.getByText("Allowed. These records are in the unapproved working set.")).toBeVisible();
+  await expect(page.getByText("Dana")).toBeVisible();
+  await expect(page.getByText("Open a tab")).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "write declined" })).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "persona is not on the roster" })).toBeVisible();
+  await expect(page.getByText("1 roster · 2 stories · 0 jobs")).toBeVisible();
+  await expect(page.getByText("1 matching personas")).toBeVisible();
+});
+
+test("opens Discovery and approves the mocked working set", async ({ page }) => {
+  await page.route("**/auth/me", (route) =>
+    route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
+  );
+  await stubOrganizations(page, [project]);
+  await page.route("**/api/events", (route) =>
+    route.fulfill({ status: 200, contentType: "text/event-stream", body: ": connected\n\n" }),
+  );
+  const persona = {
+    id: "persona-1", org_id: org.id, name: "Dana", role: "cafe owner",
+    goals: [], pains: [], constraints: [], version: 2, origin: "human",
+    created_by: "ada", updated_by: "ada", created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z", archived_at: null,
+  };
+  const rosterEntry = {
+    project_id: project.id, persona_id: persona.id, persona_version: 2,
+    persona, attached_at: "2026-01-01T00:00:00Z",
+  };
+  const view = {
+    roster: [rosterEntry], stories: [], jobs: [], newest_revision: null,
+    newest_approved_revision: null,
+  };
+  const revision = {
+    id: "revision-1", project_id: project.id, counter: 1,
+    snapshot: { roster: [rosterEntry], stories: [], jobs: [] }, digest: "sha256:one",
+    persona_versions: [{ persona_id: persona.id, version: 2 }], created_by: "ada",
+    created_at: "2026-01-01T00:00:00Z", approved_by: "Ada Lovelace",
+    approved_at: "2026-01-02T00:00:00Z",
+  };
+  await stubDiscoveryRoutes(page, project.id, org.id, view, [persona], { revision, status: 201 });
+
+  await page.goto("/projects/coffee-shop/discovery");
+
+  await expect(page.getByRole("heading", { name: "Discovery" })).toBeVisible();
+  await expect(page.getByText("Unapproved changes")).toBeVisible();
+  await expect(page.getByRole("button", { name: /Discovery, unapproved changes/ })).toBeVisible();
+  await page.getByRole("button", { name: "Approve working set" }).click();
+  await expect(page.getByRole("status")).toHaveText("Approved as revision 1");
+  await expect(page.getByRole("button", { name: /Discovery, unapproved changes/ })).toHaveCount(0);
 });
 
 test("lists, creates, renames, and deletes threads", async ({ page }) => {
