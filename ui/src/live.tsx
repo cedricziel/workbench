@@ -25,7 +25,7 @@ export type LiveContextValue = {
   loaded: boolean;
   error: string | null;
   connected: boolean;
-  refreshProjects: () => Promise<void>;
+  refreshProjects: (orgId?: string) => Promise<void>;
   rememberProject: (project: Project) => void;
   clearError: () => void;
   subscribe: (listener: (event: LiveEvent) => void) => () => void;
@@ -73,10 +73,14 @@ export function LiveProvider({ children }: { children: ReactNode }) {
   const attempts = useRef(state.attempts);
   attempts.current = state.attempts;
   const listeners = useRef(new Set<(event: LiveEvent) => void>());
+  const activeOrgId = useRef("");
 
-  const refreshProjects = useCallback(async () => {
+  const refreshProjects = useCallback(async (orgId?: string) => {
+    if (orgId) activeOrgId.current = orgId;
+    const selectedOrgId = orgId ?? activeOrgId.current;
+    if (!selectedOrgId) return;
     try {
-      const projects = await listProjects();
+      const projects = await listProjects(selectedOrgId);
       dispatch({ type: "snapshot", projects });
       setError(null);
     } catch (failure) {
@@ -114,10 +118,6 @@ export function LiveProvider({ children }: { children: ReactNode }) {
     },
     [],
   );
-
-  useEffect(() => {
-    void refreshProjects();
-  }, [refreshProjects]);
 
   useEffect(() => {
     if (typeof EventSource === "undefined") return;

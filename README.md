@@ -144,9 +144,10 @@ or a bearer token; without auth it is open like the rest of the local surfaces.
 ## Console
 
 `/` is a console shell with `Overview`, `Board`, and `Chat` destinations next to
-a project sidebar. The sidebar lists live projects and lets you create, select,
-rename, and delete them; the selection is remembered in the browser and shared
-by all three destinations.
+an organization switcher and project sidebar. The sidebar lists the selected
+organization's live projects and lets you create, select, rename, and delete
+them. The selected organization and project are remembered in the browser;
+switching organizations clears the project selection.
 
 Overview summarizes every live project's board: stage counts, items currently
 running, items needing attention, and the deployment link. Board shows a
@@ -180,9 +181,19 @@ HTTP route except `GET /api/health`, the `/auth/*` login routes, and the
 
 The provider is selected in the composition root and discovered from its
 issuer, so Kanidm, Keycloak, Authentik, or a hosted provider all work by
-configuration. There is no Kanidm-specific code. Authentication only: every
-signed-in user can see and act on every project. Per-user ownership is not part
-of this change.
+configuration. There is no Kanidm-specific code. Every project belongs to an
+organization and its URL is `/apps/<org-slug>/<project-slug>/`. A signed-in
+person can create an organization and becomes its owner. Members can read the
+organization and work on its projects; admins can also invite or remove
+members, rename the organization, and manage its projects; owners can grant
+roles, transfer ownership, and delete the organization. Non-members receive
+`404` for organization, project, and app resources.
+
+After enabling OIDC, sign in once and create an API token for CI or MCP clients
+with `POST /api/tokens`, then store the returned value as a CI secret. This one-time
+token bootstrap replaces the removed
+`WORKBENCH_AUTH_API_TOKENS` environment variable. Token values are shown only
+when created; create a replacement token if the value is lost.
 
 With no auth configured, `/` and the API stay open for local development and
 tests. Health checks use `/api/health`, which is always public. It also reports the build `version`, `commit`, and `built_at`.

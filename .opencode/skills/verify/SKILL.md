@@ -76,10 +76,10 @@ BARE="$DATA/repos/$ORG_SLUG-$SLUG.git"
 MAIN_BEFORE=$(git -C "$BARE" rev-parse refs/heads/main)
 
 # Before the first deployment the app URL answers a readable 404, for HEAD too.
-[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
-curl -sS "http://127.0.0.1:$PORT/apps/projects/$SLUG/" | grep -q "No deployment yet"
-[ "$(curl -sS -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
-curl -sS "http://127.0.0.1:$PORT/apps/projects/nope/" | grep -q "No such project"
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/$ORG_SLUG/$SLUG/")" = "404" ]
+curl -sS "http://127.0.0.1:$PORT/apps/$ORG_SLUG/$SLUG/" | grep -q "No deployment yet"
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:$PORT/apps/$ORG_SLUG/$SLUG/")" = "404" ]
+curl -sS "http://127.0.0.1:$PORT/apps/$ORG_SLUG/nope/" | grep -q "No such project"
 curl -fsS "http://127.0.0.1:$PORT/projects/$SLUG/attempts" | grep -q 'id="root"'
 
 curl -fsS "http://127.0.0.1:$PORT/openapi.json" \
@@ -184,8 +184,8 @@ curl -fsS "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID" \
 curl -fsS -X DELETE "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID" >/dev/null
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/threads/$SCOPED_ID")" = "404" ]
 
-curl -fsS "http://127.0.0.1:$PORT/apps/projects/$SLUG/" | grep -q "smoke test page"
-[ "$(curl -sS -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "200" ]
+curl -fsS "http://127.0.0.1:$PORT/apps/$ORG_SLUG/$SLUG/" | grep -q "smoke test page"
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -I "http://127.0.0.1:$PORT/apps/$ORG_SLUG/$SLUG/")" = "200" ]
 curl -fsS "http://127.0.0.1:$PORT/projects/$SLUG/attempts/$ATTEMPT_ID" | grep -q 'id="root"'
 curl -fsS "http://127.0.0.1:$PORT/api/health"
 curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'id="root"'
@@ -229,7 +229,7 @@ curl -fsS "http://127.0.0.1:$PORT/mcp/server-card" \
 
 DELETED=$(curl -sS -X DELETE "http://127.0.0.1:$PORT/api/projects/$PROJECT_ID")
 printf '%s' "$DELETED" | python3 -c 'import json,sys; assert json.load(sys.stdin)["deleted_at"]'
-[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/projects/$SLUG/")" = "404" ]
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/apps/$ORG_SLUG/$SLUG/")" = "404" ]
 
 if [ -n "${WORKBENCH_MODEL_API_KEY:-}" ]; then
   CHAT_THREAD=$(curl -sS -X POST "http://127.0.0.1:$PORT/api/threads" \
@@ -255,7 +255,7 @@ fi
 `/api/health` must report `status: ok` with one project and one attempt. `main` is created when
 the project is provisioned; the attempt must leave it at the same commit and
 push only `attempt/<id>`, which carries the generated files.
-`GET /apps/projects/<slug>/` must serve the generated page. `/` must serve the
+`GET /apps/<org-slug>/<project-slug>/` must serve the generated page. `/` must serve the
 built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
 `POST /mcp` must answer `server/discover`, expose the same 58 tools, and read a project resource, and `/api/chat` must stream `[DONE]`
 with a model configured or return `503` without one.
@@ -449,7 +449,7 @@ assert names == sorted(EXPECTED_TOOLS), names
 
 org = tool("create_org", {"name": "MCP Smoke Org"})
 project = tool("create_project", {"org_id": org["id"], "name": "MCP Smoke"})
-assert project["url"] == "/apps/projects/mcp-smoke/", project
+assert project["url"] == f"/apps/{org['slug']}/mcp-smoke/", project
 attempt = tool("submit_attempt", {"project_id": project["id"], "prompt": "mcp smoke"})
 assert attempt["stage"] == "queued", attempt
 assert tool("get_project", {"id": project["id"]})["slug"] == "mcp-smoke"
@@ -801,3 +801,20 @@ never sent. A `text/plain` body must return `415`.
   forwarded exports, `415` for other content types, and backend export to the
   collector (step 8). Other statuses and the size cap are covered by
   `crates/workbench-server/tests/relay.rs`.
+
+## Organization invite smoke test
+
+The auth integration fixture creates two throwaway API identities, a temporary
+Postgres database, and a temporary data directory. `TestDatabase` assigns an
+ephemeral port, and dropping the fixture removes the container and files. Run
+the smoke test with:
+
+```sh
+CARGO_TARGET_DIR="$PWD/target-worktree" CARGO_INCREMENTAL=0 \
+  cargo test -p workbench-server --test auth \
+  org_invite_smoke_uses_a_second_identity_and_org_app_url -- --exact
+```
+
+The test creates an organization as the owner, creates a member invite,
+accepts it with the second identity, creates a project, and checks that the
+project URL is `/apps/<org-slug>/smoke-app/`.

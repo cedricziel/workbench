@@ -191,11 +191,37 @@ Optional repository variables:
 - `WORKBENCH_AUTH_SCOPES` — default `openid profile email groups`.
 - `WORKBENCH_AUTH_SESSION_TTL` — default `28800` seconds.
 
-For CI and remote MCP clients, add named tokens as a secret, comma-separated:
+Each project belongs to an organization. Its app URL is
+`/apps/<org-slug>/<project-slug>/`, and its project slug is unique inside that
+organization. The person who creates an organization becomes its owner.
+Members can read the organization and work on its projects. Admins can invite
+and remove members, rename the organization, and manage its projects. Owners
+can grant roles, transfer ownership, and delete the organization. A caller who
+is not a member receives `404` for that organization's projects and apps.
 
-Create per-user API tokens in Workbench and store each value as a CI secret.
-Then call the API or HTTP MCP with `Authorization: Bearer <token>`. If auth is
-disabled by leaving `WORKBENCH_AUTH` unset, the deployment stays open as before.
+#### Bootstrap the deploy token
+
+After the first deploy with OIDC enabled, sign in as the account that will own
+the deploy token. Create the token once with the authenticated request below.
+Use the signed-in session cookie in place of `SESSION_COOKIE`.
+
+```sh
+curl -sS -X POST https://workbench.example.com/api/tokens \
+  -H 'content-type: application/json' \
+  -H 'cookie: workbench_session=SESSION_COOKIE' \
+  -d '{"name":"factory deploy"}'
+```
+
+Save the returned `value` in your CI secret manager. The API shows the raw
+token only in this response. If you lose it, create a replacement and revoke
+the old token. Pass the secret as `Authorization: Bearer <token>` to the HTTP
+API or HTTP MCP. This one-time `create_token` bootstrap replaces
+`WORKBENCH_AUTH_API_TOKENS`, which the server no longer reads.
+
+The TrueNAS deploy script deploys the factory itself with `TRUENAS_API_KEY`.
+That credential is separate from the Workbench API token. Run the `create_token`
+bootstrap after the factory deploy when CI or an MCP client needs Workbench API
+access. If `WORKBENCH_AUTH` is unset, local and test deployments remain open.
 
 ### 6. Port and public URL
 

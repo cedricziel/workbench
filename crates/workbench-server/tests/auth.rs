@@ -468,6 +468,16 @@ async fn deployed_apps_require_a_session() {
     assert_eq!(anonymous.status(), StatusCode::FOUND);
     assert!(location(&anonymous).starts_with("/auth/login?return_to="));
 
+    let api_style = request(
+        &fixture.router,
+        Method::GET,
+        app_url,
+        &[("accept", "application/json")],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(api_style.status(), StatusCode::UNAUTHORIZED);
+
     let state = login(&fixture, "/").await;
     let cookie = cookie(&callback(&fixture, &state, "good-code").await);
     // Deployment activation writes the `current` pointer just after the
@@ -483,6 +493,59 @@ async fn deployed_apps_require_a_session() {
     }
     let authenticated = authenticated.expect("deployed app becomes servable");
     assert!(text(authenticated).await.contains("gated page"));
+}
+
+#[tokio::test]
+async fn org_invite_smoke_uses_a_second_identity_and_org_app_url() {
+    let fixture = auth_fixture().await;
+    let owner = post_json(
+        &fixture.router,
+        "/api/orgs",
+        json!({"name":"Smoke Org"}),
+        &[("authorization", &format!("Bearer {}", fixture.token))],
+    )
+    .await;
+    assert_eq!(owner.status(), StatusCode::CREATED);
+    let org: Value = json(owner).await;
+    let org_id = org["id"].as_str().unwrap();
+
+    let invited = post_json(
+        &fixture.router,
+        &format!("/api/orgs/{org_id}/invites"),
+        json!({"role":"member"}),
+        &[("authorization", &format!("Bearer {}", fixture.token))],
+    )
+    .await;
+    assert_eq!(invited.status(), StatusCode::CREATED);
+    let invite: Value = json(invited).await;
+    let token = invite["token"].as_str().unwrap();
+    let accepted = post_json(
+        &fixture.router,
+        &format!("/api/invites/{token}/accept"),
+        json!({}),
+        &[(
+            "authorization",
+            &format!("Bearer {}", fixture.unmember_token),
+        )],
+    )
+    .await;
+    assert_eq!(accepted.status(), StatusCode::CREATED);
+    assert_eq!(json(accepted).await["subject"], "user-2");
+
+    let project = post_json(
+        &fixture.router,
+        &format!("/api/orgs/{org_id}/projects"),
+        json!({"name":"Smoke App"}),
+        &[("authorization", &format!("Bearer {}", fixture.token))],
+    )
+    .await;
+    assert_eq!(project.status(), StatusCode::CREATED);
+    let project: Value = json(project).await;
+    assert_eq!(project["org_id"], org_id);
+    assert_eq!(
+        project["url"],
+        format!("/apps/{}/smoke-app/", org["slug"].as_str().unwrap())
+    );
 }
 
 #[tokio::test]
@@ -529,6 +592,13 @@ async fn disabled_auth_keeps_the_surfaces_open() {
     let me = json(me).await;
     assert_eq!(me["authenticated"], false);
     assert_eq!(me["mode"], "disabled");
+
+    let project = create_project(&router, "Local App").await;
+    let attempt =
+        submit_attempt(&router, project["id"].as_str().unwrap(), "public local app").await;
+    wait_for_deployed_and_live(&server, uuid(&attempt["id"])).await;
+    let app = get(&router, project["url"].as_str().unwrap(), &[]).await;
+    assert_eq!(app.status(), StatusCode::OK);
 }
 
 #[tokio::test]

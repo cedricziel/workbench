@@ -249,7 +249,16 @@ fn wants_json(path: &str) -> bool {
 
 fn challenge(request: &Request) -> Response {
     let path = request.uri().path();
-    if wants_json(path) {
+    let accepts_json = request
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|media_type| media_type.trim().starts_with("application/json"))
+        });
+    if wants_json(path) || accepts_json {
         return unauthorized();
     }
     let return_to = request

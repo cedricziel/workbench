@@ -1,4 +1,5 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
+import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Attempt } from "./attempts";
 import { LiveProvider, useLiveProjects } from "./live";
@@ -70,7 +71,8 @@ const attempt: Attempt = {
 };
 
 function Probe() {
-  const { projects, attempts, deleted, loaded, connected } = useLiveProjects();
+  const { projects, attempts, deleted, loaded, connected, refreshProjects } = useLiveProjects();
+  useEffect(() => { void refreshProjects("org-1"); }, [refreshProjects]);
   return (
     <div>
       <span data-testid="loaded">{String(loaded)}</span>
@@ -89,7 +91,8 @@ function Probe() {
 }
 
 function SidebarHarness() {
-  const { projects } = useLiveProjects();
+  const { projects, refreshProjects } = useLiveProjects();
+  useEffect(() => { void refreshProjects("org-1"); }, [refreshProjects]);
   return (
     <ProjectSidebar
       projects={projects}
