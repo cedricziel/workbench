@@ -215,19 +215,19 @@ When OIDC mode is enabled, every HTTP route SHALL require authentication except
 `GET /api/health`, `GET /auth/login`, `GET /auth/callback`, `GET /auth/logout`,
 the install metadata `GET /manifest.webmanifest`, `GET /sw.js`, and
 `GET /icons/*`, and `POST /webhooks/forgejo` and `POST /webhooks/github`. This
-includes `/`, `/api/*`, `/mcp`, static assets under `/assets/*`, and
+includes `/`, `/api/*`, `/mcp`, `/otlp/*`, static assets under `/assets/*`, and
 `/apps/<org>/<project>/*`. Unauthenticated API and MCP requests SHALL return
-`401` with a JSON `error` and `WWW-Authenticate: Bearer`; unauthenticated browser
-navigation SHALL redirect to `/auth/login` with a local return path. No protected
-response body SHALL be served before authentication succeeds, and a signed-in
-caller who is not a member of the app's org SHALL receive `404`. Webhook routes
-SHALL remain signature-authenticated in both auth modes.
+`401` with a JSON `error` and `WWW-Authenticate: Bearer`; unauthenticated
+browser navigation SHALL redirect to `/auth/login` with a local return path.
+No protected response body SHALL be served before authentication succeeds, and
+a signed-in caller who is not a member of the app's org SHALL receive `404`.
+Webhook routes SHALL remain signature-authenticated in both auth modes.
 
 #### Scenario: API request without a credential
 
 - **WHEN** a client calls `GET /api/orgs` without a cookie or bearer token
 - **THEN** the response is `401` with a JSON `error` and `WWW-Authenticate:
-Bearer`
+  Bearer`
 - **AND** no org data is returned
 
 #### Scenario: Console redirects to login
@@ -240,6 +240,14 @@ Bearer`
 - **WHEN** a deployed app exists and a browser requests
   `/apps/<org>/<project>/` without a session
 - **THEN** the response redirects to login instead of serving the app
+
+#### Scenario: Telemetry relay answers 401
+
+- **WHEN** OIDC is enabled and a client posts to `/otlp/v1/traces` or
+  `/otlp/v1/logs` without a credential
+- **THEN** the response is `401` with a JSON `error` and
+  `WWW-Authenticate: Bearer`
+- **AND** the response has no `Location` header
 
 #### Scenario: Health remains public
 

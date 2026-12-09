@@ -707,26 +707,6 @@ remain public when authentication is enabled.
 - **THEN** the entry type is `application/mcp-server-card+json`
 - **AND** its URL points at `/mcp/server-card`
 
-### Requirement: Protected-resource metadata
-
-When OIDC authentication is enabled, the server SHALL serve RFC 9728
-protected-resource metadata at `GET /.well-known/oauth-protected-resource` with
-the MCP `resource` (`<base>/mcp`), the configured `authorization_servers`, and
-`bearer_methods_supported` containing `header`. The endpoint SHALL be public.
-When authentication is disabled it SHALL return `404`.
-
-#### Scenario: Discover the authorization server
-
-- **WHEN** a client requests `/.well-known/oauth-protected-resource` with auth
-  enabled
-- **THEN** the response names the MCP resource and the OIDC issuer
-- **AND** it advertises header bearer tokens
-
-#### Scenario: Disabled auth has no metadata
-
-- **WHEN** a client requests the endpoint with auth disabled
-- **THEN** the response is `404`
-
 ### Requirement: Org tools
 
 `create_org` SHALL accept an optional `name`, create the org, make the caller
@@ -817,3 +797,30 @@ and an error naming the failed operation.
   roster
 - **THEN** the result has `isError` true
 - **AND** the persona from the first operation does not exist
+
+### Requirement: No protected-resource metadata
+
+`GET /.well-known/oauth-protected-resource` SHALL answer `404` in every auth
+mode (disabled, local, and OIDC). The route SHALL stay registered and public, so
+an unauthenticated discovery probe receives `404` and not a redirect to the
+login page. The `WWW-Authenticate` challenge SHALL stay a plain `Bearer`, with
+no `resource_metadata` parameter.
+
+#### Scenario: Discovery probe without a credential
+
+- **WHEN** OIDC is enabled and a client calls
+  `GET /.well-known/oauth-protected-resource` without a credential
+- **THEN** the response is `404`
+- **AND** it is not a redirect to `/auth/login`
+
+#### Scenario: Auth disabled
+
+- **WHEN** auth is disabled and a client calls
+  `GET /.well-known/oauth-protected-resource`
+- **THEN** the response is `404`
+
+#### Scenario: Challenge carries no metadata pointer
+
+- **WHEN** an unauthenticated client calls `/mcp` with OIDC enabled
+- **THEN** the response is `401` with `WWW-Authenticate: Bearer`
+- **AND** the header has no `resource_metadata` parameter

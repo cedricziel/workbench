@@ -16,5 +16,5 @@
 ## 3. Specs
 
 - [x] 3.1 Delta removing the "Protected-resource metadata" requirement
-- [ ] 3.2 Archive this change after merge so `openspec/specs/mcp-surface`
+- [x] 3.2 Archive this change after merge so `openspec/specs/mcp-surface`
       drops the requirement

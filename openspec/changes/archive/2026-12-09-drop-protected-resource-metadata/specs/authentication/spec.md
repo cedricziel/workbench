@@ -1,5 +1,3 @@
-# Spec Delta
-
 ## MODIFIED Requirements
 
 ### Requirement: Protected HTTP surfaces
@@ -9,22 +7,19 @@ When OIDC mode is enabled, every HTTP route SHALL require authentication except
 the install metadata `GET /manifest.webmanifest`, `GET /sw.js`, and
 `GET /icons/*`, and `POST /webhooks/forgejo` and `POST /webhooks/github`. This
 includes `/`, `/api/*`, `/mcp`, `/otlp/*`, static assets under `/assets/*`, and
-`/apps/projects/*`. Unauthenticated API and
-MCP requests SHALL return `401` with a JSON `error` and `WWW-Authenticate:
-Bearer`. Unauthenticated `POST /otlp/v1/traces` and `POST /otlp/v1/logs`
-requests SHALL return the same `401`, with a JSON `error`,
-`WWW-Authenticate: Bearer`, and no `Location` header. Unauthenticated browser
-navigation to `/` and `/apps/projects/*` SHALL redirect to `/auth/login` with a
-local return path. No protected response body SHALL be served before
-authentication succeeds. Webhook routes SHALL remain signature-authenticated in
-both auth modes.
+`/apps/<org>/<project>/*`. Unauthenticated API and MCP requests SHALL return
+`401` with a JSON `error` and `WWW-Authenticate: Bearer`; unauthenticated
+browser navigation SHALL redirect to `/auth/login` with a local return path.
+No protected response body SHALL be served before authentication succeeds, and
+a signed-in caller who is not a member of the app's org SHALL receive `404`.
+Webhook routes SHALL remain signature-authenticated in both auth modes.
 
 #### Scenario: API request without a credential
 
-- **WHEN** a client calls `GET /api/projects` without a cookie or bearer token
+- **WHEN** a client calls `GET /api/orgs` without a cookie or bearer token
 - **THEN** the response is `401` with a JSON `error` and `WWW-Authenticate:
-Bearer`
-- **AND** no project data is returned
+  Bearer`
+- **AND** no org data is returned
 
 #### Scenario: Console redirects to login
 
@@ -34,15 +29,15 @@ Bearer`
 #### Scenario: Deployed app requires a session
 
 - **WHEN** a deployed app exists and a browser requests
-  `/apps/projects/<slug>/` without a session
+  `/apps/<org>/<project>/` without a session
 - **THEN** the response redirects to login instead of serving the app
 
 #### Scenario: Telemetry relay answers 401
 
 - **WHEN** OIDC is enabled and a client posts to `/otlp/v1/traces` or
   `/otlp/v1/logs` without a credential
-- **THEN** the response is `401` with a JSON `error` and `WWW-Authenticate:
-Bearer`
+- **THEN** the response is `401` with a JSON `error` and
+  `WWW-Authenticate: Bearer`
 - **AND** the response has no `Location` header
 
 #### Scenario: Health remains public
