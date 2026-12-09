@@ -66,9 +66,12 @@ impl Server {
         config.check_git()?;
 
         let store = Arc::new(
-            PostgresStore::connect(config.database_url())
-                .await
-                .context("failed to open the workbench database")?,
+            PostgresStore::connect_with_discovery_limits(
+                config.database_url(),
+                config.discovery_limits(),
+            )
+            .await
+            .context("failed to open the workbench database")?,
         );
         let sessions: Arc<dyn SessionStore> = store.clone();
         let board: Arc<dyn BoardStore> = store.clone();

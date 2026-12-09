@@ -38,6 +38,10 @@ pub enum Error {
     OrgNotFound(Uuid),
     #[error("persona not found: {0}")]
     PersonaNotFound(Uuid),
+    #[error("user story not found: {0}")]
+    UserStoryNotFound(Uuid),
+    #[error("job not found: {0}")]
+    JobNotFound(Uuid),
     #[error("persona version not found: {persona_id} version {version}")]
     PersonaVersionNotFound { persona_id: Uuid, version: i32 },
     #[error("roster entry not found for project {project_id} and persona {persona_id}")]

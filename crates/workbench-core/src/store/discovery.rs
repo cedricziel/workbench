@@ -1,5 +1,8 @@
 use super::*;
-use crate::domain::{PersonaContent, PersonaId, ProjectId};
+use crate::domain::{
+    Job, JobContent, JobId, PersonaContent, PersonaId, Priority, ProjectId, UserStory,
+    UserStoryContent, UserStoryId,
+};
 use sqlx::types::Json;
 
 /// One mutation in an atomic discovery batch.
@@ -51,6 +54,12 @@ impl PostgresStore {
                         &persona.pains,
                         &persona.constraints,
                     )?;
+                    enforce_persona_limit(
+                        &mut tx,
+                        persona.org_id,
+                        self.discovery_limits.max_personas_per_org(),
+                    )
+                    .await?;
                     insert_persona(&mut tx, persona).await?;
                 }
                 DiscoveryBatchOperation::UpdatePersona {
@@ -309,6 +318,548 @@ impl PostgresStore {
         .await?;
         Ok(())
     }
+
+    /// Creates a live story when its persona is pinned to the live project roster.
+    pub async fn create_user_story(
+        &self,
+        project_id: ProjectId,
+        content: UserStoryContent,
+        created_by: &str,
+    ) -> Result<UserStory> {
+        validate_story(&content)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        lock_live_project(&mut tx, project_id).await?;
+        ensure_roster_persona(&mut tx, project_id, content.persona_id).await?;
+        enforce_project_limit(
+            &mut tx,
+            project_id,
+            "user_stories",
+            self.discovery_limits.max_stories_per_project(),
+            crate::config::MAX_STORIES_PER_PROJECT_ENV,
+        )
+        .await?;
+        let now = crate::domain::now();
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO user_stories (id, project_id, persona_id, title, as_a, i_want,
+             so_that, acceptance_criteria, priority, created_by, updated_by, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11,$11)",
+        )
+        .bind(id)
+        .bind(project_id)
+        .bind(content.persona_id)
+        .bind(&content.title)
+        .bind(&content.as_a)
+        .bind(&content.i_want)
+        .bind(&content.so_that)
+        .bind(Json(&content.acceptance_criteria))
+        .bind(content.priority.as_str())
+        .bind(created_by)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row = sqlx::query("SELECT * FROM user_stories WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let story = map_user_story(&row)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(story)
+    }
+
+    /// Lists live stories in canonical priority and title order.
+    pub async fn list_user_stories(&self, project_id: ProjectId) -> Result<Vec<UserStory>> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        ensure_live_project(&mut tx, project_id).await?;
+        let rows = sqlx::query(
+            "SELECT * FROM user_stories WHERE project_id=$1 AND archived_at IS NULL
+             ORDER BY CASE priority WHEN 'must' THEN 0 WHEN 'should' THEN 1 ELSE 2 END, title, id",
+        )
+        .bind(project_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let stories = rows.iter().map(map_user_story).collect();
+        tx.commit().await.map_err(db_err)?;
+        stories
+    }
+
+    /// Replaces a live story after checking its persona remains on the roster.
+    pub async fn update_user_story(
+        &self,
+        project_id: ProjectId,
+        id: UserStoryId,
+        content: UserStoryContent,
+        updated_by: &str,
+    ) -> Result<UserStory> {
+        validate_story(&content)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        lock_live_project(&mut tx, project_id).await?;
+        ensure_roster_persona(&mut tx, project_id, content.persona_id).await?;
+        let exists = sqlx::query(
+            "SELECT id FROM user_stories WHERE project_id=$1 AND id=$2 AND archived_at IS NULL FOR UPDATE",
+        )
+        .bind(project_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if exists.is_none() {
+            return Err(Error::UserStoryNotFound(id));
+        }
+        let now = crate::domain::now();
+        sqlx::query(
+            "UPDATE user_stories SET persona_id=$3, title=$4, as_a=$5, i_want=$6, so_that=$7,
+             acceptance_criteria=$8, priority=$9, updated_by=$10, updated_at=$11
+             WHERE project_id=$1 AND id=$2",
+        )
+        .bind(project_id)
+        .bind(id)
+        .bind(content.persona_id)
+        .bind(&content.title)
+        .bind(&content.as_a)
+        .bind(&content.i_want)
+        .bind(&content.so_that)
+        .bind(Json(&content.acceptance_criteria))
+        .bind(content.priority.as_str())
+        .bind(updated_by)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row = sqlx::query("SELECT * FROM user_stories WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let story = map_user_story(&row)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(story)
+    }
+
+    /// Soft-archives a live story and keeps its row for old revisions.
+    pub async fn archive_user_story(
+        &self,
+        project_id: ProjectId,
+        id: UserStoryId,
+        archived_by: &str,
+    ) -> Result<bool> {
+        let now = crate::domain::now();
+        let result = sqlx::query(
+            "UPDATE user_stories SET archived_at=$3, updated_at=$3, updated_by=$4
+             WHERE project_id=$1 AND id=$2 AND archived_at IS NULL
+             AND EXISTS (SELECT 1 FROM projects p WHERE p.id=$1 AND p.deleted_at IS NULL)",
+        )
+        .bind(project_id)
+        .bind(id)
+        .bind(now)
+        .bind(archived_by)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(story_or_project_not_found(&self.pool, project_id, id).await?);
+        }
+        Ok(true)
+    }
+
+    /// Creates a live job, requiring an optional persona to be on the roster.
+    pub async fn create_job(
+        &self,
+        project_id: ProjectId,
+        content: JobContent,
+        created_by: &str,
+    ) -> Result<Job> {
+        validate_job(&content)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        lock_live_project(&mut tx, project_id).await?;
+        if let Some(persona_id) = content.persona_id {
+            ensure_roster_persona(&mut tx, project_id, persona_id).await?;
+        }
+        enforce_project_limit(
+            &mut tx,
+            project_id,
+            "jobs",
+            self.discovery_limits.max_jobs_per_project(),
+            crate::config::MAX_JOBS_PER_PROJECT_ENV,
+        )
+        .await?;
+        let now = crate::domain::now();
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO jobs (id, project_id, persona_id, situation, motivation, outcome,
+             workaround, created_by, updated_by, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$9,$9)",
+        )
+        .bind(id)
+        .bind(project_id)
+        .bind(content.persona_id)
+        .bind(&content.situation)
+        .bind(&content.motivation)
+        .bind(&content.outcome)
+        .bind(&content.workaround)
+        .bind(created_by)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row = sqlx::query("SELECT * FROM jobs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let job = map_job(&row)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(job)
+    }
+
+    /// Lists live jobs in canonical persona and situation order.
+    pub async fn list_jobs(&self, project_id: ProjectId) -> Result<Vec<Job>> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        ensure_live_project(&mut tx, project_id).await?;
+        let rows = sqlx::query(
+            "SELECT * FROM jobs WHERE project_id=$1 AND archived_at IS NULL
+             ORDER BY persona_id NULLS FIRST, situation, id",
+        )
+        .bind(project_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let jobs = rows.iter().map(map_job).collect();
+        tx.commit().await.map_err(db_err)?;
+        jobs
+    }
+
+    /// Replaces a live job after checking its optional persona remains on the roster.
+    pub async fn update_job(
+        &self,
+        project_id: ProjectId,
+        id: JobId,
+        content: JobContent,
+        updated_by: &str,
+    ) -> Result<Job> {
+        validate_job(&content)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        lock_live_project(&mut tx, project_id).await?;
+        if let Some(persona_id) = content.persona_id {
+            ensure_roster_persona(&mut tx, project_id, persona_id).await?;
+        }
+        let exists = sqlx::query(
+            "SELECT id FROM jobs WHERE project_id=$1 AND id=$2 AND archived_at IS NULL FOR UPDATE",
+        )
+        .bind(project_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if exists.is_none() {
+            return Err(Error::JobNotFound(id));
+        }
+        let now = crate::domain::now();
+        sqlx::query(
+            "UPDATE jobs SET persona_id=$3, situation=$4, motivation=$5, outcome=$6,
+             workaround=$7, updated_by=$8, updated_at=$9 WHERE project_id=$1 AND id=$2",
+        )
+        .bind(project_id)
+        .bind(id)
+        .bind(content.persona_id)
+        .bind(&content.situation)
+        .bind(&content.motivation)
+        .bind(&content.outcome)
+        .bind(&content.workaround)
+        .bind(updated_by)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row = sqlx::query("SELECT * FROM jobs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let job = map_job(&row)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(job)
+    }
+
+    /// Soft-archives a live job and keeps its row for old revisions.
+    pub async fn archive_job(
+        &self,
+        project_id: ProjectId,
+        id: JobId,
+        archived_by: &str,
+    ) -> Result<bool> {
+        let now = crate::domain::now();
+        let result = sqlx::query(
+            "UPDATE jobs SET archived_at=$3, updated_at=$3, updated_by=$4
+             WHERE project_id=$1 AND id=$2 AND archived_at IS NULL
+             AND EXISTS (SELECT 1 FROM projects p WHERE p.id=$1 AND p.deleted_at IS NULL)",
+        )
+        .bind(project_id)
+        .bind(id)
+        .bind(now)
+        .bind(archived_by)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(job_or_project_not_found(&self.pool, project_id, id).await?);
+        }
+        Ok(true)
+    }
+}
+
+fn validate_story(content: &UserStoryContent) -> Result<()> {
+    let non_empty = |value: &str| !value.trim().is_empty();
+    if content.title.chars().count() > 120 || !non_empty(&content.title) {
+        return Err(Error::InvalidRequest(
+            "story title must be non-empty and at most 120 characters".into(),
+        ));
+    }
+    for (field, value) in [
+        ("as_a", content.as_a.as_str()),
+        ("i_want", content.i_want.as_str()),
+        ("so_that", content.so_that.as_str()),
+    ] {
+        if !non_empty(value) {
+            return Err(Error::InvalidRequest(format!(
+                "story {field} must be non-empty"
+            )));
+        }
+    }
+    if content.acceptance_criteria.is_empty()
+        || content
+            .acceptance_criteria
+            .iter()
+            .any(|value| !non_empty(value))
+    {
+        return Err(Error::InvalidRequest(
+            "story acceptance_criteria must contain a non-empty criterion".into(),
+        ));
+    }
+    if !matches!(
+        content.priority,
+        Priority::Must | Priority::Should | Priority::Could
+    ) {
+        return Err(Error::InvalidRequest(
+            "story priority must be must, should or could".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_job(content: &JobContent) -> Result<()> {
+    for (field, value) in [
+        ("situation", content.situation.as_str()),
+        ("motivation", content.motivation.as_str()),
+        ("outcome", content.outcome.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err(Error::InvalidRequest(format!(
+                "job {field} must be non-empty"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn lock_live_project(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: ProjectId,
+) -> Result<()> {
+    let exists =
+        sqlx::query("SELECT id FROM projects WHERE id=$1 AND deleted_at IS NULL FOR UPDATE")
+            .bind(project_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+    if exists.is_none() {
+        return Err(Error::ProjectNotFound(project_id));
+    }
+    Ok(())
+}
+
+async fn ensure_live_project(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: ProjectId,
+) -> Result<()> {
+    let exists = sqlx::query("SELECT id FROM projects WHERE id=$1 AND deleted_at IS NULL")
+        .bind(project_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    if exists.is_none() {
+        return Err(Error::ProjectNotFound(project_id));
+    }
+    Ok(())
+}
+
+async fn ensure_roster_persona(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: ProjectId,
+    persona_id: PersonaId,
+) -> Result<()> {
+    let on_roster = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+           SELECT 1 FROM projects p
+           JOIN project_roster r ON r.project_id=p.id
+           JOIN personas persona ON persona.id=r.persona_id
+           WHERE p.id=$1 AND p.deleted_at IS NULL AND persona.id=$2
+             AND persona.org_id=p.org_id AND persona.archived_at IS NULL
+         )",
+    )
+    .bind(project_id)
+    .bind(persona_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    if !on_roster {
+        return Err(Error::Conflict(
+            "persona must be on the project's organization roster".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn enforce_persona_limit(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    limit: usize,
+) -> Result<()> {
+    let org = sqlx::query("SELECT id FROM orgs WHERE id=$1 AND deleted_at IS NULL FOR UPDATE")
+        .bind(org_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    if org.is_none() {
+        return Err(Error::OrgNotFound(org_id));
+    }
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM personas WHERE org_id=$1 AND archived_at IS NULL")
+            .bind(org_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_err)?;
+    if count >= i64::try_from(limit).unwrap_or(i64::MAX) {
+        return Err(Error::Conflict(format!(
+            "{} limit of {limit} reached",
+            crate::config::MAX_PERSONAS_PER_ORG_ENV
+        )));
+    }
+    Ok(())
+}
+
+async fn enforce_project_limit(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: ProjectId,
+    table: &'static str,
+    limit: usize,
+    variable: &'static str,
+) -> Result<()> {
+    let count: i64 = match table {
+        "user_stories" => sqlx::query_scalar(
+            "SELECT count(*) FROM user_stories WHERE project_id=$1 AND archived_at IS NULL",
+        )
+        .bind(project_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?,
+        "jobs" => sqlx::query_scalar(
+            "SELECT count(*) FROM jobs WHERE project_id=$1 AND archived_at IS NULL",
+        )
+        .bind(project_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?,
+        _ => return Err(Error::Store("unknown discovery limit table".into())),
+    };
+    if count >= i64::try_from(limit).unwrap_or(i64::MAX) {
+        return Err(Error::Conflict(format!(
+            "{variable} limit of {limit} reached"
+        )));
+    }
+    Ok(())
+}
+
+async fn story_or_project_not_found(
+    pool: &PgPool,
+    project_id: ProjectId,
+    story_id: UserStoryId,
+) -> Result<Error> {
+    let live_project: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM projects WHERE id=$1 AND deleted_at IS NULL)",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(if live_project {
+        Error::UserStoryNotFound(story_id)
+    } else {
+        Error::ProjectNotFound(project_id)
+    })
+}
+
+async fn job_or_project_not_found(
+    pool: &PgPool,
+    project_id: ProjectId,
+    job_id: JobId,
+) -> Result<Error> {
+    let live_project: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM projects WHERE id=$1 AND deleted_at IS NULL)",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(if live_project {
+        Error::JobNotFound(job_id)
+    } else {
+        Error::ProjectNotFound(project_id)
+    })
+}
+
+fn map_user_story(row: &PgRow) -> Result<UserStory> {
+    let priority: String = row.try_get("priority").map_err(db_err)?;
+    Ok(UserStory {
+        id: row.try_get("id").map_err(db_err)?,
+        project_id: row.try_get("project_id").map_err(db_err)?,
+        persona_id: row.try_get("persona_id").map_err(db_err)?,
+        title: row.try_get("title").map_err(db_err)?,
+        as_a: row.try_get("as_a").map_err(db_err)?,
+        i_want: row.try_get("i_want").map_err(db_err)?,
+        so_that: row.try_get("so_that").map_err(db_err)?,
+        acceptance_criteria: row
+            .try_get::<Json<Vec<String>>, _>("acceptance_criteria")
+            .map_err(db_err)?
+            .0,
+        priority: Priority::parse(&priority)
+            .ok_or_else(|| Error::Store(format!("unknown story priority {priority:?}")))?,
+        created_by: row.try_get("created_by").map_err(db_err)?,
+        updated_by: row.try_get("updated_by").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        updated_at: row.try_get("updated_at").map_err(db_err)?,
+        archived_at: row.try_get("archived_at").map_err(db_err)?,
+    })
+}
+
+fn map_job(row: &PgRow) -> Result<Job> {
+    Ok(Job {
+        id: row.try_get("id").map_err(db_err)?,
+        project_id: row.try_get("project_id").map_err(db_err)?,
+        persona_id: row.try_get("persona_id").map_err(db_err)?,
+        situation: row.try_get("situation").map_err(db_err)?,
+        motivation: row.try_get("motivation").map_err(db_err)?,
+        outcome: row.try_get("outcome").map_err(db_err)?,
+        workaround: row.try_get("workaround").map_err(db_err)?,
+        created_by: row.try_get("created_by").map_err(db_err)?,
+        updated_by: row.try_get("updated_by").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        updated_at: row.try_get("updated_at").map_err(db_err)?,
+        archived_at: row.try_get("archived_at").map_err(db_err)?,
+    })
 }
 
 async fn insert_persona(tx: &mut Transaction<'_, Postgres>, persona: &Persona) -> Result<()> {
@@ -737,6 +1288,59 @@ mod tests {
         }
     }
 
+    async fn attached_persona(
+        store: &PostgresStore,
+        org_id: Uuid,
+        project_id: ProjectId,
+    ) -> Persona {
+        let persona = store
+            .create_persona(
+                org_id,
+                content("Alex", "shop owner", vec![]),
+                "member",
+                Origin::Human,
+            )
+            .await
+            .unwrap();
+        store
+            .attach_persona(project_id, persona.id, None)
+            .await
+            .unwrap();
+        persona
+    }
+
+    fn assert_limit(err: Error, variable: &str) {
+        assert!(
+            matches!(err, Error::Conflict(message) if message.contains(variable) && message.contains('1'))
+        );
+    }
+
+    fn story_content(
+        title: &str,
+        persona_id: PersonaId,
+        criteria: Vec<String>,
+    ) -> UserStoryContent {
+        UserStoryContent {
+            persona_id,
+            title: title.into(),
+            as_a: "shop owner".into(),
+            i_want: "sell online".into(),
+            so_that: "reach more customers".into(),
+            acceptance_criteria: criteria,
+            priority: Priority::Should,
+        }
+    }
+
+    fn job_content(persona_id: Option<PersonaId>) -> JobContent {
+        JobContent {
+            persona_id,
+            situation: "when customers visit".into(),
+            motivation: "to serve them".into(),
+            outcome: "complete a purchase".into(),
+            workaround: None,
+        }
+    }
+
     #[tokio::test]
     async fn discovery_schema_creates_six_tables_and_bumps_version() {
         let (_db, store, _, _) = fixture().await;
@@ -1054,5 +1658,170 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn stories_validate_criteria_require_roster_membership_and_archive_in_place() {
+        let (_db, store, org_id, project_id) = fixture().await;
+        let persona = attached_persona(&store, org_id, project_id).await;
+
+        let invalid = store
+            .create_user_story(
+                project_id,
+                story_content("Sell", persona.id, vec![]),
+                "member",
+            )
+            .await;
+        assert!(matches!(invalid, Err(Error::InvalidRequest(_))));
+
+        let off_roster = store
+            .create_persona(
+                org_id,
+                content("Riley", "customer", vec![]),
+                "member",
+                Origin::Human,
+            )
+            .await
+            .unwrap();
+        let rejected = store
+            .create_user_story(
+                project_id,
+                story_content("Browse", off_roster.id, vec!["list products".into()]),
+                "member",
+            )
+            .await;
+        assert!(matches!(rejected, Err(Error::Conflict(_))));
+
+        let story = store
+            .create_user_story(
+                project_id,
+                story_content("Sell", persona.id, vec!["checkout works".into()]),
+                "member-1",
+            )
+            .await
+            .unwrap();
+        let archived = store
+            .archive_user_story(project_id, story.id, "member-2")
+            .await
+            .unwrap();
+        assert!(archived);
+        assert!(store
+            .list_user_stories(project_id)
+            .await
+            .unwrap()
+            .is_empty());
+        let row: (Option<DateTime<Utc>>, String) =
+            sqlx::query_as("SELECT archived_at, updated_by FROM user_stories WHERE id=$1")
+                .bind(story.id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert!(row.0.is_some());
+        assert_eq!(row.1, "member-2");
+    }
+
+    #[tokio::test]
+    async fn story_and_job_reject_a_roster_persona_from_another_org() {
+        let (_db, store, _, project_id) = fixture().await;
+        let foreign_org = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO orgs (id, slug, name, created_by, created_at, updated_at)
+             VALUES ($1, 'foreign-roster', 'Foreign', 'owner', now(), now())",
+        )
+        .bind(foreign_org)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let foreign = store
+            .create_persona(
+                foreign_org,
+                content("Riley", "customer", vec![]),
+                "foreign-member",
+                Origin::Human,
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO project_roster (project_id, persona_id, persona_version, attached_at)
+             VALUES ($1,$2,1,now())",
+        )
+        .bind(project_id)
+        .bind(foreign.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let story = store
+            .create_user_story(
+                project_id,
+                story_content("Browse", foreign.id, vec!["list products".into()]),
+                "member",
+            )
+            .await;
+        assert!(matches!(story, Err(Error::Conflict(_))));
+        let job = store
+            .create_job(project_id, job_content(Some(foreign.id)), "member")
+            .await;
+        assert!(matches!(job, Err(Error::Conflict(_))));
+    }
+
+    #[tokio::test]
+    async fn configured_discovery_limits_reject_creates_without_writing() {
+        let (db, _store, org_id, project_id) = fixture().await;
+        let limited = PostgresStore::connect_with_discovery_limits(
+            db.url(),
+            crate::config::DiscoveryLimits::new(1, 1, 1),
+        )
+        .await
+        .unwrap();
+        let persona = limited
+            .create_persona(
+                org_id,
+                content("Alex", "shop owner", vec![]),
+                "member",
+                Origin::Human,
+            )
+            .await
+            .unwrap();
+        let persona_limit = limited
+            .create_persona(
+                org_id,
+                content("Riley", "customer", vec![]),
+                "member",
+                Origin::Human,
+            )
+            .await
+            .unwrap_err();
+        assert_limit(persona_limit, crate::config::MAX_PERSONAS_PER_ORG_ENV);
+        limited
+            .attach_persona(project_id, persona.id, None)
+            .await
+            .unwrap();
+        limited
+            .create_user_story(
+                project_id,
+                story_content("Sell", persona.id, vec!["checkout works".into()]),
+                "member",
+            )
+            .await
+            .unwrap();
+        let story_limit = limited
+            .create_user_story(
+                project_id,
+                story_content("Browse", persona.id, vec!["list products".into()]),
+                "member",
+            )
+            .await
+            .unwrap_err();
+        assert_limit(story_limit, crate::config::MAX_STORIES_PER_PROJECT_ENV);
+        limited
+            .create_job(project_id, job_content(None), "member")
+            .await
+            .unwrap();
+        let job_limit = limited
+            .create_job(project_id, job_content(None), "member")
+            .await
+            .unwrap_err();
+        assert_limit(job_limit, crate::config::MAX_JOBS_PER_PROJECT_ENV);
     }
 }

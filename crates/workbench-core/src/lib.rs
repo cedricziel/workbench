@@ -47,6 +47,11 @@ pub use config::{
     GITHUB_TOKEN_ENV, GITHUB_WEBHOOK_SECRET_ENV, MODEL_API_KEY_ENV, MODEL_BASE_URL_ENV,
     MODEL_NAME_ENV, MODEL_TIMEOUT_ENV, RUN_TIMEOUT_ENV,
 };
+pub use config::{
+    DiscoveryLimits, DEFAULT_MAX_JOBS_PER_PROJECT, DEFAULT_MAX_PERSONAS_PER_ORG,
+    DEFAULT_MAX_STORIES_PER_PROJECT, MAX_JOBS_PER_PROJECT_ENV, MAX_PERSONAS_PER_ORG_ENV,
+    MAX_STORIES_PER_PROJECT_ENV,
+};
 pub use domain::{
     allocate_slug, app_url, attempt_branch, default_board_stages, normalize_labels, slugify, Actor,
     ApiToken as StoredApiToken, AppKind, Approval, ApprovalStatus, Artifact, Attempt, AttemptId,
@@ -64,6 +69,7 @@ pub use domain::{
     WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, DEFAULT_BRANCH,
     MAX_SLUG_LEN,
 };
+pub use domain::{JobContent, UserStoryContent};
 pub use error::{Error, Result};
 pub use event::{Event, PublishedEvent};
 pub use factory::Factory;

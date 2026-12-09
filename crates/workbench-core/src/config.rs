@@ -44,6 +44,12 @@ pub const DEFAULT_GITHUB_CLONE_URL: &str = "https://github.com";
 pub const FACTORY_REPOSITORY_ENV: &str = "WORKBENCH_FACTORY_REPOSITORY";
 pub const RUN_TIMEOUT_ENV: &str = "WORKBENCH_RUN_TIMEOUT";
 pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 600;
+pub const MAX_PERSONAS_PER_ORG_ENV: &str = "WORKBENCH_MAX_PERSONAS_PER_ORG";
+pub const MAX_STORIES_PER_PROJECT_ENV: &str = "WORKBENCH_MAX_STORIES_PER_PROJECT";
+pub const MAX_JOBS_PER_PROJECT_ENV: &str = "WORKBENCH_MAX_JOBS_PER_PROJECT";
+pub const DEFAULT_MAX_PERSONAS_PER_ORG: usize = 50;
+pub const DEFAULT_MAX_STORIES_PER_PROJECT: usize = 100;
+pub const DEFAULT_MAX_JOBS_PER_PROJECT: usize = 40;
 
 /// Forgejo settings. `owner` is the organization that owns generated
 /// repositories; the token is deliberately unreadable through `Debug` so a
@@ -399,6 +405,50 @@ pub struct Config {
     webhooks: Option<WebhooksConfig>,
     factory_repository: Option<String>,
     run_timeout: Duration,
+    discovery_limits: DiscoveryLimits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoveryLimits {
+    max_personas_per_org: usize,
+    max_stories_per_project: usize,
+    max_jobs_per_project: usize,
+}
+
+impl DiscoveryLimits {
+    pub fn new(
+        max_personas_per_org: usize,
+        max_stories_per_project: usize,
+        max_jobs_per_project: usize,
+    ) -> Self {
+        Self {
+            max_personas_per_org,
+            max_stories_per_project,
+            max_jobs_per_project,
+        }
+    }
+
+    pub fn max_personas_per_org(self) -> usize {
+        self.max_personas_per_org
+    }
+
+    pub fn max_stories_per_project(self) -> usize {
+        self.max_stories_per_project
+    }
+
+    pub fn max_jobs_per_project(self) -> usize {
+        self.max_jobs_per_project
+    }
+}
+
+impl Default for DiscoveryLimits {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_MAX_PERSONAS_PER_ORG,
+            DEFAULT_MAX_STORIES_PER_PROJECT,
+            DEFAULT_MAX_JOBS_PER_PROJECT,
+        )
+    }
 }
 
 /// Reduces a repository reference to its canonical `owner/repo` form, the one
@@ -726,6 +776,23 @@ impl Config {
         let webhooks = webhooks_config(&non_empty)?;
         let factory_repository = factory_repository(&non_empty)?;
         let run_timeout = positive_seconds(&non_empty, RUN_TIMEOUT_ENV, DEFAULT_RUN_TIMEOUT_SECS)?;
+        let discovery_limits = DiscoveryLimits::new(
+            positive_usize(
+                &non_empty,
+                MAX_PERSONAS_PER_ORG_ENV,
+                DEFAULT_MAX_PERSONAS_PER_ORG,
+            )?,
+            positive_usize(
+                &non_empty,
+                MAX_STORIES_PER_PROJECT_ENV,
+                DEFAULT_MAX_STORIES_PER_PROJECT,
+            )?,
+            positive_usize(
+                &non_empty,
+                MAX_JOBS_PER_PROJECT_ENV,
+                DEFAULT_MAX_JOBS_PER_PROJECT,
+            )?,
+        );
         let database_url = non_empty(DATABASE_URL_ENV).ok_or_else(|| {
             Error::Config(format!(
                 "{DATABASE_URL_ENV} must be set, for example \
@@ -744,6 +811,7 @@ impl Config {
                 webhooks,
                 factory_repository,
                 run_timeout,
+                discovery_limits,
             });
         };
         let public_host = non_empty(FORGEJO_PUBLIC_HOST_ENV)
@@ -775,6 +843,7 @@ impl Config {
             webhooks,
             factory_repository,
             run_timeout,
+            discovery_limits,
         })
     }
 
@@ -791,6 +860,7 @@ impl Config {
             webhooks: None,
             factory_repository: None,
             run_timeout: Duration::from_secs(DEFAULT_RUN_TIMEOUT_SECS),
+            discovery_limits: DiscoveryLimits::default(),
         }
     }
 
@@ -840,6 +910,10 @@ impl Config {
         self.run_timeout
     }
 
+    pub fn discovery_limits(&self) -> DiscoveryLimits {
+        self.discovery_limits
+    }
+
     pub fn paths(&self) -> Paths {
         Paths::new(self.data_dir.clone())
     }
@@ -849,6 +923,25 @@ impl Config {
         let path = std::env::var_os("PATH");
         check_git_available_with_path(path.as_deref())
     }
+}
+
+fn positive_usize(
+    non_empty: &impl Fn(&str) -> Option<String>,
+    variable: &str,
+    default: usize,
+) -> Result<usize> {
+    let Some(value) = non_empty(variable) else {
+        return Ok(default);
+    };
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|_| Error::Config(format!("{variable} must be a whole number")))?;
+    if parsed == 0 {
+        return Err(Error::Config(format!(
+            "{variable} must be greater than zero"
+        )));
+    }
+    Ok(parsed)
 }
 
 /// Everything the pipeline writes lives in one data directory. Worktrees,
@@ -1059,6 +1152,31 @@ mod tests {
         for bad in ["0", "many"] {
             let err = config_with(&[(CONCURRENCY_ENV, bad)]).unwrap_err();
             assert!(matches!(err, Error::Config(_)), "{bad}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn discovery_limits_default_can_be_overridden_and_reject_zero() {
+        let defaults = config_with(&[]).unwrap().discovery_limits();
+        assert_eq!(defaults.max_personas_per_org(), 50);
+        assert_eq!(defaults.max_stories_per_project(), 100);
+        assert_eq!(defaults.max_jobs_per_project(), 40);
+
+        let custom = config_with(&[(MAX_STORIES_PER_PROJECT_ENV, "2")])
+            .unwrap()
+            .discovery_limits();
+        assert_eq!(custom.max_stories_per_project(), 2);
+
+        for variable in [
+            MAX_PERSONAS_PER_ORG_ENV,
+            MAX_STORIES_PER_PROJECT_ENV,
+            MAX_JOBS_PER_PROJECT_ENV,
+        ] {
+            for value in ["0", "many"] {
+                let err = config_with(&[(variable, value)]).unwrap_err();
+                assert!(matches!(err, Error::Config(_)), "{err:?}");
+                assert!(err.to_string().contains(variable), "{err}");
+            }
         }
     }
 
