@@ -1,10 +1,12 @@
 import { expect, test } from "@playwright/test";
+import { org, stubOrganizations } from "./api";
 
 const project = {
   id: "project-1",
+  org_id: org.id,
   slug: "coffee-shop",
   name: "Coffee Shop",
-  url: "/apps/projects/coffee-shop/",
+  url: `/apps/${org.slug}/coffee-shop/`,
   repository_url: "file:///data/repos/coffee-shop.git",
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
@@ -19,7 +21,7 @@ const attempt = {
   logs: [{ at: "2026-01-01T00:00:00Z", message: "attempt queued" }],
   error: null,
   deployment: {
-    url: "/apps/projects/coffee-shop/",
+    url: `/apps/${org.slug}/coffee-shop/`,
     adapter: "local",
     target: "/data/deployments/project-1/attempt-1",
   },
@@ -42,9 +44,7 @@ test("renders the console, a tool card, and an error card", async ({
       json: { authenticated: false, mode: "disabled" },
     }),
   );
-  await page.route("**/api/projects", (route) =>
-    route.fulfill({ json: [project] }),
-  );
+  await stubOrganizations(page, [project]);
   const thread = {
     id: "thread-1",
     title: "Coffee Shop",
@@ -123,7 +123,7 @@ test("lists, creates, renames, and deletes threads", async ({ page }) => {
   await page.route("**/auth/me", (route) =>
     route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
   );
-  await page.route("**/api/projects", (route) => route.fulfill({ json: [] }));
+  await stubOrganizations(page, []);
   await page.route(/\/api\/events/, (route) =>
     route.fulfill({
       status: 200,
@@ -200,9 +200,10 @@ test("lists, creates, renames, and deletes threads", async ({ page }) => {
 test("selects the project created in an unscoped thread", async ({ page }) => {
   const project = {
     id: "project-9",
+    org_id: org.id,
     slug: "new-shop",
     name: "New Shop",
-    url: "/apps/projects/new-shop/",
+    url: `/apps/${org.slug}/new-shop/`,
     repository_url: "file:///data/repos/new-shop.git",
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
@@ -219,9 +220,7 @@ test("selects the project created in an unscoped thread", async ({ page }) => {
   await page.route("**/auth/me", (route) =>
     route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
   );
-  await page.route("**/api/projects", (route) =>
-    route.fulfill({ json: [project] }),
-  );
+  await stubOrganizations(page, [project]);
   await page.route(/\/api\/events/, (route) =>
     route.fulfill({
       status: 200,
@@ -271,7 +270,7 @@ test("asks for approval before a write tool", async ({ page }) => {
   await page.route("**/auth/me", (route) =>
     route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
   );
-  await page.route("**/api/projects", (route) => route.fulfill({ json: [] }));
+  await stubOrganizations(page, []);
   await page.route(/\/api\/events/, (route) =>
     route.fulfill({
       status: 200,
@@ -365,7 +364,7 @@ test("restores a pending approval after a reload and denies it", async ({
   await page.route("**/auth/me", (route) =>
     route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
   );
-  await page.route("**/api/projects", (route) => route.fulfill({ json: [] }));
+  await stubOrganizations(page, []);
   await page.route(/\/api\/events/, (route) =>
     route.fulfill({
       status: 200,
@@ -416,9 +415,10 @@ test("switching projects swaps the thread list without moving threads", async ({
 }) => {
   const project = (id: string, name: string) => ({
     id,
+    org_id: org.id,
     slug: name.toLowerCase(),
     name,
-    url: `/apps/projects/${name.toLowerCase()}/`,
+    url: `/apps/${org.slug}/${name.toLowerCase()}/`,
     repository_url: `file:///data/repos/${name.toLowerCase()}.git`,
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
@@ -440,11 +440,10 @@ test("switching projects swaps the thread list without moving threads", async ({
   await page.route("**/auth/me", (route) =>
     route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
   );
-  await page.route("**/api/projects", (route) =>
-    route.fulfill({
-      json: [project("project-a", "Alpha"), project("project-b", "Beta")],
-    }),
-  );
+  await stubOrganizations(page, [
+    project("project-a", "Alpha"),
+    project("project-b", "Beta"),
+  ]);
   await page.route(/\/api\/events/, (route) =>
     route.fulfill({
       status: 200,
@@ -500,9 +499,7 @@ test("browses a project's attempts and reads an attempt's log", async ({
   await page.route("**/auth/me", (route) =>
     route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
   );
-  await page.route("**/api/projects", (route) =>
-    route.fulfill({ json: [project] }),
-  );
+  await stubOrganizations(page, [project]);
   await page.route(`**/api/projects/${project.id}/attempts`, (route) =>
     route.fulfill({ json: [failed] }),
   );
@@ -516,7 +513,7 @@ test("browses a project's attempts and reads an attempt's log", async ({
       body: ": connected\n\n",
     }),
   );
-  await page.route("**/apps/projects/coffee-shop/", (route) =>
+  await page.route(`**/apps/${org.slug}/coffee-shop/`, (route) =>
     route.fulfill({ status: 404, body: "" }),
   );
 
@@ -554,9 +551,7 @@ test("keeps the attempts screen readable at 375px", async ({ page }) => {
   await page.route("**/auth/me", (route) =>
     route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
   );
-  await page.route("**/api/projects", (route) =>
-    route.fulfill({ json: [project] }),
-  );
+  await stubOrganizations(page, [project]);
   await page.route(`**/api/projects/${project.id}/attempts`, (route) =>
     route.fulfill({ json: [failed] }),
   );
@@ -567,7 +562,7 @@ test("keeps the attempts screen readable at 375px", async ({ page }) => {
       body: ": connected\n\n",
     }),
   );
-  await page.route("**/apps/projects/coffee-shop/", (route) =>
+  await page.route(`**/apps/${org.slug}/coffee-shop/`, (route) =>
     route.fulfill({ status: 404, body: "" }),
   );
 
