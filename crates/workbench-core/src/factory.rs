@@ -288,9 +288,10 @@ impl Factory {
         org: Uuid,
         query: Option<&str>,
         include_archived: bool,
+        limit: i64,
     ) -> Result<Vec<crate::domain::Persona>> {
         self.store
-            .search_personas(org, query, include_archived)
+            .search_personas(org, query, include_archived, limit)
             .await
     }
     pub async fn get_persona_version(

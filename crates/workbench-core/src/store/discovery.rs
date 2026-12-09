@@ -432,6 +432,7 @@ impl PostgresStore {
         org_id: Uuid,
         query: Option<&str>,
         include_archived: bool,
+        limit: i64,
     ) -> Result<Vec<Persona>> {
         let query = query.map(|value| {
             let escaped = value
@@ -446,11 +447,12 @@ impl PostgresStore {
             "SELECT * FROM personas WHERE org_id=$1
              AND ($2 OR archived_at IS NULL)
              AND ($3::text IS NULL OR lower(name) LIKE $3 ESCAPE '\\' OR lower(role) LIKE $3 ESCAPE '\\')
-             ORDER BY name, id",
+             ORDER BY name, id LIMIT $4",
         )
         .bind(org_id)
         .bind(include_archived)
         .bind(query)
+        .bind(limit)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1583,6 +1585,11 @@ fn validate_persona(
 ) -> Result<()> {
     fn text(value: &str, max: usize) -> bool {
         !value.trim().is_empty() && value.chars().count() <= max
+    }
+    if name.chars().any(char::is_control) || role.chars().any(char::is_control) {
+        return Err(Error::InvalidRequest(
+            "persona name and role must not contain control characters".into(),
+        ));
     }
     if !text(name, 80) {
         return Err(Error::InvalidRequest(

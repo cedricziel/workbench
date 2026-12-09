@@ -223,11 +223,98 @@ async fn discovery_tools_read_search_and_write_atomically() {
     let search = tool_call(
         &server,
         "search_personas",
-        json!({ "query": "Cafe", "limit": -5 }),
+        json!({ "project_id": project_id, "query": "Cafe", "limit": -5 }),
     )
     .await;
     assert_eq!(search["isError"], false);
     assert_eq!(payload(&search).as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn persona_search_is_project_scoped_and_clamps_limits_in_storage() {
+    let (server, _dir, _db) = test_server().await;
+    let org_a = server
+        .factory
+        .create_org(Some("Org A"), "owner", "owner")
+        .await
+        .unwrap();
+    let org_b = server
+        .factory
+        .create_org(Some("Org B"), "owner", "owner")
+        .await
+        .unwrap();
+    let project = server
+        .factory
+        .create_project(org_a.id, "owner", Some("Org A Project"))
+        .await
+        .unwrap();
+
+    for index in 1..=50 {
+        server
+            .factory
+            .create_persona(
+                org_a.id,
+                workbench_core::PersonaContent {
+                    name: format!("Matching {index:02}"),
+                    role: "shop owner".into(),
+                    goals: Vec::new(),
+                    pains: Vec::new(),
+                    constraints: Vec::new(),
+                },
+                "owner",
+                workbench_core::Origin::Human,
+            )
+            .await
+            .unwrap();
+    }
+    for name in ["Matching 00 from Org B", "Matching 00x from Org B"] {
+        server
+            .factory
+            .create_persona(
+                org_b.id,
+                workbench_core::PersonaContent {
+                    name: name.into(),
+                    role: "shop owner".into(),
+                    goals: Vec::new(),
+                    pains: Vec::new(),
+                    constraints: Vec::new(),
+                },
+                "owner",
+                workbench_core::Origin::Human,
+            )
+            .await
+            .unwrap();
+    }
+
+    let tools = Toolset::with_actor(
+        server.factory.clone(),
+        workbench_core::Actor::new("owner", "owner", Vec::new()),
+    );
+    for limit in [0, -5] {
+        let result = tools
+            .call(
+                "search_personas",
+                json!({ "project_id": project.id, "query": "Matching", "limit": limit }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(payload(&result).as_array().unwrap().len(), 1);
+    }
+
+    let result = tools
+        .call(
+            "search_personas",
+            json!({ "project_id": project.id, "query": "Matching", "limit": 500 }),
+        )
+        .await
+        .unwrap();
+    let payload = payload(&result);
+    let personas = payload.as_array().unwrap();
+    assert_eq!(personas.len(), 50);
+    let org_a_id = org_a.id.to_string();
+    assert!(personas
+        .iter()
+        .all(|persona| persona["org_id"].as_str() == Some(org_a_id.as_str())));
 }
 
 #[tokio::test]
@@ -283,7 +370,12 @@ async fn discovery_tool_rejects_foreign_projects_and_rolls_back_failed_batches()
         .as_str()
         .unwrap()
         .contains("operation 1"));
-    let search = tool_call(&server, "search_personas", json!({ "query": "Temporary" })).await;
+    let search = tool_call(
+        &server,
+        "search_personas",
+        json!({ "project_id": project["id"], "query": "Temporary" }),
+    )
+    .await;
     assert_eq!(payload(&search).as_array().unwrap().len(), 0);
 }
 

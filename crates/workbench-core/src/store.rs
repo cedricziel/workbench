@@ -766,8 +766,9 @@ impl Store for PostgresStore {
         org: Uuid,
         query: Option<&str>,
         include_archived: bool,
+        limit: i64,
     ) -> Result<Vec<crate::domain::Persona>> {
-        PostgresStore::search_personas(self, org, query, include_archived).await
+        PostgresStore::search_personas(self, org, query, include_archived, limit).await
     }
     async fn get_persona_version(
         &self,

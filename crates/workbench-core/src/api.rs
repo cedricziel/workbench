@@ -1179,11 +1179,11 @@ pub const OPERATIONS: &[Operation] = &[
     ), McpTool {
             name: "search_personas",
             title: "Search personas",
-            description: "Search the caller's org persona library by name or role. Archived personas are excluded unless explicitly requested.",
+            description: "Search the persona library of the organization that owns the supplied project, by name or role. Archived personas are excluded unless explicitly requested.",
             read_only: true,
             destructive: false,
             idempotent: true,
-            input_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"include_archived":{"type":"boolean"}},"additionalProperties":false}"#,
+            input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string","format":"uuid"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50},"include_archived":{"type":"boolean"}},"required":["project_id"],"additionalProperties":false}"#,
         },
     ),
     http_operation(

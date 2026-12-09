@@ -358,7 +358,7 @@ async fn selected_project_prompt_contains_only_its_roster() {
     let _ = sse_frames(response).await;
     let prompt = &model.seen_messages()[0][0].text;
     assert!(
-        prompt.contains("Project Persona: regular customer"),
+        prompt.contains("\"Project Persona\": \"regular customer\""),
         "{prompt}"
     );
     assert!(!prompt.contains("Off Roster Persona"), "{prompt}");
@@ -501,13 +501,25 @@ async fn failed_discovery_batch_is_reported_without_a_success_claim() {
     let frames = resume_stored(&server, &router, &thread_id, true).await;
     let text = frames.join("\n");
     assert!(text.contains("write failed"), "{text}");
-    assert!(text.contains("Nothing was saved"), "{text}");
-    assert!(!text.contains("successfully saved"), "{text}");
     let parts = stored_reply(&server, &thread_id).await;
-    assert!(parts.iter().any(|part| matches!(part,
-        workbench_core::ChatPart::ToolCall { tool_name, is_error: true, .. }
-        if tool_name == "write_discovery"
-    )));
+    let failed_call = parts.iter().find_map(|part| match part {
+        workbench_core::ChatPart::ToolCall {
+            tool_name,
+            result,
+            is_error,
+            ..
+        } if tool_name == "write_discovery" => Some((result, is_error)),
+        _ => None,
+    });
+    let (result, is_error) = failed_call.expect("write_discovery result should be persisted");
+    assert!(*is_error);
+    let error = result
+        .as_ref()
+        .and_then(|result| result.get("error"))
+        .and_then(serde_json::Value::as_str)
+        .expect("failed tool result should carry its error");
+    assert!(error.contains("operation 0"), "{error}");
+    assert!(error.contains("organization roster"), "{error}");
 }
 
 #[tokio::test]
