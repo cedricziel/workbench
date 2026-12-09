@@ -457,57 +457,54 @@ Each slice is one OpenSpec change, and main stays shippable after each one.
 
 ### Shipped
 
-| Area         | What exists today                                                                             |
-| ------------ | --------------------------------------------------------------------------------------------- |
-| Projects     | Named projects with slugs, Forgejo repositories, and stable app URLs.                         |
-| Attempts     | Durable queue, pipeline stages, curated logs, deployments, one attempt at a time per project. |
-| Console      | Overview, Board and Chat destinations, thread history, live updates, installable PWA.         |
-| Work board   | Stages, work items, auto-start, success routing, drag and keyboard ordering.                  |
-| Event agents | Agents, stored skills, triggers, deliveries, runs, and forge comment replies.                 |
-| MCP          | One registry, resources, prompts, Server Card, and an authenticated transport.                |
-| Auth         | OIDC sessions for people, static bearer tokens for MCP clients.                               |
+| Area             | What exists today                                                                          |
+| ---------------- | ------------------------------------------------------------------------------------------ |
+| Projects         | Required names, org-scoped slugs, Forgejo repositories, and stable app URLs.                |
+| Attempts         | Durable queue, pipeline stages, curated logs, deployments, one attempt at a time per project. |
+| Console          | Overview, Board and Chat destinations, thread history, live updates, installable PWA.      |
+| Work board       | Stages, work items, auto-start, success routing, drag and keyboard ordering.                |
+| Event agents     | Agents, stored skills, triggers, deliveries, runs, and forge comment replies.               |
+| MCP              | One registry, resources, prompts, Server Card, and an authenticated transport.             |
+| Auth             | OIDC sessions for people, static bearer tokens for MCP clients.                            |
+| Built-in skills  | Six read-only skills share the stored skill catalog and MCP file reads.                     |
+| Build identity   | Health, MCP, image labels, and deploy checks report the running commit.                     |
+| Attempt pushes   | Attempts use isolated branches and leave the repository's default branch alone.             |
+| Telemetry        | Server and browser traces, logs, and metrics export through OpenTelemetry.                  |
+| Releases         | Verified tags publish the built image and a Forgejo release with generated notes.            |
+| Auth metadata    | Protected-resource metadata returns `404`; OTLP requests require authentication.           |
+| Repository URLs  | Public responses hide the internal Forgejo address and preserve stored clone URLs.          |
+| Organizations    | Orgs own projects, memberships, roles, quotas, and usage records.                           |
+| Discovery        | Org personas and project stories and jobs are revisioned and pinned to attempts.             |
 
 ### In flight
 
-These changes are planned and unapplied. They refine attempts, identity and
-delivery rather than opening new capabilities.
+This change is planned and unapplied.
 
-| Change                             | Outcome                                                            |
-| ---------------------------------- | ------------------------------------------------------------------ |
-| `mcp-skills`                       | Built-in read-only skills in one catalog with stored skills.       |
-| `add-build-identity`               | A running factory reports which build it is.                       |
-| `add-code-change-workspaces`       | An attempt can edit a checkout, run checks and publish a branch.   |
-| `guard-attempt-push`               | Attempts cannot overwrite the factory's own main branch.           |
-| `require-project-name`             | Project creation rejects an unusable name.                         |
-| `add-opentelemetry`                | Traces, logs and metrics from one attempt span.                    |
-| `add-tag-release`                  | Tagged releases and stable image tags.                             |
-| `drop-protected-resource-metadata` | Stop advertising an authorization server the server cannot honour. |
-| `hide-internal-repository-url`     | No LAN address in any public payload.                              |
+| Change                       | Outcome                                                          |
+| ---------------------------- | ---------------------------------------------------------------- |
+| `add-code-change-workspaces` | An attempt can edit a checkout, run checks and publish a branch. |
 
 ### Planned
 
-| #   | Change                   | Outcome                                                                                                                                                    |
-| --- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | `orgs-and-tenancy`       | Orgs, memberships, roles, project ownership, quotas, usage ledger. **The first external customer comes after this slice.**                                 |
-| 2   | `product-discovery`      | Org persona library and per-project stories and jobs, maintained by the assistant, revisioned and pinned, rendered into the spec.                          |
-| 3   | `decision-inbox`         | Decisions as board work items, structured `decisions[]` and `spec_mismatches[]` in agent results with dedupe, and the org inbox with bulk answers.         |
-| 4   | `sandboxed-coding-agent` | opencode generates code in a gVisor sandbox through a metered model gateway. Partly superseded by code change workspaces; the sandbox and metering remain. |
-| 5   | `worker-fleet`           | Workers lease attempts over a worker API. Sandboxes run on worker hosts. The control plane owns the queue.                                                 |
-| 6   | `oci-build-and-deploy`   | App spec, image builds in a sandbox, a registry, the first container `Deployer`, and the separate apps domain.                                             |
-| 7   | `workflow-gates`         | Spec, preview, promote and review gates with org policy and project overrides, each opened as a blocking decision in the inbox.                            |
-| 8   | `decision-propagation`   | Answers produce spec deltas, code-fix items and discovery writes; the reconciliation check files spec conflicts on its own.                                |
-| 9   | `customer-loop`          | Customer question sheets in the customer's language, and customer data intake that files gaps as decisions.                                                |
-| 10  | `managed-services`       | Postgres, object storage and secrets, provisioned from the app spec.                                                                                       |
-| 11  | `custom-domains`         | Customer domains with verification and TLS through the `Ingress` port.                                                                                     |
+| # | Change                   | Outcome                                                                                                                                                    |
+| - | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1 | `decision-inbox`         | Decisions as board work items, structured `decisions[]` and `spec_mismatches[]` in agent results with dedupe, and the org inbox with bulk answers.         |
+| 2 | `sandboxed-coding-agent` | opencode generates code in a gVisor sandbox through a metered model gateway. Partly superseded by code change workspaces; the sandbox and metering remain. |
+| 3 | `worker-fleet`           | Workers lease attempts over a worker API. Sandboxes run on worker hosts. The control plane owns the queue.                                                 |
+| 4 | `oci-build-and-deploy`   | App spec, image builds in a sandbox, a registry, the first container `Deployer`, and the separate apps domain.                                             |
+| 5 | `workflow-gates`         | Spec, preview, promote and review gates with org policy and project overrides, each opened as a blocking decision in the inbox.                            |
+| 6 | `decision-propagation`   | Answers produce spec deltas, code-fix items and discovery writes; the reconciliation check files spec conflicts on its own.                                |
+| 7 | `customer-loop`          | Customer question sheets in the customer's language, and customer data intake that files gaps as decisions.                                               |
+| 8 | `managed-services`       | Postgres, object storage and secrets, provisioned from the app spec.                                                                                       |
+| 9 | `custom-domains`         | Customer domains with verification and TLS through the `Ingress` port.                                                                                    |
 
 `decision-inbox` comes before `workflow-gates` so that gates are built as
 decisions from the start, rather than as a second approval mechanism that is
 later folded in.
 
-Slices 1–3 run on a trusted operator's own requests. Nothing opens to external
-customers before the org slice lands, because until then the factory has no
-ownership checks. Generated apps still share the factory's origin until the
-container deployer ships.
+The planned decision workflow and customer loop build on the org ownership and
+discovery records already in place. Generated apps still share the factory's
+origin until the container deployer ships.
 
 ## Open questions
 
