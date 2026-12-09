@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AttemptTool,
   AttemptsTool,
+  DiscoveryTool,
   ProjectTool,
   ProjectsTool,
   ToolBoundary,
@@ -51,6 +52,22 @@ function liveValue(
 }
 
 describe("tool cards", () => {
+  it("asks for a decision on the batch and lists its targets", () => {
+    const respondToApproval = vi.fn();
+    render(
+      <DiscoveryTool
+        toolName="write_discovery"
+        args={{ operations: [{ type: "create_story", arguments: { title: "Open a tab" } }] }}
+        approval={{ id: "approval-pending" }}
+        respondToApproval={respondToApproval}
+      />,
+    );
+
+    expect(screen.getByText("Open a tab")).toBeInTheDocument();
+    screen.getByRole("button", { name: "Allow" }).click();
+    expect(respondToApproval).toHaveBeenCalledWith({ approved: true });
+  });
+
   it("renders a failed attempt as an error card", () => {
     render(
       <AttemptTool

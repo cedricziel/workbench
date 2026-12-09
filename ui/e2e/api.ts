@@ -13,3 +13,25 @@ export async function stubOrganizations(
     });
   });
 }
+
+export async function stubDiscoveryRoutes(
+  page: Page,
+  projectId: string,
+  orgId: string,
+  view: unknown,
+  personas: unknown[],
+  approval: { revision: unknown; status: 200 | 201 },
+): Promise<void> {
+  await page.route(`**/api/projects/${projectId}/discovery`, (route) =>
+    route.fulfill({ json: view }),
+  );
+  await page.route(`**/api/orgs/${orgId}/personas`, (route) =>
+    route.fulfill({ json: personas }),
+  );
+  await page.route(`**/api/projects/${projectId}/discovery/revisions`, (route) => {
+    if (route.request().method() === "POST") {
+      return route.fulfill({ json: approval.revision, status: approval.status });
+    }
+    return route.fulfill({ json: [] });
+  });
+}

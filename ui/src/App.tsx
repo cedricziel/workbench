@@ -3,6 +3,8 @@ import { requireOk } from "./auth";
 import { AttemptsPage } from "./AttemptsPage";
 import { BoardPage } from "./BoardPage";
 import { ChatPage } from "./ChatPage";
+import { DiscoveryPage } from "./DiscoveryPage";
+import { getDiscovery, isUnapproved } from "./discovery";
 import { OverviewPage } from "./OverviewPage";
 import { ProjectSidebar } from "./ProjectSidebar";
 import { OfflineBanner } from "./pwa";
@@ -20,7 +22,7 @@ import { ShellContext } from "./shell";
 const STORAGE_KEY = "workbench.project";
 const ORG_STORAGE_KEY = "workbench.org";
 
-type Destination = "overview" | "board" | "chat" | "attempts";
+type Destination = "overview" | "board" | "discovery" | "chat" | "attempts";
 
 type Identity = {
   authenticated: boolean;
@@ -46,11 +48,17 @@ function readLocation(): {
   attemptId: string | null;
 } {
   const match = window.location.pathname.match(
-    /^\/projects\/([^/]+)(?:\/(board|chat)|\/(attempts)(?:\/([^/]+))?)?\/?$/,
+    /^\/projects\/([^/]+)(?:\/(board|discovery|chat)|\/(attempts)(?:\/([^/]+))?)?\/?$/,
   );
   if (!match) return { destination: "overview", slug: null, attemptId: null };
   return {
-    destination: match[3] ? "attempts" : match[2] === "chat" ? "chat" : "board",
+    destination: match[3]
+      ? "attempts"
+      : match[2] === "chat"
+        ? "chat"
+        : match[2] === "discovery"
+          ? "discovery"
+          : "board",
     slug: decodeURIComponent(match[1]),
     attemptId: match[4] ? decodeURIComponent(match[4]) : null,
   };
@@ -78,6 +86,7 @@ export default function App() {
   });
   const previousOrgId = useRef("");
   const [identity, setIdentity] = useState<Identity | null>(null);
+  const [discoveryUnapproved, setDiscoveryUnapproved] = useState(false);
   const [destination, setDestination] = useState<Destination>(
     () => readLocation().destination,
   );
@@ -100,6 +109,22 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  const refreshDiscoveryStatus = useCallback(async () => {
+    if (!projectId) {
+      setDiscoveryUnapproved(false);
+      return;
+    }
+    try {
+      setDiscoveryUnapproved(isUnapproved(await getDiscovery(projectId)));
+    } catch {
+      setDiscoveryUnapproved(false);
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    void refreshDiscoveryStatus();
+  }, [refreshDiscoveryStatus]);
 
   useEffect(() => {
     const changedOrg = previousOrgId.current !== "" && previousOrgId.current !== orgId;
@@ -344,6 +369,18 @@ export default function App() {
             </button>
             <button
               type="button"
+              className={destination === "discovery" ? "active" : ""}
+              aria-current={destination === "discovery" ? "page" : undefined}
+              aria-label={discoveryUnapproved ? "Discovery, unapproved changes" : "Discovery"}
+              onClick={() => navigate("discovery")}
+            >
+              Discovery
+              {discoveryUnapproved ? (
+                <span className="rail-marker" aria-label="unapproved changes" />
+              ) : null}
+            </button>
+            <button
+              type="button"
               className={destination === "chat" ? "active" : ""}
               aria-current={destination === "chat" ? "page" : undefined}
               onClick={() => navigate("chat")}
@@ -406,10 +443,12 @@ export default function App() {
               <OverviewPage onOpenBoard={(project) => navigate("board", project)} />
             ) : destination === "board" ? (
               <BoardPage />
+            ) : destination === "discovery" ? (
+              <DiscoveryPage onUnapprovedChange={setDiscoveryUnapproved} />
             ) : destination === "attempts" ? (
               <AttemptsPage attemptId={attemptId} />
             ) : (
-              <ChatPage />
+              <ChatPage onDiscoveryChanged={() => void refreshDiscoveryStatus()} />
             )}
           </main>
         </div>

@@ -134,6 +134,28 @@ real code; CI gates the published branch and the existing deploy pipeline
 handles `main`. `CARGO_TARGET_DIR` and other check output live under
 `$DATA/checks/`, outside the checkout, so build output cannot be committed.
 
+### Product discovery
+
+Each project has a working set of pinned personas, user stories, and jobs to be
+done. Chat reads it with `get_discovery`, searches the org's persona library
+with `search_personas`, and writes an ordered batch through `write_discovery`.
+The batch is atomic. A successful write updates the working set immediately;
+the next attempt records that snapshot as a revision.
+
+The chat approval gate covers the `write_discovery` call. Allowing the call
+applies the batch but does not approve the resulting product intent. A person
+approves the working set in the console through
+`POST /api/projects/:id/discovery/revisions`. Approval is an HTTP action and is
+not an MCP tool, so an assistant cannot approve its own changes. Attempts pin
+the revision they read, and the Discovery view shows the pinned roster, stories,
+jobs, and approval state.
+
+Discovery limits are configured at startup. `WORKBENCH_MAX_PERSONAS_PER_ORG`
+defaults to `50`, `WORKBENCH_MAX_STORIES_PER_PROJECT` to `100`, and
+`WORKBENCH_MAX_JOBS_PER_PROJECT` to `40`. Each value must be a positive
+integer. Reaching a limit rejects the write with `409` and names the configured
+limit.
+
 ### App contract
 
 Every generated project contains `app.json`:
