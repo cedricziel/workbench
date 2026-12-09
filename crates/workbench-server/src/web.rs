@@ -971,6 +971,17 @@ struct StoryBody {
     acceptance_criteria: Vec<String>,
     priority: Option<String>,
 }
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct StoryPatchBody {
+    persona_id: Option<Uuid>,
+    title: Option<String>,
+    as_a: Option<String>,
+    i_want: Option<String>,
+    so_that: Option<String>,
+    acceptance_criteria: Option<Vec<String>>,
+    priority: Option<String>,
+}
 impl TryFrom<StoryBody> for UserStoryContent {
     type Error = ApiError;
     fn try_from(v: StoryBody) -> Result<Self, Self::Error> {
@@ -998,6 +1009,25 @@ struct JobBody {
     motivation: String,
     outcome: String,
     workaround: Option<String>,
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct JobPatchBody {
+    #[serde(default, deserialize_with = "deserialize_present")]
+    persona_id: Option<Option<Uuid>>,
+    situation: Option<String>,
+    motivation: Option<String>,
+    outcome: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    workaround: Option<Option<String>>,
+}
+
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 impl From<JobBody> for JobContent {
     fn from(v: JobBody) -> Self {
@@ -1106,12 +1136,11 @@ async fn archive_persona(
     State(s): State<AppState>,
     Extension(a): Extension<Actor>,
     AxumPath((org, id)): AxumPath<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<Persona>, ApiError> {
     let org = parse_uuid(&org, "org")?;
     let id = parse_uuid(&id, "persona")?;
     require_org_member(&s, org, &a.subject).await?;
-    s.factory.archive_persona(org, id, &a.subject).await?;
-    Ok(Json(json!({"deleted":true})))
+    Ok(Json(s.factory.archive_persona(org, id, &a.subject).await?))
 }
 async fn get_persona_version(
     State(s): State<AppState>,
@@ -1149,20 +1178,15 @@ async fn attach_persona(
 ) -> Result<(StatusCode, Json<RosterEntry>), ApiError> {
     let project = parse_uuid(&id, "project")?;
     let v: AttachPersonaBody = decode_body(extract_body(body)?)?;
-    let exists = s
-        .factory
-        .get_roster_entry(project, v.persona_id)
-        .await?
-        .is_some();
-    let entry = s
+    let (entry, created) = s
         .factory
         .attach_persona(project, v.persona_id, v.version)
         .await?;
     Ok((
-        if exists {
-            StatusCode::OK
-        } else {
+        if created {
             StatusCode::CREATED
+        } else {
+            StatusCode::OK
         },
         Json(entry),
     ))
@@ -1211,10 +1235,35 @@ async fn update_story(
 ) -> Result<Json<UserStory>, ApiError> {
     let project = parse_uuid(&id, "project")?;
     let sid = parse_uuid(&sid, "story")?;
-    let v: StoryBody = decode_body(extract_body(body)?)?;
+    let v: StoryPatchBody = decode_body(extract_body(body)?)?;
+    let current = s
+        .factory
+        .list_user_stories(project)
+        .await?
+        .into_iter()
+        .find(|story| story.id == sid)
+        .ok_or_else(|| ApiError::NotFound(format!("user story not found: {sid}")))?;
+    let content = UserStoryContent {
+        persona_id: v.persona_id.unwrap_or(current.persona_id),
+        title: v.title.unwrap_or(current.title),
+        as_a: v.as_a.unwrap_or(current.as_a),
+        i_want: v.i_want.unwrap_or(current.i_want),
+        so_that: v.so_that.unwrap_or(current.so_that),
+        acceptance_criteria: v.acceptance_criteria.unwrap_or(current.acceptance_criteria),
+        priority: Priority::parse(v.priority.as_deref().unwrap_or(current.priority.as_str()))
+            .filter(|priority| {
+                matches!(
+                    priority,
+                    Priority::Must | Priority::Should | Priority::Could
+                )
+            })
+            .ok_or_else(|| {
+                ApiError::BadRequest("story priority must be must, should or could".into())
+            })?,
+    };
     Ok(Json(
         s.factory
-            .update_user_story(project, sid, v.try_into()?, &a.subject)
+            .update_user_story(project, sid, content, &a.subject)
             .await?,
     ))
 }
@@ -1261,9 +1310,23 @@ async fn update_job(
 ) -> Result<Json<Job>, ApiError> {
     let p = parse_uuid(&id, "project")?;
     let jid = parse_uuid(&jid, "job")?;
-    let v: JobBody = decode_body(extract_body(body)?)?;
+    let v: JobPatchBody = decode_body(extract_body(body)?)?;
+    let current = s
+        .factory
+        .list_jobs(p)
+        .await?
+        .into_iter()
+        .find(|job| job.id == jid)
+        .ok_or_else(|| ApiError::NotFound(format!("job not found: {jid}")))?;
+    let content = JobContent {
+        persona_id: v.persona_id.unwrap_or(current.persona_id),
+        situation: v.situation.unwrap_or(current.situation),
+        motivation: v.motivation.unwrap_or(current.motivation),
+        outcome: v.outcome.unwrap_or(current.outcome),
+        workaround: v.workaround.unwrap_or(current.workaround),
+    };
     Ok(Json(
-        s.factory.update_job(p, jid, v.into(), &a.subject).await?,
+        s.factory.update_job(p, jid, content, &a.subject).await?,
     ))
 }
 async fn archive_job(
@@ -1337,13 +1400,12 @@ async fn approve_discovery_revision(
     AxumPath(id): AxumPath<String>,
 ) -> Result<(StatusCode, Json<DiscoveryRevision>), ApiError> {
     let p = parse_uuid(&id, "project")?;
-    let before = s.factory.list_discovery_revisions(p).await?;
-    let r = s.factory.approve_discovery_revision(p, &a.subject).await?;
+    let (r, created) = s.factory.approve_discovery_revision(p, &a.subject).await?;
     Ok((
-        if before.iter().any(|v| v.id == r.id) {
-            StatusCode::OK
-        } else {
+        if created {
             StatusCode::CREATED
+        } else {
+            StatusCode::OK
         },
         Json(r),
     ))
@@ -1371,222 +1433,234 @@ async fn write_discovery_batch(
     let now = workbench_core::domain::now();
     let mut operations = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        let item = body_object(item.clone())?;
-        reject_unknown(&item, &["type", "arguments"])?;
-        let name = item.get("type").and_then(Value::as_str).ok_or_else(|| {
-            ApiError::BadRequest(format!("operation {index} requires a string type"))
-        })?;
-        let args = body_object(item.get("arguments").cloned().ok_or_else(|| {
-            ApiError::BadRequest(format!("operation {index} requires arguments"))
-        })?)?;
-        use workbench_core::store::DiscoveryBatchOperation as Op;
-        let op = match name {
-            "create_persona" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Input {
-                    id: Option<Uuid>,
-                    name: String,
-                    role: String,
-                    #[serde(default)]
-                    goals: Vec<String>,
-                    #[serde(default)]
-                    pains: Vec<String>,
-                    #[serde(default)]
-                    constraints: Vec<String>,
-                }
-                let v: Input = decode_body(Value::Object(args))?;
-                let persona = Persona {
-                    id: v.id.unwrap_or_else(Uuid::new_v4),
-                    org_id: project_record.org_id,
-                    name: v.name,
-                    role: v.role,
-                    goals: v.goals,
-                    pains: v.pains,
-                    constraints: v.constraints,
-                    version: 1,
-                    origin: Origin::Assistant,
-                    created_by: actor.subject.clone(),
-                    updated_by: actor.subject.clone(),
-                    created_at: now,
-                    updated_at: now,
-                    archived_at: None,
-                };
-                Op::CreatePersona(persona)
-            }
-            "update_persona" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Input {
-                    persona_id: Uuid,
-                    base_version: i32,
-                    name: String,
-                    role: String,
-                    #[serde(default)]
-                    goals: Vec<String>,
-                    #[serde(default)]
-                    pains: Vec<String>,
-                    #[serde(default)]
-                    constraints: Vec<String>,
-                }
-                let v: Input = decode_body(Value::Object(args))?;
-                Op::UpdatePersona {
-                    org_id: project_record.org_id,
-                    persona_id: v.persona_id,
-                    base_version: v.base_version,
-                    content: PersonaContent {
+        let parsed = (|| -> Result<workbench_core::store::DiscoveryBatchOperation, ApiError> {
+            let item = body_object(item.clone())?;
+            reject_unknown(&item, &["type", "arguments"])?;
+            let name = item.get("type").and_then(Value::as_str).ok_or_else(|| {
+                ApiError::BadRequest(format!("operation {index} requires a string type"))
+            })?;
+            let args = body_object(item.get("arguments").cloned().ok_or_else(|| {
+                ApiError::BadRequest(format!("operation {index} requires arguments"))
+            })?)?;
+            use workbench_core::store::DiscoveryBatchOperation as Op;
+            let op = match name {
+                "create_persona" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Input {
+                        id: Option<Uuid>,
+                        name: String,
+                        role: String,
+                        #[serde(default)]
+                        goals: Vec<String>,
+                        #[serde(default)]
+                        pains: Vec<String>,
+                        #[serde(default)]
+                        constraints: Vec<String>,
+                    }
+                    let v: Input = decode_body(Value::Object(args))?;
+                    let persona = Persona {
+                        id: v.id.unwrap_or_else(Uuid::new_v4),
+                        org_id: project_record.org_id,
                         name: v.name,
                         role: v.role,
                         goals: v.goals,
                         pains: v.pains,
                         constraints: v.constraints,
-                    },
-                    updated_by: actor.subject.clone(),
+                        version: 1,
+                        origin: Origin::Assistant,
+                        created_by: actor.subject.clone(),
+                        updated_by: actor.subject.clone(),
+                        created_at: now,
+                        updated_at: now,
+                        archived_at: None,
+                    };
+                    Op::CreatePersona(persona)
                 }
-            }
-            "archive_persona" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Input {
-                    persona_id: Uuid,
-                }
-                let v: Input = decode_body(Value::Object(args))?;
-                Op::ArchivePersona {
-                    org_id: project_record.org_id,
-                    persona_id: v.persona_id,
-                    archived_by: actor.subject.clone(),
-                }
-            }
-            "attach_persona" => {
-                let v: AttachPersonaBody = decode_body(Value::Object(args))?;
-                Op::AttachPersona {
-                    project_id: project,
-                    persona_id: v.persona_id,
-                    version: v.version,
-                }
-            }
-            "detach_persona" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Input {
-                    persona_id: Uuid,
-                }
-                let v: Input = decode_body(Value::Object(args))?;
-                Op::DetachPersona {
-                    project_id: project,
-                    persona_id: v.persona_id,
-                }
-            }
-            "create_story" => {
-                let v: StoryBody = decode_body(Value::Object(args))?;
-                Op::CreateStory {
-                    project_id: project,
-                    content: v.try_into()?,
-                    created_by: actor.subject.clone(),
-                }
-            }
-            "update_story" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Input {
-                    story_id: Uuid,
-                    persona_id: Uuid,
-                    title: String,
-                    as_a: String,
-                    i_want: String,
-                    so_that: String,
-                    acceptance_criteria: Vec<String>,
-                    priority: Option<String>,
-                }
-                let v: Input = decode_body(Value::Object(args))?;
-                let content = StoryBody {
-                    persona_id: v.persona_id,
-                    title: v.title,
-                    as_a: v.as_a,
-                    i_want: v.i_want,
-                    so_that: v.so_that,
-                    acceptance_criteria: v.acceptance_criteria,
-                    priority: v.priority,
-                }
-                .try_into()?;
-                Op::UpdateStory {
-                    project_id: project,
-                    story_id: v.story_id,
-                    content,
-                    updated_by: actor.subject.clone(),
-                }
-            }
-            "archive_story" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Input {
-                    story_id: Uuid,
-                }
-                let v: Input = decode_body(Value::Object(args))?;
-                Op::ArchiveStory {
-                    project_id: project,
-                    story_id: v.story_id,
-                    archived_by: actor.subject.clone(),
-                }
-            }
-            "create_job" => {
-                let v: JobBody = decode_body(Value::Object(args))?;
-                Op::CreateJob {
-                    project_id: project,
-                    content: v.into(),
-                    created_by: actor.subject.clone(),
-                }
-            }
-            "update_job" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Input {
-                    job_id: Uuid,
-                    persona_id: Option<Uuid>,
-                    situation: String,
-                    motivation: String,
-                    outcome: String,
-                    workaround: Option<String>,
-                }
-                let v: Input = decode_body(Value::Object(args))?;
-                Op::UpdateJob {
-                    project_id: project,
-                    job_id: v.job_id,
-                    content: JobContent {
+                "update_persona" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Input {
+                        persona_id: Uuid,
+                        base_version: i32,
+                        name: String,
+                        role: String,
+                        #[serde(default)]
+                        goals: Vec<String>,
+                        #[serde(default)]
+                        pains: Vec<String>,
+                        #[serde(default)]
+                        constraints: Vec<String>,
+                    }
+                    let v: Input = decode_body(Value::Object(args))?;
+                    Op::UpdatePersona {
+                        org_id: project_record.org_id,
                         persona_id: v.persona_id,
-                        situation: v.situation,
-                        motivation: v.motivation,
-                        outcome: v.outcome,
-                        workaround: v.workaround,
-                    },
-                    updated_by: actor.subject.clone(),
+                        base_version: v.base_version,
+                        content: PersonaContent {
+                            name: v.name,
+                            role: v.role,
+                            goals: v.goals,
+                            pains: v.pains,
+                            constraints: v.constraints,
+                        },
+                        updated_by: actor.subject.clone(),
+                    }
                 }
-            }
-            "archive_job" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Input {
-                    job_id: Uuid,
+                "archive_persona" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Input {
+                        persona_id: Uuid,
+                    }
+                    let v: Input = decode_body(Value::Object(args))?;
+                    Op::ArchivePersona {
+                        org_id: project_record.org_id,
+                        persona_id: v.persona_id,
+                        archived_by: actor.subject.clone(),
+                    }
                 }
-                let v: Input = decode_body(Value::Object(args))?;
-                Op::ArchiveJob {
-                    project_id: project,
-                    job_id: v.job_id,
-                    archived_by: actor.subject.clone(),
+                "attach_persona" => {
+                    let v: AttachPersonaBody = decode_body(Value::Object(args))?;
+                    Op::AttachPersona {
+                        project_id: project,
+                        persona_id: v.persona_id,
+                        version: v.version,
+                    }
                 }
-            }
-            _ => {
-                return Err(ApiError::BadRequest(format!(
-                    "unknown discovery operation `{name}`"
-                )))
-            }
-        };
-        operations.push(op);
+                "detach_persona" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Input {
+                        persona_id: Uuid,
+                    }
+                    let v: Input = decode_body(Value::Object(args))?;
+                    Op::DetachPersona {
+                        project_id: project,
+                        persona_id: v.persona_id,
+                    }
+                }
+                "create_story" => {
+                    let v: StoryBody = decode_body(Value::Object(args))?;
+                    Op::CreateStory {
+                        project_id: project,
+                        content: v.try_into()?,
+                        created_by: actor.subject.clone(),
+                    }
+                }
+                "update_story" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Input {
+                        story_id: Uuid,
+                        persona_id: Uuid,
+                        title: String,
+                        as_a: String,
+                        i_want: String,
+                        so_that: String,
+                        acceptance_criteria: Vec<String>,
+                        priority: Option<String>,
+                    }
+                    let v: Input = decode_body(Value::Object(args))?;
+                    let content = StoryBody {
+                        persona_id: v.persona_id,
+                        title: v.title,
+                        as_a: v.as_a,
+                        i_want: v.i_want,
+                        so_that: v.so_that,
+                        acceptance_criteria: v.acceptance_criteria,
+                        priority: v.priority,
+                    }
+                    .try_into()?;
+                    Op::UpdateStory {
+                        project_id: project,
+                        story_id: v.story_id,
+                        content,
+                        updated_by: actor.subject.clone(),
+                    }
+                }
+                "archive_story" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Input {
+                        story_id: Uuid,
+                    }
+                    let v: Input = decode_body(Value::Object(args))?;
+                    Op::ArchiveStory {
+                        project_id: project,
+                        story_id: v.story_id,
+                        archived_by: actor.subject.clone(),
+                    }
+                }
+                "create_job" => {
+                    let v: JobBody = decode_body(Value::Object(args))?;
+                    Op::CreateJob {
+                        project_id: project,
+                        content: v.into(),
+                        created_by: actor.subject.clone(),
+                    }
+                }
+                "update_job" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Input {
+                        job_id: Uuid,
+                        persona_id: Option<Uuid>,
+                        situation: String,
+                        motivation: String,
+                        outcome: String,
+                        workaround: Option<String>,
+                    }
+                    let v: Input = decode_body(Value::Object(args))?;
+                    Op::UpdateJob {
+                        project_id: project,
+                        job_id: v.job_id,
+                        content: JobContent {
+                            persona_id: v.persona_id,
+                            situation: v.situation,
+                            motivation: v.motivation,
+                            outcome: v.outcome,
+                            workaround: v.workaround,
+                        },
+                        updated_by: actor.subject.clone(),
+                    }
+                }
+                "archive_job" => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Input {
+                        job_id: Uuid,
+                    }
+                    let v: Input = decode_body(Value::Object(args))?;
+                    Op::ArchiveJob {
+                        project_id: project,
+                        job_id: v.job_id,
+                        archived_by: actor.subject.clone(),
+                    }
+                }
+                _ => {
+                    return Err(ApiError::BadRequest(format!(
+                        "unknown discovery operation `{name}`"
+                    )))
+                }
+            };
+            Ok(op)
+        })();
+        operations.push(parsed.map_err(|error| batch_operation_error(index, error))?);
     }
     s.factory.apply_discovery_batch(&operations).await?;
     let working = s.factory.get_discovery(project).await?;
     let digest = working.canonical_digest();
-    let view = discovery_view(&s.factory, project).await?;
+    let revisions = s.factory.list_discovery_revisions(project).await?;
+    let view = DiscoveryView {
+        roster: working.roster,
+        stories: working.stories,
+        jobs: working.jobs,
+        newest_revision: revisions.first().cloned(),
+        newest_approved_revision: revisions
+            .into_iter()
+            .find(|revision| revision.approved_at.is_some()),
+    };
     Ok(Json(
         json!({ "applied": operations.len(), "digest": digest, "working_set": view }),
     ))
@@ -3076,11 +3150,37 @@ fn parse_event(value: &str) -> Result<WebhookEventKind, ApiError> {
         .ok_or_else(|| ApiError::BadRequest(format!("unknown event `{value}`")))
 }
 
+fn batch_operation_error(index: usize, error: ApiError) -> ApiError {
+    let (status, error) = match error {
+        ApiError::BadRequest(error) => (StatusCode::BAD_REQUEST, error),
+        ApiError::NotFound(error) => (StatusCode::NOT_FOUND, error),
+        ApiError::Forbidden(error) => (StatusCode::FORBIDDEN, error),
+        ApiError::Conflict(error) => (StatusCode::CONFLICT, error),
+        ApiError::PersonaConflict(_) => (StatusCode::CONFLICT, "persona version conflict".into()),
+        ApiError::Gone(error) => (StatusCode::GONE, error),
+        ApiError::Internal(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal server error".into(),
+        ),
+        ApiError::BatchOperation { status, error, .. } => (status, error),
+    };
+    ApiError::BatchOperation {
+        index,
+        status,
+        error,
+    }
+}
+
 pub enum ApiError {
     BadRequest(String),
     NotFound(String),
     Forbidden(String),
     Conflict(String),
+    BatchOperation {
+        index: usize,
+        status: StatusCode,
+        error: String,
+    },
     PersonaConflict(Box<Persona>),
     Gone(String),
     Internal(String),
@@ -3123,6 +3223,9 @@ impl From<Error> for ApiError {
                 "roster entry not found for project {project_id} and persona {persona_id}"
             )),
             Error::PersonaConflict { current } => ApiError::PersonaConflict(current),
+            Error::DiscoveryBatchOperation { index, source } => {
+                batch_operation_error(index, ApiError::from(*source))
+            }
             Error::OrgNotFound(id) => ApiError::NotFound(format!("org not found: {id}")),
             Error::ProjectSlugNotFound(slug) => {
                 ApiError::NotFound(format!("project not found: {slug}"))
@@ -3145,6 +3248,17 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
+            ApiError::BatchOperation {
+                index,
+                status,
+                error,
+            } => {
+                return (
+                    status,
+                    Json(json!({"index": index, "status": status.as_u16(), "error": error})),
+                )
+                    .into_response();
+            }
             ApiError::PersonaConflict(current) => {
                 return (
                     StatusCode::CONFLICT,

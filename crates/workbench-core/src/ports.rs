@@ -183,7 +183,11 @@ pub trait Store: Send + Sync {
     async fn create_discovery_revision(&self, _: ProjectId, _: &str) -> Result<DiscoveryRevision> {
         Err(crate::Error::Store("discovery storage unavailable".into()))
     }
-    async fn approve_discovery_revision(&self, _: ProjectId, _: &str) -> Result<DiscoveryRevision> {
+    async fn approve_discovery_revision(
+        &self,
+        _: ProjectId,
+        _: &str,
+    ) -> Result<(DiscoveryRevision, bool)> {
         Err(crate::Error::Store("discovery storage unavailable".into()))
     }
     async fn get_discovery_revision(
@@ -232,7 +236,7 @@ pub trait Store: Send + Sync {
     ) -> Result<Persona> {
         Err(crate::Error::Store("discovery storage unavailable".into()))
     }
-    async fn archive_persona(&self, _: Uuid, _: PersonaId, _: &str) -> Result<()> {
+    async fn archive_persona(&self, _: Uuid, _: PersonaId, _: &str) -> Result<Persona> {
         Err(crate::Error::Store("discovery storage unavailable".into()))
     }
     async fn attach_persona(
@@ -240,7 +244,7 @@ pub trait Store: Send + Sync {
         _: ProjectId,
         _: PersonaId,
         _: Option<i32>,
-    ) -> Result<RosterEntry> {
+    ) -> Result<(RosterEntry, bool)> {
         Err(crate::Error::Store("discovery storage unavailable".into()))
     }
     async fn get_roster_entry(&self, _: ProjectId, _: PersonaId) -> Result<Option<RosterEntry>> {

@@ -354,11 +354,17 @@ pub struct DiscoveryRevision {
     pub counter: i64,
     pub snapshot: DiscoveryWorkingSet,
     pub digest: SnapshotDigest,
-    pub pinned_persona_versions: Vec<(PersonaId, i32)>,
+    pub persona_versions: Vec<PinnedPersonaVersion>,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub approved_by: Option<String>,
     pub approved_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedPersonaVersion {
+    pub persona_id: PersonaId,
+    pub version: i32,
 }
 
 /// A durable tenant and its globally unique URL slug.
@@ -1672,7 +1678,10 @@ mod tests {
             counter: 1,
             snapshot,
             digest: "sha256:test".into(),
-            pinned_persona_versions: vec![(persona_id, 1)],
+            persona_versions: vec![PinnedPersonaVersion {
+                persona_id,
+                version: 1,
+            }],
             created_by: "member-1".into(),
             created_at: at,
             approved_by: None,

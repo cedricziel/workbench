@@ -726,10 +726,8 @@ impl Store for PostgresStore {
         &self,
         project: ProjectId,
         subject: &str,
-    ) -> Result<crate::domain::DiscoveryRevision> {
-        PostgresStore::approve_discovery_revision(self, project, subject)
-            .await
-            .map(|(revision, _)| revision)
+    ) -> Result<(crate::domain::DiscoveryRevision, bool)> {
+        PostgresStore::approve_discovery_revision(self, project, subject).await
     }
     async fn get_discovery_revision(
         &self,
@@ -794,17 +792,15 @@ impl Store for PostgresStore {
         org: Uuid,
         persona: crate::domain::PersonaId,
         subject: &str,
-    ) -> Result<()> {
-        PostgresStore::archive_persona(self, org, persona, subject)
-            .await
-            .map(|_| ())
+    ) -> Result<crate::domain::Persona> {
+        PostgresStore::archive_persona(self, org, persona, subject).await
     }
     async fn attach_persona(
         &self,
         project: ProjectId,
         persona: crate::domain::PersonaId,
         version: Option<i32>,
-    ) -> Result<crate::domain::RosterEntry> {
+    ) -> Result<(crate::domain::RosterEntry, bool)> {
         PostgresStore::attach_persona(self, project, persona, version).await
     }
     async fn get_roster_entry(

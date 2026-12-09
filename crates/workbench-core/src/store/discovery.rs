@@ -1,11 +1,19 @@
 use super::*;
 use crate::domain::{
     DiscoveryRevision, DiscoveryRevisionId, DiscoveryWorkingSet, Job, JobContent, JobId,
-    PersonaContent, PersonaId, Priority, ProjectId, UserStory, UserStoryContent, UserStoryId,
+    PersonaContent, PersonaId, PinnedPersonaVersion, Priority, ProjectId, UserStory,
+    UserStoryContent, UserStoryId,
 };
 use sqlx::types::Json;
 
 type DiscoverySnapshotRows = (Json<Vec<RosterEntry>>, Json<Vec<UserStory>>, Json<Vec<Job>>);
+
+fn unbatch_error(error: Error) -> Error {
+    match error {
+        Error::DiscoveryBatchOperation { source, .. } => *source,
+        other => other,
+    }
+}
 
 /// One mutation in an atomic discovery batch.
 #[derive(Debug, Clone)]
@@ -193,7 +201,8 @@ impl PostgresStore {
         operations: &[DiscoveryBatchOperation],
     ) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        for operation in operations {
+        for (index, operation) in operations.iter().enumerate() {
+            let result: Result<()> = async {
             match operation {
                 DiscoveryBatchOperation::CreatePersona(persona) => {
                     if persona.version != 1 || persona.archived_at.is_some() {
@@ -350,6 +359,14 @@ impl PostgresStore {
                     }
                 }
             }
+            Ok(())
+            }.await;
+            if let Err(source) = result {
+                return Err(Error::DiscoveryBatchOperation {
+                    index,
+                    source: Box::new(source),
+                });
+            }
         }
         tx.commit().await.map_err(db_err)
     }
@@ -380,7 +397,8 @@ impl PostgresStore {
             archived_at: None,
         };
         self.apply_discovery_batch(&[DiscoveryBatchOperation::CreatePersona(persona.clone())])
-            .await?;
+            .await
+            .map_err(unbatch_error)?;
         Ok(persona)
     }
 
@@ -415,11 +433,19 @@ impl PostgresStore {
         query: Option<&str>,
         include_archived: bool,
     ) -> Result<Vec<Persona>> {
-        let query = query.map(|value| format!("%{}%", value.trim().to_lowercase()));
+        let query = query.map(|value| {
+            let escaped = value
+                .trim()
+                .to_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("%{escaped}%")
+        });
         let rows = sqlx::query(
             "SELECT * FROM personas WHERE org_id=$1
              AND ($2 OR archived_at IS NULL)
-             AND ($3::text IS NULL OR lower(name) LIKE $3 OR lower(role) LIKE $3)
+             AND ($3::text IS NULL OR lower(name) LIKE $3 ESCAPE '\\' OR lower(role) LIKE $3 ESCAPE '\\')
              ORDER BY name, id",
         )
         .bind(org_id)
@@ -482,17 +508,18 @@ impl PostgresStore {
         org_id: Uuid,
         id: PersonaId,
         archived_by: &str,
-    ) -> Result<bool> {
+    ) -> Result<Persona> {
         self.apply_discovery_batch(&[DiscoveryBatchOperation::ArchivePersona {
             org_id,
             persona_id: id,
             archived_by: archived_by.into(),
         }])
-        .await?;
-        Ok(self
-            .get_persona_any(org_id, id)
+        .await
+        .map_err(unbatch_error)?;
+        self.get_persona_any(org_id, id)
             .await?
-            .is_some_and(|p| p.archived_at.is_some()))
+            .filter(|persona| persona.archived_at.is_some())
+            .ok_or(Error::PersonaNotFound(id))
     }
 
     async fn get_persona_any(&self, org_id: Uuid, id: PersonaId) -> Result<Option<Persona>> {
@@ -511,9 +538,9 @@ impl PostgresStore {
         project_id: ProjectId,
         persona_id: PersonaId,
         version: Option<i32>,
-    ) -> Result<RosterEntry> {
+    ) -> Result<(RosterEntry, bool)> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        attach_persona(&mut tx, project_id, persona_id, version).await?;
+        let created = attach_persona(&mut tx, project_id, persona_id, version).await?;
         let row = sqlx::query(
             "SELECT r.project_id, r.persona_id, r.persona_version, r.attached_at, p.*,
                     pv.name AS pinned_name, pv.role AS pinned_role, pv.goals AS pinned_goals,
@@ -535,7 +562,7 @@ impl PostgresStore {
         })?;
         let entry = map_roster_entry(&row)?;
         tx.commit().await.map_err(db_err)?;
-        Ok(entry)
+        Ok((entry, created))
     }
 
     /// Reads a roster entry with content from the pinned persona version.
@@ -587,7 +614,8 @@ impl PostgresStore {
             project_id,
             persona_id,
         }])
-        .await?;
+        .await
+        .map_err(unbatch_error)?;
         Ok(())
     }
 
@@ -1133,7 +1161,7 @@ fn map_job(row: &PgRow) -> Result<Job> {
 }
 
 async fn insert_persona(tx: &mut Transaction<'_, Postgres>, persona: &Persona) -> Result<()> {
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO personas (id, org_id, name, role, goals, pains, constraints, version, origin,
          created_by, updated_by, created_at, updated_at, archived_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
@@ -1153,8 +1181,21 @@ async fn insert_persona(tx: &mut Transaction<'_, Postgres>, persona: &Persona) -
     .bind(persona.updated_at)
     .bind(persona.archived_at)
     .execute(&mut **tx)
-    .await
-    .map_err(db_err)?;
+    .await;
+    if let Err(error) = result {
+        if error
+            .as_database_error()
+            .and_then(|database| database.code())
+            .as_deref()
+            == Some("23505")
+        {
+            return Err(Error::Conflict(format!(
+                "persona id {} already exists",
+                persona.id
+            )));
+        }
+        return Err(db_err(error));
+    }
     sqlx::query(
         "INSERT INTO persona_versions (persona_id, version, name, role, goals, pains, constraints,
          origin, created_by, updated_by, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
@@ -1293,7 +1334,7 @@ async fn attach_persona(
     project_id: ProjectId,
     persona_id: PersonaId,
     version: Option<i32>,
-) -> Result<()> {
+) -> Result<bool> {
     let row = sqlx::query(
         "SELECT p.version, p.archived_at FROM personas p JOIN projects j ON j.org_id = p.org_id
          WHERE j.id = $1 AND p.id = $2 AND j.deleted_at IS NULL FOR UPDATE OF p",
@@ -1328,19 +1369,20 @@ async fn attach_persona(
             version,
         });
     }
-    sqlx::query(
+    let created: bool = sqlx::query_scalar(
         "INSERT INTO project_roster (project_id, persona_id, persona_version, attached_at)
          VALUES ($1,$2,$3,$4) ON CONFLICT (project_id, persona_id) DO UPDATE
-         SET persona_version=EXCLUDED.persona_version",
+         SET persona_version=EXCLUDED.persona_version
+         RETURNING (xmax = 0)",
     )
     .bind(project_id)
     .bind(persona_id)
     .bind(version)
     .bind(crate::domain::now())
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(db_err)?;
-    Ok(())
+    Ok(created)
 }
 
 async fn detach_persona(
@@ -1447,10 +1489,13 @@ fn new_revision(
     let at = crate::domain::now();
     let snapshot = snapshot.canonicalized();
     let digest = snapshot.canonical_digest();
-    let pinned_persona_versions = snapshot
+    let persona_versions = snapshot
         .roster
         .iter()
-        .map(|entry| (entry.persona_id, entry.persona_version))
+        .map(|entry| PinnedPersonaVersion {
+            persona_id: entry.persona_id,
+            version: entry.persona_version,
+        })
         .collect();
     DiscoveryRevision {
         id: Uuid::new_v4(),
@@ -1458,7 +1503,7 @@ fn new_revision(
         counter,
         snapshot,
         digest,
-        pinned_persona_versions,
+        persona_versions,
         created_by: created_by.into(),
         created_at: at,
         approved_by: approved_by.map(str::to_owned),
@@ -1481,7 +1526,7 @@ async fn insert_revision(
     .bind(revision.counter)
     .bind(Json(&revision.snapshot))
     .bind(&revision.digest)
-    .bind(Json(&revision.pinned_persona_versions))
+    .bind(Json(&revision.persona_versions))
     .bind(&revision.created_by)
     .bind(revision.created_at)
     .bind(&revision.approved_by)
@@ -1518,8 +1563,8 @@ fn map_revision(row: &PgRow) -> Result<DiscoveryRevision> {
             .map_err(db_err)?
             .0,
         digest: row.try_get("digest").map_err(db_err)?,
-        pinned_persona_versions: row
-            .try_get::<Json<Vec<(PersonaId, i32)>>, _>("pinned_persona_versions")
+        persona_versions: row
+            .try_get::<Json<Vec<PinnedPersonaVersion>>, _>("pinned_persona_versions")
             .map_err(db_err)?
             .0,
         created_by: row.try_get("created_by").map_err(db_err)?,
@@ -1890,11 +1935,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let attached = store
+        let (attached, was_created) = store
             .attach_persona(project_id, created.id, None)
             .await
             .unwrap();
         assert_eq!(attached.persona_version, 1);
+        assert!(was_created);
         store
             .attach_persona(project_id, created.id, Some(1))
             .await
@@ -1923,11 +1969,12 @@ mod tests {
                 .name,
             "Alex"
         );
-        let repinned = store
+        let (repinned, was_created) = store
             .attach_persona(project_id, created.id, Some(updated.version))
             .await
             .unwrap();
         assert_eq!(repinned.persona_version, 2);
+        assert!(!was_created);
         sqlx::query(
             "INSERT INTO user_stories (id, project_id, persona_id, title, as_a, i_want, so_that,
              acceptance_criteria, priority, created_by, updated_by, created_at, updated_at)
@@ -2056,7 +2103,9 @@ mod tests {
         assert!(store
             .archive_persona(org_id, persona.id, "member-2")
             .await
-            .unwrap());
+            .unwrap()
+            .archived_at
+            .is_some());
         assert!(store
             .get_persona(org_id, persona.id)
             .await

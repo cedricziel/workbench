@@ -244,7 +244,7 @@ impl Factory {
         &self,
         project: ProjectId,
         subject: &str,
-    ) -> Result<crate::domain::DiscoveryRevision> {
+    ) -> Result<(crate::domain::DiscoveryRevision, bool)> {
         self.store
             .approve_discovery_revision(project, subject)
             .await
@@ -318,7 +318,7 @@ impl Factory {
         org: Uuid,
         persona: crate::domain::PersonaId,
         subject: &str,
-    ) -> Result<()> {
+    ) -> Result<crate::domain::Persona> {
         self.store.archive_persona(org, persona, subject).await
     }
     pub async fn attach_persona(
@@ -326,7 +326,7 @@ impl Factory {
         project: ProjectId,
         persona: crate::domain::PersonaId,
         version: Option<i32>,
-    ) -> Result<crate::domain::RosterEntry> {
+    ) -> Result<(crate::domain::RosterEntry, bool)> {
         self.store.attach_persona(project, persona, version).await
     }
     pub async fn get_roster_entry(

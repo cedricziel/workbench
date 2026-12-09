@@ -1168,28 +1168,94 @@ pub const OPERATIONS: &[Operation] = &[
             input_schema: r#"{"type":"object","properties":{"id":{"type":"string","description":"Attempt UUID returned by submit_attempt."},"timeout_ms":{"type":"integer","minimum":0,"maximum":300000,"description":"Maximum wait in milliseconds; defaults to 60000."}},"required":["id"],"additionalProperties":false}"#,
         }),
     },
-    http_operation("list_personas", "List or search personas in an org.", "GET", "/api/orgs/{org_id}/personas", None, "PersonaList", &[200]),
-    http_operation("create_persona", "Create an org persona.", "POST", "/api/orgs/{org_id}/personas", Some("PersonaContent"), "Persona", &[201]),
-    http_operation("get_persona", "Read an org persona.", "GET", "/api/orgs/{org_id}/personas/{id}", None, "Persona", &[200]),
-    http_operation("update_persona", "Update an org persona at its current version.", "PATCH", "/api/orgs/{org_id}/personas/{id}", Some("UpdatePersona"), "Persona", &[200]),
-    http_operation("archive_persona", "Archive an unused org persona.", "DELETE", "/api/orgs/{org_id}/personas/{id}", None, "Deleted", &[200]),
-    http_operation("get_persona_version", "Read an immutable persona version.", "GET", "/api/orgs/{org_id}/personas/{id}/versions/{version}", None, "PersonaVersion", &[200]),
-    http_operation("get_roster", "Read a project's persona roster.", "GET", "/api/projects/{id}/roster", None, "RosterList", &[200]),
-    http_operation("attach_persona", "Attach or re-pin an org persona.", "POST", "/api/projects/{id}/roster", Some("AttachPersona"), "RosterEntry", &[200, 201]),
-    http_operation("detach_persona", "Detach a persona with no live references.", "DELETE", "/api/projects/{id}/roster/{persona_id}", None, "Deleted", &[200]),
-    http_operation("list_stories", "List a project's live user stories.", "GET", "/api/projects/{id}/stories", None, "UserStoryList", &[200]),
-    http_operation("create_story", "Create a project user story.", "POST", "/api/projects/{id}/stories", Some("UserStoryContent"), "UserStory", &[201]),
-    http_operation("update_story", "Update a project user story.", "PATCH", "/api/projects/{id}/stories/{story_id}", Some("UserStoryContent"), "UserStory", &[200]),
-    http_operation("archive_story", "Archive a project user story.", "DELETE", "/api/projects/{id}/stories/{story_id}", None, "Deleted", &[200]),
-    http_operation("list_jobs", "List a project's live jobs.", "GET", "/api/projects/{id}/jobs", None, "JobList", &[200]),
-    http_operation("create_job", "Create a project job.", "POST", "/api/projects/{id}/jobs", Some("JobContent"), "Job", &[201]),
-    http_operation("update_job", "Update a project job.", "PATCH", "/api/projects/{id}/jobs/{job_id}", Some("JobContent"), "Job", &[200]),
-    http_operation("archive_job", "Archive a project job.", "DELETE", "/api/projects/{id}/jobs/{job_id}", None, "Deleted", &[200]),
-    http_operation("get_discovery", "Read a project's working set and revision summaries.", "GET", "/api/projects/{id}/discovery", None, "DiscoveryView", &[200]),
-    http_operation("list_discovery_revisions", "List immutable discovery revisions.", "GET", "/api/projects/{id}/discovery/revisions", None, "DiscoveryRevisionList", &[200]),
-    http_operation("get_discovery_revision", "Read one immutable discovery revision.", "GET", "/api/projects/{id}/discovery/revisions/{counter}", None, "DiscoveryRevision", &[200]),
-    http_operation("approve_discovery_revision", "Approve the current discovery working set.", "POST", "/api/projects/{id}/discovery/revisions", None, "DiscoveryRevision", &[200, 201]),
-    http_operation("write_discovery_batch", "Apply an ordered discovery batch atomically.", "POST", "/api/projects/{id}/discovery/operations", Some("DiscoveryBatch"), "DiscoveryBatchResult", &[200]),
+    http_operation(
+        "list_personas", "List or search personas in an org.", "GET",
+        "/api/orgs/{org_id}/personas", None, "PersonaList", &[200],
+    ),
+    http_operation(
+        "create_persona", "Create an org persona.", "POST",
+        "/api/orgs/{org_id}/personas", Some("PersonaContent"), "Persona", &[201],
+    ),
+    http_operation(
+        "get_persona", "Read an org persona.", "GET",
+        "/api/orgs/{org_id}/personas/{id}", None, "Persona", &[200],
+    ),
+    http_operation(
+        "update_persona", "Update an org persona at its current version.", "PATCH",
+        "/api/orgs/{org_id}/personas/{id}", Some("UpdatePersona"), "Persona", &[200],
+    ),
+    http_operation(
+        "archive_persona", "Archive an unused org persona.", "DELETE",
+        "/api/orgs/{org_id}/personas/{id}", None, "Persona", &[200],
+    ),
+    http_operation(
+        "get_persona_version", "Read an immutable persona version.", "GET",
+        "/api/orgs/{org_id}/personas/{id}/versions/{version}", None, "PersonaVersion", &[200],
+    ),
+    http_operation(
+        "get_roster", "Read a project's persona roster.", "GET",
+        "/api/projects/{id}/roster", None, "RosterList", &[200],
+    ),
+    http_operation(
+        "attach_persona", "Attach or re-pin an org persona.", "POST",
+        "/api/projects/{id}/roster", Some("AttachPersona"), "RosterEntry", &[200, 201],
+    ),
+    http_operation(
+        "detach_persona", "Detach a persona with no live references.", "DELETE",
+        "/api/projects/{id}/roster/{persona_id}", None, "Deleted", &[200],
+    ),
+    http_operation(
+        "list_stories", "List a project's live user stories.", "GET",
+        "/api/projects/{id}/stories", None, "UserStoryList", &[200],
+    ),
+    http_operation(
+        "create_story", "Create a project user story.", "POST",
+        "/api/projects/{id}/stories", Some("UserStoryContent"), "UserStory", &[201],
+    ),
+    http_operation(
+        "update_story", "Patch a project user story.", "PATCH",
+        "/api/projects/{id}/stories/{story_id}", Some("UserStoryPatch"), "UserStory", &[200],
+    ),
+    http_operation(
+        "archive_story", "Archive a project user story.", "DELETE",
+        "/api/projects/{id}/stories/{story_id}", None, "Deleted", &[200],
+    ),
+    http_operation(
+        "list_jobs", "List a project's live jobs.", "GET",
+        "/api/projects/{id}/jobs", None, "JobList", &[200],
+    ),
+    http_operation(
+        "create_job", "Create a project job.", "POST",
+        "/api/projects/{id}/jobs", Some("JobContent"), "Job", &[201],
+    ),
+    http_operation(
+        "update_job", "Patch a project job.", "PATCH",
+        "/api/projects/{id}/jobs/{job_id}", Some("JobPatch"), "Job", &[200],
+    ),
+    http_operation(
+        "archive_job", "Archive a project job.", "DELETE",
+        "/api/projects/{id}/jobs/{job_id}", None, "Deleted", &[200],
+    ),
+    http_operation(
+        "get_discovery", "Read a project's working set and revision summaries.", "GET",
+        "/api/projects/{id}/discovery", None, "DiscoveryView", &[200],
+    ),
+    http_operation(
+        "list_discovery_revisions", "List immutable discovery revisions.", "GET",
+        "/api/projects/{id}/discovery/revisions", None, "DiscoveryRevisionList", &[200],
+    ),
+    http_operation(
+        "get_discovery_revision", "Read one immutable discovery revision.", "GET",
+        "/api/projects/{id}/discovery/revisions/{counter}", None, "DiscoveryRevision", &[200],
+    ),
+    http_operation(
+        "approve_discovery_revision", "Approve the current discovery working set.", "POST",
+        "/api/projects/{id}/discovery/revisions", None, "DiscoveryRevision", &[200, 201],
+    ),
+    http_operation(
+        "write_discovery_batch", "Apply an ordered discovery batch atomically.", "POST",
+        "/api/projects/{id}/discovery/operations", Some("DiscoveryBatch"), "DiscoveryBatchResult", &[200],
+    ),
 ];
 
 fn schema(raw: &str) -> Value {
@@ -2226,13 +2292,49 @@ fn component_schemas() -> Value {
         "UserStory": { "type": "object", "required": ["id", "project_id", "persona_id", "title", "as_a", "i_want", "so_that", "acceptance_criteria", "priority", "created_by", "updated_by", "created_at", "updated_at", "archived_at"], "properties": { "id": { "type": "string", "format": "uuid" }, "project_id": { "type": "string", "format": "uuid" }, "persona_id": { "type": "string", "format": "uuid" }, "title": { "type": "string" }, "as_a": { "type": "string" }, "i_want": { "type": "string" }, "so_that": { "type": "string" }, "acceptance_criteria": { "type": "array", "items": { "type": "string" } }, "priority": { "type": "string", "enum": ["must", "should", "could"] }, "created_by": { "type": "string" }, "updated_by": { "type": "string" }, "created_at": { "type": "string", "format": "date-time" }, "updated_at": { "type": "string", "format": "date-time" }, "archived_at": { "type": ["string", "null"], "format": "date-time" } } },
         "UserStoryList": { "type": "array", "items": response_schema("UserStory") },
         "UserStoryContent": { "type": "object", "required": ["persona_id", "title", "as_a", "i_want", "so_that", "acceptance_criteria"], "properties": { "persona_id": { "type": "string", "format": "uuid" }, "title": { "type": "string" }, "as_a": { "type": "string" }, "i_want": { "type": "string" }, "so_that": { "type": "string" }, "acceptance_criteria": { "type": "array", "items": { "type": "string" } }, "priority": { "type": "string", "enum": ["must", "should", "could"], "default": "should" } }, "additionalProperties": false },
+        "UserStoryPatch": { "type": "object", "properties": { "persona_id": { "type": "string", "format": "uuid" }, "title": { "type": "string" }, "as_a": { "type": "string" }, "i_want": { "type": "string" }, "so_that": { "type": "string" }, "acceptance_criteria": { "type": "array", "items": { "type": "string" } }, "priority": { "type": "string", "enum": ["must", "should", "could"] } }, "additionalProperties": false },
         "Job": { "type": "object", "required": ["id", "project_id", "persona_id", "situation", "motivation", "outcome", "workaround", "created_by", "updated_by", "created_at", "updated_at", "archived_at"], "properties": { "id": { "type": "string", "format": "uuid" }, "project_id": { "type": "string", "format": "uuid" }, "persona_id": { "type": ["string", "null"], "format": "uuid" }, "situation": { "type": "string" }, "motivation": { "type": "string" }, "outcome": { "type": "string" }, "workaround": { "type": ["string", "null"] }, "created_by": { "type": "string" }, "updated_by": { "type": "string" }, "created_at": { "type": "string", "format": "date-time" }, "updated_at": { "type": "string", "format": "date-time" }, "archived_at": { "type": ["string", "null"], "format": "date-time" } } },
         "JobList": { "type": "array", "items": response_schema("Job") },
         "JobContent": { "type": "object", "required": ["situation", "motivation", "outcome"], "properties": { "persona_id": { "type": ["string", "null"], "format": "uuid" }, "situation": { "type": "string" }, "motivation": { "type": "string" }, "outcome": { "type": "string" }, "workaround": { "type": ["string", "null"] } }, "additionalProperties": false },
-        "DiscoveryRevision": { "type": "object", "required": ["id", "project_id", "counter", "digest", "roster", "stories", "jobs", "created_by", "approved_by", "created_at", "approved_at"], "properties": { "id": { "type": "string", "format": "uuid" }, "project_id": { "type": "string", "format": "uuid" }, "counter": { "type": "integer", "minimum": 1 }, "digest": { "type": "string" }, "roster": response_schema("RosterList"), "stories": response_schema("UserStoryList"), "jobs": response_schema("JobList"), "created_by": { "type": "string" }, "approved_by": { "type": ["string", "null"] }, "created_at": { "type": "string", "format": "date-time" }, "approved_at": { "type": ["string", "null"], "format": "date-time" } } },
+        "JobPatch": { "type": "object", "properties": { "persona_id": { "type": ["string", "null"], "format": "uuid" }, "situation": { "type": "string" }, "motivation": { "type": "string" }, "outcome": { "type": "string" }, "workaround": { "type": ["string", "null"] } }, "additionalProperties": false },
+        "DiscoveryRevision": {
+            "type": "object",
+            "required": ["id", "project_id", "counter", "snapshot", "digest", "persona_versions", "created_by", "created_at", "approved_by", "approved_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "project_id": { "type": "string", "format": "uuid" },
+                "counter": { "type": "integer", "minimum": 1 },
+                "snapshot": { "$ref": "#/components/schemas/DiscoverySnapshot" },
+                "digest": { "type": "string" },
+                "persona_versions": { "type": "array", "items": { "type": "object", "required": ["persona_id", "version"], "properties": { "persona_id": { "type": "string", "format": "uuid" }, "version": { "type": "integer" } }, "additionalProperties": false } },
+                "created_by": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "approved_by": { "type": ["string", "null"] },
+                "approved_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        },
+        "DiscoverySnapshot": { "type": "object", "required": ["roster", "stories", "jobs"], "properties": { "roster": response_schema("RosterList"), "stories": response_schema("UserStoryList"), "jobs": response_schema("JobList") } },
         "DiscoveryRevisionList": { "type": "array", "items": response_schema("DiscoveryRevision") },
         "DiscoveryView": { "type": "object", "required": ["roster", "stories", "jobs", "newest_revision", "newest_approved_revision"], "properties": { "roster": response_schema("RosterList"), "stories": response_schema("UserStoryList"), "jobs": response_schema("JobList"), "newest_revision": { "anyOf": [response_schema("DiscoveryRevision"), { "type": "null" }] }, "newest_approved_revision": { "anyOf": [response_schema("DiscoveryRevision"), { "type": "null" }] } } },
-        "DiscoveryBatch": { "type": "object", "required": ["operations"], "properties": { "operations": { "type": "array", "items": { "type": "object" } } }, "additionalProperties": false },
+        "DiscoveryBatch": {
+            "type": "object",
+            "required": ["operations"],
+            "properties": {
+                "operations": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["type", "arguments"],
+                        "properties": {
+                            "type": { "type": "string", "enum": ["create_persona", "update_persona", "archive_persona", "attach_persona", "detach_persona", "create_story", "update_story", "archive_story", "create_job", "update_job", "archive_job"] },
+                            "arguments": { "type": "object" }
+                        },
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "additionalProperties": false
+        },
         "DiscoveryBatchResult": { "type": "object", "required": ["applied", "digest", "working_set"], "properties": { "applied": { "type": "integer", "minimum": 0 }, "digest": { "type": "string" }, "working_set": response_schema("DiscoveryView") } },
         "CreateProject": {
             "type": "object",
