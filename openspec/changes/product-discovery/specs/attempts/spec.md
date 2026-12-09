@@ -13,6 +13,8 @@ stage.
 `specifying` SHALL render the attempt's discovery revision into `SPEC.md` and
 commit it through the repository before `generating` starts. A failure in
 `specifying` SHALL end the attempt in `failed` and SHALL NOT start generation.
+The factory SHALL own `SPEC.md` and overwrite any existing file on the attempt
+branch.
 
 #### Scenario: Successful attempt reaches deployed
 
@@ -29,6 +31,13 @@ commit it through the repository before `generating` starts. A failure in
 - **THEN** the attempt's stage becomes `failed`
 - **AND** its `error` names the spec failure
 - **AND** `generating` is never recorded
+
+#### Scenario: Factory replaces the attempt spec
+
+- **WHEN** an attempt branch already contains a `SPEC.md` file and the factory
+  enters `specifying`
+- **THEN** the factory replaces that file with the spec for the current attempt
+- **AND** the replaced contents are not carried into the new spec
 
 #### Scenario: Failed attempt records the error
 

@@ -99,6 +99,9 @@ to parity and the two paths drift.
 personas, then jobs, then stories grouped by persona, numbered criteria. The spec
 writer writes the rest of the document.
 
+The factory drops model-authored revision and approval lines so they cannot
+impersonate the approval record.
+
 Ordering is total: personas by name, jobs by persona name then situation,
 stories by priority (`must`, `should`, `could`) then title. Two renders of the
 same revision are byte-identical.

@@ -352,17 +352,23 @@ impl Agent for FakeAgent {
 
 pub struct FakeSpecWriter {
     failure: AtomicBool,
+    output: Mutex<Option<String>>,
 }
 
 impl FakeSpecWriter {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             failure: AtomicBool::new(false),
+            output: Mutex::new(None),
         })
     }
 
     pub fn fail(&self) {
         self.failure.store(true, Ordering::SeqCst);
+    }
+
+    pub fn set_output(&self, output: impl Into<String>) {
+        *self.output.lock().unwrap() = Some(output.into());
     }
 }
 
@@ -380,7 +386,10 @@ impl SpecWriter for FakeSpecWriter {
         if self.failure.load(Ordering::SeqCst) {
             return Err(Error::Chat("model unavailable".into()));
         }
-        Ok(format!("## Requirements\n\n{}\n", request.prompt))
+        if let Some(output) = self.output.lock().unwrap().clone() {
+            return Ok(output);
+        }
+        Ok(request.prompt.clone())
     }
 }
 
