@@ -232,6 +232,42 @@ pub struct DiscoveryWorkingSet {
     pub jobs: Vec<Job>,
 }
 
+impl DiscoveryWorkingSet {
+    /// Hashes the snapshot after sorting its collections into a stable order.
+    pub fn canonical_digest(&self) -> SnapshotDigest {
+        let mut snapshot = self.clone();
+        snapshot.roster.sort_by(|left, right| {
+            (&left.persona.name, left.persona_id, left.persona_version).cmp(&(
+                &right.persona.name,
+                right.persona_id,
+                right.persona_version,
+            ))
+        });
+        snapshot.stories.sort_by(|left, right| {
+            let priority_order = |priority| match priority {
+                Priority::Must => 0,
+                Priority::Should => 1,
+                Priority::Could => 2,
+                _ => 3,
+            };
+            (priority_order(left.priority), &left.title, left.id).cmp(&(
+                priority_order(right.priority),
+                &right.title,
+                right.id,
+            ))
+        });
+        snapshot.jobs.sort_by(|left, right| {
+            (left.persona_id, &left.situation, left.id).cmp(&(
+                right.persona_id,
+                &right.situation,
+                right.id,
+            ))
+        });
+        let bytes = serde_json::to_vec(&snapshot).expect("working set serialization is infallible");
+        format!("sha256:{}", crate::webhook::sha256_hex(&bytes))
+    }
+}
+
 /// One immutable snapshot of a project's discovery working set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryRevision {
@@ -1513,11 +1549,30 @@ mod tests {
             updated_at: at,
             archived_at: None,
         };
-        let snapshot = DiscoveryWorkingSet {
+        let mut snapshot = DiscoveryWorkingSet {
             roster: vec![entry],
             stories: vec![story],
             jobs: vec![job],
         };
+        let mut other_roster_entry = snapshot.roster[0].clone();
+        other_roster_entry.persona_id = Uuid::new_v4();
+        other_roster_entry.persona.id = other_roster_entry.persona_id;
+        other_roster_entry.persona.name = "Riley".into();
+        snapshot.roster.push(other_roster_entry);
+        let mut other_story = snapshot.stories[0].clone();
+        other_story.id = Uuid::new_v4();
+        other_story.title = "Browse products".into();
+        snapshot.stories.push(other_story);
+        let mut other_job = snapshot.jobs[0].clone();
+        other_job.id = Uuid::new_v4();
+        other_job.situation = "when a customer visits".into();
+        snapshot.jobs.push(other_job);
+        let digest = snapshot.canonical_digest();
+        let mut reordered = snapshot.clone();
+        reordered.roster.reverse();
+        reordered.stories.reverse();
+        reordered.jobs.reverse();
+        assert_eq!(digest, reordered.canonical_digest());
         let revision = DiscoveryRevision {
             id: Uuid::new_v4(),
             project_id: snapshot.roster[0].project_id,
