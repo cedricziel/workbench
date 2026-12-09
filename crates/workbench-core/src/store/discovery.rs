@@ -5,6 +5,8 @@ use crate::domain::{
 };
 use sqlx::types::Json;
 
+type DiscoverySnapshotRows = (Json<Vec<RosterEntry>>, Json<Vec<UserStory>>, Json<Vec<Job>>);
+
 /// One mutation in an atomic discovery batch.
 #[derive(Debug, Clone)]
 pub enum DiscoveryBatchOperation {
@@ -52,15 +54,7 @@ impl PostgresStore {
         created_by: &str,
     ) -> Result<DiscoveryRevision> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        if !try_lock_revision_project(&mut tx, project_id).await? {
-            return Err(Error::Conflict(format!(
-                "discovery revision counter is being created for project {project_id}"
-            )));
-        }
+        lock_revision_project(&mut tx, project_id).await?;
         let working_set = load_working_set(&mut tx, project_id).await?;
         let counter: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(counter), 0) + 1 FROM discovery_revisions WHERE project_id=$1",
@@ -80,7 +74,7 @@ impl PostgresStore {
         &self,
         project_id: ProjectId,
         approved_by: &str,
-    ) -> Result<DiscoveryRevision> {
+    ) -> Result<(DiscoveryRevision, bool)> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         lock_revision_project(&mut tx, project_id).await?;
         let working_set = load_working_set(&mut tx, project_id).await?;
@@ -105,7 +99,7 @@ impl PostgresStore {
             let existing = map_revision(&row)?;
             if existing.digest == digest {
                 tx.commit().await.map_err(db_err)?;
-                return Ok(existing);
+                return Ok((existing, false));
             }
         }
         let counter: i64 = sqlx::query_scalar(
@@ -124,7 +118,7 @@ impl PostgresStore {
         );
         insert_revision(&mut tx, &revision).await?;
         tx.commit().await.map_err(db_err)?;
-        Ok(revision)
+        Ok((revision, true))
     }
 
     /// Reads one immutable discovery snapshot by its project-local counter.
@@ -1239,28 +1233,20 @@ async fn detach_persona(
     Ok(())
 }
 
-fn revision_lock_key(project_id: ProjectId) -> i64 {
-    let mut bytes = [0; 8];
-    bytes.copy_from_slice(&project_id.as_bytes()[..8]);
-    i64::from_be_bytes(bytes)
-}
+const DISCOVERY_REVISION_LOCK_NAMESPACE: i32 = 0x4453_4356;
 
-async fn try_lock_revision_project(
-    tx: &mut Transaction<'_, Postgres>,
-    project_id: ProjectId,
-) -> Result<bool> {
-    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(revision_lock_key(project_id))
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(db_err)
+fn revision_lock_key(project_id: ProjectId) -> i32 {
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&project_id.as_bytes()[..4]);
+    i32::from_be_bytes(bytes[..4].try_into().expect("four bytes"))
 }
 
 async fn lock_revision_project(
     tx: &mut Transaction<'_, Postgres>,
     project_id: ProjectId,
 ) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(DISCOVERY_REVISION_LOCK_NAMESPACE)
         .bind(revision_lock_key(project_id))
         .execute(&mut **tx)
         .await
@@ -1273,47 +1259,34 @@ async fn load_working_set(
     project_id: ProjectId,
 ) -> Result<DiscoveryWorkingSet> {
     ensure_live_project(tx, project_id).await?;
-    let roster_rows = sqlx::query(
-        "SELECT r.project_id, r.persona_id, r.persona_version, r.attached_at, p.*,
-                pv.name AS pinned_name, pv.role AS pinned_role, pv.goals AS pinned_goals,
-                pv.pains AS pinned_pains, pv.constraints AS pinned_constraints,
-                pv.origin AS pinned_origin, pv.updated_by AS pinned_updated_by,
-                pv.created_at AS pinned_created_at
-         FROM project_roster r JOIN personas p ON p.id=r.persona_id
-         JOIN persona_versions pv ON pv.persona_id=r.persona_id AND pv.version=r.persona_version
-         WHERE r.project_id=$1 ORDER BY p.name, p.id",
+    let (Json(roster), Json(stories), Json(jobs)): DiscoverySnapshotRows = sqlx::query_as(
+        "SELECT
+         COALESCE((SELECT jsonb_agg(jsonb_build_object(
+             'project_id', r.project_id, 'persona_id', r.persona_id,
+             'persona_version', r.persona_version, 'attached_at', r.attached_at,
+             'persona', jsonb_build_object('id', p.id, 'org_id', p.org_id, 'name', pv.name,
+                 'role', pv.role, 'goals', pv.goals, 'pains', pv.pains,
+                 'constraints', pv.constraints, 'version', pv.version, 'origin', pv.origin,
+                'created_by', p.created_by, 'updated_by', pv.updated_by,
+                'created_at', p.created_at, 'updated_at', p.updated_at, 'archived_at', p.archived_at)
+         )) FROM project_roster r JOIN personas p ON p.id=r.persona_id
+            JOIN persona_versions pv ON pv.persona_id=r.persona_id AND pv.version=r.persona_version
+            WHERE r.project_id=$1), '[]'::jsonb),
+         COALESCE((SELECT jsonb_agg(to_jsonb(s)) FROM user_stories s
+            WHERE s.project_id=$1 AND s.archived_at IS NULL), '[]'::jsonb),
+         COALESCE((SELECT jsonb_agg(to_jsonb(j)) FROM jobs j
+            WHERE j.project_id=$1 AND j.archived_at IS NULL), '[]'::jsonb)",
     )
     .bind(project_id)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(db_err)?;
-    let story_rows = sqlx::query(
-        "SELECT * FROM user_stories WHERE project_id=$1 AND archived_at IS NULL
-         ORDER BY CASE priority WHEN 'must' THEN 0 WHEN 'should' THEN 1 ELSE 2 END, title, id",
-    )
-    .bind(project_id)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(db_err)?;
-    let job_rows = sqlx::query(
-        "SELECT * FROM jobs WHERE project_id=$1 AND archived_at IS NULL
-         ORDER BY persona_id NULLS FIRST, situation, id",
-    )
-    .bind(project_id)
-    .fetch_all(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(db_err)?;
     Ok(DiscoveryWorkingSet {
-        roster: roster_rows
-            .iter()
-            .map(map_roster_entry)
-            .collect::<Result<_>>()?,
-        stories: story_rows
-            .iter()
-            .map(map_user_story)
-            .collect::<Result<_>>()?,
-        jobs: job_rows.iter().map(map_job).collect::<Result<_>>()?,
-    })
+        roster,
+        stories,
+        jobs,
+    }
+    .canonicalized())
 }
 
 fn new_revision(
@@ -1324,6 +1297,7 @@ fn new_revision(
     approved_by: Option<&str>,
 ) -> DiscoveryRevision {
     let at = crate::domain::now();
+    let snapshot = snapshot.canonicalized();
     let digest = snapshot.canonical_digest();
     let pinned_persona_versions = snapshot
         .roster
@@ -2199,14 +2173,16 @@ mod tests {
             )
             .await
             .unwrap();
-        let approved = store
+        let (approved, created) = store
             .approve_discovery_revision(project_id, "approver")
             .await
             .unwrap();
-        let again = store
+        assert!(created);
+        let (again, created) = store
             .approve_discovery_revision(project_id, "another-approver")
             .await
             .unwrap();
+        assert!(!created);
         assert_eq!(again.id, approved.id);
         assert_eq!(again.counter, approved.counter);
         assert_eq!(again.approved_by.as_deref(), Some("approver"));
@@ -2218,6 +2194,94 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn approval_after_content_change_advances_the_counter() {
+        let (_db, store, org_id, project_id) = fixture().await;
+        let persona = attached_persona(&store, org_id, project_id).await;
+        let story = store
+            .create_user_story(
+                project_id,
+                story_content("Sell", persona.id, vec!["done".into()]),
+                "member",
+            )
+            .await
+            .unwrap();
+        let (first, created) = store
+            .approve_discovery_revision(project_id, "approver")
+            .await
+            .unwrap();
+        assert!(created);
+        store
+            .update_user_story(
+                project_id,
+                story.id,
+                story_content("Sell online", persona.id, vec!["done".into()]),
+                "member",
+            )
+            .await
+            .unwrap();
+        let (second, created) = store
+            .approve_discovery_revision(project_id, "approver")
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(second.counter, first.counter + 1);
+    }
+
+    #[tokio::test]
+    async fn approval_does_not_reuse_an_unapproved_matching_revision() {
+        let (_db, store, org_id, project_id) = fixture().await;
+        let persona = attached_persona(&store, org_id, project_id).await;
+        store
+            .create_user_story(
+                project_id,
+                story_content("Sell", persona.id, vec!["done".into()]),
+                "member",
+            )
+            .await
+            .unwrap();
+        let unapproved = store
+            .create_discovery_revision(project_id, "member")
+            .await
+            .unwrap();
+        let (approved, created) = store
+            .approve_discovery_revision(project_id, "approver")
+            .await
+            .unwrap();
+        assert!(created);
+        assert_eq!(approved.counter, unapproved.counter + 1);
+        assert!(approved.approved_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn no_op_updates_and_roster_reattachment_reuse_approved_digest() {
+        let (_db, store, org_id, project_id) = fixture().await;
+        let persona = attached_persona(&store, org_id, project_id).await;
+        let job = store
+            .create_job(project_id, job_content(None), "member")
+            .await
+            .unwrap();
+        let (approved, _) = store
+            .approve_discovery_revision(project_id, "approver")
+            .await
+            .unwrap();
+        store
+            .update_job(project_id, job.id, job_content(None), "member-2")
+            .await
+            .unwrap();
+        store.detach_persona(project_id, persona.id).await.unwrap();
+        store
+            .attach_persona(project_id, persona.id, Some(1))
+            .await
+            .unwrap();
+        let (again, created) = store
+            .approve_discovery_revision(project_id, "another-approver")
+            .await
+            .unwrap();
+        assert!(!created);
+        assert_eq!(again.id, approved.id);
     }
 
     #[tokio::test]
@@ -2237,42 +2301,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_revision_creations_conflict_on_the_same_counter() {
+    async fn concurrent_revision_creations_are_serialized() {
         let (_db, store, _, project_id) = fixture().await;
-        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
-        let create = |pool: sqlx::PgPool, created_by: &'static str| {
-            let barrier = barrier.clone();
-            async move {
-                let mut tx = pool.begin().await.map_err(db_err)?;
-                let snapshot = load_working_set(&mut tx, project_id).await?;
-                let counter: i64 = sqlx::query_scalar(
-                    "SELECT COALESCE(MAX(counter), 0) + 1 FROM discovery_revisions WHERE project_id=$1",
-                )
-                .bind(project_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_err)?;
-                barrier.wait().await;
-                let revision = new_revision(project_id, counter, snapshot, created_by, None);
-                insert_revision(&mut tx, &revision).await?;
-                tx.commit().await.map_err(db_err)?;
-                Ok::<_, Error>(revision)
-            }
-        };
         let (left, right) = tokio::join!(
-            create(store.pool().clone(), "left"),
-            create(store.pool().clone(), "right")
+            store.create_discovery_revision(project_id, "left"),
+            store.create_discovery_revision(project_id, "right")
         );
-        assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
-        let loser = left.err().or_else(|| right.err()).unwrap();
-        assert!(matches!(loser, Error::Conflict(message) if message.contains("counter")));
-        let count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM discovery_revisions WHERE project_id=$1 AND counter=1",
-        )
-        .bind(project_id)
-        .fetch_one(store.pool())
-        .await
-        .unwrap();
-        assert_eq!(count, 1);
+        let left = left.unwrap();
+        let right = right.unwrap();
+        assert_ne!(left.counter, right.counter);
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM discovery_revisions WHERE project_id=$1")
+                .bind(project_id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn approval_snapshot_keeps_story_and_job_personas_on_roster_during_batch_commit() {
+        let (_db, store, org_id, project_id) = fixture().await;
+        let attached = attached_persona(&store, org_id, project_id).await;
+        let added = store
+            .create_persona(
+                org_id,
+                content("Riley", "customer", vec![]),
+                "member",
+                Origin::Human,
+            )
+            .await
+            .unwrap();
+        store
+            .create_user_story(
+                project_id,
+                story_content("Sell", attached.id, vec!["done".into()]),
+                "member",
+            )
+            .await
+            .unwrap();
+        store
+            .create_job(project_id, job_content(Some(attached.id)), "member")
+            .await
+            .unwrap();
+
+        let operations = [DiscoveryBatchOperation::AttachPersona {
+            project_id,
+            persona_id: added.id,
+            version: None,
+        }];
+        let (batch, approval) = tokio::join!(
+            store.apply_discovery_batch(&operations),
+            store.approve_discovery_revision(project_id, "approver")
+        );
+        batch.unwrap();
+        let (revision, created) = approval.unwrap();
+        assert!(created);
+        let roster = revision
+            .snapshot
+            .roster
+            .iter()
+            .map(|entry| entry.persona_id)
+            .collect::<std::collections::HashSet<_>>();
+        assert!(revision
+            .snapshot
+            .stories
+            .iter()
+            .all(|story| roster.contains(&story.persona_id)));
+        assert!(revision
+            .snapshot
+            .jobs
+            .iter()
+            .filter_map(|job| job.persona_id)
+            .all(|persona_id| roster.contains(&persona_id)));
     }
 }
