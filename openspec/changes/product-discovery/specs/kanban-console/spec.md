@@ -41,6 +41,12 @@ The shell SHALL keep the existing account display and logout action.
 - **THEN** the view asks them to select a project
 - **AND** the project sidebar remains available
 
+#### Scenario: Switching org clears the project
+
+- **WHEN** a person selects a different org in the switcher
+- **THEN** the sidebar lists that org's projects
+- **AND** the previous project is no longer selected
+
 ## ADDED Requirements
 
 ### Requirement: Discovery destination
