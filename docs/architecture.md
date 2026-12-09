@@ -20,7 +20,7 @@ pipeline.
 
 ## Non-goals (for now)
 
-- Authorization, multi-tenancy, per-user project ownership, quotas.
+- Quotas and usage accounting.
 - Multi-process workers, resuming interrupted attempts.
 - Migrating the earlier job-based data layout.
 - A real model-backed agent (the current agent is deterministic).
@@ -71,6 +71,8 @@ surface cannot skip stages.
 | Type                | Meaning                                                                                                  |
 | ------------------- | -------------------------------------------------------------------------------------------------------- |
 | `Project`           | Stable UUID, organization-scoped slug, repository URL and origin, deployment URL, timestamps, and soft-delete marker. The stored repository URL is the internal clone URL; clients are shown a derived reference (see below). |
+| `Org`               | Globally unique slug and name that own projects and memberships. |
+| `Membership`        | A subject's organization role: `member`, `admin`, or `owner`. |
 | `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment, optional work item.              |
 | `BoardStage`        | Ordered project column: name, position, auto-start, success target, retry budget.                        |
 | `WorkItem`          | Durable board card: title, description, priority, labels, assignee, stage, retry count.                  |
@@ -324,7 +326,10 @@ All surfaces share one `Factory` instance and the same adapters.
 
 Bearer credentials are SHA-256 hashed and looked up in the `api_tokens` table;
 the request actor is then resolved with the same stored memberships as a
-browser session.
+browser session. A person who creates an organization becomes its owner.
+Members can read the organization and work on its projects. Admins can invite
+and remove members, rename the organization, and manage its projects. Owners
+can grant roles, transfer ownership, and delete the organization.
 
 `workbench-server/src/auth.rs` owns the flow and one router-wide middleware:
 
@@ -338,9 +343,15 @@ GET /auth/me        identity JSON (401 when anonymous)
 Everything else requires a credential except `/api/health` and the login
 routes. Browser navigation redirects to `/auth/login?return_to=<path>`; API,
 MCP, and `/otlp/` requests get `401` with `WWW-Authenticate: Bearer` and a JSON
-error. Both credential types
-run through the same middleware; handlers only see an `Identity` extension.
-Deployed apps under `/apps/:org_slug/:project_slug/*` are behind the same check.
+error. Both credential types run through the same middleware. Handlers receive
+an `Actor` with the subject and memberships. Deployed apps under
+`/apps/<org-slug>/<project-slug>/` require org membership and return `404` to
+non-members. With auth disabled, `Actor::local()` keeps local app serving open.
+
+After enabling OIDC, sign in and create a token with `POST /api/tokens`. Store
+the returned value as a CI secret. This one-time token bootstrap replaces
+`WORKBENCH_AUTH_API_TOKENS`; the server no longer reads that environment
+variable. The raw value is returned only when the token is created.
 
 Sessions are opaque 64-character tokens; only their SHA-256 digests are stored.
 The cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` by default. Pending login
@@ -857,13 +868,12 @@ in [deployment.md](deployment.md).
 
 ## Security posture
 
-Authentication is available but authorization is not. With `WORKBENCH_AUTH=oidc`
-the HTTP surfaces require a session or bearer token; without it the skeleton
-still assumes trusted local use. Before exposing it:
+With `WORKBENCH_AUTH=oidc`, the HTTP surfaces require a session or bearer token.
+Without it, the skeleton assumes trusted local use. Before exposing it:
 
 - Sandbox the agent and build steps (no host credentials, resource limits).
-- Turn on OIDC and add per-project authorization; every authenticated user can
-  currently see and act on every project.
+- Turn on OIDC and create only the organization memberships that each account
+  needs.
 - Protect the Forgejo token; it grants repository write access and is kept out
   of logs, URLs, and argv. The internal Forgejo address is kept out of every
   client response.

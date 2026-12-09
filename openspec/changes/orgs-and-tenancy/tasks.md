@@ -25,9 +25,9 @@
 
 ## 3. App URLs, console and docs (PR 3)
 
-- [ ] 3.1 Serve deployments at `/apps/<org>/<project>/` and redirect the trailing slash; verify the path containment, soft-delete and authenticated-serving tests are updated and pass.
-- [ ] 3.2 Require membership for app serving and return `404` for a signed-in non-member; verify the redirect, `401` and `404` cases.
-- [ ] 3.3 Add the org switcher to the shell, list the selected org's projects in the sidebar, and clear the project on an org switch; verify a UI test covers one org and several.
-- [ ] 3.4 Document the new URLs, the org and role model, and the one-time token bootstrap that replaces `WORKBENCH_AUTH_API_TOKENS` in `README.md`, `docs/architecture.md` and `docs/deployment.md`; verify the deploy script instructions name the bootstrap step.
-- [ ] 3.5 Update the `verify` skill with an org smoke test: create an org, invite and accept as a second identity, create a project, inspect the app URL; verify the skill runs end to end.
-- [ ] 3.6 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.
+- [x] 3.1 Serve deployments at `/apps/<org>/<project>/` and redirect the trailing slash; verify the path containment, soft-delete and authenticated-serving tests are updated and pass.
+- [x] 3.2 Require membership for app serving and return `404` for a signed-in non-member; verify the redirect, `401` and `404` cases.
+- [x] 3.3 Add the org switcher to the shell, list the selected org's projects in the sidebar, and clear the project on an org switch; verify a UI test covers one org and several.
+- [x] 3.4 Document the new URLs, the org and role model, and the one-time token bootstrap that replaces `WORKBENCH_AUTH_API_TOKENS` in `README.md`, `docs/architecture.md` and `docs/deployment.md`; verify the deploy script instructions name the bootstrap step.
+- [x] 3.5 Update the `verify` skill with an org smoke test: create an org, invite and accept as a second identity, create a project, inspect the app URL; verify the skill runs end to end.
+- [x] 3.6 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.

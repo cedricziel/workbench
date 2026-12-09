@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { stubOrganizations } from "./api";
 
 test("is installable and opens offline from the cached shell", async ({
   page,
@@ -7,12 +8,9 @@ test("is installable and opens offline from the cached shell", async ({
   await page.route("**/auth/me", (route) =>
     route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
   );
-  await page.route("**/api/**", (route) =>
-    route.fulfill({
-      json: route.request().url().endsWith("/api/overview")
-        ? { projects: [] }
-        : [],
-    }),
+  await stubOrganizations(page, []);
+  await page.route("**/api/overview", (route) =>
+    route.fulfill({ json: { projects: [] } }),
   );
 
   await page.goto("/");

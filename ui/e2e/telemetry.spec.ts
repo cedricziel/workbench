@@ -1,4 +1,5 @@
 import { expect, type Page, test } from "@playwright/test";
+import { stubOrganizations } from "./api";
 
 const settings = {
   serviceName: "workbench-ui",
@@ -12,7 +13,7 @@ async function stubApi(page: Page) {
   await page.route("**/auth/me", (route) =>
     route.fulfill({ json: { authenticated: false, mode: "disabled" } }),
   );
-  await page.route("**/api/projects", (route) => route.fulfill({ json: [] }));
+  await stubOrganizations(page, []);
   await page.route(/\/api\/threads/, (route) => route.fulfill({ json: [] }));
   await page.route(/\/api\/events/, (route) =>
     route.fulfill({

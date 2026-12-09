@@ -35,16 +35,16 @@ describe("project API", () => {
     const fetchMock = stubFetch(
       new Response(JSON.stringify([project]), { status: 200 }),
     );
-    await expect(listProjects()).resolves.toEqual([project]);
-    expect(fetchMock).toHaveBeenCalledWith("/api/projects", undefined);
+    await expect(listProjects("org-1")).resolves.toEqual([project]);
+    expect(fetchMock).toHaveBeenCalledWith("/api/orgs/org-1/projects", undefined);
   });
 
   it("posts a trimmed name", async () => {
     const fetchMock = stubFetch(
       new Response(JSON.stringify(project), { status: 201 }),
     );
-    await createProject("  Coffee Shop  ");
-    expect(fetchMock).toHaveBeenCalledWith("/api/projects", {
+    await createProject("org-1", "  Coffee Shop  ");
+    expect(fetchMock).toHaveBeenCalledWith("/api/orgs/org-1/projects", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name: "Coffee Shop" }),
@@ -55,10 +55,10 @@ describe("project API", () => {
     const fetchMock = stubFetch(
       new Response(JSON.stringify(project), { status: 201 }),
     );
-    await expect(createProject("")).rejects.toThrow(
+    await expect(createProject("org-1", "")).rejects.toThrow(
       "project name must not be empty",
     );
-    await expect(createProject("  \t ")).rejects.toThrow(
+    await expect(createProject("org-1", "  \t ")).rejects.toThrow(
       "project name must not be empty",
     );
     expect(fetchMock).not.toHaveBeenCalled();
@@ -97,7 +97,7 @@ describe("project API", () => {
 
   it("falls back to the status when the body is not JSON", async () => {
     stubFetch(new Response("boom", { status: 502 }));
-    await expect(listProjects()).rejects.toThrow("request failed (502)");
+    await expect(listProjects("org-1")).rejects.toThrow("request failed (502)");
   });
 });
 

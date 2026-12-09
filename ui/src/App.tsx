@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { requireOk } from "./auth";
 import { AttemptsPage } from "./AttemptsPage";
 import { BoardPage } from "./BoardPage";
@@ -10,12 +10,15 @@ import { useLiveProjects } from "./live";
 import {
   createProject,
   deleteProject,
+  listOrgs,
   renameProject,
+  type Org,
   type Project,
 } from "./projects";
 import { ShellContext } from "./shell";
 
 const STORAGE_KEY = "workbench.project";
+const ORG_STORAGE_KEY = "workbench.org";
 
 type Destination = "overview" | "board" | "chat" | "attempts";
 
@@ -65,11 +68,55 @@ export default function App() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [projectId, setProjectId] = useState(storedProjectId);
+  const [orgs, setOrgs] = useState<Org[]>([]);
+  const [orgId, setOrgId] = useState(() => {
+    try {
+      return localStorage.getItem(ORG_STORAGE_KEY) ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const previousOrgId = useRef("");
   const [identity, setIdentity] = useState<Identity | null>(null);
   const [destination, setDestination] = useState<Destination>(
     () => readLocation().destination,
   );
   const [attemptId, setAttemptId] = useState(() => readLocation().attemptId);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listOrgs().then((items) => {
+      if (cancelled) return;
+      setOrgs(items);
+      setOrgId((current) =>
+        items.some((org) => org.id === current) ? current : (items[0]?.id ?? ""),
+      );
+    }).catch((error) =>
+      setActionError(
+        error instanceof Error ? error.message : "failed to load organizations",
+      ),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const changedOrg = previousOrgId.current !== "" && previousOrgId.current !== orgId;
+    previousOrgId.current = orgId;
+    try {
+      if (orgId) localStorage.setItem(ORG_STORAGE_KEY, orgId);
+      else localStorage.removeItem(ORG_STORAGE_KEY);
+    } catch {
+      // The selection remains available for this session.
+    }
+    if (orgId) void refreshProjects(orgId);
+    if (changedOrg) {
+      setProjectId("");
+      window.history.replaceState({}, "", "/");
+      setDestination("overview");
+    }
+  }, [orgId, refreshProjects]);
 
   useEffect(() => {
     try {
@@ -206,8 +253,9 @@ export default function App() {
     setBusy(true);
     setActionError(null);
     try {
-      const project = await createProject(name);
-      await refreshProjects();
+      if (!orgId) throw new Error("choose an organization first");
+      const project = await createProject(orgId, name);
+      await refreshProjects(orgId);
       rememberProject(project);
       setProjectId(project.id);
       setAttemptId(null);
@@ -229,13 +277,13 @@ export default function App() {
   const handleRename = (id: string, name: string) =>
     run(async () => {
       await renameProject(id, name);
-      await refreshProjects();
+      await refreshProjects(orgId);
     });
 
   const handleDelete = (id: string) =>
     run(async () => {
       await deleteProject(id);
-      await refreshProjects();
+      await refreshProjects(orgId);
       if (projectId === id) {
         setProjectId("");
         window.history.pushState({}, "", "/");
@@ -312,20 +360,38 @@ export default function App() {
             </button>
           </nav>
 
-          <ProjectSidebar
-            projects={projects}
-            activeId={projectId}
-            busy={busy}
-            error={actionError ?? liveError}
-            onSelect={handleSelect}
-            onCreate={handleCreate}
-            onRename={handleRename}
-            onDelete={handleDelete}
-            onDismissError={() => {
-              setActionError(null);
-              clearError();
-            }}
-          />
+          <div className="project-sidebar">
+            {orgs.length > 0 && (
+              <label className="org-switcher">
+                Organization
+                <select
+                  aria-label="Organization"
+                  value={orgId}
+                  onChange={(event) => setOrgId(event.target.value)}
+                >
+                  {orgs.map((org) => (
+                    <option key={org.id} value={org.id}>
+                      {org.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <ProjectSidebar
+              projects={projects}
+              activeId={projectId}
+              busy={busy}
+              error={actionError ?? liveError}
+              onSelect={handleSelect}
+              onCreate={handleCreate}
+              onRename={handleRename}
+              onDelete={handleDelete}
+              onDismissError={() => {
+                setActionError(null);
+                clearError();
+              }}
+            />
+          </div>
 
           <main
             className={
