@@ -179,17 +179,20 @@ impl PostgresStore {
         content: PersonaContent,
         updated_by: &str,
     ) -> Result<Persona> {
-        self.apply_discovery_batch(&[DiscoveryBatchOperation::UpdatePersona {
-            org_id,
-            persona_id: id,
-            base_version,
-            content,
-            updated_by: updated_by.into(),
-        }])
-        .await?;
-        self.get_persona(org_id, id)
-            .await?
-            .ok_or_else(|| Error::Conflict("persona was archived during update".into()))
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        update_persona(&mut tx, org_id, id, base_version, &content, updated_by).await?;
+        let row = sqlx::query(
+            "SELECT * FROM personas WHERE org_id = $1 AND id = $2 AND archived_at IS NULL",
+        )
+        .bind(org_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or(Error::PersonaNotFound(id))?;
+        let persona = map_persona(&row)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(persona)
     }
 
     /// Archives a persona unless a live project still has it on its roster.
@@ -228,15 +231,30 @@ impl PostgresStore {
         persona_id: PersonaId,
         version: Option<i32>,
     ) -> Result<RosterEntry> {
-        self.apply_discovery_batch(&[DiscoveryBatchOperation::AttachPersona {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        attach_persona(&mut tx, project_id, persona_id, version).await?;
+        let row = sqlx::query(
+            "SELECT r.project_id, r.persona_id, r.persona_version, r.attached_at, p.*,
+                    pv.name AS pinned_name, pv.role AS pinned_role, pv.goals AS pinned_goals,
+                    pv.pains AS pinned_pains, pv.constraints AS pinned_constraints,
+                    pv.origin AS pinned_origin, pv.updated_by AS pinned_updated_by,
+                    pv.created_at AS pinned_created_at
+             FROM project_roster r JOIN personas p ON p.id = r.persona_id
+             JOIN persona_versions pv ON pv.persona_id = r.persona_id AND pv.version = r.persona_version
+             WHERE r.project_id = $1 AND r.persona_id = $2",
+        )
+        .bind(project_id)
+        .bind(persona_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or(Error::RosterEntryNotFound {
             project_id,
             persona_id,
-            version,
-        }])
-        .await?;
-        self.get_roster_entry(project_id, persona_id)
-            .await?
-            .ok_or_else(|| Error::Conflict("roster entry was not stored".into()))
+        })?;
+        let entry = map_roster_entry(&row)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(entry)
     }
 
     /// Reads a roster entry with content from the pinned persona version.
@@ -283,17 +301,13 @@ impl PostgresStore {
     }
 
     /// Detaches a persona unless a live story or job still references it.
-    pub async fn detach_persona(
-        &self,
-        project_id: ProjectId,
-        persona_id: PersonaId,
-    ) -> Result<bool> {
+    pub async fn detach_persona(&self, project_id: ProjectId, persona_id: PersonaId) -> Result<()> {
         self.apply_discovery_batch(&[DiscoveryBatchOperation::DetachPersona {
             project_id,
             persona_id,
         }])
         .await?;
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -365,15 +379,13 @@ async fn update_persona(
     .await
     .map_err(db_err)?;
     let Some(current_row) = current_row else {
-        return Err(Error::Store("persona not found".into()));
+        return Err(Error::PersonaNotFound(id));
     };
     let current = map_persona(&current_row)?;
     if current.version != base_version {
-        let json = serde_json::to_string(&current).unwrap_or_default();
-        return Err(Error::Conflict(format!(
-            "persona version is {}, current persona: {json}",
-            current.version
-        )));
+        return Err(Error::PersonaConflict {
+            current: Box::new(current),
+        });
     }
     let version = current.version + 1;
     let now = crate::domain::now();
@@ -421,23 +433,17 @@ async fn archive_persona(
     id: PersonaId,
     archived_by: &str,
 ) -> Result<()> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM personas WHERE org_id=$1 AND id=$2 AND archived_at IS NULL)",
+    let locked = sqlx::query(
+        "SELECT id FROM personas WHERE org_id=$1 AND id=$2 AND archived_at IS NULL FOR UPDATE",
     )
     .bind(org_id)
     .bind(id)
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(db_err)?;
-    if !exists {
-        return Err(Error::Store("persona not found".into()));
+    if locked.is_none() {
+        return Err(Error::PersonaNotFound(id));
     }
-    sqlx::query("SELECT id FROM personas WHERE org_id=$1 AND id=$2 FOR UPDATE")
-        .bind(org_id)
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db_err)?;
     let projects = sqlx::query_scalar::<_, String>(
         "SELECT p.name FROM project_roster r JOIN projects p ON p.id = r.project_id
          WHERE r.persona_id = $1 AND p.org_id = $2 AND p.deleted_at IS NULL ORDER BY p.name",
@@ -456,7 +462,7 @@ async fn archive_persona(
     let result = sqlx::query("UPDATE personas SET archived_at = $3, updated_by = $4, updated_at = $3 WHERE org_id = $1 AND id = $2 AND archived_at IS NULL")
         .bind(org_id).bind(id).bind(crate::domain::now()).bind(archived_by).execute(&mut **tx).await.map_err(db_err)?;
     if result.rows_affected() == 0 {
-        return Err(Error::Store("persona not found".into()));
+        return Err(Error::PersonaNotFound(id));
     }
     Ok(())
 }
@@ -477,7 +483,7 @@ async fn attach_persona(
     .await
     .map_err(db_err)?;
     let Some(row) = row else {
-        return Err(Error::Store("project or org persona not found".into()));
+        return Err(Error::PersonaNotFound(persona_id));
     };
     let current: i32 = row.try_get("version").map_err(db_err)?;
     let archived: Option<DateTime<Utc>> = row.try_get("archived_at").map_err(db_err)?;
@@ -496,7 +502,10 @@ async fn attach_persona(
     .await
     .map_err(db_err)?;
     if !exists {
-        return Err(Error::Store("persona version not found".into()));
+        return Err(Error::PersonaVersionNotFound {
+            persona_id,
+            version,
+        });
     }
     sqlx::query(
         "INSERT INTO project_roster (project_id, persona_id, persona_version, attached_at)
@@ -536,12 +545,18 @@ async fn detach_persona(
             )));
         }
     }
-    sqlx::query("DELETE FROM project_roster WHERE project_id=$1 AND persona_id=$2")
+    let result = sqlx::query("DELETE FROM project_roster WHERE project_id=$1 AND persona_id=$2")
         .bind(project_id)
         .bind(persona_id)
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
+    if result.rows_affected() == 0 {
+        return Err(Error::RosterEntryNotFound {
+            project_id,
+            persona_id,
+        });
+    }
     Ok(())
 }
 
@@ -818,9 +833,10 @@ mod tests {
                 "member-3",
             )
             .await;
-        assert!(
-            matches!(stale, Err(Error::Conflict(message)) if message.contains("current persona"))
-        );
+        assert!(matches!(
+            stale,
+            Err(Error::PersonaConflict { current }) if current.version == 2 && current.id == created.id
+        ));
         assert_eq!(
             store
                 .get_persona(org_id, created.id)
@@ -831,6 +847,13 @@ mod tests {
             2
         );
         assert_eq!(store.list_personas(org_id).await.unwrap().len(), 1);
+        let version_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM persona_versions WHERE persona_id=$1")
+                .bind(created.id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(version_count, 2);
     }
 
     #[tokio::test]
@@ -897,12 +920,16 @@ mod tests {
             .execute(store.pool())
             .await
             .unwrap();
-        assert!(store.detach_persona(project_id, created.id).await.unwrap());
+        store.detach_persona(project_id, created.id).await.unwrap();
         assert!(store
             .get_roster_entry(project_id, created.id)
             .await
             .unwrap()
             .is_none());
+        assert!(matches!(
+            store.detach_persona(project_id, created.id).await,
+            Err(Error::RosterEntryNotFound { .. })
+        ));
     }
 
     #[tokio::test]
@@ -928,13 +955,56 @@ mod tests {
             .unwrap();
         assert!(matches!(
             store.attach_persona(project_id, foreign.id, None).await,
-            Err(Error::Store(_))
+            Err(Error::PersonaNotFound(_))
         ));
         assert!(store
             .list_project_roster(project_id)
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_discovery_records_return_typed_not_found_errors() {
+        let (_db, store, org_id, project_id) = fixture().await;
+        let missing_persona = Uuid::new_v4();
+        assert!(matches!(
+            store
+                .update_persona(
+                    org_id,
+                    missing_persona,
+                    1,
+                    content("Alex", "shop owner", vec![]),
+                    "member",
+                )
+                .await,
+            Err(Error::PersonaNotFound(id)) if id == missing_persona
+        ));
+        assert!(matches!(
+            store
+                .archive_persona(org_id, missing_persona, "member")
+                .await,
+            Err(Error::PersonaNotFound(id)) if id == missing_persona
+        ));
+        assert!(matches!(
+            store.detach_persona(project_id, missing_persona).await,
+            Err(Error::RosterEntryNotFound { project_id: actual_project, persona_id })
+                if actual_project == project_id && persona_id == missing_persona
+        ));
+
+        let persona = store
+            .create_persona(
+                org_id,
+                content("Alex", "shop owner", vec![]),
+                "member",
+                Origin::Human,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.attach_persona(project_id, persona.id, Some(99)).await,
+            Err(Error::PersonaVersionNotFound { persona_id, version: 99 }) if persona_id == persona.id
+        ));
     }
 
     #[tokio::test]

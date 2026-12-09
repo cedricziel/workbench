@@ -36,6 +36,16 @@ pub enum Error {
     Forbidden(String),
     #[error("org not found: {0}")]
     OrgNotFound(Uuid),
+    #[error("persona not found: {0}")]
+    PersonaNotFound(Uuid),
+    #[error("persona version not found: {persona_id} version {version}")]
+    PersonaVersionNotFound { persona_id: Uuid, version: i32 },
+    #[error("roster entry not found for project {project_id} and persona {persona_id}")]
+    RosterEntryNotFound { project_id: Uuid, persona_id: Uuid },
+    #[error("persona version conflict: current version {}", current.version)]
+    PersonaConflict {
+        current: Box<crate::domain::Persona>,
+    },
     #[error("invite not found: {0}")]
     InviteNotFound(Uuid),
     #[error("invite not found")]

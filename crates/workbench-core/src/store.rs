@@ -222,8 +222,7 @@ CREATE TABLE IF NOT EXISTS personas (
   updated_by   text NOT NULL,
   created_at   timestamptz NOT NULL,
   updated_at   timestamptz NOT NULL,
-  archived_at  timestamptz,
-  UNIQUE (org_id, id)
+  archived_at  timestamptz
 );
 
 CREATE TABLE IF NOT EXISTS persona_versions (
@@ -255,7 +254,7 @@ CREATE TABLE IF NOT EXISTS user_stories (
   id                   uuid PRIMARY KEY,
   project_id           uuid NOT NULL REFERENCES projects(id),
   persona_id           uuid NOT NULL REFERENCES personas(id),
-  title                text NOT NULL CHECK (length(title) <= 120),
+  title                text NOT NULL CHECK (length(title) BETWEEN 1 AND 120),
   as_a                 text NOT NULL CHECK (length(as_a) > 0),
   i_want               text NOT NULL CHECK (length(i_want) > 0),
   so_that              text NOT NULL CHECK (length(so_that) > 0),
