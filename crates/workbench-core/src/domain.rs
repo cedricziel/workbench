@@ -488,6 +488,50 @@ fn render_list(output: &mut String, heading: &str, values: &[String]) {
     output.push('\n');
 }
 
+/// Removes Markdown structures that could impersonate factory-owned spec sections.
+pub fn sanitize_spec_remainder(input: &str) -> String {
+    let input = strip_outer_markdown_fence(input.trim());
+    let mut lines = Vec::new();
+    for line in input.lines() {
+        let trimmed = line.trim_start();
+        let lowercase = trimmed.to_ascii_lowercase();
+        if lowercase.starts_with("revision:") || lowercase.starts_with("approved by") {
+            continue;
+        }
+
+        let indent = &line[..line.len() - trimmed.len()];
+        let hash_count = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+        let heading = (1..=6)
+            .contains(&hash_count)
+            .then(|| trimmed[hash_count..].strip_prefix(' '))
+            .flatten();
+        if let Some(heading) = heading {
+            let heading = heading.trim().trim_end_matches('#').trim();
+            if heading.eq_ignore_ascii_case("product intent") {
+                lines.push(format!("{indent}\\{trimmed}"));
+            } else if hash_count <= 2 {
+                lines.push(format!("{indent}###{rest}", rest = &trimmed[hash_count..]));
+            } else {
+                lines.push(line.to_string());
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn strip_outer_markdown_fence(input: &str) -> String {
+    let lines: Vec<_> = input.lines().collect();
+    if lines.len() >= 2
+        && lines[0].trim_start().starts_with("```")
+        && lines.last().is_some_and(|line| line.trim() == "```")
+    {
+        return lines[1..lines.len() - 1].join("\n");
+    }
+    input.to_string()
+}
+
 fn product_intent_text(value: &str) -> String {
     let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut output = String::with_capacity(collapsed.len());

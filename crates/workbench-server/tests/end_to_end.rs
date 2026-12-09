@@ -60,7 +60,7 @@ async fn two_attempts_commit_twice_and_serve_the_latest_prompt() {
         );
         let spec = git_show(&bare, &format!("refs/heads/attempt/{id}:SPEC.md")).await;
         assert!(spec.starts_with("## Product intent\n"), "{spec}");
-        assert!(spec.contains("## Request\n"), "{spec}");
+        assert!(spec.contains("## Requirements\n"), "{spec}");
     }
     assert!(
         subjects.iter().any(|subject| subject == "initial commit"),

@@ -58,6 +58,8 @@ pub enum Error {
     InviteTokenNotFound,
     #[error("agent failed: {0}")]
     Agent(String),
+    #[error("spec failed: {0}")]
+    Spec(String),
     #[error("build failed: {0}")]
     Build(String),
     #[error("deploy failed: {0}")]
