@@ -50,6 +50,8 @@ pub enum Error {
     PersonaConflict {
         current: Box<crate::domain::Persona>,
     },
+    #[error("discovery batch operation {index} failed: {source}")]
+    DiscoveryBatchOperation { index: usize, source: Box<Error> },
     #[error("invite not found: {0}")]
     InviteNotFound(Uuid),
     #[error("invite not found")]
