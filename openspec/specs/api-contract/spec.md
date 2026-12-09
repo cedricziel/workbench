@@ -103,7 +103,7 @@ operation does not declare the missing surface.
 
 The schemas in the registry SHALL describe the JSON actually returned by the
 HTTP API and MCP tools. A project result SHALL describe `id`, `org_id`, `slug`,
-`name`, `repository_url`, `url`, `created_at`, `updated_at`, and `deleted_at`.
+`name`, `repository_url`, `url`, `created_at`, `updated_at`, and `deleted_at`. The `repository_url` field SHALL contain the client-visible repository reference: the public repository URL or the host-free `<owner>/<repo>`, never the internal Forgejo address.
 An attempt
 result SHALL describe `id`, `project_id`, `name`, `prompt`, `stage`, `logs`,
 `error`, `deployment`, `discovery_revision`, `created_at`, and `updated_at`. An

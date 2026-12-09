@@ -77,11 +77,13 @@ person, never by the assistant.
 
 ### Requirement: create_project tool
 
-`create_project` SHALL accept a required `org_id` and an optional `name`. The
-caller SHALL be a member of that org; a non-member SHALL produce a tool error.
-It SHALL create a project with the same identity, slug, repository, and
-deployment URL rules as the HTTP creation endpoint and SHALL return the project
-JSON as text content.
+`create_project` SHALL accept a required `org_id`, an optional `name`, and an
+optional `repository_url`. The caller SHALL be a member of that org; a
+non-member SHALL produce a tool error. It SHALL create a project with the same
+identity, slug, repository, and deployment URL rules as the HTTP project
+creation endpoint. It SHALL return the project JSON as text content, with
+`repository_url` as the client-visible repository reference and never the
+internal forge address.
 
 #### Scenario: Create a project over MCP
 
@@ -89,7 +91,8 @@ JSON as text content.
   `{"org_id":"<acme-id>","name":"Coffee Shop"}`
 - **THEN** the result is not an error
 - **AND** its text content is a project JSON object with slug `coffee-shop`, the
-  org id, a UUID id, a repository URL, and the `/apps/acme/coffee-shop/` URL
+  org id, a UUID id, a client-visible repository URL, and the
+  `/apps/acme/coffee-shop/` URL
 
 #### Scenario: Invalid project arguments are tool errors
 
