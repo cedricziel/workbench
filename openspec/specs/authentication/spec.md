@@ -167,29 +167,34 @@ out SHALL delete the server-side session and expire the cookie.
 
 ### Requirement: Bearer token authentication
 
-The system SHALL accept static API tokens as an alternative credential for
-non-browser clients, configured as comma-separated `name=token` entries in
-`WORKBENCH_AUTH_API_TOKENS`. A request carrying a valid `Authorization: Bearer
-<token>` SHALL be authenticated as an identity named for that token, without
-setting a cookie or creating a session. Comparison SHALL be constant-time for
-equal-length values. Invalid, missing, or malformed bearer credentials SHALL
-not authenticate.
+The system SHALL accept per-user API tokens as an alternative credential for
+non-browser clients. A signed-in person SHALL create a token at
+`POST /api/tokens` with a name; the response SHALL contain the raw token exactly
+once and the server SHALL store only its SHA-256 hash.
+
+A request carrying `Authorization: Bearer <token>` SHALL be authenticated as the
+token's owner, without setting a cookie or creating a session. A revoked or
+unknown token SHALL not authenticate. A person SHALL list their tokens at
+`GET /api/tokens` and revoke one at `DELETE /api/tokens/:id`; neither response
+SHALL contain a token value.
+
+The static `WORKBENCH_AUTH_API_TOKENS` list SHALL be removed.
 
 #### Scenario: Bearer token authenticates an API call
 
-- **WHEN** `WORKBENCH_AUTH_API_TOKENS` contains `ci=<token>` and a client sends
-  `Authorization: Bearer <token>` to `/api/projects`
+- **WHEN** a person creates a token and a client sends
+  `Authorization: Bearer <token>` to `/api/orgs`
 - **THEN** the request is authorized without a session cookie
-- **AND** `/auth/me` reports the `ci` API identity
+- **AND** `/auth/me` reports the token owner's identity
 
 #### Scenario: Bearer token authenticates MCP
 
 - **WHEN** a remote MCP client sends a valid bearer token to `POST /mcp`
-- **THEN** the JSON-RPC request is processed
+- **THEN** the JSON-RPC request is processed as the token owner
 
 #### Scenario: Invalid bearer token is rejected
 
-- **WHEN** a client sends a malformed or unknown bearer token
+- **WHEN** a client sends a malformed, unknown or revoked bearer token
 - **THEN** a protected API or MCP request returns `401` with
   `WWW-Authenticate: Bearer`
 - **AND** no request body data is returned
@@ -197,7 +202,12 @@ not authenticate.
 #### Scenario: Tokens are never exposed
 
 - **WHEN** a response, log line, or error is produced
-- **THEN** it contains no configured bearer token value
+- **THEN** it contains no stored or raw token value
+
+#### Scenario: Revocation takes effect immediately
+
+- **WHEN** a person revokes a token and a client presents it
+- **THEN** the request returns `401`
 
 ### Requirement: Protected HTTP surfaces
 
@@ -206,19 +216,19 @@ When OIDC mode is enabled, every HTTP route SHALL require authentication except
 the install metadata `GET /manifest.webmanifest`, `GET /sw.js`, and
 `GET /icons/*`, and `POST /webhooks/forgejo` and `POST /webhooks/github`. This
 includes `/`, `/api/*`, `/mcp`, static assets under `/assets/*`, and
-`/apps/projects/*`. Unauthenticated API and
-MCP requests SHALL return `401` with a JSON `error` and `WWW-Authenticate:
-Bearer`; unauthenticated browser navigation SHALL redirect to `/auth/login` with
-a local return path. No protected response body SHALL be served before
-authentication succeeds. Webhook routes SHALL remain signature-authenticated in
-both auth modes.
+`/apps/<org>/<project>/*`. Unauthenticated API and MCP requests SHALL return
+`401` with a JSON `error` and `WWW-Authenticate: Bearer`; unauthenticated browser
+navigation SHALL redirect to `/auth/login` with a local return path. No protected
+response body SHALL be served before authentication succeeds, and a signed-in
+caller who is not a member of the app's org SHALL receive `404`. Webhook routes
+SHALL remain signature-authenticated in both auth modes.
 
 #### Scenario: API request without a credential
 
-- **WHEN** a client calls `GET /api/projects` without a cookie or bearer token
+- **WHEN** a client calls `GET /api/orgs` without a cookie or bearer token
 - **THEN** the response is `401` with a JSON `error` and `WWW-Authenticate:
 Bearer`
-- **AND** no project data is returned
+- **AND** no org data is returned
 
 #### Scenario: Console redirects to login
 
@@ -228,7 +238,7 @@ Bearer`
 #### Scenario: Deployed app requires a session
 
 - **WHEN** a deployed app exists and a browser requests
-  `/apps/projects/<slug>/` without a session
+  `/apps/<org>/<project>/` without a session
 - **THEN** the response redirects to login instead of serving the app
 
 #### Scenario: Health remains public
