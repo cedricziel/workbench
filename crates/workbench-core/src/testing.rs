@@ -609,6 +609,15 @@ impl Store for NoWakeupStore {
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
         self.inner.insert_attempt(attempt).await
     }
+    async fn insert_attempt_with_revision(
+        &self,
+        attempt: Attempt,
+        created_by: &str,
+    ) -> Result<Attempt> {
+        self.inner
+            .insert_attempt_with_revision(attempt, created_by)
+            .await
+    }
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
         self.inner.get_attempt(id).await
     }
@@ -809,6 +818,15 @@ impl Store for InsertFailingStore {
 
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
         self.inner.insert_attempt(attempt).await
+    }
+    async fn insert_attempt_with_revision(
+        &self,
+        attempt: Attempt,
+        created_by: &str,
+    ) -> Result<Attempt> {
+        self.inner
+            .insert_attempt_with_revision(attempt, created_by)
+            .await
     }
 
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {

@@ -1750,7 +1750,7 @@ fn component_schemas() -> Value {
                     "type": ["string", "null"],
                     "format": "uuid"
                 },
-                "discovery_revision": { "type": ["integer", "null"] },
+                "discovery_revision": { "type": "integer" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "updated_at": { "type": "string", "format": "date-time" }
             }

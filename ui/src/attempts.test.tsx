@@ -29,6 +29,7 @@ const project: Project = {
 const failed: Attempt = {
   id: "attempt-1",
   project_id: project.id,
+  discovery_revision: 1,
   prompt: "add a menu page",
   stage: "failed",
   logs: [
@@ -51,6 +52,7 @@ const boardFailed: Attempt = {
 const running: Attempt = {
   id: "attempt-2",
   project_id: project.id,
+  discovery_revision: 1,
   prompt: "add opening hours",
   stage: "building",
   logs: [{ at: "2026-01-01T11:00:00Z", message: "attempt queued" }],

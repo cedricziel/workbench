@@ -63,6 +63,7 @@ const project = (id: string, name: string): Project => ({
 const attempt: Attempt = {
   id: "a1",
   project_id: "p1",
+  discovery_revision: 1,
   prompt: "build it",
   stage: "building",
   logs: [{ at: "2026-01-01T00:00:00Z", message: "attempt queued" }],

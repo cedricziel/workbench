@@ -31,7 +31,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -137,7 +137,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   deployment      jsonb,
   work_item_id    uuid,
   origin_stage_id uuid,
-  discovery_revision bigint,
+  discovery_revision bigint NOT NULL,
   created_at      timestamptz NOT NULL,
   updated_at      timestamptz NOT NULL,
   FOREIGN KEY (project_id, work_item_id) REFERENCES work_items(project_id, id)
@@ -1147,37 +1147,16 @@ impl Store for PostgresStore {
     }
 
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query(
-            "INSERT INTO attempts
-             (id, project_id, name, prompt, stage, logs, error, deployment,
-              work_item_id, origin_stage_id, discovery_revision, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
-        )
-        .bind(attempt.id)
-        .bind(attempt.project_id)
-        .bind(&attempt.name)
-        .bind(&attempt.prompt)
-        .bind(attempt.stage.as_str())
-        .bind(Json(&attempt.logs))
-        .bind(&attempt.error)
-        .bind(attempt.deployment.as_ref().map(Json))
-        .bind(attempt.work_item_id)
-        .bind(attempt.origin_stage_id)
-        .bind(attempt.discovery_revision)
-        .bind(attempt.created_at)
-        .bind(attempt.updated_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(constraint_err)?;
-        // Same transaction as the insert, so a commit implies the notification.
-        sqlx::query("SELECT pg_notify($1, '')")
-            .bind(NOTIFY_CHANNEL)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)?;
+        self.insert_attempt_with_revision(attempt, "system").await?;
         Ok(())
+    }
+
+    async fn insert_attempt_with_revision(
+        &self,
+        attempt: Attempt,
+        created_by: &str,
+    ) -> Result<Attempt> {
+        PostgresStore::insert_attempt_with_revision(self, attempt, created_by).await
     }
 
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {

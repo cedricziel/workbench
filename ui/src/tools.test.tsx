@@ -13,6 +13,7 @@ import { LiveStateContext, type LiveContextValue } from "./live";
 const attempt = {
   id: "attempt-1",
   project_id: "project-1",
+  discovery_revision: 1,
   prompt: "add opening hours",
   stage: "deployed",
   logs: [{ at: "2026-01-01T00:00:00Z", message: "attempt queued" }],

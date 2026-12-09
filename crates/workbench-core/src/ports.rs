@@ -347,6 +347,12 @@ pub trait Store: Send + Sync {
     async fn touch_project(&self, id: ProjectId) -> Result<()>;
 
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()>;
+    /// Pins the current discovery snapshot and inserts the attempt atomically.
+    async fn insert_attempt_with_revision(
+        &self,
+        attempt: Attempt,
+        created_by: &str,
+    ) -> Result<Attempt>;
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>>;
     async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>>;
     async fn update_attempt(&self, attempt: Attempt) -> Result<()>;
