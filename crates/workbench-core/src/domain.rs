@@ -187,6 +187,17 @@ pub struct UserStory {
     pub archived_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserStoryContent {
+    pub persona_id: PersonaId,
+    pub title: String,
+    pub as_a: String,
+    pub i_want: String,
+    pub so_that: String,
+    pub acceptance_criteria: Vec<String>,
+    pub priority: Priority,
+}
+
 /// A project job-to-be-done record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
@@ -202,6 +213,15 @@ pub struct Job {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub archived_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobContent {
+    pub persona_id: Option<PersonaId>,
+    pub situation: String,
+    pub motivation: String,
+    pub outcome: String,
+    pub workaround: Option<String>,
 }
 
 /// A project's current roster, live stories and live jobs.

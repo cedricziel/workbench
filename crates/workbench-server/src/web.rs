@@ -2383,6 +2383,10 @@ impl From<Error> for ApiError {
                 ApiError::NotFound(format!("workspace not found: {id}"))
             }
             Error::PersonaNotFound(id) => ApiError::NotFound(format!("persona not found: {id}")),
+            Error::UserStoryNotFound(id) => {
+                ApiError::NotFound(format!("user story not found: {id}"))
+            }
+            Error::JobNotFound(id) => ApiError::NotFound(format!("job not found: {id}")),
             Error::PersonaVersionNotFound {
                 persona_id,
                 version,

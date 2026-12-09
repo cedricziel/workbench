@@ -424,6 +424,7 @@ CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions(expires_at);
 /// this one.
 pub struct PostgresStore {
     pool: PgPool,
+    discovery_limits: crate::config::DiscoveryLimits,
     wakeup: Option<Arc<Notify>>,
     listener: Mutex<Option<JoinHandle<()>>>,
 }
@@ -475,15 +476,28 @@ impl fmt::Debug for PostgresStore {
 impl PostgresStore {
     /// Connects, then brings the schema up to date if it is not already.
     pub async fn connect(database_url: &str) -> Result<Self> {
+        Self::connect_with_discovery_limits(database_url, crate::config::DiscoveryLimits::default())
+            .await
+    }
+
+    /// Connects using the discovery create limits validated from startup config.
+    pub async fn connect_with_discovery_limits(
+        database_url: &str,
+        discovery_limits: crate::config::DiscoveryLimits,
+    ) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(10)
             .connect(database_url)
             .await
             .map_err(db_err)?;
-        Self::from_pool(pool, database_url).await
+        Self::from_pool(pool, database_url, discovery_limits).await
     }
 
-    async fn from_pool(pool: PgPool, database_url: &str) -> Result<Self> {
+    async fn from_pool(
+        pool: PgPool,
+        database_url: &str,
+        discovery_limits: crate::config::DiscoveryLimits,
+    ) -> Result<Self> {
         ensure_schema(&pool).await?;
 
         // Without a listener the store still works; dispatch just polls.
@@ -496,6 +510,7 @@ impl PostgresStore {
         };
         Ok(Self {
             pool,
+            discovery_limits,
             wakeup,
             listener: Mutex::new(listener),
         })

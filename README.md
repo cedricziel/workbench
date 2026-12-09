@@ -248,6 +248,9 @@ credential. A session cookie or bearer token does not substitute for it.
 | `WORKBENCH_ADDR`                          | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                                    |
 | `WORKBENCH_DATABASE_URL`                  | —                             | Postgres URL holding projects, attempts, threads, work items, deliveries, agents, triggers, and runs. Required. |
 | `WORKBENCH_DATA_DIR`                      | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                                  |
+| `WORKBENCH_MAX_PERSONAS_PER_ORG`          | `50`                          | Maximum number of live personas in one org.                                                                     |
+| `WORKBENCH_MAX_STORIES_PER_PROJECT`       | `100`                         | Maximum number of live stories in one project.                                                                  |
+| `WORKBENCH_MAX_JOBS_PER_PROJECT`          | `40`                          | Maximum number of live jobs in one project.                                                                     |
 | `WORKBENCH_FACTORY_REPOSITORY`            | unset                         | `owner/repo` or URL of the repository workbench is built from; attaching it is refused. Unset refuses nothing. |
 | `WORKBENCH_FORGEJO_HOST`                  | unset                         | Forgejo base URL reachable for API and git; unset selects local bare repositories.                              |
 | `WORKBENCH_FORGEJO_PUBLIC_HOST`           | unset                         | Public Forgejo base URL shown to clients as the repository link; presentation only, never used for git or API.  |
