@@ -17,7 +17,7 @@
 - [x] 1.9 Verify `Operation` carries optional HTTP method/path and MCP tool fields, permits shared tool names and multiple success statuses, and the registry/contract tests reject entries without a surface and assert distinct tool names.
 - [x] 1.10 Add discovery component schemas and HTTP-only registry operations; verify OpenAPI covers each route and MCP inventory still matches declared tools. Tool declarations are deferred to 2.1 because the inventory contract requires a registered tool to have a handler. `discovery_revision` and `specifying` are deferred to 3.1–3.2 because they change the attempt pipeline/domain contract.
 - [x] 1.11 Add the discovery HTTP routes and atomic batch operation with actor-resolved membership checks; integration tests cover the routes, foreign org/project 404s, stale persona and live-story detach conflicts, approval, limits, and rollback.
-- [ ] 1.12 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.
+- [x] 1.12 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`; verify all three pass.
 
 ## 2. Assistant tools, prompt and console (PR 2)
 
