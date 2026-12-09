@@ -50,63 +50,17 @@ Each workflow prompt SHALL name the built-in skill for its workflow.
 
 ## MODIFIED Requirements
 
-### Requirement: Project-first tool inventory
-
-The MCP `tools/list` response SHALL expose exactly these tools:
-`get_health`, `create_project`, `list_projects`, `get_project`,
-`update_project`, `delete_project`, `submit_attempt`, `list_attempts`,
-`get_attempt`, `list_deliveries`, `get_delivery`, `list_agents`, `create_agent`,
-`get_agent`, `update_agent`, `delete_agent`, `list_skills`, `create_skill`,
-`get_skill`, `read_skill_file`, `update_skill`, `delete_skill`,
-`list_triggers`, `create_trigger`, `get_trigger`, `update_trigger`,
-`delete_trigger`, `list_runs`, `get_run`, `wait_for_attempt`, `get_overview`,
-`get_board`, `create_stage`, `update_stage`, `delete_stage`,
-`create_work_item`, `get_work_item`, `update_work_item`, `move_work_item`,
-`delete_work_item`, and `start_work_item`.
-No job-shaped or legacy tool names SHALL be advertised. The inventory SHALL be
-generated from the shared operation registry, with `wait_for_attempt` as the
-only tool that has no HTTP counterpart. The same inventory SHALL be returned
-over every transport, in a deterministic order that does not change while the
-registry is unchanged.
-
-#### Scenario: Tool list is project-first
-
-- **WHEN** an MCP client calls `tools/list`
-- **THEN** the returned tool names are `get_health`, `create_project`,
-  `list_projects`, `get_project`, `update_project`, `delete_project`,
-  `submit_attempt`, `list_attempts`, `get_attempt`, `list_deliveries`,
-  `get_delivery`, `list_agents`, `create_agent`, `get_agent`, `update_agent`,
-  `delete_agent`, `list_skills`, `create_skill`, `get_skill`,
-  `read_skill_file`, `update_skill`, `delete_skill`, `list_triggers`,
-  `create_trigger`, `get_trigger`, `update_trigger`, `delete_trigger`,
-  `list_runs`, `get_run`, `wait_for_attempt`, `get_overview`, `get_board`,
-  `create_stage`, `update_stage`, `delete_stage`, `create_work_item`,
-  `get_work_item`, `update_work_item`, `move_work_item`, `delete_work_item`,
-  and `start_work_item`
-- **AND** the order is stable across calls
-
-#### Scenario: Removed tools are not callable
-
-- **WHEN** an MCP client calls a tool name outside that set
-- **THEN** the response is a JSON-RPC error with code `-32602`
-
-#### Scenario: Inventory matches across transports
-
-- **WHEN** a client lists tools once over stdio and once over HTTP
-- **THEN** both responses contain the same tool names, descriptions, titles,
-  input schemas, output schemas, and annotations
-
 ### Requirement: Agent, skill, trigger, and run tools
 
 The MCP surface SHALL expose the event-agent management operations from the
 shared registry: `list_deliveries`, `get_delivery`, `list_agents`,
 `create_agent`, `get_agent`, `update_agent`, `delete_agent`, `list_skills`,
 `create_skill`, `get_skill`, `read_skill_file`, `update_skill`,
-`delete_skill`, `list_triggers`, `create_trigger`, `get_trigger`,
-`update_trigger`, `delete_trigger`, `list_runs`, and `get_run`. Each SHALL
-accept the same arguments as its HTTP operation and return the same JSON.
-Referenced agents, skills, and triggers SHALL NOT be deleted while another
-definition references them.
+`delete_skill`, `list_triggers`,
+`create_trigger`, `get_trigger`, `update_trigger`, `delete_trigger`, `list_runs`,
+and `get_run`. Each SHALL accept the same arguments as its HTTP operation and
+return the same JSON. Referenced agents, skills, and triggers SHALL NOT be
+deleted while another definition references them.
 
 #### Scenario: Manage agent definitions over MCP
 
@@ -130,22 +84,22 @@ definition references them.
 
 The server SHALL declare the `resources` capability and expose factory state at
 `workbench://` URIs. It SHALL list the roots `workbench://projects`,
-`workbench://deliveries`, `workbench://agents`, `workbench://triggers`, and
-`workbench://runs`, and SHALL publish templates for
+`workbench://deliveries`, `workbench://agents`,
+`workbench://triggers`, and `workbench://runs`, and SHALL publish templates for
 `workbench://projects/{slug}`, `workbench://projects/{slug}/board`,
 `workbench://projects/{slug}/attempts`, `workbench://attempts/{id}`,
 `workbench://attempts/{id}/logs`, and one entity URI for deliveries, agents,
-triggers, and runs. Skills SHALL be served only at `skill://` URIs. Reads SHALL
-return `application/json`, except attempt logs which SHALL return
-`text/markdown`. Resource reads SHALL be cache-scoped `private` and SHALL
-return error `-32602` for an unknown or deleted resource.
+triggers, and runs. Skills SHALL be served only at `skill://` URIs. Reads SHALL return `application/json`, except
+attempt logs which SHALL return `text/markdown`. Resource reads SHALL be
+cache-scoped `private` and SHALL return error `-32602` for an unknown or
+deleted resource.
 
 #### Scenario: List resources and templates
 
 - **WHEN** a client calls `resources/list` and `resources/templates/list`
 - **THEN** the roots include `workbench://projects`
 - **AND** the templates include `workbench://projects/{slug}/board`
-- **AND** neither lists a `workbench://skills` URI
+- **AND** neither result lists a `workbench://skills` URI
 - **AND** both results carry caching hints
 
 #### Scenario: Read a project and its board
