@@ -249,8 +249,9 @@ Project conversations maintain product discovery with three MCP tools:
 `write_discovery` applies a batch of changes to the working set. The chat
 approval prompt applies to the write call. A person approves the resulting
 working set in the console; there is no MCP approval tool. Approval uses
-`POST /api/projects/<project-id>/discovery/revisions` and records a revision
-that later attempts can read.
+`POST /api/projects/<project-id>/discovery/revisions` and records an approved
+revision. HTTP clients can apply batches with `write_discovery_batch` at
+`POST /api/projects/<project-id>/discovery/operations`.
 
 ## Configuration
 
