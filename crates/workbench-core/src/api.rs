@@ -1714,6 +1714,7 @@ fn component_schemas() -> Value {
             "required": [
                 "id", "project_id", "name", "prompt", "stage", "logs",
                 "deployment", "error", "work_item_id", "origin_stage_id",
+                "discovery_revision",
                 "created_at", "updated_at"
             ],
             "properties": {
@@ -1724,7 +1725,7 @@ fn component_schemas() -> Value {
                 "stage": {
                     "type": "string",
                     "enum": [
-                        "queued", "generating", "building", "deploying",
+                        "queued", "specifying", "generating", "building", "deploying",
                         "deployed", "failed"
                     ]
                 },
@@ -1749,6 +1750,7 @@ fn component_schemas() -> Value {
                     "type": ["string", "null"],
                     "format": "uuid"
                 },
+                "discovery_revision": { "type": ["integer", "null"] },
                 "created_at": { "type": "string", "format": "date-time" },
                 "updated_at": { "type": "string", "format": "date-time" }
             }

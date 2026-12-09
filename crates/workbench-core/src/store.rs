@@ -31,7 +31,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   deployment      jsonb,
   work_item_id    uuid,
   origin_stage_id uuid,
+  discovery_revision bigint,
   created_at      timestamptz NOT NULL,
   updated_at      timestamptz NOT NULL,
   FOREIGN KEY (project_id, work_item_id) REFERENCES work_items(project_id, id)
@@ -403,11 +404,11 @@ CREATE INDEX IF NOT EXISTS attempts_by_project ON attempts(project_id, seq DESC)
 CREATE INDEX IF NOT EXISTS attempts_queued ON attempts(seq) WHERE stage = 'queued';
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_running_per_project
   ON attempts(project_id)
-  WHERE stage IN ('generating', 'building', 'deploying');
+  WHERE stage IN ('specifying', 'generating', 'building', 'deploying');
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_active_per_work_item
   ON attempts(work_item_id)
   WHERE work_item_id IS NOT NULL
-    AND stage IN ('queued', 'generating', 'building', 'deploying');
+    AND stage IN ('queued', 'specifying', 'generating', 'building', 'deploying');
 CREATE INDEX IF NOT EXISTS board_stages_by_project
   ON board_stages(project_id, position, seq);
 CREATE INDEX IF NOT EXISTS work_items_by_stage
@@ -448,7 +449,7 @@ WITH next AS (
     AND NOT EXISTS (
       SELECT 1 FROM attempts running
       WHERE running.project_id = a.project_id
-        AND running.stage IN ('generating', 'building', 'deploying'))
+        AND running.stage IN ('specifying', 'generating', 'building', 'deploying'))
     -- Only a project's oldest queued attempt is eligible. SKIP LOCKED would
     -- otherwise pass over an older attempt that a concurrent claim has locked
     -- and let the newer one win the one-running-per-project index.
@@ -461,10 +462,10 @@ WITH next AS (
   FOR UPDATE OF a SKIP LOCKED
   LIMIT 1
 )
-UPDATE attempts SET stage = 'generating', updated_at = now()
+UPDATE attempts SET stage = 'specifying', updated_at = now()
 WHERE id = (SELECT id FROM next)
 RETURNING id, project_id, name, prompt, stage, logs, error, deployment,
-          work_item_id, origin_stage_id, created_at, updated_at
+          work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
 "#;
 
 impl fmt::Debug for PostgresStore {
@@ -1150,8 +1151,8 @@ impl Store for PostgresStore {
         sqlx::query(
             "INSERT INTO attempts
              (id, project_id, name, prompt, stage, logs, error, deployment,
-              work_item_id, origin_stage_id, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+              work_item_id, origin_stage_id, discovery_revision, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(attempt.id)
         .bind(attempt.project_id)
@@ -1163,6 +1164,7 @@ impl Store for PostgresStore {
         .bind(attempt.deployment.as_ref().map(Json))
         .bind(attempt.work_item_id)
         .bind(attempt.origin_stage_id)
+        .bind(attempt.discovery_revision)
         .bind(attempt.created_at)
         .bind(attempt.updated_at)
         .execute(&mut *tx)
@@ -1181,7 +1183,7 @@ impl Store for PostgresStore {
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
         let row = sqlx::query(
             "SELECT a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
-                    a.deployment, a.work_item_id, a.origin_stage_id, a.created_at,
+                    a.deployment, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.created_at,
                     a.updated_at
              FROM attempts a JOIN projects p ON p.id = a.project_id
              WHERE a.id = $1 AND p.deleted_at IS NULL",
@@ -1196,7 +1198,7 @@ impl Store for PostgresStore {
     async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>> {
         let rows = sqlx::query(
             "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
-                    work_item_id, origin_stage_id, created_at, updated_at
+                    work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
              FROM attempts WHERE project_id = $1 ORDER BY seq DESC",
         )
         .bind(project)
@@ -1211,8 +1213,8 @@ impl Store for PostgresStore {
             "UPDATE attempts
              SET name = $1, prompt = $2, stage = $3, logs = $4, error = $5,
                  deployment = $6, work_item_id = $7, origin_stage_id = $8,
-                 updated_at = $9
-             WHERE id = $10",
+                 discovery_revision = $9, updated_at = $10
+             WHERE id = $11",
         )
         .bind(&attempt.name)
         .bind(&attempt.prompt)
@@ -1222,6 +1224,7 @@ impl Store for PostgresStore {
         .bind(attempt.deployment.as_ref().map(Json))
         .bind(attempt.work_item_id)
         .bind(attempt.origin_stage_id)
+        .bind(attempt.discovery_revision)
         .bind(attempt.updated_at)
         .bind(attempt.id)
         .execute(&self.pool)
@@ -1255,9 +1258,9 @@ impl Store for PostgresStore {
                  logs = logs || jsonb_build_array(
                    jsonb_build_object('at', $2::text, 'message', $3::text)),
                  updated_at = $4
-             WHERE stage IN ('generating', 'building', 'deploying')
+             WHERE stage IN ('specifying', 'generating', 'building', 'deploying')
              RETURNING id, project_id, name, prompt, stage, logs, error, deployment,
-                       work_item_id, origin_stage_id, created_at, updated_at",
+                       work_item_id, origin_stage_id, discovery_revision, created_at, updated_at",
         )
         .bind(reason)
         .bind(now.to_rfc3339())
@@ -1428,7 +1431,7 @@ impl BoardStore for PostgresStore {
         let attempt_rows = sqlx::query(
             "SELECT DISTINCT ON (work_item_id)
                     a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
-                    a.deployment, a.work_item_id, a.origin_stage_id, a.created_at,
+                    a.deployment, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.created_at,
                     a.updated_at
              FROM attempts a
              WHERE a.project_id = $1 AND a.work_item_id IS NOT NULL
@@ -1494,7 +1497,7 @@ impl BoardStore for PostgresStore {
         let item = work_item_from_row(&row)?;
         let attempts = sqlx::query(
             "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
-                    work_item_id, origin_stage_id, created_at, updated_at
+                    work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
              FROM attempts WHERE work_item_id = $1 ORDER BY seq DESC",
         )
         .bind(item.id)
@@ -1596,7 +1599,7 @@ impl BoardStore for PostgresStore {
         let active: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM attempts
              WHERE work_item_id = $1
-               AND stage IN ('queued', 'generating', 'building', 'deploying')
+               AND stage IN ('queued', 'specifying', 'generating', 'building', 'deploying')
              LIMIT 1",
         )
         .bind(item)
@@ -1716,10 +1719,10 @@ impl BoardStore for PostgresStore {
     async fn active_attempt(&self, item: WorkItemId) -> Result<Option<Attempt>> {
         let row = sqlx::query(
             "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
-                    work_item_id, origin_stage_id, created_at, updated_at
+                    work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
              FROM attempts
              WHERE work_item_id = $1
-               AND stage IN ('queued', 'generating', 'building', 'deploying')
+               AND stage IN ('queued', 'specifying', 'generating', 'building', 'deploying')
              ORDER BY seq DESC LIMIT 1",
         )
         .bind(item)
@@ -2463,6 +2466,7 @@ fn attempt_from_row(row: &PgRow) -> Result<Attempt> {
         deployment: deployment.map(|json| json.0),
         work_item_id: row.try_get("work_item_id").map_err(db_err)?,
         origin_stage_id: row.try_get("origin_stage_id").map_err(db_err)?,
+        discovery_revision: row.try_get("discovery_revision").map_err(db_err)?,
         created_at: row
             .try_get::<DateTime<Utc>, _>("created_at")
             .map_err(db_err)?,
@@ -3036,7 +3040,7 @@ mod tests {
 
         let claimed = store.claim_next_attempt().await.unwrap().unwrap();
         assert_eq!(claimed.id, first.id);
-        assert_eq!(claimed.stage, Stage::Generating);
+        assert_eq!(claimed.stage, Stage::Specifying);
 
         // The project is busy now, so the second stays queued.
         assert!(store.claim_next_attempt().await.unwrap().is_none());

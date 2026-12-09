@@ -884,7 +884,12 @@ impl Factory {
             return Err(Error::InvalidRequest("prompt must not be empty".into()));
         }
         let project = self.get_project(project_id).await?;
-        let attempt = Attempt::new(&project, prompt);
+        let mut attempt = Attempt::new(&project, prompt);
+        let revision = self
+            .store
+            .create_discovery_revision(project_id, "system")
+            .await?;
+        attempt.discovery_revision = Some(revision.counter);
         self.store.insert_attempt(attempt.clone()).await?;
         self.publish(Event::AttemptQueued(attempt.clone()));
         tracing::info!(attempt = %attempt.id, project = %project_id, "attempt queued");
@@ -1715,6 +1720,11 @@ impl Factory {
         let mut attempt = Attempt::new(project, prompt);
         attempt.work_item_id = Some(item.id);
         attempt.origin_stage_id = Some(item.board_stage_id);
+        let revision = self
+            .store
+            .create_discovery_revision(project.id, "system")
+            .await?;
+        attempt.discovery_revision = Some(revision.counter);
         if let Err(err) = self.store.insert_attempt(attempt.clone()).await {
             return match err {
                 Error::Store(message) if message.contains("constraint") => Err(Error::Conflict(
@@ -1878,13 +1888,15 @@ impl Factory {
         }
 
         let generated = async {
+            self.transition(attempt, Stage::Specifying, "specifying product intent")
+                .await?;
+            self.repository.checkout(project, &worktree).await?;
             self.transition(
                 attempt,
                 Stage::Generating,
                 format!("generating with `{}` agent", self.agent.name()),
             )
             .await?;
-            self.repository.checkout(project, &worktree).await?;
             let request = GenerationRequest {
                 prompt: attempt.prompt.clone(),
                 name: Some(attempt.name.clone()),
@@ -2935,6 +2947,7 @@ mod tests {
 
         let messages: Vec<&str> = attempt.logs.iter().map(|l| l.message.as_str()).collect();
         for expected in [
+            "specifying product intent",
             "generating with `fake` agent",
             "building with `fake`",
             "deploying with `fake`",
@@ -2974,6 +2987,122 @@ mod tests {
         assert_eq!(h.agent.calls(), 0);
         assert_eq!(h.builder.calls(), 0);
         assert_eq!(h.deployer.staged(), Vec::<AttemptId>::new());
+        let messages: Vec<_> = attempt
+            .logs
+            .iter()
+            .map(|line| line.message.as_str())
+            .collect();
+        assert!(messages.contains(&"specifying product intent"));
+        assert!(!messages
+            .iter()
+            .any(|message| message.starts_with("generating with")));
+        assert!(!messages
+            .iter()
+            .any(|message| message.starts_with("building with")));
+        assert!(!messages
+            .iter()
+            .any(|message| message.starts_with("deploying with")));
+    }
+
+    #[tokio::test]
+    async fn attempt_pins_an_empty_discovery_revision_before_later_edits() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        assert_eq!(submitted.discovery_revision, Some(1));
+        let pinned = h
+            .factory
+            .get_discovery_revision(project.id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pinned.snapshot.roster.is_empty());
+        assert!(pinned.snapshot.stories.is_empty());
+        assert!(pinned.snapshot.jobs.is_empty());
+        h.factory
+            .create_job(
+                project.id,
+                crate::domain::JobContent {
+                    persona_id: None,
+                    situation: "a customer visits".into(),
+                    motivation: "find a drink".into(),
+                    outcome: "place an order".into(),
+                    workaround: None,
+                },
+                "member",
+            )
+            .await
+            .unwrap();
+        let still_pinned = h
+            .factory
+            .get_discovery_revision(project.id, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(still_pinned.snapshot.jobs.is_empty());
+        assert_eq!(
+            h.store
+                .get_attempt(submitted.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .discovery_revision,
+            Some(1)
+        );
+        let persona = h
+            .factory
+            .create_persona(
+                h.project_org_id,
+                crate::domain::PersonaContent {
+                    name: "Alex".into(),
+                    role: "shop owner".into(),
+                    goals: vec!["sell more".into()],
+                    pains: vec![],
+                    constraints: vec![],
+                },
+                "member",
+                crate::domain::Origin::Human,
+            )
+            .await
+            .unwrap();
+        h.factory
+            .attach_persona(project.id, persona.id, Some(1))
+            .await
+            .unwrap();
+        let with_persona = h
+            .factory
+            .submit_attempt(project.id, "another page")
+            .await
+            .unwrap();
+        assert_eq!(with_persona.discovery_revision, Some(2));
+        h.factory
+            .update_persona(
+                h.project_org_id,
+                persona.id,
+                1,
+                crate::domain::PersonaContent {
+                    name: "Alex".into(),
+                    role: "updated role".into(),
+                    goals: vec!["sell more".into()],
+                    pains: vec![],
+                    constraints: vec![],
+                },
+                "member",
+            )
+            .await
+            .unwrap();
+        let pinned = h
+            .factory
+            .get_discovery_revision(project.id, 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pinned.snapshot.roster[0].persona_version, 1);
+        assert_eq!(pinned.snapshot.roster[0].persona.role, "shop owner");
     }
 
     #[tokio::test]
@@ -3358,6 +3487,7 @@ mod tests {
         assert_eq!(
             stages,
             vec![
+                Stage::Specifying,
                 Stage::Generating,
                 Stage::Building,
                 Stage::Deploying,

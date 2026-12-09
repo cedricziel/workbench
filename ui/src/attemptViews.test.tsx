@@ -5,6 +5,7 @@ import { StatusBadge, stageRole } from "./AttemptViews";
 describe("StatusBadge", () => {
   it.each([
     ["queued", "queued"],
+    ["specifying", "running"],
     ["generating", "running"],
     ["building", "running"],
     ["deploying", "running"],
