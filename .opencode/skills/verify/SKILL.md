@@ -172,7 +172,7 @@ git -C "$BARE" show-ref --verify --quiet "refs/heads/attempt/$ATTEMPT_ID"
 ! git -C "$BARE" for-each-ref --format='%(refname)' | grep -v -e '^refs/heads/main$' -e '^refs/heads/attempt/'
 git -C "$BARE" show "attempt/$ATTEMPT_ID:index.html" | grep -q "smoke test page"
 git -C "$BARE" show "attempt/$ATTEMPT_ID:SPEC.md" \
-  | python3 -c 'import sys; spec=sys.stdin.read(); assert "## Product intent" in spec; assert "Revision: " + sys.argv[1] in spec; assert "Smoke customer" in spec; assert "Browse the menu" in spec' "$ATTEMPT_REVISION"
+  | python3 -c 'import sys; spec=sys.stdin.read(); assert "## Product intent" in spec; assert "Revision: " + sys.argv[1] in spec; assert "Smoke customer" in spec; assert "Browse the menu" in spec; assert spec.count("## Product intent") == 1; assert spec.index("## Product intent") < spec.index("\n## Requirements\n")' "$ATTEMPT_REVISION"
 ATTEMPT_RESULT=$(curl -fsS "http://127.0.0.1:$PORT/api/attempts/$ATTEMPT_ID")
 printf '%s' "$ATTEMPT_RESULT" | python3 -c 'import json,sys; a=json.load(sys.stdin); assert a["stage"] == "deployed" and a["discovery_revision"] == int(sys.argv[1]), a' "$ATTEMPT_REVISION"
 
