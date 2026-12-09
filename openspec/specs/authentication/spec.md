@@ -226,8 +226,8 @@ Webhook routes SHALL remain signature-authenticated in both auth modes.
 #### Scenario: API request without a credential
 
 - **WHEN** a client calls `GET /api/orgs` without a cookie or bearer token
-- **THEN** the response is `401` with a JSON `error` and `WWW-Authenticate:
-  Bearer`
+- **THEN** the response is `401` with a JSON `error` and
+  `WWW-Authenticate: Bearer`
 - **AND** no org data is returned
 
 #### Scenario: Console redirects to login
@@ -248,6 +248,7 @@ Webhook routes SHALL remain signature-authenticated in both auth modes.
 - **THEN** the response is `401` with a JSON `error` and
   `WWW-Authenticate: Bearer`
 - **AND** the response has no `Location` header
+- **AND** the request does not reach the collector
 
 #### Scenario: Health remains public
 
