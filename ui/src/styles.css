@@ -672,6 +672,7 @@ main {
 }
 
 .stage.queued,
+.stage.specifying,
 .stage.generating,
 .stage.building,
 .stage.deploying {

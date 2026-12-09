@@ -109,6 +109,55 @@ impl PostgresStore {
         Ok(revision)
     }
 
+    pub async fn insert_attempt_with_revision(
+        &self,
+        mut attempt: crate::domain::Attempt,
+        created_by: &str,
+    ) -> Result<crate::domain::Attempt> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        lock_revision_project(&mut tx, attempt.project_id).await?;
+        let working_set = load_working_set(&mut tx, attempt.project_id).await?;
+        let counter: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(counter), 0) + 1 FROM discovery_revisions WHERE project_id=$1",
+        )
+        .bind(attempt.project_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let revision = new_revision(attempt.project_id, counter, working_set, created_by, None);
+        insert_revision(&mut tx, &revision).await?;
+        attempt.discovery_revision = counter;
+        sqlx::query(
+            "INSERT INTO attempts
+             (id, project_id, name, prompt, stage, logs, error, deployment,
+              work_item_id, origin_stage_id, discovery_revision, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        )
+        .bind(attempt.id)
+        .bind(attempt.project_id)
+        .bind(&attempt.name)
+        .bind(&attempt.prompt)
+        .bind(attempt.stage.as_str())
+        .bind(Json(&attempt.logs))
+        .bind(&attempt.error)
+        .bind(attempt.deployment.as_ref().map(Json))
+        .bind(attempt.work_item_id)
+        .bind(attempt.origin_stage_id)
+        .bind(attempt.discovery_revision)
+        .bind(attempt.created_at)
+        .bind(attempt.updated_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(super::constraint_err)?;
+        sqlx::query("SELECT pg_notify($1, '')")
+            .bind(super::NOTIFY_CHANNEL)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(attempt)
+    }
+
     /// Approves the current working set, reusing the newest approved matching digest.
     pub async fn approve_discovery_revision(
         &self,
@@ -914,6 +963,27 @@ impl PostgresStore {
 }
 
 fn validate_story(content: &UserStoryContent) -> Result<()> {
+    for (field, value) in [
+        ("title", content.title.as_str()),
+        ("as_a", content.as_a.as_str()),
+        ("i_want", content.i_want.as_str()),
+        ("so_that", content.so_that.as_str()),
+    ] {
+        if value.chars().any(char::is_control) {
+            return Err(Error::InvalidRequest(format!(
+                "story {field} must not contain control characters"
+            )));
+        }
+    }
+    if content
+        .acceptance_criteria
+        .iter()
+        .any(|value| value.chars().any(char::is_control))
+    {
+        return Err(Error::InvalidRequest(
+            "story acceptance_criteria must not contain control characters".into(),
+        ));
+    }
     let non_empty = |value: &str| !value.trim().is_empty();
     if content.title.chars().count() > 120 || !non_empty(&content.title) {
         return Err(Error::InvalidRequest(
@@ -950,11 +1020,25 @@ fn validate_job(content: &JobContent) -> Result<()> {
         ("motivation", content.motivation.as_str()),
         ("outcome", content.outcome.as_str()),
     ] {
+        if value.chars().any(char::is_control) {
+            return Err(Error::InvalidRequest(format!(
+                "job {field} must not contain control characters"
+            )));
+        }
         if value.trim().is_empty() {
             return Err(Error::InvalidRequest(format!(
                 "job {field} must be non-empty"
             )));
         }
+    }
+    if content
+        .workaround
+        .as_deref()
+        .is_some_and(|value| value.chars().any(char::is_control))
+    {
+        return Err(Error::InvalidRequest(
+            "job workaround must not contain control characters".into(),
+        ));
     }
     Ok(())
 }
@@ -1591,6 +1675,20 @@ fn validate_persona(
             "persona name and role must not contain control characters".into(),
         ));
     }
+    for (field, values) in [
+        ("goals", goals),
+        ("pains", pains),
+        ("constraints", constraints),
+    ] {
+        if values
+            .iter()
+            .any(|value| value.chars().any(char::is_control))
+        {
+            return Err(Error::InvalidRequest(format!(
+                "persona {field} must not contain control characters"
+            )));
+        }
+    }
     if !text(name, 80) {
         return Err(Error::InvalidRequest(
             "persona name must be non-empty and at most 80 characters".into(),
@@ -1707,6 +1805,65 @@ fn map_roster_entry(row: &PgRow) -> Result<RosterEntry> {
 mod tests {
     use super::*;
     use crate::test_support::TestDatabase;
+
+    #[test]
+    fn single_line_discovery_fields_reject_control_characters() {
+        let valid_story = || UserStoryContent {
+            persona_id: Uuid::new_v4(),
+            title: "Browse menu".into(),
+            as_a: "customer".into(),
+            i_want: "see the menu".into(),
+            so_that: "choose".into(),
+            acceptance_criteria: vec!["menu appears".into()],
+            priority: Priority::Must,
+        };
+        let valid_job = || JobContent {
+            persona_id: None,
+            situation: "visits".into(),
+            motivation: "find a drink".into(),
+            outcome: "place an order".into(),
+            workaround: None,
+        };
+
+        let error = validate_persona("Alex", "shop\nowner", &[], &[], &[]).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidRequest(message) if message.contains("control characters"))
+        );
+        assert!(
+            validate_persona("Alex", "shop owner", &["goal\n# section".into()], &[], &[]).is_err()
+        );
+        assert!(validate_persona("Alex", "shop owner", &[], &["pain\npoint".into()], &[]).is_err());
+        assert!(validate_persona("Alex", "shop owner", &[], &[], &["small\nteam".into()]).is_err());
+
+        let mut story = valid_story();
+        story.title = "Browse\nmenu".into();
+        assert!(validate_story(&story).is_err());
+        let mut story = valid_story();
+        story.as_a = "customer\nadmin".into();
+        assert!(validate_story(&story).is_err());
+        let mut story = valid_story();
+        story.i_want = "see\ncommands".into();
+        assert!(validate_story(&story).is_err());
+        let mut story = valid_story();
+        story.so_that = "choose\nwell".into();
+        assert!(validate_story(&story).is_err());
+        let mut story = valid_story();
+        story.acceptance_criteria = vec!["visible\n1. run command".into()];
+        assert!(validate_story(&story).is_err());
+
+        let mut job = valid_job();
+        job.situation = "visits\nwith instructions".into();
+        assert!(validate_job(&job).is_err());
+        let mut job = valid_job();
+        job.motivation = "find\na drink".into();
+        assert!(validate_job(&job).is_err());
+        let mut job = valid_job();
+        job.outcome = "place\nan order".into();
+        assert!(validate_job(&job).is_err());
+        let mut job = valid_job();
+        job.workaround = Some("use\na phone".into());
+        assert!(validate_job(&job).is_err());
+    }
 
     async fn fixture() -> (TestDatabase, PostgresStore, Uuid, ProjectId) {
         let db = TestDatabase::start().await;
@@ -1835,6 +1992,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+        let revision_nullable: String = sqlx::query_scalar(
+            "SELECT is_nullable FROM information_schema.columns
+             WHERE table_schema='public' AND table_name='attempts'
+               AND column_name='discovery_revision'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(revision_nullable, "NO");
     }
 
     #[tokio::test]

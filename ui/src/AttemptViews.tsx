@@ -102,6 +102,7 @@ export type StageRole = "queued" | "running" | "failed" | "deployed";
 
 const STAGE_ROLES: Record<string, StageRole> = {
   queued: "queued",
+  specifying: "running",
   generating: "running",
   building: "running",
   deploying: "running",

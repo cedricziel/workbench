@@ -16,6 +16,7 @@ export type Attempt = {
   deployment?: Deployment | null;
   work_item_id?: string | null;
   origin_stage_id?: string | null;
+  discovery_revision: number;
   created_at?: string;
   updated_at?: string;
 };

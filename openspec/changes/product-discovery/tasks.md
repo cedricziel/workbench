@@ -32,9 +32,9 @@
 
 ## 3. Specifying stage and render (PR 3)
 
-- [ ] 3.1 Add the `Specifying` stage to `Stage` and the pipeline, between `Queued` and `Generating`, appending a log line and updating `updated_at`; verify tests cover the transition order and a failure keeping later stages out of the log.
-- [ ] 3.2 Snapshot the working set and set `discovery_revision` when the attempt is created, so the submit response carries the counter; verify tests cover a pinned revision, an empty working set, and the field surviving a later working-set edit.
-- [ ] 3.3 Implement the deterministic `## Product intent` renderer with total ordering, numbered criteria, the approval line and the empty-set line; verify a golden test asserts the exact block for a fixture revision and that two renders are byte-identical.
+- [x] 3.1 Add the `Specifying` stage to `Stage` and the pipeline, between `Queued` and `Generating`, appending a log line and updating `updated_at`; verify tests cover the transition order and a failure keeping later stages out of the log.
+- [x] 3.2 Snapshot the working set and set `discovery_revision` when the attempt is created, so the submit response carries the counter; verify tests cover a pinned revision, an empty working set, and the field surviving a later working-set edit.
+- [x] 3.3 Implement the deterministic `## Product intent` renderer with total ordering, numbered criteria, the approval line and the empty-set line; verify a golden test asserts the exact block for a fixture revision and that two renders are byte-identical.
 - [ ] 3.4 Add the `SpecWriter` port and an adapter with its own prompt that turns the pinned revision plus the request into the remainder of `SPEC.md`; verify a mock adapter test covers success and a model failure failing the attempt at `specifying`.
 - [ ] 3.5 Write `SPEC.md` to the working tree and commit it through the `Repository` port before generation; verify an integration test asserts the file exists in the tree the agent receives and is committed.
 - [ ] 3.6 Update the `verify` skill with a discovery smoke test: create a persona, attach it, create a story, start an attempt, inspect `SPEC.md` and the attempt's revision; verify the skill runs end to end against a local instance.

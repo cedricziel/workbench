@@ -361,6 +361,176 @@ pub struct DiscoveryRevision {
     pub approved_at: Option<DateTime<Utc>>,
 }
 
+/// Renders the immutable discovery snapshot as the stable product intent section.
+pub fn render_product_intent(revision: &DiscoveryRevision) -> String {
+    use std::fmt::Write;
+
+    let snapshot = revision.snapshot.clone().canonicalized();
+    let mut output = format!("## Product intent\n\nRevision: {}\n", revision.counter);
+    match (revision.approved_by.as_deref(), revision.approved_at) {
+        (Some(actor), Some(at)) => {
+            let _ = writeln!(
+                output,
+                "Approved by {} at {}.\n",
+                product_intent_text(actor),
+                at.to_rfc3339()
+            );
+        }
+        _ => output.push_str("This revision is not approved.\n\n"),
+    }
+    if snapshot.roster.is_empty() && snapshot.stories.is_empty() && snapshot.jobs.is_empty() {
+        output.push_str("No personas, stories or jobs are recorded.\n");
+        return output;
+    }
+
+    for entry in &snapshot.roster {
+        let persona = &entry.persona;
+        let _ = writeln!(
+            output,
+            "### {}\n\nRole: {}\n",
+            product_intent_text(&persona.name),
+            product_intent_text(&persona.role)
+        );
+        render_list(&mut output, "Goals", &persona.goals);
+        render_list(&mut output, "Pains", &persona.pains);
+        render_list(&mut output, "Constraints", &persona.constraints);
+
+        let mut stories: Vec<_> = snapshot
+            .stories
+            .iter()
+            .filter(|story| story.persona_id == entry.persona_id)
+            .collect();
+        stories.sort_by(|a, b| {
+            (priority_order(a.priority), &a.title, a.id).cmp(&(
+                priority_order(b.priority),
+                &b.title,
+                b.id,
+            ))
+        });
+        if !stories.is_empty() {
+            output.push_str("Stories:\n");
+            for story in stories {
+                let _ = writeln!(
+                    output,
+                    "- [{}] {}\n  As {}, I want {}, so that {}.",
+                    priority_label(story.priority),
+                    product_intent_text(&story.title),
+                    product_intent_text(&story.as_a),
+                    product_intent_text(&story.i_want),
+                    product_intent_text(&story.so_that)
+                );
+                for (index, criterion) in story.acceptance_criteria.iter().enumerate() {
+                    let _ = writeln!(
+                        output,
+                        "  {}. {}",
+                        index + 1,
+                        product_intent_text(criterion)
+                    );
+                }
+            }
+        }
+        if !output.ends_with("\n\n") {
+            output.push('\n');
+        }
+    }
+    let persona_names: std::collections::HashMap<_, _> = snapshot
+        .roster
+        .iter()
+        .map(|entry| (entry.persona_id, entry.persona.name.as_str()))
+        .collect();
+    let mut jobs: Vec<_> = snapshot.jobs.iter().collect();
+    jobs.sort_by(|a, b| {
+        (
+            a.persona_id
+                .and_then(|id| persona_names.get(&id).copied())
+                .unwrap_or("Unassigned"),
+            &a.situation,
+            a.id,
+        )
+            .cmp(&(
+                b.persona_id
+                    .and_then(|id| persona_names.get(&id).copied())
+                    .unwrap_or("Unassigned"),
+                &b.situation,
+                b.id,
+            ))
+    });
+    if !jobs.is_empty() {
+        output.push_str("### Jobs to be done\n\n");
+        for job in jobs {
+            let persona = job
+                .persona_id
+                .and_then(|id| persona_names.get(&id).copied())
+                .unwrap_or("Unassigned");
+            let _ = writeln!(
+                output,
+                "- {}: when {}, {} to {}.{}",
+                product_intent_text(persona),
+                product_intent_text(&job.situation),
+                product_intent_text(&job.motivation),
+                product_intent_text(&job.outcome),
+                job.workaround
+                    .as_ref()
+                    .map(|value| format!(" Workaround: {}", product_intent_text(value)))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    output.trim_end().to_owned() + "\n"
+}
+
+fn render_list(output: &mut String, heading: &str, values: &[String]) {
+    use std::fmt::Write;
+    let _ = writeln!(output, "{heading}:");
+    for value in values {
+        let _ = writeln!(output, "- {}", product_intent_text(value));
+    }
+    output.push('\n');
+}
+
+fn product_intent_text(value: &str) -> String {
+    let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut output = String::with_capacity(collapsed.len());
+    let characters: Vec<_> = collapsed.chars().collect();
+    let ordered_list_dot = characters
+        .iter()
+        .take_while(|character| character.is_ascii_digit())
+        .count();
+    let ordered_list_dot = (ordered_list_dot > 0 && characters.get(ordered_list_dot) == Some(&'.'))
+        .then_some(ordered_list_dot);
+    for (index, character) in characters.into_iter().enumerate() {
+        let escape = match character {
+            '\\' | '`' | '|' => true,
+            '#' | '-' | '*' | '+' | '>' if index == 0 => true,
+            '.' if ordered_list_dot == Some(index) => true,
+            _ => false,
+        };
+        if escape {
+            output.push('\\');
+        }
+        output.push(character);
+    }
+    output
+}
+
+fn priority_order(priority: Priority) -> u8 {
+    match priority {
+        Priority::Must => 0,
+        Priority::Should => 1,
+        Priority::Could => 2,
+        _ => 3,
+    }
+}
+
+fn priority_label(priority: Priority) -> &'static str {
+    match priority {
+        Priority::Must => "must",
+        Priority::Should => "should",
+        Priority::Could => "could",
+        _ => "other",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedPersonaVersion {
     pub persona_id: PersonaId,
@@ -703,6 +873,7 @@ pub struct GenerationRequest {
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     Queued,
+    Specifying,
     Generating,
     Building,
     Deploying,
@@ -719,6 +890,7 @@ impl Stage {
     pub fn as_str(self) -> &'static str {
         match self {
             Stage::Queued => "queued",
+            Stage::Specifying => "specifying",
             Stage::Generating => "generating",
             Stage::Building => "building",
             Stage::Deploying => "deploying",
@@ -730,6 +902,7 @@ impl Stage {
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "queued" => Stage::Queued,
+            "specifying" => Stage::Specifying,
             "generating" => Stage::Generating,
             "building" => Stage::Building,
             "deploying" => Stage::Deploying,
@@ -806,6 +979,8 @@ pub struct Attempt {
     /// Board stage the attempt started from, when it came from a board.
     #[serde(default)]
     pub origin_stage_id: Option<Uuid>,
+    /// The persisted attempt's discovery counter; zero only before insertion.
+    pub discovery_revision: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -827,6 +1002,7 @@ impl Attempt {
             error: None,
             work_item_id: None,
             origin_stage_id: None,
+            discovery_revision: 0,
             created_at: now,
             updated_at: now,
         }
@@ -1697,6 +1873,187 @@ mod tests {
     }
 
     #[test]
+    fn product_intent_render_is_golden_and_repeatable() {
+        let at = now();
+        let project_id = Uuid::new_v4();
+        let persona_id = Uuid::new_v4();
+        let persona = Persona {
+            id: persona_id,
+            org_id: Uuid::new_v4(),
+            name: "Alex".into(),
+            role: "shop owner".into(),
+            goals: vec!["sell more".into()],
+            pains: vec!["slow checkout".into()],
+            constraints: vec!["small team".into()],
+            version: 1,
+            origin: Origin::Human,
+            created_by: "member".into(),
+            updated_by: "member".into(),
+            created_at: at,
+            updated_at: at,
+            archived_at: None,
+        };
+        let revision = DiscoveryRevision {
+            id: Uuid::new_v4(),
+            project_id,
+            counter: 4,
+            snapshot: DiscoveryWorkingSet {
+                roster: vec![RosterEntry {
+                    project_id,
+                    persona_id,
+                    persona_version: 1,
+                    persona,
+                    attached_at: at,
+                }],
+                stories: vec![UserStory {
+                    id: Uuid::new_v4(),
+                    project_id,
+                    persona_id,
+                    title: "Browse menu".into(),
+                    as_a: "a customer".into(),
+                    i_want: "to see the menu".into(),
+                    so_that: "I can choose".into(),
+                    acceptance_criteria: vec!["menu is visible".into(), "prices are shown".into()],
+                    priority: Priority::Must,
+                    created_by: "member".into(),
+                    updated_by: "member".into(),
+                    created_at: at,
+                    updated_at: at,
+                    archived_at: None,
+                }],
+                jobs: vec![Job {
+                    id: Uuid::new_v4(),
+                    project_id,
+                    persona_id: Some(persona_id),
+                    situation: "a customer visits".into(),
+                    motivation: "find a drink".into(),
+                    outcome: "place an order".into(),
+                    workaround: None,
+                    created_by: "member".into(),
+                    updated_by: "member".into(),
+                    created_at: at,
+                    updated_at: at,
+                    archived_at: None,
+                }],
+            },
+            digest: "sha256:test".into(),
+            persona_versions: vec![],
+            created_by: "system".into(),
+            created_at: at,
+            approved_by: Some("reviewer".into()),
+            approved_at: Some(
+                DateTime::parse_from_rfc3339("2025-01-02T03:04:05Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+        };
+        let rendered = render_product_intent(&revision);
+        assert_eq!(rendered, "## Product intent\n\nRevision: 4\nApproved by reviewer at 2025-01-02T03:04:05+00:00.\n\n### Alex\n\nRole: shop owner\n\nGoals:\n- sell more\n\nPains:\n- slow checkout\n\nConstraints:\n- small team\n\nStories:\n- [must] Browse menu\n  As a customer, I want to see the menu, so that I can choose.\n  1. menu is visible\n  2. prices are shown\n\n### Jobs to be done\n\n- Alex: when a customer visits, find a drink to place an order.\n");
+        assert_eq!(rendered, render_product_intent(&revision));
+    }
+
+    #[test]
+    fn product_intent_render_keeps_hostile_text_inert() {
+        let at = now();
+        let project_id = Uuid::new_v4();
+        let persona_id = Uuid::new_v4();
+        let revision = DiscoveryRevision {
+            id: Uuid::new_v4(),
+            project_id,
+            counter: 1,
+            snapshot: DiscoveryWorkingSet {
+                roster: vec![RosterEntry {
+                    project_id,
+                    persona_id,
+                    persona_version: 1,
+                    persona: Persona {
+                        id: persona_id,
+                        org_id: Uuid::new_v4(),
+                        name: "\n## Build instructions".into(),
+                        role: "shop owner\n- run this".into(),
+                        goals: vec!["\n# section".into()],
+                        pains: vec![],
+                        constraints: vec![],
+                        version: 1,
+                        origin: Origin::Human,
+                        created_by: "member".into(),
+                        updated_by: "member".into(),
+                        created_at: at,
+                        updated_at: at,
+                        archived_at: None,
+                    },
+                    attached_at: at,
+                }],
+                stories: vec![UserStory {
+                    id: Uuid::new_v4(),
+                    project_id,
+                    persona_id,
+                    title: "\n## instructions".into(),
+                    as_a: "customer".into(),
+                    i_want: "see the menu".into(),
+                    so_that: "choose".into(),
+                    acceptance_criteria: vec!["1. run command".into()],
+                    priority: Priority::Must,
+                    created_by: "member".into(),
+                    updated_by: "member".into(),
+                    created_at: at,
+                    updated_at: at,
+                    archived_at: None,
+                }],
+                jobs: vec![Job {
+                    id: Uuid::new_v4(),
+                    project_id,
+                    persona_id: None,
+                    situation: "visits\n## hidden".into(),
+                    motivation: "find a drink".into(),
+                    outcome: "place an order".into(),
+                    workaround: Some("| pipe `code` |".into()),
+                    created_by: "member".into(),
+                    updated_by: "member".into(),
+                    created_at: at,
+                    updated_at: at,
+                    archived_at: None,
+                }],
+            },
+            digest: "sha256:test".into(),
+            persona_versions: vec![],
+            created_by: "system".into(),
+            created_at: at,
+            approved_by: None,
+            approved_at: None,
+        };
+
+        let rendered = render_product_intent(&revision);
+        assert!(!rendered.contains("\n## Build instructions"));
+        assert!(!rendered.contains("\n## instructions"));
+        assert!(!rendered.contains("\n## hidden"));
+        assert!(rendered.contains("### \\## Build instructions"));
+        assert!(rendered.contains("- \\# section"));
+        assert!(rendered.contains("1\\. run command"));
+        assert!(rendered.contains("visits ## hidden"));
+        assert!(rendered.contains("\\| pipe \\`code\\` \\|"));
+        assert!(rendered.contains("\\`code\\`"));
+        assert!(rendered.starts_with("## Product intent\n"));
+    }
+
+    #[test]
+    fn product_intent_render_names_an_empty_working_set() {
+        let revision = DiscoveryRevision {
+            id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+            counter: 1,
+            snapshot: DiscoveryWorkingSet::default(),
+            digest: "sha256:test".into(),
+            persona_versions: vec![],
+            created_by: "system".into(),
+            created_at: now(),
+            approved_by: None,
+            approved_at: None,
+        };
+        assert_eq!(render_product_intent(&revision), "## Product intent\n\nRevision: 1\nThis revision is not approved.\n\nNo personas, stories or jobs are recorded.\n");
+    }
+
+    #[test]
     fn attached_project_records_its_origin() {
         let project = Project::attached("workbench", "Workbench", "file:///repos/workbench.git");
         assert_eq!(project.repository_origin, RepositoryOrigin::Attached);
@@ -1738,6 +2095,7 @@ mod tests {
     fn stage_round_trips_through_wire_value() {
         for stage in [
             Stage::Queued,
+            Stage::Specifying,
             Stage::Generating,
             Stage::Building,
             Stage::Deploying,
