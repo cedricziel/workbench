@@ -1098,6 +1098,113 @@ pre {
   margin: 0 auto;
 }
 
+.decision-inbox {
+  max-width: 76rem;
+  margin: 0 auto;
+}
+.decision-section {
+  margin: 1.4rem 0;
+}
+.decision-section h3 {
+  text-transform: capitalize;
+}
+.decision-list {
+  list-style: none;
+  padding: 0;
+  margin: 0.5rem 0 1rem;
+  display: grid;
+  gap: 0.45rem;
+}
+.decision-row-wrap {
+  display: flex;
+  align-items: stretch;
+  gap: 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  background: var(--panel);
+  padding: 0.55rem;
+}
+.decision-select {
+  display: flex;
+  align-items: center;
+  padding: 0 0.35rem;
+}
+.decision-row {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: var(--fg);
+  cursor: pointer;
+}
+.decision-row span,
+.decision-row small {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+.changed-marker,
+.decision-kind {
+  display: inline-block;
+  border-radius: var(--r-pill);
+  padding: 0.08rem 0.4rem;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.72rem;
+}
+.decision-detail {
+  max-width: 56rem;
+}
+.decision-detail h3 {
+  margin-top: 1.2rem;
+}
+.decision-evidence {
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  padding: 0.65rem;
+  margin: 0.5rem 0;
+}
+.decision-evidence time {
+  margin-left: 0.7rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+.decision-evidence pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  font-size: 0.8rem;
+}
+.decision-answer {
+  display: grid;
+  gap: 0.6rem;
+  margin: 1.2rem 0;
+  padding: 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+}
+.decision-answer label:not(.field) {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.decision-answer textarea {
+  display: block;
+  width: 100%;
+  margin-top: 0.3rem;
+}
+.decision-failures {
+  color: var(--danger);
+}
+.decision-summary {
+  border-top: 1px solid var(--line);
+  margin-top: 0.8rem;
+  padding-top: 0.5rem;
+}
+
 .revision-strip {
   display: flex;
   flex-wrap: wrap;

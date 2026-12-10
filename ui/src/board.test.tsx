@@ -147,4 +147,43 @@ describe("BoardPage", () => {
     expect(screen.queryByText("Write docs")).not.toBeInTheDocument();
     expect(screen.getByText("Backlog")).toBeInTheDocument();
   });
+
+  it("marks decision cards and does not offer a start action", async () => {
+    const decisionBoard = structuredClone(board);
+    decisionBoard.stages[0].items.push({
+      ...board.stages[0].items[0],
+      id: "decision-1",
+      title: "Pick a login method",
+      decision: {
+        kind: "direction",
+        question: "Pick a login method",
+        options: [{ value: "email", label: "Email" }],
+        default_applied: null,
+        blocking: "blocks-work",
+        audience: "member",
+        answer_state: "open",
+        answer: null,
+        answered_by: null,
+        answered_at: null,
+        dedupe_key: "key",
+        previous_decision_id: null,
+      },
+    });
+    vi.mocked(getBoard).mockResolvedValue(decisionBoard);
+    vi.mocked(getWorkItem).mockImplementation(async (_projectId, itemId) => ({
+      ...(itemId === "decision-1"
+        ? decisionBoard.stages[0].items[1]
+        : decisionBoard.stages[0].items[0]),
+      attempts: [],
+    }));
+    renderBoard();
+    expect(await screen.findByText("Decision · direction")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Pick a login method"));
+    expect(
+      await screen.findByText("Decision cards cannot be started."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "start" }),
+    ).not.toBeInTheDocument();
+  });
 });

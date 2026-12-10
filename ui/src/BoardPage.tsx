@@ -34,7 +34,7 @@ const PRIORITIES: Priority[] = ["low", "normal", "high", "urgent"];
 function isActive(attempt: Attempt | null | undefined): boolean {
   return Boolean(
     attempt &&
-    ["queued", "generating", "building", "deploying"].includes(attempt.stage),
+      ["queued", "generating", "building", "deploying"].includes(attempt.stage),
   );
 }
 
@@ -52,7 +52,15 @@ function updateLatest(board: Board, attempt: Attempt): Board {
   };
 }
 
-export function BoardPage() {
+export function BoardPage({
+  focusItemId,
+  onFocused,
+  onOpenDecision,
+}: {
+  focusItemId?: string | null;
+  onFocused?: () => void;
+  onOpenDecision?: (decisionId: string) => void;
+} = {}) {
   const { projectId, projects, selectProject } = useShell();
   const { subscribe } = useLiveProjects();
   const [board, setBoard] = useState<Board | null>(null);
@@ -63,6 +71,13 @@ export function BoardPage() {
   const [assigneeFilter, setAssigneeFilter] = useState("");
 
   const project = projects.find((item) => item.id === projectId);
+  const openItem = useCallback(
+    (item: BoardItem) => {
+      if (item.decision && onOpenDecision) onOpenDecision(item.id);
+      else setSelected(item.id);
+    },
+    [onOpenDecision],
+  );
 
   const load = useCallback(async () => {
     if (!projectId) {
@@ -85,6 +100,12 @@ export function BoardPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!focusItemId) return;
+    setSelected(focusItemId);
+    onFocused?.();
+  }, [focusItemId, onFocused]);
 
   useEffect(
     () =>
@@ -206,7 +227,7 @@ export function BoardPage() {
               stages={filtered.stages}
               index={index}
               onChanged={() => void load()}
-              onOpen={setSelected}
+              onOpen={openItem}
             />
           ))}
           <div className="board-add-stage">
@@ -224,6 +245,7 @@ export function BoardPage() {
           subscribe={subscribe}
           onClose={() => setSelected(null)}
           onChanged={() => void load()}
+          onOpenDecision={onOpenDecision}
         />
       ) : null}
     </div>
@@ -243,7 +265,7 @@ function StageColumn({
   stages: BoardStageColumn[];
   index: number;
   onChanged: () => void;
-  onOpen: (id: string) => void;
+  onOpen: (item: BoardItem) => void;
 }) {
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
@@ -328,7 +350,7 @@ function StageColumn({
           <Card
             key={item.id}
             item={item}
-            onOpen={() => onOpen(item.id)}
+            onOpen={() => onOpen(item)}
             onDrop={(event) => void drop(event, position)}
           />
         ))}
@@ -362,7 +384,7 @@ function Card({
   const active = isActive(attempt);
   return (
     <article
-      className={`card ${attempt?.stage ?? "idle"}`}
+      className={`card ${item.decision ? "decision-card" : (attempt?.stage ?? "idle")}`}
       draggable
       onDragStart={(event) => {
         event.dataTransfer.setData("text/work-item", item.id);
@@ -380,7 +402,11 @@ function Card({
       }}
     >
       <div className="card-top">
-        <span className={`priority ${item.priority}`}>{item.priority}</span>
+        {item.decision ? (
+          <span className="decision-kind">Decision · {item.decision.kind}</span>
+        ) : (
+          <span className={`priority ${item.priority}`}>{item.priority}</span>
+        )}
         {attempt ? (
           <span className={`stage-badge ${attempt.stage}`}>
             {active ? <span className="spinner" aria-hidden="true" /> : null}
@@ -581,6 +607,7 @@ function CardPanel({
   subscribe,
   onClose,
   onChanged,
+  onOpenDecision,
 }: {
   projectId: string;
   slug: string;
@@ -589,6 +616,7 @@ function CardPanel({
   subscribe: ReturnType<typeof useLiveProjects>["subscribe"];
   onClose: () => void;
   onChanged: () => void;
+  onOpenDecision?: (decisionId: string) => void;
 }) {
   const [detail, setDetail] = useState<WorkItemDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -792,14 +820,55 @@ function CardPanel({
                 <button type="button" onClick={() => setEditing(true)}>
                   edit
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void start()}
-                  disabled={active}
-                >
-                  start
-                </button>
+                {!detail.decision ? (
+                  <button
+                    type="button"
+                    onClick={() => void start()}
+                    disabled={active}
+                  >
+                    start
+                  </button>
+                ) : (
+                  <span className="muted">
+                    Decision cards cannot be started.
+                  </span>
+                )}
               </div>
+              {detail.decision ? (
+                <section
+                  className="decision-summary"
+                  aria-label="Decision details"
+                >
+                  <h4>
+                    {detail.decision.kind} · {detail.decision.blocking}
+                  </h4>
+                  <p>{detail.decision.question}</p>
+                  <p>
+                    Audience: {detail.decision.audience} · Answer:{" "}
+                    {detail.decision.answer_state}
+                  </p>
+                  {detail.decision.default_applied ? (
+                    <p>Default applied: {detail.decision.default_applied}</p>
+                  ) : null}
+                  {detail.decision.options.length ? (
+                    <p>
+                      Options:{" "}
+                      {detail.decision.options
+                        .map((option) => option.label)
+                        .join(", ")}
+                    </p>
+                  ) : null}
+                  {onOpenDecision ? (
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={() => onOpenDecision(itemId)}
+                    >
+                      Open in Decision Inbox
+                    </button>
+                  ) : null}
+                </section>
+              ) : null}
               <div className="move-row">
                 <select
                   value={stageId}
