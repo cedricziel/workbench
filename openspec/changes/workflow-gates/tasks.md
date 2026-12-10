@@ -28,10 +28,10 @@ Each implementation group is one reviewable PR and should stay below 500 changed
 
 ## 4. Console policy and gate decisions (PR 4)
 
-- [ ] 4.1 Add failing console tests for org policy roles, inherited project settings, locks, and waiting attempts; verify they fail before implementation.
-- [ ] 4.2 Add org policy controls for owners and admins and project override controls for members; verify effective values and lock states render correctly.
-- [ ] 4.3 Show gate, attempt, audience, and verdict controls in the inbox and project board; verify member controls are hidden for operator-review decisions.
-- [ ] 4.4 Verify proceed and stop actions use the existing decision answer route and refresh the attempt state.
+- [x] 4.1 Add failing console tests for org policy roles, inherited project settings, locks, and waiting attempts; verify they fail before implementation.
+- [x] 4.2 Add org policy controls for owners and admins and project override controls for members; verify effective values and lock states render correctly.
+- [x] 4.3 Show gate, attempt, audience, and verdict controls in the inbox and project board; verify member controls are hidden for operator-review decisions.
+- [x] 4.4 Verify proceed and stop actions use the existing decision answer route and refresh the attempt state.
 
 ## 5. Verify flow and documentation (PR 5)
 

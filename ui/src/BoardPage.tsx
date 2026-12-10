@@ -28,13 +28,19 @@ import {
 import { AttemptList } from "./AttemptViews";
 import { useLiveProjects } from "./live";
 import { useShell } from "./shell";
+import { GateDecisionControls } from "./GateDecisionControls";
+import { gateFromQuestion } from "./workflowGates";
+import { stageLabel } from "./AttemptViews";
 
 const PRIORITIES: Priority[] = ["low", "normal", "high", "urgent"];
 
 function isActive(attempt: Attempt | null | undefined): boolean {
   return Boolean(
     attempt &&
-      ["queued", "generating", "building", "deploying"].includes(attempt.stage),
+      (["queued", "generating", "building", "deploying"].includes(
+        attempt.stage,
+      ) ||
+        attempt.stage.startsWith("awaiting_")),
   );
 }
 
@@ -56,10 +62,12 @@ export function BoardPage({
   focusItemId,
   onFocused,
   onOpenDecision,
+  role,
 }: {
   focusItemId?: string | null;
   onFocused?: () => void;
   onOpenDecision?: (decisionId: string) => void;
+  role?: string;
 } = {}) {
   const { projectId, projects, selectProject } = useShell();
   const { subscribe } = useLiveProjects();
@@ -73,7 +81,11 @@ export function BoardPage({
   const project = projects.find((item) => item.id === projectId);
   const openItem = useCallback(
     (item: BoardItem) => {
-      if (item.decision && onOpenDecision) onOpenDecision(item.id);
+      if (
+        item.decision &&
+        !gateFromQuestion(item.decision.question) &&
+        onOpenDecision
+      ) onOpenDecision(item.id);
       else setSelected(item.id);
     },
     [onOpenDecision],
@@ -247,6 +259,8 @@ export function BoardPage({
           projectId={projectId}
           slug={project?.slug ?? projectId}
           itemId={selected}
+          orgId={project?.org_id ?? ""}
+          role={role}
           stages={filtered?.stages ?? board?.stages ?? []}
           subscribe={subscribe}
           onClose={() => setSelected(null)}
@@ -395,6 +409,8 @@ function Card({
 }) {
   const attempt = item.latest_attempt;
   const active = isActive(attempt);
+  const running = active && !attempt?.stage.startsWith("awaiting_");
+  const gate = item.decision ? gateFromQuestion(item.decision.question) : null;
   return (
     <article
       className={`card ${item.decision ? "decision-card" : (attempt?.stage ?? "idle")}`}
@@ -426,11 +442,16 @@ function Card({
         )}
         {attempt ? (
           <span className={`stage-badge ${attempt.stage}`}>
-            {active ? <span className="spinner" aria-hidden="true" /> : null}
-            {attempt.stage}
+            {running ? <span className="spinner" aria-hidden="true" /> : null}
+            {stageLabel(attempt.stage)}
           </span>
         ) : null}
       </div>
+      {gate ? (
+        <p className="muted">
+          {gate} gate · Attempt {attempt?.id ?? "pending"} · Audience {item.decision?.audience}
+        </p>
+      ) : null}
       <p className="card-title">{item.title}</p>
       {item.labels.length > 0 ? (
         <div className="chips">
@@ -618,6 +639,8 @@ function NewStage({
 
 function CardPanel({
   projectId,
+  orgId,
+  role,
   slug,
   itemId,
   stages,
@@ -627,6 +650,8 @@ function CardPanel({
   onOpenDecision,
 }: {
   projectId: string;
+  orgId: string;
+  role?: string;
   slug: string;
   itemId: string;
   stages: BoardStageColumn[];
@@ -684,6 +709,10 @@ function CardPanel({
   );
 
   const active = detail?.attempts.some((attempt) => isActive(attempt)) ?? false;
+  const gate = detail?.decision ? gateFromQuestion(detail.decision.question) : null;
+  const gateAttempt = detail?.attempts.find((attempt) =>
+    attempt.stage.startsWith("awaiting_"),
+  );
   const movableStages = detail?.decision
     ? stages.filter((stage) => !stage.auto_start)
     : stages;
@@ -870,6 +899,22 @@ function CardPanel({
                     {detail.decision.kind} · {detail.decision.blocking}
                   </h4>
                   <p>{detail.decision.question}</p>
+                  {gate && gateAttempt ? (
+                    <GateDecisionControls
+                      orgId={orgId}
+                      decisionId={itemId}
+                      gate={gate}
+                      attemptId={gateAttempt.id}
+                      attemptStage={gateAttempt.stage}
+                      audience={detail.decision.audience}
+                      role={role}
+                      disabled={detail.decision.answer_state !== "open"}
+                      onAnswered={async () => {
+                        await load();
+                        onChanged();
+                      }}
+                    />
+                  ) : null}
                   <p>
                     Audience: {detail.decision.audience} · Answer:{" "}
                     {detail.decision.answer_state}

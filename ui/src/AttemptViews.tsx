@@ -71,7 +71,7 @@ export function AttemptList({
       {attempts.map((attempt) => (
         <li key={attempt.id}>
           <span className={`stage-badge ${attempt.stage}`}>
-            {attempt.stage}
+            {stageLabel(attempt.stage)}
           </span>
           <span className="muted">
             {new Date(attempt.created_at ?? "").toLocaleString()}
@@ -100,6 +100,17 @@ export function AttemptList({
 
 export type StageRole = "queued" | "running" | "failed" | "deployed";
 
+const STAGE_LABELS: Record<string, string> = {
+  awaiting_spec: "Waiting for spec review",
+  awaiting_preview: "Waiting for preview review",
+  awaiting_operator_review: "Waiting for operator review",
+  awaiting_promote: "Waiting for promotion",
+};
+
+export function stageLabel(stage: string): string {
+  return STAGE_LABELS[stage] ?? stage;
+}
+
 const STAGE_ROLES: Record<string, StageRole> = {
   queued: "queued",
   specifying: "running",
@@ -116,7 +127,7 @@ export function stageRole(stage: string): StageRole {
 }
 
 export function StatusBadge({ stage }: { stage: string }) {
-  return <span className={`badge ${stageRole(stage)}`}>{stage}</span>;
+  return <span className={`badge ${stageRole(stage)}`}>{stageLabel(stage)}</span>;
 }
 
 /** First eight characters of the id, the short form shown in rows and eyebrows. */
@@ -249,11 +260,17 @@ export function ErrorPanel({
 const TIMELINE = ["queued", "generating", "building", "deploying", "deployed"];
 
 export function StageTimeline({ stage }: { stage: string }) {
+  const waitingLabel = STAGE_LABELS[stage];
   const index = TIMELINE.indexOf(stage);
   const steps = TIMELINE.map((name, position) => ({
     name,
     state:
-      index < 0
+      waitingLabel
+        ? name === "queued" ||
+          (stage !== "awaiting_spec" && name !== "deployed")
+          ? "done"
+          : "pending"
+        : index < 0
         ? "pending"
         : stage === "deployed" || position < index
           ? "done"
@@ -264,7 +281,10 @@ export function StageTimeline({ stage }: { stage: string }) {
   // A failed or cancelled attempt does not record how far it got, so the
   // outcome closes the line instead of guessing a stage.
   if (index < 0) {
-    steps.push({ name: stage, state: stage === "failed" ? "failed" : "current" });
+    steps.push({
+      name: waitingLabel ?? stageLabel(stage),
+      state: stage === "failed" ? "failed" : "current",
+    });
   }
   return (
     <ol className="timeline" role="list" aria-label="Stage timeline">

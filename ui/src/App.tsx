@@ -5,6 +5,10 @@ import { BoardPage } from "./BoardPage";
 import { ChatPage } from "./ChatPage";
 import { DiscoveryPage } from "./DiscoveryPage";
 import { DecisionInboxPage } from "./DecisionInboxPage";
+import {
+  OrgWorkflowSettingsPage,
+  ProjectWorkflowSettingsPage,
+} from "./WorkflowGatesPage";
 import { getDiscovery, isUnapproved } from "./discovery";
 import { OverviewPage } from "./OverviewPage";
 import { ProjectSidebar } from "./ProjectSidebar";
@@ -29,7 +33,9 @@ type Destination =
   | "discovery"
   | "chat"
   | "decision-inbox"
-  | "attempts";
+  | "attempts"
+  | "org-workflow"
+  | "project-workflow";
 
 type Identity = {
   authenticated: boolean;
@@ -55,6 +61,13 @@ function readLocation(): {
   attemptId: string | null;
   decisionId: string | null;
 } {
+  if (window.location.pathname === "/org-workflow")
+    return {
+      destination: "org-workflow",
+      slug: null,
+      attemptId: null,
+      decisionId: null,
+    };
   if (window.location.pathname === "/decision-inbox")
     return {
       destination: "decision-inbox",
@@ -63,7 +76,7 @@ function readLocation(): {
       decisionId: new URLSearchParams(window.location.search).get("decision"),
     };
   const match = window.location.pathname.match(
-    /^\/projects\/([^/]+)(?:\/(board|discovery|chat)|\/(attempts)(?:\/([^/]+))?)?\/?$/,
+    /^\/projects\/([^/]+)(?:\/(board|discovery|chat|workflow)|\/(attempts)(?:\/([^/]+))?)?\/?$/,
   );
   if (!match)
     return {
@@ -79,6 +92,8 @@ function readLocation(): {
         ? "chat"
         : match[2] === "discovery"
           ? "discovery"
+        : match[2] === "workflow"
+          ? "project-workflow"
           : "board",
     slug: decodeURIComponent(match[1]),
     attemptId: match[4] ? decodeURIComponent(match[4]) : null,
@@ -286,8 +301,10 @@ export default function App() {
       const path =
         next === "decision-inbox"
           ? "/decision-inbox"
+          : next === "org-workflow"
+            ? "/org-workflow"
           : next !== "overview" && active
-            ? `/projects/${active.slug}/${next}`
+            ? `/projects/${active.slug}/${next === "project-workflow" ? "workflow" : next}`
             : "/";
       window.history.pushState({}, "", path);
       setDestination(next);
@@ -316,11 +333,15 @@ export default function App() {
       rememberProject(project);
       setProjectId(project.id);
       setAttemptId(null);
-      if (destination !== "overview" && destination !== "decision-inbox") {
+      if (
+        destination !== "overview" &&
+        destination !== "decision-inbox" &&
+        destination !== "org-workflow"
+      ) {
         window.history.pushState(
           {},
           "",
-          `/projects/${project.slug}/${destination}`,
+          `/projects/${project.slug}/${destination === "project-workflow" ? "workflow" : destination}`,
         );
       }
     },
@@ -335,12 +356,13 @@ export default function App() {
       if (
         destination !== "overview" &&
         destination !== "decision-inbox" &&
+        destination !== "org-workflow" &&
         project
       ) {
         window.history.pushState(
           {},
           "",
-          `/projects/${project.slug}/${destination}`,
+          `/projects/${project.slug}/${destination === "project-workflow" ? "workflow" : destination}`,
         );
       }
     },
@@ -381,11 +403,15 @@ export default function App() {
       rememberProject(project);
       setProjectId(project.id);
       setAttemptId(null);
-      if (destination !== "overview" && destination !== "decision-inbox") {
+      if (
+        destination !== "overview" &&
+        destination !== "decision-inbox" &&
+        destination !== "org-workflow"
+      ) {
         window.history.pushState(
           {},
           "",
-          `/projects/${project.slug}/${destination}`,
+          `/projects/${project.slug}/${destination === "project-workflow" ? "workflow" : destination}`,
         );
       }
       return null;
@@ -502,6 +528,24 @@ export default function App() {
             </button>
             <button
               type="button"
+              className={destination === "org-workflow" ? "active" : ""}
+              aria-current={destination === "org-workflow" ? "page" : undefined}
+              onClick={() => navigate("org-workflow")}
+            >
+              Organization workflow
+            </button>
+            {projectId ? (
+              <button
+                type="button"
+                className={destination === "project-workflow" ? "active" : ""}
+                aria-current={destination === "project-workflow" ? "page" : undefined}
+                onClick={() => navigate("project-workflow")}
+              >
+                Project workflow
+              </button>
+            ) : null}
+            <button
+              type="button"
               className={destination === "attempts" ? "active" : ""}
               aria-current={destination === "attempts" ? "page" : undefined}
               onClick={() => navigate("attempts")}
@@ -559,6 +603,7 @@ export default function App() {
             ) : destination === "board" ? (
               <BoardPage
                 focusItemId={boardItemId}
+                role={orgs.find((org) => org.id === projects.find((item) => item.id === projectId)?.org_id)?.role ?? undefined}
                 onFocused={() => setBoardItemId(null)}
                 onOpenDecision={openDecision}
               />
@@ -569,6 +614,7 @@ export default function App() {
             ) : destination === "decision-inbox" ? (
               <DecisionInboxPage
                 orgId={orgId}
+                role={orgs.find((org) => org.id === orgId)?.role ?? undefined}
                 decisionId={decisionId}
                 onSelectDecision={(id) => {
                   const path = id
@@ -579,6 +625,13 @@ export default function App() {
                 }}
                 onOpenBoard={openDecisionBoard}
               />
+            ) : destination === "org-workflow" ? (
+              <OrgWorkflowSettingsPage
+                orgId={orgId}
+                role={orgs.find((org) => org.id === orgId)?.role ?? undefined}
+              />
+            ) : destination === "project-workflow" ? (
+              <ProjectWorkflowSettingsPage projectId={projectId} />
             ) : (
               <ChatPage onDiscoveryChanged={refreshDiscoveryAfterChatWrite} />
             )}
