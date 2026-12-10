@@ -53,10 +53,14 @@ The system SHALL recheck every verified domain at least once every 24 hours. If 
 - **AND** the domain is marked as requiring verification
 - **AND** another org cannot claim the hostname
 
-#### Scenario: DNS recheck fails
-- **WHEN** the DNS resolver cannot complete a scheduled ownership check
-- **THEN** the route is removed and the domain is marked as requiring verification
+#### Scenario: DNS recheck cannot complete
+- **WHEN** the DNS resolver cannot complete a scheduled ownership check because of a timeout or resolver error
+- **THEN** the existing route stays in place and the check is retried with backoff
 - **AND** the failed check is visible in domain status
+
+#### Scenario: DNS recheck keeps failing past the grace period
+- **WHEN** no ownership check has completed successfully for one hour after the first failed check
+- **THEN** the route is removed and the domain is marked as requiring verification
 
 #### Scenario: Ownership is restored
 - **WHEN** a member requests verification after restoring the current TXT proof

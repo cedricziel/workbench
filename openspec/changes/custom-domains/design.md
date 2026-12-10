@@ -37,7 +37,7 @@ Use explicit ownership states (`pending`, `verified`, `verification-required`, `
 
 Generate a 256-bit random token for `_workbench-challenge.<hostname>`. Return the token only in the authenticated attach or challenge-replacement response and persist only its SHA-256 digest. The initial pending challenge expires after 24 hours. Once verified, the token becomes the ongoing ownership proof and remains current until detach; scheduled checks compare the DNS answer's digest with the stored digest at least every 24 hours.
 
-Use an injected `DnsResolver` port for exact TXT lookup. A negative or failed lookup fails closed: remove any route immediately, mark verification required, and keep the global claim reserved. A successful manual check may restore verification. The scheduler records attempt time and result and uses a store lease or equivalent claim to avoid duplicate work across server processes.
+Use an injected `DnsResolver` port for exact TXT lookup. A definitive answer that the TXT proof is absent or mismatched (NXDOMAIN, no matching record) fails closed: remove any route immediately, mark verification required, and keep the global claim reserved. A lookup that cannot complete (timeout, SERVFAIL, network error) is retried with backoff and keeps the existing route for a grace period of one hour from the first failed check; if no check succeeds within the grace period, the route is removed as for a definitive failure. Dangling-domain takeover depends on the record no longer proving ownership, which a definitive answer shows; a resolver outage does not, so it should not take a verified customer domain offline immediately. A successful manual check may restore verification. The scheduler records attempt time and result and uses a store lease or equivalent claim to avoid duplicate work across server processes.
 
 **Rejected:** Use HTTP validation for ownership. A hostname can point at ingress before its owner controls the DNS zone, and HTTP validation would conflate ownership with ACME reachability. Use DNS-provider APIs to write TXT records. Customers should retain DNS control and the factory should not need their provider credentials.
 
@@ -101,7 +101,7 @@ Ordinary CI uses a deterministic fake DNS resolver, fake ACME issuer, fake ingre
 
 ## Risks / Trade-offs
 
-- **A temporary resolver failure removes a live route** → fail closed by default, surface the precise failed check, and let an authorized member verify again. This favors preventing dangling-domain takeover over availability.
+- **A resolver outage outlasts the grace period** → the route is removed after one hour without a successful check; surface the precise failed check and let an authorized member verify again. Definitive missing or mismatched proof still removes the route immediately, so the grace period does not widen the takeover window.
 - **HTTP-01 can be blocked by customer firewalls or a proxy misroute** → show an actionable ACME state, check challenge routing with fake and opt-in ingress tests, and allow DNS-01 only as a future provider-specific extension.
 - **Encryption-key loss makes stored certificates unusable** → require explicit operator backup of the configured key and fail startup clearly if encrypted material cannot be decrypted; never silently regenerate it.
 - **ACME limits can delay recovery after repeated failures** → serialize per-host orders, honor `Retry-After`, back off, and expose rate-limit retry time.
@@ -117,6 +117,6 @@ Land this after the OCI change establishes the `Ingress` port. Add domain and au
 These are review questions, not blockers; the listed defaults define the initial implementation contract.
 
 - Is a hard limit of five domains per project sufficient? **Default:** five.
-- Is fail-closed routing acceptable during any DNS resolver error, even a short outage? **Default:** yes; remove the route immediately and show the failed check.
+- Is a one-hour grace period for incomplete DNS lookups right? **Default:** yes; definitive missing or mismatched proof removes the route immediately, while timeouts and resolver errors keep it for up to one hour.
 - Should the first release include a second certificate path for customers whose hosts cannot pass HTTP-01? **Default:** no; ship HTTP-01 and revisit DNS-01 only with a specific provider and credential model.
 - Are operator-configured ingress A-record addresses an acceptable apex setup? **Default:** yes; also document provider-specific ALIAS/ANAME.

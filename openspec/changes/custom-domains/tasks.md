@@ -13,7 +13,7 @@ Each group is one reviewable PR targeting fewer than 500 changed lines. If a gro
 
 - [ ] 2.1 Add the `DnsResolver` port and deterministic fake; verify exact TXT lookup behavior and resolver errors with a core adapter-boundary test.
 - [ ] 2.2 Add failing tests for 256-bit challenge generation, one-time token response, 24-hour pending expiry, successful proof, failed proof, and replacement challenge; verify tokens are stored as digests only.
-- [ ] 2.3 Implement `Factory` verification transitions and scheduled 24-hour rechecks; verify missing TXT and resolver errors remove route eligibility immediately and keep the hostname reserved.
+- [ ] 2.3 Implement `Factory` verification transitions and scheduled 24-hour rechecks; verify missing or mismatched TXT removes route eligibility immediately, resolver errors keep the route for at most a one-hour grace period, and the hostname stays reserved.
 - [ ] 2.4 Add CNAME, A, and provider-specific ALIAS/ANAME guidance generation; verify instructions name the correct TXT record and project apps target in unit tests and docs.
 
 ## 3. ACME issuance, encryption, and renewal (PR 3, <500 changed lines)
