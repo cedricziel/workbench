@@ -303,13 +303,13 @@ impl Agent for FakeAgent {
     async fn generate(&self, request: &GenerationRequest, dir: &Path) -> Result<GeneratedProject> {
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_concurrent.fetch_max(active, Ordering::SeqCst);
-        self.calls.fetch_add(1, Ordering::SeqCst);
 
         let spec = tokio::fs::read_to_string(dir.join("SPEC.md")).await.ok();
         let (gate, barrier, hold, repository) = {
             let mut state = self.state();
             state.prompts.push(request.prompt.clone());
             state.specs_seen.push(spec);
+            self.calls.fetch_add(1, Ordering::SeqCst);
             let repository = state.repository.clone();
             (
                 state.gate.take(),
