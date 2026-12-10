@@ -62,14 +62,15 @@ pub use domain::{
     CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts,
     CreatedApiToken, CreatedInvite, DecisionAnswer, DecisionAnswerEvent, DecisionAnswerState,
     DecisionAudience, DecisionBlockingLevel, DecisionEvidence, DecisionKind, DecisionOption,
-    Deployment, DiscoveryRevision, DiscoveryRevisionId, DiscoveryWorkingSet, GeneratedProject,
-    GenerationRequest, Invite, Job, JobId, LogLine, Manifest, Membership, MessageStatus,
-    NewPullRequest, NewThreadMessage, Org, Origin, Overview, Persona, PersonaContent, PersonaId,
-    PersonaVersion, Priority, Project, ProjectId, ProjectOverview, PublishedWorkspace, PullRequest,
-    RepoDiff, RepositoryOrigin, Role, RosterEntry, SnapshotDigest, Stage, StageCount, StagePatch,
-    Thread, ThreadDetail, ThreadId, ThreadMessage, ToolDefinition, UserStory, UserStoryId,
-    WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, AGENT_RESULT_CONTRACT,
-    DEFAULT_BRANCH, MAX_SLUG_LEN,
+    Deployment, DiscoveryRevision, DiscoveryRevisionId, DiscoveryWorkingSet, EffectiveGateSetting,
+    GateCheckpoint, GateSetting, GeneratedProject, GenerationRequest, Invite, Job, JobId, LogLine,
+    Manifest, Membership, MessageStatus, NewPullRequest, NewThreadMessage, Org, Origin, Overview,
+    Persona, PersonaContent, PersonaId, PersonaVersion, Priority, Project, ProjectId,
+    ProjectOverview, ProjectWorkflowOverrides, PublishedWorkspace, PullRequest, RepoDiff,
+    RepositoryOrigin, Role, RosterEntry, SnapshotDigest, Stage, StageCount, StagePatch, Thread,
+    ThreadDetail, ThreadId, ThreadMessage, ToolDefinition, UserStory, UserStoryId, WorkItem,
+    WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, WorkflowGate, WorkflowPolicy,
+    WorkflowSettings, AGENT_RESULT_CONTRACT, DEFAULT_BRANCH, MAX_SLUG_LEN,
 };
 pub use domain::{JobContent, UserStoryContent};
 pub use error::{DecisionBulkFailure, Error, Result};

@@ -130,8 +130,9 @@ impl PostgresStore {
         sqlx::query(
             "INSERT INTO attempts
              (id, project_id, name, prompt, stage, logs, error, deployment,
-              work_item_id, origin_stage_id, discovery_revision, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+              work_item_id, origin_stage_id, discovery_revision, gate_decision_id,
+              gate_checkpoint, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(attempt.id)
         .bind(attempt.project_id)
@@ -144,6 +145,8 @@ impl PostgresStore {
         .bind(attempt.work_item_id)
         .bind(attempt.origin_stage_id)
         .bind(attempt.discovery_revision)
+        .bind(attempt.gate_decision_id)
+        .bind(attempt.gate_checkpoint.as_ref().map(Json))
         .bind(attempt.created_at)
         .bind(attempt.updated_at)
         .execute(&mut *tx)
