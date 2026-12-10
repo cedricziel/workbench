@@ -672,10 +672,10 @@ impl PostgresStore {
         for row in evidence_rows {
             let attempt_id = row.try_get("attempt_id").map_err(db_err)?;
             let created_at = row.try_get("created_at").map_err(db_err)?;
-            let entries: Vec<Value> = row
-                .try_get::<Json<Vec<Value>>, _>("evidence")
-                .map_err(db_err)?
-                .0;
+            let entries = match row.try_get::<Json<Value>, _>("evidence").map_err(db_err)?.0 {
+                Value::Array(entries) => entries,
+                entry => vec![entry],
+            };
             evidence.extend(entries.into_iter().map(|evidence| DecisionEvidenceDetail {
                 attempt_id,
                 evidence,
