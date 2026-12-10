@@ -35,9 +35,9 @@ Each implementation group is one reviewable PR and should stay below 500 changed
 
 ## 5. Verify flow and documentation (PR 5)
 
-- [ ] 5.1 Document gate policy, overrides, awaiting stages, answer roles, recovery, and the staged-candidate preview limitation; verify docs match the implemented routes and payloads.
-- [ ] 5.2 Update the verify skill with a smoke path for an enabled gate, inbox decision, proceed, and stop; verify the documented steps run against the current deploy path.
-- [ ] 5.3 Run focused Rust, API, MCP, and console checks plus `openspec validate workflow-gates --strict`; record commands and outcomes in the PR.
+- [x] 5.1 Document gate policy, overrides, awaiting stages, answer roles, recovery, and the staged-candidate preview limitation; verify docs match the implemented routes and payloads.
+- [x] 5.2 Update the verify skill with a smoke path for an enabled gate, inbox decision, proceed, and stop; verify the documented steps run against the current deploy path.
+- [x] 5.3 Run focused Rust, API, MCP, and console checks plus `openspec validate workflow-gates --strict`; record commands and outcomes in the PR.
 
 ## Workflow follow-up
 
