@@ -43,6 +43,15 @@ jobs:
             "http://x-access-token:${TOKEN}@192.168.178.6:30142/${{ github.repository }}.git"
           git fetch -q --depth 1 origin "$GITHUB_REF"
           git checkout -q FETCH_HEAD
+          # Forgejo can leave refs/pull/N/head on an older commit after a
+          # push, which would test stale code. Prefer the event's commit.
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            git fetch -q --depth 1 origin "$GITHUB_SHA" && git checkout -q FETCH_HEAD || true
+          fi
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "checked out $(git rev-parse HEAD), expected $GITHUB_SHA; push to the branch to refresh its pull ref" >&2
+            exit 1
+          fi
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -64,6 +73,15 @@ jobs:
             "http://x-access-token:${TOKEN}@192.168.178.6:30142/${{ github.repository }}.git"
           git fetch -q --depth 1 origin "$GITHUB_REF"
           git checkout -q FETCH_HEAD
+          # Forgejo can leave refs/pull/N/head on an older commit after a
+          # push, which would test stale code. Prefer the event's commit.
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            git fetch -q --depth 1 origin "$GITHUB_SHA" && git checkout -q FETCH_HEAD || true
+          fi
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "checked out $(git rev-parse HEAD), expected $GITHUB_SHA; push to the branch to refresh its pull ref" >&2
+            exit 1
+          fi
       - name: Enable pnpm
         run: corepack enable && corepack prepare pnpm@12.25.1 --activate
       - name: Install UI dependencies
