@@ -27,9 +27,10 @@ mod discovery;
 mod tenancy;
 pub use crate::domain::DecisionAnswerEvent;
 pub use decisions::{
-    AnsweredSinceLastLook, DecisionDraft, DecisionHistory, DecisionInbox, DecisionInboxGroup,
-    DecisionInboxItem, FileDecisionResult, StoredDecision, MAX_BULK_DECISIONS,
-    MAX_DECISION_ANSWER_LENGTH, MAX_RESULTING_WORK_ITEMS,
+    AnsweredSinceLastLook, DecisionAffectedWorkItem, DecisionDetail, DecisionDraft,
+    DecisionEvidenceDetail, DecisionHistory, DecisionInbox, DecisionInboxGroup, DecisionInboxItem,
+    FileDecisionResult, StoredDecision, MAX_BULK_DECISIONS, MAX_DECISION_ANSWER_LENGTH,
+    MAX_RESULTING_WORK_ITEMS,
 };
 pub use discovery::DiscoveryBatchOperation;
 
