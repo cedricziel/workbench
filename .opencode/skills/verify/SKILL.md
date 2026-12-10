@@ -166,6 +166,120 @@ for _ in $(seq 1 100); do
 done
 [ "$STAGE" = "deployed" ]
 
+# Decision inbox smoke. TemplateAgent returns no decisions, so seed the final
+# persisted shape into this throwaway database. The shared decision row plus
+# two evidence rows represents two same-subject filings; this checks the read
+# contract, not Factory's deduplication transaction. Factory dedupe is covered
+# by workbench-core tests.
+DIRECTION_ID=00000000-0000-4000-8000-000000000101
+WORDING_ONE_ID=00000000-0000-4000-8000-000000000102
+WORDING_TWO_ID=00000000-0000-4000-8000-000000000103
+MEMBER_TWO=verify-member-two
+DIRECTION_KEY=$(python3 -c 'import hashlib; print("question:direction:" + hashlib.sha256(b"direction:question:which menu layout? ".strip().lower().encode()).hexdigest())')
+WORDING_ONE_KEY=$(python3 -c 'import hashlib; print("question:wording-drift:" + hashlib.sha256(b"wording-drift:question:use the shorter title?".encode()).hexdigest())')
+WORDING_TWO_KEY=$(python3 -c 'import hashlib; print("question:wording-drift:" + hashlib.sha256(b"wording-drift:question:keep the original heading?".encode()).hexdigest())')
+docker exec -i "$DB" psql -U workbench -d workbench \
+  -v org_id="$ORG_ID" -v project_id="$PROJECT_ID" -v attempt_id="$ATTEMPT_ID" \
+  -v direction_id="$DIRECTION_ID" -v wording_one_id="$WORDING_ONE_ID" \
+  -v wording_two_id="$WORDING_TWO_ID" -v direction_key="$DIRECTION_KEY" \
+  -v wording_one_key="$WORDING_ONE_KEY" -v wording_two_key="$WORDING_TWO_KEY" \
+  -v member_two="$MEMBER_TWO" <<'SQL'
+INSERT INTO memberships (org_id, subject, username, role, created_at)
+VALUES (:'org_id', :'member_two', 'verify-member-two', 'member', now());
+WITH stage AS (
+  SELECT id FROM board_stages WHERE project_id=:'project_id' ORDER BY position LIMIT 1
+), items(id, title, question, decision_kind, options, blocking, audience, dedupe_key) AS (
+  VALUES
+    (:'direction_id'::uuid, 'Menu layout', 'Which menu layout?', 'direction',
+     '[{"value":"compact","label":"Compact"},{"value":"spacious","label":"Spacious"}]'::jsonb,
+     'blocks-work', 'member', :'direction_key'),
+    (:'wording_one_id'::uuid, 'Short title', 'Use the shorter title?', 'wording-drift',
+     '[]'::jsonb, 'informational', 'member', :'wording_one_key'),
+    (:'wording_two_id'::uuid, 'Original heading', 'Keep the original heading?', 'wording-drift',
+     '[]'::jsonb, 'informational', 'member', :'wording_two_key')
+)
+INSERT INTO work_items
+  (id, project_id, board_stage_id, title, kind, position, decision_kind, question,
+   options, blocking, audience, answer_state, dedupe_key, created_at, updated_at)
+SELECT items.id, :'project_id', stage.id, items.title, 'decision',
+       100 + row_number() OVER (), items.decision_kind, items.question,
+       items.options, items.blocking, items.audience, 'open', items.dedupe_key, now(), now()
+FROM items CROSS JOIN stage;
+INSERT INTO decision_evidence (project_id, decision_id, attempt_id, evidence, created_at)
+VALUES
+  (:'project_id', :'direction_id', :'attempt_id', '[{"source":"verify","detail":"Two layouts were tested."}]', now()),
+  (:'project_id', :'wording_one_id', :'attempt_id', '[{"source":"verify","detail":"The generated heading is longer."}]', now()),
+  (:'project_id', :'wording_two_id', :'attempt_id', '[{"source":"verify","detail":"The generated heading differs."}]', now()),
+  (:'project_id', :'direction_id', :'attempt_id', '[{"source":"verify","detail":"A repeated filing added evidence."}]', now());
+INSERT INTO decision_seen (org_id, subject, decision_id, seen_updated_at)
+SELECT :'org_id', :'member_two', id, updated_at FROM work_items WHERE id=:'direction_id';
+SQL
+
+INBOX_URL="http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decision-inbox"
+INBOX=$(curl -fsS "$INBOX_URL")
+printf '%s' "$INBOX" | python3 -c 'import json,sys; d=json.load(sys.stdin); xs=[x for g in d["groups"] for x in g["decisions"]]; x=next(x for x in xs if x["id"] == sys.argv[1]); assert x["changed"] and len(x["evidence"]) == 2, x' "$DIRECTION_ID"
+curl -fsS "$INBOX_URL" | python3 -c 'import json,sys; d=json.load(sys.stdin); xs=[x for g in d["groups"] for x in g["decisions"]]; assert not next(x for x in xs if x["id"] == sys.argv[1])["changed"]' "$DIRECTION_ID"
+
+# A newer version appears changed through MCP. The following HTTP read must
+# still report it changed, proving that MCP did not mark it seen.
+docker exec "$DB" psql -U workbench -d workbench \
+  -c "UPDATE work_items SET updated_at=clock_timestamp() WHERE id='$DIRECTION_ID'" >/dev/null
+curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -H 'mcp-protocol-version: 2026-07-28' -H 'mcp-method: tools/call' \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"get_decision_inbox\",\"arguments\":{\"org_id\":\"$ORG_ID\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}" \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; d=json.loads(r["content"][0]["text"]); xs=[x for g in d["groups"] for x in g["decisions"]]; assert next(x for x in xs if x["id"] == sys.argv[1])["changed"]' "$DIRECTION_ID"
+curl -fsS "$INBOX_URL" | python3 -c 'import json,sys; d=json.load(sys.stdin); xs=[x for g in d["groups"] for x in g["decisions"]]; assert next(x for x in xs if x["id"] == sys.argv[1])["changed"]' "$DIRECTION_ID"
+
+curl -fsS -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decisions/$DIRECTION_ID/answer" \
+  -H 'content-type: application/json' -d '{"answer":"compact","resulting_work_item_ids":[]}' \
+  | python3 -c 'import json,sys; assert json.load(sys.stdin)["decision_id"] == sys.argv[1]' "$DIRECTION_ID"
+curl -fsS "$INBOX_URL" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(x["id"] == sys.argv[1] for x in d["answered_since_last_look"]), d' "$DIRECTION_ID"
+python3 - "$DATA" "$DATABASE_URL" "$MEMBER_TWO" "$ORG_ID" "$DIRECTION_ID" <<'PY'
+import json
+import os
+import subprocess
+import sys
+
+data, database_url, subject, org_id, decision_id = sys.argv[1:]
+env = dict(os.environ, WORKBENCH_DATA_DIR=data,
+           WORKBENCH_DATABASE_URL=database_url,
+           WORKBENCH_STDIO_SUBJECT=subject)
+process = subprocess.Popen(["./target/debug/workbench", "mcp"], stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, env=env)
+meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "verify-member", "version": "0"},
+        "io.modelcontextprotocol/clientCapabilities": {}}
+process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1,
+                                "method": "server/discover",
+                                "params": {"_meta": meta}}) + "\n")
+process.stdin.flush()
+discover = json.loads(process.stdout.readline())
+assert discover["result"]["supportedVersions"] == ["2026-07-28"], discover
+for request_id in (2, 3):
+    request = {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+               "params": {"name": "get_decision_inbox",
+                          "arguments": {"org_id": org_id}, "_meta": meta}}
+    process.stdin.write(json.dumps(request) + "\n")
+    process.stdin.flush()
+    response = json.loads(process.stdout.readline())
+    result = response["result"]
+    assert not result.get("isError"), result
+    inbox = json.loads(result["content"][0]["text"])
+    assert any(item["id"] == decision_id
+               for item in inbox["answered_since_last_look"]), inbox
+process.stdin.close()
+process.wait(timeout=10)
+PY
+curl -fsS "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decisions/$DIRECTION_ID/history" \
+  | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h["decision"]["answer"] == "compact" and len(h["events"]) == 1, h'
+curl -fsS -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decision-answers" \
+  -H 'content-type: application/json' \
+  -d "{\"decision_ids\":[\"$WORDING_ONE_ID\",\"$WORDING_TWO_ID\"],\"kind\":\"wording-drift\"}" \
+  | python3 -c 'import json,sys; events=json.load(sys.stdin); assert len(events) == 2, events'
+
 # The attempt pushed attempt/<id> with the artifact and did not move main.
 [ "$(git -C "$BARE" rev-parse refs/heads/main)" = "$MAIN_BEFORE" ]
 git -C "$BARE" show-ref --verify --quiet "refs/heads/attempt/$ATTEMPT_ID"

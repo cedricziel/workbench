@@ -82,7 +82,7 @@ surface cannot skip stages.
 | `Membership`        | A subject's organization role: `member`, `admin`, or `owner`. |
 | `Attempt`           | Belongs to exactly one project; prompt, stage, logs, error, deployment, optional work item.              |
 | `BoardStage`        | Ordered project column: name, position, auto-start, success target, retry budget.                        |
-| `WorkItem`          | Durable board card: title, description, priority, labels, assignee, stage, retry count.                  |
+| `WorkItem`          | Durable board card: title, description, priority, labels, assignee, stage, retry count, and optional decision fields. |
 | `Board`             | Ordered stages with their ordered items and each item's latest linked attempt.                           |
 | `CodeWorkspace`     | Thread-scoped checkout of a project repository: base commit, branch, pull-request URL, open/closed.      |
 | `GenerationRequest` | `prompt` plus the project `name` passed to the agent.                                                    |
@@ -112,6 +112,29 @@ attempt. On success the card moves to the success target when it is still in the
 starting stage, and the target may start another run; on failure the card retries
 in place while the budget lasts, then stays marked failed. A manual move during
 a run wins over both routing and retry. Manual starts and moves reset the budget.
+
+Decision cards use the same `WorkItem` identity and board stage. They add a
+kind, question, options, applied default, blocking level, audience, answer
+state, current answer, answering member and time, dedupe key, and optional
+link to an earlier answered decision. Evidence is stored separately with the
+source attempt. Answer events are append-only. The inbox groups open decisions
+by blocking level and kind.
+
+`AgentResult` contains required `decisions[]` and `spec_mismatches[]` arrays.
+The strict parser rejects unknown and answer fields. The factory validates all
+entries and work-item references before it files any of them. Invalid entries
+stay in the attempt result and logs identify the array and index; they do not
+fail a successful build. Open decisions dedupe within a project by kind and
+subject: scenario id, discovery-record id, or normalized question. The stored
+subject identity is a SHA-256 hex digest, prefixed by its subject type and kind.
+A repeated filing appends evidence to the open decision. An answered decision
+stays closed; a later filing links a new decision to the previous one.
+
+Each member's inbox tracks the `updated_at` version seen for each decision.
+Missing or unequal timestamps mark a decision as changed. The HTTP inbox read
+marks the returned versions seen. MCP inbox reads do not. If a member previously
+saw an open decision and it is answered later, the inbox reports it in
+`answered_since_last_look`.
 
 ### Code workspaces
 
@@ -465,6 +488,10 @@ and write every project. That remains on the roadmap.
 | POST   | `/api/projects/:id/work-items/:item_id/move`                       | Move to a stage and position.                        |
 | DELETE | `/api/projects/:id/work-items/:item_id`                            | Delete a card with no active attempt.                |
 | POST   | `/api/projects/:id/work-items/:item_id/start`                      | Start a linked attempt.                              |
+| GET    | `/api/orgs/:org_id/decision-inbox`                                  | Open decisions and decisions answered since the member's last look; marks returned versions seen. |
+| GET    | `/api/orgs/:org_id/decisions/:decision_id/history`                  | Decision detail and append-only answer events.      |
+| POST   | `/api/orgs/:org_id/decisions/:decision_id/answer`                   | Answer one open member-audience decision.            |
+| POST   | `/api/orgs/:org_id/decision-answers`                                | Approve wording drift or acknowledge defaults in one homogeneous batch of up to 50. |
 | POST   | `/api/workspaces`                                                  | `{ thread_id }` → `201` open workspace.              |
 | DELETE | `/api/workspaces/:id`                                              | Close a workspace and remove its checkout.           |
 | GET    | `/api/workspaces/:id/files?path=`                                  | List files under a relative path.                    |
@@ -727,6 +754,14 @@ The chat orchestrator calls this same toolset, so a capability added for
 external agents is immediately available in the console. The server supports
 protocol revision `2026-07-28` only; `server/discover` reports it and legacy
 `initialize` handshakes are refused.
+
+MCP exposes the read-only `get_decision_inbox` and `get_decision_history`
+tools. An inbox read through MCP never marks a member's decisions seen. Single
+and bulk answers are HTTP-only. Any organization member can answer a
+`member`-audience decision; other audiences cannot be answered through these
+member operations. Bulk answers contain one decision kind: approve
+`wording-drift` decisions or acknowledge `default-applied` decisions. A batch
+contains at most 50 decisions.
 
 Example MCP client config (stdio):
 
