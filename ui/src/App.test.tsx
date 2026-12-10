@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { LiveProvider } from "./live";
@@ -32,6 +33,10 @@ function renderConsole(orgCount: number) {
         return new Response("[]");
       if (url === "/api/overview")
         return new Response(JSON.stringify({ projects: [] }));
+      if (url.endsWith("/decision-inbox"))
+        return new Response(
+          JSON.stringify({ groups: [], answered_since_last_look: [] }),
+        );
       if (url === "/auth/me")
         return new Response(
           JSON.stringify({ authenticated: false, mode: "disabled" }),
@@ -71,6 +76,24 @@ describe("organization switcher", () => {
     expect(screen.queryByText("Coffee")).not.toBeInTheDocument();
     expect(localStorage.getItem("workbench.project")).toBeNull();
   });
+
+  it("keeps the Decision Inbox open when switching organizations", async () => {
+    localStorage.clear();
+    renderConsole(2);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Decision Inbox" }),
+    );
+    expect(await screen.findByText("All clear")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("combobox", { name: "Organization" }), {
+      target: { value: "org-2" },
+    });
+    await waitFor(() =>
+      expect(window.location.pathname).toBe("/decision-inbox"),
+    );
+    expect(
+      screen.getByRole("heading", { name: "Decision Inbox" }),
+    ).toBeInTheDocument();
+  });
 });
 
 describe("decision inbox", () => {
@@ -78,6 +101,167 @@ describe("decision inbox", () => {
     vi.unstubAllGlobals();
     localStorage.clear();
     window.history.pushState({}, "", "/");
+  });
+
+  it("keeps changed markers from the single inbox request in StrictMode", async () => {
+    localStorage.clear();
+    window.history.pushState({}, "", "/decision-inbox");
+    const inbox = {
+      groups: [],
+      answered_since_last_look: [
+        {
+          id: "decision-seen",
+          project_id: "project-1",
+          project_slug: "coffee",
+          project_name: "Coffee",
+          question: "Keep the changed answer marker?",
+          kind: "direction",
+          answered_by: "cedric",
+          answered_at: "2026-01-02T00:00:00Z",
+        },
+      ],
+    };
+    let releaseInbox!: (response: Response) => void;
+    const inboxResponse = new Promise<Response>((resolve) => {
+      releaseInbox = resolve;
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/orgs")
+        return new Response(JSON.stringify(orgs.slice(0, 1)));
+      if (url === "/api/orgs/org-1/projects")
+        return new Response(JSON.stringify([project]));
+      if (url === "/api/overview")
+        return new Response(JSON.stringify({ projects: [] }));
+      if (url === "/auth/me")
+        return new Response(JSON.stringify({ authenticated: false }));
+      if (url.endsWith("/decision-inbox")) return inboxResponse;
+      return new Response("{}");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <StrictMode>
+        <LiveProvider>
+          <App />
+        </LiveProvider>
+      </StrictMode>,
+    );
+    releaseInbox(new Response(JSON.stringify(inbox)));
+    expect(
+      await screen.findByText("Keep the changed answer marker?"),
+    ).toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls.filter(([url]) =>
+        String(url).endsWith("/decision-inbox"),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("shows an organization prompt for a decision URL without an organization", async () => {
+    localStorage.clear();
+    window.history.pushState({}, "", "/decision-inbox?decision=decision-1");
+    renderConsole(0);
+    expect(
+      await screen.findByRole("heading", { name: "Select an organization" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Loading decision…")).not.toBeInTheDocument();
+  });
+
+  it("does not apply a late answer to the newly opened decision", async () => {
+    localStorage.clear();
+    window.history.pushState({}, "", "/decision-inbox");
+    const makeDecision = (id: string, question: string) => ({
+      id,
+      project_id: "project-1",
+      project_slug: "coffee",
+      project_name: "Coffee",
+      question,
+      title: question,
+      kind: "direction",
+      blocking: "blocks-work",
+      audience: "member",
+      options: [{ value: "yes", label: "Yes" }],
+      default_applied: null,
+      answer_state: "open",
+      answer: null,
+      answered_by: null,
+      answered_at: null,
+      evidence: [],
+      source_attempt_ids: [],
+      affected_work_item_ids: [],
+      affected_work_items: [],
+      previous_decision_id: null,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      changed: false,
+    });
+    const first = makeDecision("decision-1", "Decision A");
+    const second = makeDecision("decision-2", "Decision B");
+    let releaseAnswer!: (response: Response) => void;
+    const answerResponse = new Promise<Response>((resolve) => {
+      releaseAnswer = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/orgs")
+          return new Response(JSON.stringify(orgs.slice(0, 1)));
+        if (url === "/api/orgs/org-1/projects")
+          return new Response(JSON.stringify([project]));
+        if (url === "/api/overview")
+          return new Response(JSON.stringify({ projects: [] }));
+        if (url === "/auth/me")
+          return new Response(JSON.stringify({ authenticated: false }));
+        if (url.endsWith("/decision-inbox"))
+          return new Response(
+            JSON.stringify({
+              groups: [
+                {
+                  blocking: "blocks-work",
+                  kind: "direction",
+                  decisions: [first, second],
+                },
+              ],
+              answered_since_last_look: [],
+            }),
+          );
+        if (url.endsWith("/history")) {
+          const decision = url.includes("decision-1") ? first : second;
+          return new Response(JSON.stringify({ decision, events: [] }));
+        }
+        if (url.endsWith("/answer")) return answerResponse;
+        return new Response("{}");
+      }),
+    );
+    render(
+      <LiveProvider>
+        <App />
+      </LiveProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /Decision A/ }));
+    fireEvent.click(await screen.findByRole("radio", { name: "Yes" }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "← Decision Inbox" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /Decision B/ }));
+    await screen.findByRole("heading", { name: "Decision B" });
+    releaseAnswer(
+      new Response(
+        JSON.stringify({
+          id: "event-1",
+          decision_id: "decision-1",
+          answer: "yes",
+          subject: "cedric",
+          created_at: "2026-01-02T00:00:00Z",
+        }),
+      ),
+    );
+    expect(
+      await screen.findByText("open", { selector: "dd" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("answered · yes")).not.toBeInTheDocument();
   });
 
   it("opens without a selected project, shows changes and answers without rereading the inbox", async () => {
@@ -296,7 +480,9 @@ describe("decision inbox", () => {
       }),
     );
     fireEvent.click(
-      screen.getByRole("button", { name: "Approve selected wording changes" }),
+      screen.getByRole("button", {
+        name: "Approve all selected wording changes",
+      }),
     );
     await waitFor(() =>
       expect(
@@ -315,6 +501,16 @@ describe("decision inbox", () => {
           element.textContent?.includes("Need simple login") === true,
       ),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("group", { name: "Choose an option" }),
+    ).toBeInTheDocument();
+    const freeText = screen.getByRole("textbox", {
+      name: /Or enter a free-text answer/,
+    });
+    fireEvent.change(freeText, { target: { value: "€".repeat(1334) } });
+    expect(
+      screen.getByRole("button", { name: "Submit answer" }),
+    ).toBeDisabled();
     fireEvent.click(screen.getByRole("radio", { name: "Email" }));
     fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
     await screen.findByText("answered · email");

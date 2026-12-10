@@ -194,10 +194,14 @@ export default function App() {
     if (changedOrg) {
       setProjectId("");
       setDecisionId(null);
-      window.history.replaceState({}, "", "/");
-      setDestination("overview");
+      if (destination === "decision-inbox") {
+        window.history.replaceState({}, "", "/decision-inbox");
+      } else {
+        window.history.replaceState({}, "", "/");
+        setDestination("overview");
+      }
     }
-  }, [orgId, refreshProjects]);
+  }, [destination, orgId, refreshProjects]);
 
   useEffect(() => {
     try {

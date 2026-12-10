@@ -12,6 +12,17 @@ import { useShell } from "./shell";
 
 type Inbox = Awaited<ReturnType<typeof getDecisionInbox>>;
 const blockingOrder = ["blocks-work", "blocks-release", "informational"];
+const inboxRequests = new Map<string, Promise<Inbox>>();
+
+function getSharedInbox(orgId: string): Promise<Inbox> {
+  const pending = inboxRequests.get(orgId);
+  if (pending) return pending;
+  const request = getDecisionInbox(orgId).finally(() => {
+    if (inboxRequests.get(orgId) === request) inboxRequests.delete(orgId);
+  });
+  inboxRequests.set(orgId, request);
+  return request;
+}
 
 function showEvidence(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value, null, 2);
@@ -32,7 +43,9 @@ export function DecisionInboxPage({
   const [inbox, setInbox] = useState<Inbox | null>(null);
   const [history, setHistory] = useState<DecisionHistory | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [inboxError, setInboxError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
   const [failures, setFailures] = useState<BulkFailure[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [answer, setAnswer] = useState("");
@@ -40,6 +53,10 @@ export function DecisionInboxPage({
   const [busy, setBusy] = useState(false);
   const requestId = useRef(0);
   const [detailRetry, setDetailRetry] = useState(0);
+  const currentDecisionId = useRef(decisionId);
+  const currentOrgId = useRef(orgId);
+  currentDecisionId.current = decisionId;
+  currentOrgId.current = orgId;
 
   const load = useCallback(async () => {
     const id = ++requestId.current;
@@ -50,14 +67,14 @@ export function DecisionInboxPage({
     }
     setLoading(true);
     try {
-      const result = await getDecisionInbox(orgId);
+      const result = await getSharedInbox(orgId);
       if (requestId.current !== id) return;
       setInbox(result);
-      setError(null);
+      setInboxError(null);
     } catch (failure) {
       if (requestId.current !== id) return;
       const status = (failure as Error & { status?: number }).status;
-      setError(
+      setInboxError(
         status === 404
           ? "This organization is unavailable."
           : failure instanceof Error
@@ -72,7 +89,8 @@ export function DecisionInboxPage({
   useEffect(() => {
     setInbox(null);
     setHistory(null);
-    setError(null);
+    setInboxError(null);
+    setDetailError(null);
     setSelected([]);
     setFailures([]);
     void load();
@@ -84,27 +102,37 @@ export function DecisionInboxPage({
   useEffect(() => {
     let active = true;
     setHistory(null);
+    setDetailError(null);
     setAnswer("");
     setCustomAnswer(false);
     setFailures([]);
-    if (orgId && decisionId)
+    if (orgId && decisionId) {
+      setDetailLoading(true);
       void getDecisionHistory(orgId, decisionId)
         .then((value) => {
           if (active) {
             setHistory(value);
-            setError(null);
+            setDetailError(null);
           }
         })
         .catch((failure: unknown) => {
           if (active)
-            setError(
+            setDetailError(
               (failure as Error & { status?: number }).status === 404
                 ? "This decision is unavailable."
                 : failure instanceof Error
                   ? failure.message
                   : "Could not load decision history.",
             );
+        })
+        .finally(() => {
+          if (active) setDetailLoading(false);
         });
+    } else {
+      setDetailLoading(false);
+      setHistory(null);
+      setDetailError(null);
+    }
     return () => {
       active = false;
     };
@@ -114,47 +142,58 @@ export function DecisionInboxPage({
     () => inbox?.groups.flatMap((group) => group.decisions) ?? [],
     [inbox],
   );
+  const itemById = useMemo(
+    () => new Map(items.map((item) => [item.id, item])),
+    [items],
+  );
   const eligible = (item: DecisionInboxItem) =>
     item.answer_state === "open" &&
     item.audience === "member" &&
     (item.kind === "wording-drift" || item.kind === "default-applied");
   const submitAnswer = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!history || !answer.trim()) return;
+    if (!history || !answer.trim() || !orgId) return;
+    const answeringDecisionId = history.decision.id;
+    const answeringOrgId = orgId;
     setBusy(true);
-    setError(null);
+    setDetailError(null);
     try {
       const result = await answerDecision(
         orgId,
         history.decision.id,
         answer.trim(),
       );
-      setHistory((current) =>
-        current
-          ? {
-              ...current,
-              decision: {
-                ...current.decision,
-                answer_state: "answered",
-                answer: result.answer,
-                answered_by: result.subject,
-                answered_at: result.created_at,
-              },
-              events: [
-                ...current.events,
-                {
-                  id: result.id,
-                  subject: result.subject,
+      if (
+        result.decision_id === answeringDecisionId &&
+        currentDecisionId.current === answeringDecisionId &&
+        currentOrgId.current === answeringOrgId
+      ) {
+        setHistory((current) =>
+          current?.decision.id === answeringDecisionId
+            ? {
+                ...current,
+                decision: {
+                  ...current.decision,
+                  answer_state: "answered",
                   answer: result.answer,
-                  resulting_work_item_ids: [],
-                  created_at: result.created_at,
+                  answered_by: result.subject,
+                  answered_at: result.created_at,
                 },
-              ],
-            }
-          : current,
-      );
-      setInbox((current) =>
-        current
+                events: [
+                  ...current.events,
+                  {
+                    id: result.id,
+                    subject: result.subject,
+                    answer: result.answer,
+                    resulting_work_item_ids: [],
+                    created_at: result.created_at,
+                  },
+                ],
+              }
+            : current,
+        );
+        setInbox((current) =>
+          current
           ? {
               ...current,
               groups: current.groups.map((group) => ({
@@ -178,15 +217,20 @@ export function DecisionInboxPage({
               ],
             }
           : current,
-      );
-      setAnswer("");
-      setCustomAnswer(false);
+        );
+        setAnswer("");
+        setCustomAnswer(false);
+      }
     } catch (failure) {
-      setError(
-        failure instanceof Error
-          ? failure.message
-          : "Could not answer the decision.",
-      );
+      if (
+        currentDecisionId.current === answeringDecisionId &&
+        currentOrgId.current === answeringOrgId
+      )
+        setDetailError(
+          failure instanceof Error
+            ? failure.message
+            : "Could not answer the decision.",
+        );
     } finally {
       setBusy(false);
     }
@@ -199,7 +243,7 @@ export function DecisionInboxPage({
     );
     if (!ids.length) return;
     setBusy(true);
-    setError(null);
+    setInboxError(null);
     setFailures([]);
     try {
       const events = await answerDecisions(orgId, ids, kind);
@@ -243,7 +287,12 @@ export function DecisionInboxPage({
       const details =
         (failure as Error & { failures?: BulkFailure[] }).failures ?? [];
       setFailures(details);
-      setError(
+      const status = (failure as Error & { status?: number }).status;
+      if (status === 409) {
+        const failedIds = new Set(details.map((item) => item.id));
+        setSelected((current) => current.filter((id) => !failedIds.has(id)));
+      }
+      setInboxError(
         failure instanceof Error ? failure.message : "Bulk answer failed.",
       );
     } finally {
@@ -252,6 +301,7 @@ export function DecisionInboxPage({
   };
 
   const changedAnswers = inbox?.answered_since_last_look ?? [];
+  const selectedCount = selected.length;
   return (
     <div className="page decision-inbox" aria-busy={loading || busy}>
       <div className="page-head">
@@ -270,28 +320,40 @@ export function DecisionInboxPage({
           {loading ? "Loading…" : "Refresh inbox"}
         </button>
       </div>
-      {error ? (
+      {inboxError ? (
         <div className="banner" role="alert">
-          <span>{error}</span>
+          <span>{inboxError}</span>
+          <button className="ghost" type="button" onClick={() => void load()}>
+            Retry inbox
+          </button>
+        </div>
+      ) : null}
+      {detailError ? (
+        <div className="banner" role="alert">
+          <span>{detailError}</span>
           <button
             className="ghost"
             type="button"
-            onClick={() =>
-              decisionId ? setDetailRetry((value) => value + 1) : void load()
-            }
+            onClick={() => setDetailRetry((value) => value + 1)}
           >
-            Retry
+            Retry detail
           </button>
         </div>
       ) : null}
       {failures.length ? (
-        <ul className="decision-failures" aria-label="Bulk answer failures">
-          {failures.map((failure) => (
-            <li key={failure.id}>
-              {failure.id}: {failure.reason}
-            </li>
-          ))}
-        </ul>
+        <div>
+          <ul className="decision-failures" aria-label="Bulk answer failures">
+            {failures.map((failure) => (
+              <li key={failure.id}>
+                {itemById.get(failure.id)?.question ?? failure.id}: {" "}
+                {failure.reason}
+              </li>
+            ))}
+          </ul>
+          <button type="button" className="ghost" onClick={() => void load()}>
+            Refresh inbox
+          </button>
+        </div>
       ) : null}
       {!decisionId ? (
         <>
@@ -343,13 +405,19 @@ export function DecisionInboxPage({
                               type="checkbox"
                               aria-label={`Select ${item.question}`}
                               checked={selected.includes(item.id)}
-                              disabled={!eligible(item)}
+                              disabled={
+                                !eligible(item) ||
+                                (!selected.includes(item.id) &&
+                                  selectedCount >= 50)
+                              }
                               onChange={(event) =>
-                                setSelected((current) =>
-                                  event.target.checked
-                                    ? [...current, item.id]
-                                    : current.filter((id) => id !== item.id),
-                                )
+                                setSelected((current) => {
+                                  if (event.target.checked) {
+                                    if (current.length >= 50) return current;
+                                    return [...current, item.id];
+                                  }
+                                  return current.filter((id) => id !== item.id);
+                                })
                               }
                             />
                           </label>
@@ -376,39 +444,39 @@ export function DecisionInboxPage({
                     </ul>
                   </div>
                 ))}
-                {groups.some((group) =>
-                  group.decisions.some(
-                    (item) =>
-                      item.kind === "wording-drift" &&
-                      selected.includes(item.id),
-                  ),
-                ) ? (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void bulk("wording-drift")}
-                  >
-                    Approve selected wording changes
-                  </button>
-                ) : null}
-                {groups.some((group) =>
-                  group.decisions.some(
-                    (item) =>
-                      item.kind === "default-applied" &&
-                      selected.includes(item.id),
-                  ),
-                ) ? (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void bulk("default-applied")}
-                  >
-                    Acknowledge selected defaults
-                  </button>
-                ) : null}
               </section>
             ) : null;
           })}
+          {selectedCount ? (
+            <section className="decision-bulk" aria-label="Selected decisions">
+              <p>{selectedCount} of 50 decisions selected.</p>
+              {selectedCount >= 50 ? (
+                <p>Maximum of 50 decisions can be selected.</p>
+              ) : null}
+              {selected.some(
+                (id) => itemById.get(id)?.kind === "wording-drift",
+              ) ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void bulk("wording-drift")}
+                >
+                  Approve all selected wording changes
+                </button>
+              ) : null}
+              {selected.some(
+                (id) => itemById.get(id)?.kind === "default-applied",
+              ) ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void bulk("default-applied")}
+                >
+                  Acknowledge all selected defaults
+                </button>
+              ) : null}
+            </section>
+          ) : null}
         </>
       ) : (
         <>
@@ -421,11 +489,19 @@ export function DecisionInboxPage({
               setCustomAnswer={setCustomAnswer}
               busy={busy}
               onSubmit={submitAnswer}
-              onBack={() => onSelectDecision(null)}
+              onBack={() => {
+                setDetailError(null);
+                onSelectDecision(null);
+              }}
               onOpenBoard={() => onOpenBoard(history.decision)}
               projects={projects}
             />
-          ) : !error ? (
+          ) : !orgId ? (
+            <div className="empty">
+              <h3>Select an organization</h3>
+              <p>Choose an organization to view this decision.</p>
+            </div>
+          ) : detailLoading ? (
             <p className="muted">Loading decision…</p>
           ) : null}
         </>
@@ -513,6 +589,21 @@ function DecisionDetail({
         >
           <a
             href={`/projects/${decision.project_slug}/attempts/${entry.attempt_id}`}
+            onClick={(event) => {
+              if (
+                event.button !== 0 ||
+                event.metaKey ||
+                event.ctrlKey ||
+                event.shiftKey ||
+                event.altKey
+              )
+                return;
+              event.preventDefault();
+              const href = event.currentTarget.getAttribute("href");
+              if (!href) return;
+              window.history.pushState({}, "", href);
+              window.dispatchEvent(new PopStateEvent("popstate"));
+            }}
           >
             Attempt {entry.attempt_id}
           </a>
@@ -548,36 +639,54 @@ function DecisionDetail({
       {decision.answer_state === "open" && decision.audience === "member" ? (
         <form className="decision-answer" onSubmit={onSubmit}>
           <h3>Answer this decision</h3>
-          {decision.options.map((option) => (
-            <label key={option.value}>
-              <input
-                type="radio"
-                name="decision-answer"
-                checked={!customAnswer && answer === option.value}
-                onChange={() => {
-                  setAnswer(option.value);
-                  setCustomAnswer(false);
-                }}
-              />
-              {option.label}
-            </label>
-          ))}
+          {decision.options.length ? (
+            <fieldset>
+              <legend>Choose an option</legend>
+              {decision.options.map((option) => (
+                <label key={option.value}>
+                  <input
+                    type="radio"
+                    name="decision-answer"
+                    checked={!customAnswer && answer === option.value}
+                    onChange={() => {
+                      setAnswer(option.value);
+                      setCustomAnswer(false);
+                    }}
+                  />
+                  {option.label}
+                </label>
+              ))}
+            </fieldset>
+          ) : null}
           <label className="field">
             Or enter a free-text answer
             <textarea
               rows={3}
-              maxLength={4000}
               value={customAnswer ? answer : ""}
               onChange={(event) => {
                 setAnswer(event.target.value);
                 setCustomAnswer(true);
               }}
             />
+            <small>
+              {new TextEncoder().encode(customAnswer ? answer : "").length}/4000
+              bytes
+            </small>
           </label>
-          <button type="submit" disabled={busy || !answer.trim()}>
+          <button
+            type="submit"
+            disabled={
+              busy ||
+              !answer.trim() ||
+              (customAnswer &&
+                new TextEncoder().encode(answer).length > 4000)
+            }
+          >
             {busy ? "Saving…" : "Submit answer"}
           </button>
         </form>
+      ) : decision.answer_state === "open" ? (
+        <p className="muted">Not answerable by members.</p>
       ) : null}
     </article>
   );

@@ -225,6 +225,12 @@ export function BoardPage({
               projectId={projectId}
               stage={stage}
               stages={filtered.stages}
+              decisionIds={new Set(
+                (board?.stages ?? [])
+                  .flatMap((column) => column.items)
+                  .filter((item) => item.decision)
+                  .map((item) => item.id),
+              )}
               index={index}
               onChanged={() => void load()}
               onOpen={openItem}
@@ -256,6 +262,7 @@ function StageColumn({
   projectId,
   stage,
   stages,
+  decisionIds,
   index,
   onChanged,
   onOpen,
@@ -263,6 +270,7 @@ function StageColumn({
   projectId: string;
   stage: BoardStageColumn;
   stages: BoardStageColumn[];
+  decisionIds: ReadonlySet<string>;
   index: number;
   onChanged: () => void;
   onOpen: (item: BoardItem) => void;
@@ -298,6 +306,7 @@ function StageColumn({
     event.stopPropagation();
     const itemId = event.dataTransfer.getData("text/work-item");
     if (!itemId) return;
+    if (stage.auto_start && decisionIds.has(itemId)) return;
     try {
       await moveWorkItem(projectId, itemId, stage.id, position);
       onChanged();
@@ -343,7 +352,11 @@ function StageColumn({
         />
       ) : null}
 
-      {error ? <p className="banner small">{error}</p> : null}
+      {error ? (
+        <p className="banner small" role="alert">
+          {error}
+        </p>
+      ) : null}
 
       <div className="cards">
         {stage.items.map((item, position) => (
@@ -385,8 +398,12 @@ function Card({
   return (
     <article
       className={`card ${item.decision ? "decision-card" : (attempt?.stage ?? "idle")}`}
-      draggable
+      draggable={!item.decision}
       onDragStart={(event) => {
+        if (item.decision) {
+          event.preventDefault();
+          return;
+        }
         event.dataTransfer.setData("text/work-item", item.id);
         event.dataTransfer.effectAllowed = "move";
       }}
@@ -667,6 +684,9 @@ function CardPanel({
   );
 
   const active = detail?.attempts.some((attempt) => isActive(attempt)) ?? false;
+  const movableStages = detail?.decision
+    ? stages.filter((stage) => !stage.auto_start)
+    : stages;
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
@@ -691,6 +711,13 @@ function CardPanel({
   };
 
   const move = async () => {
+    if (
+      detail?.decision &&
+      stages.find((stage) => stage.id === stageId)?.auto_start
+    ) {
+      setError("Decision cards cannot be moved into auto-start stages.");
+      return;
+    }
     setError(null);
     try {
       await moveWorkItem(
@@ -875,7 +902,7 @@ function CardPanel({
                   onChange={(event) => setStageId(event.target.value)}
                   aria-label="Move to stage"
                 >
-                  {stages.map((stage) => (
+                  {movableStages.map((stage) => (
                     <option key={stage.id} value={stage.id}>
                       {stage.name}
                     </option>
@@ -892,6 +919,9 @@ function CardPanel({
                   type="button"
                   className="ghost"
                   onClick={() => void move()}
+                  disabled={Boolean(
+                    detail.decision && movableStages.length === 0,
+                  )}
                 >
                   move
                 </button>
