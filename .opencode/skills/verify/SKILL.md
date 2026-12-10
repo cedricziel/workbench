@@ -475,6 +475,7 @@ EXPECTED_TOOLS = [
     "open_workspace", "close_workspace", "list_workspace_files", "read_workspace_file",
     "write_workspace_file", "delete_workspace_file", "get_workspace_diff", "run_workspace_check",
     "publish_workspace", "search_personas", "wait_for_attempt", "write_discovery",
+    "get_decision_inbox", "get_decision_history",
 ]
 assert names == sorted(EXPECTED_TOOLS), names
 
