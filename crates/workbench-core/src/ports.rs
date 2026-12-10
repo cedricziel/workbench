@@ -198,9 +198,14 @@ pub trait Store: Send + Sync {
         let _ = org_id;
         Err(crate::Error::Store("workflow gates unavailable".into()))
     }
-    /// Replaces all gate settings for an existing organization.
-    async fn set_workflow_policy(&self, policy: crate::domain::WorkflowPolicy) -> Result<()> {
-        let _ = policy;
+    /// Applies named policy fields after checking the caller's role under the organization lock.
+    async fn patch_workflow_policy(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        patch: crate::domain::WorkflowPolicyPatch,
+    ) -> Result<crate::domain::WorkflowPolicy> {
+        let _ = (org_id, actor_subject, patch);
         Err(crate::Error::Store("workflow gates unavailable".into()))
     }
     /// Reads nullable gate overrides for a live project.
@@ -211,12 +216,13 @@ pub trait Store: Send + Sync {
         let _ = project_id;
         Err(crate::Error::Store("workflow gates unavailable".into()))
     }
-    /// Replaces unlocked project overrides, rejecting changes to locked gates.
-    async fn set_project_workflow_overrides(
+    /// Applies only named project overrides against the current locked row.
+    async fn patch_project_workflow_overrides(
         &self,
-        overrides: crate::domain::ProjectWorkflowOverrides,
+        project_id: ProjectId,
+        patch: crate::domain::ProjectWorkflowGatePatch,
     ) -> Result<()> {
-        let _ = overrides;
+        let _ = (project_id, patch);
         Err(crate::Error::Store("workflow gates unavailable".into()))
     }
     /// Resolves policy and overrides for a live project.

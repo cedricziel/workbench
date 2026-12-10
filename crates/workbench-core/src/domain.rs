@@ -1433,8 +1433,18 @@ pub struct WorkflowPolicy {
     pub org_id: Uuid,
     pub spec: GateSetting,
     pub preview: GateSetting,
+    #[serde(rename = "operator-review")]
     pub operator_review: GateSetting,
     pub promote: GateSetting,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowPolicyPatch {
+    pub spec: Option<GateSetting>,
+    pub preview: Option<GateSetting>,
+    #[serde(rename = "operator-review")]
+    pub operator_review: Option<GateSetting>,
+    pub promote: Option<GateSetting>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1443,8 +1453,18 @@ pub struct ProjectWorkflowOverrides {
     pub project_id: ProjectId,
     pub spec: Option<bool>,
     pub preview: Option<bool>,
+    #[serde(rename = "operator-review")]
     pub operator_review: Option<bool>,
     pub promote: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectWorkflowGatePatch {
+    pub spec: Option<Option<bool>>,
+    pub preview: Option<Option<bool>>,
+    #[serde(rename = "operator-review")]
+    pub operator_review: Option<Option<bool>>,
+    pub promote: Option<Option<bool>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1462,6 +1482,7 @@ pub struct WorkflowSettings {
     pub project_id: ProjectId,
     pub spec: EffectiveGateSetting,
     pub preview: EffectiveGateSetting,
+    #[serde(rename = "operator-review")]
     pub operator_review: EffectiveGateSetting,
     pub promote: EffectiveGateSetting,
 }

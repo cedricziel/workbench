@@ -72,6 +72,17 @@ fn assert_schema_keys_match_payload(schema_name: &str, payload: &Value) {
     );
 }
 
+async fn api_json(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let response = call(router, method, uri, body).await;
+    let status = response.status();
+    (status, json(response).await)
+}
+
 #[tokio::test]
 async fn ui_serves_the_shell_and_rejects_unknown_assets() {
     let (server, _dir, _db) = common::test_server().await;
@@ -1404,6 +1415,10 @@ async fn openapi_describes_every_registered_operation() {
     assert_eq!(document["info"]["title"], "Workbench API");
 
     for operation in [
+        "get_workflow_gates",
+        "get_workflow_policy",
+        "update_workflow_policy",
+        "update_project_workflow_gates",
         "get_decision_inbox",
         "get_decision_history",
         "answer_decision",
@@ -1450,6 +1465,56 @@ async fn openapi_describes_every_registered_operation() {
             .is_some()
     );
     assert_eq!(
+        api::component_schema("WorkflowSettings").unwrap()["properties"]["spec"]["$ref"],
+        "#/components/schemas/EffectiveGateSetting"
+    );
+    assert_eq!(
+        api::component_schema("ProjectWorkflowGatePatch").unwrap()["properties"]["spec"]["type"],
+        json!(["boolean", "null"])
+    );
+    assert_eq!(
+        document["paths"]["/api/projects/{id}/workflow-gates"]["get"]["operationId"],
+        "get_workflow_gates"
+    );
+    assert_eq!(
+        document["paths"]["/api/orgs/{org_id}/workflow-policy"]["patch"]["requestBody"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/WorkflowPolicyPatch"
+    );
+    assert_eq!(
+        document["paths"]["/api/orgs/{org_id}/decisions/{decision_id}/answer"]["post"]["responses"]
+            ["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DecisionAnswerResult"
+    );
+    assert_eq!(
+        api::component_schema("DecisionAnswerResult").unwrap()["properties"]["decision_id"]
+            ["format"],
+        "uuid"
+    );
+    assert!(
+        api::component_schema("DecisionAnswerResult").unwrap()["properties"]["attempt"].is_object()
+    );
+    assert!(
+        api::component_schema("DecisionAnswerResult").unwrap()["properties"]["attempt"]
+            .get("anyOf")
+            .is_some()
+    );
+    assert!(
+        api::component_schema("WorkflowPolicy").unwrap()["properties"]
+            .get("operator-review")
+            .is_some()
+    );
+    assert!(
+        api::component_schema("WorkflowPolicy").unwrap()["properties"]
+            .get("operator_review")
+            .is_none()
+    );
+    assert!(
+        api::component_schema("WorkflowPolicyPatch").unwrap()["properties"]
+            .get("operator-review")
+            .is_some()
+    );
+    assert_eq!(
         api::component_schema("WorkItem").unwrap()["properties"]["decision"]["$ref"],
         "#/components/schemas/WorkItemDecision"
     );
@@ -1485,6 +1550,304 @@ async fn openapi_describes_every_registered_operation() {
             operation.id
         );
     }
+}
+
+#[tokio::test]
+async fn workflow_gate_routes_expose_policy_and_effective_settings() {
+    let (server, _dir, db) = common::test_server().await;
+    let router = server.router();
+    let project = create_project(&router, "Gate routes").await;
+    let org_id = default_org_id(&router).await;
+    let project_id = project["id"].as_str().unwrap();
+
+    let (status, policy) = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/orgs/{org_id}/workflow-policy"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(policy["spec"]["enabled"], false);
+    assert_eq!(policy["operator-review"]["locked"], false);
+    assert_schema_keys_match_payload("WorkflowPolicy", &policy);
+
+    let (status, gates) = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/projects/{project_id}/workflow-gates"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(gates["spec"]["org_enabled"], false);
+    assert_eq!(gates["spec"]["project_override"], Value::Null);
+    assert_eq!(gates["spec"]["enabled"], false);
+    assert_schema_keys_match_payload("WorkflowSettings", &gates);
+
+    let (status, policy) = api_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/orgs/{org_id}/workflow-policy"),
+        Some(json!({
+            "spec":{"enabled":true,"locked":true},
+            "operator-review":{"enabled":true,"locked":false}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(policy["spec"]["enabled"], true);
+    assert_eq!(policy["spec"]["locked"], true);
+    assert_eq!(policy["operator-review"]["enabled"], true);
+    let locked = call(
+        &router,
+        Method::PATCH,
+        &format!("/api/projects/{project_id}/workflow-gates"),
+        Some(json!({"spec":false})),
+    )
+    .await;
+    assert_eq!(locked.status(), StatusCode::CONFLICT);
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    sqlx::query("UPDATE projects SET gate_spec_override=true WHERE id=$1")
+        .bind(Uuid::parse_str(project_id).unwrap())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let (status, unlocked_override) = api_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/projects/{project_id}/workflow-gates"),
+        Some(json!({"preview":true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unlocked_override["preview"]["project_override"], true);
+    assert_eq!(unlocked_override["preview"]["enabled"], true);
+    assert_eq!(unlocked_override["spec"]["project_override"], true);
+
+    let (status, inherited) = api_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/projects/{project_id}/workflow-gates"),
+        Some(json!({"preview":null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(inherited["preview"]["project_override"], Value::Null);
+
+    for invalid in [
+        json!({"unknown-gate":true}),
+        json!({"preview":"yes"}),
+        json!({"operator_review":true}),
+        json!([]),
+    ] {
+        assert_eq!(
+            call(
+                &router,
+                Method::PATCH,
+                &format!("/api/projects/{project_id}/workflow-gates"),
+                Some(invalid),
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{org_id}/workflow-policy"),
+            Some(json!({"spec":null})),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{org_id}/workflow-policy"),
+            Some(json!({"operator_review":{"enabled":true,"locked":false}})),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    sqlx::query("UPDATE memberships SET role='member' WHERE org_id=$1 AND subject='local'")
+        .bind(Uuid::parse_str(&org_id).unwrap())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let before_forbidden = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/orgs/{org_id}/workflow-policy"),
+        None,
+    )
+    .await
+    .1;
+    assert_eq!(
+        call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{org_id}/workflow-policy"),
+            Some(json!({"preview":{"enabled":true,"locked":false}})),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let after_forbidden = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/orgs/{org_id}/workflow-policy"),
+        None,
+    )
+    .await
+    .1;
+    assert_eq!(after_forbidden, before_forbidden);
+    let foreign_org = store
+        .create_org(Some("Foreign policy"), "foreign", "Foreign")
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{}/workflow-policy", foreign_org.id),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{}/workflow-policy", foreign_org.id),
+            Some(json!({"preview":{"enabled":true,"locked":false}})),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let foreign_project = Project::with_org(
+        foreign_org.id,
+        &foreign_org.slug,
+        "foreign-gates",
+        "Foreign gates",
+        "file:///foreign/gates",
+        RepositoryOrigin::Managed,
+    );
+    store.insert_project(foreign_project.clone()).await.unwrap();
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{}/workflow-gates", foreign_project.id),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::PATCH,
+            &format!("/api/projects/{}/workflow-gates", foreign_project.id),
+            Some(json!({"preview":true})),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn gate_answer_returns_attempt_and_rejects_invalid_verdicts() {
+    let (server, _dir, db) = common::test_server().await;
+    let router = server.router();
+    let project_payload = create_project(&router, "Gate answer").await;
+    let project_id = Uuid::parse_str(project_payload["id"].as_str().unwrap()).unwrap();
+    let org_id = Uuid::parse_str(&default_org_id(&router).await).unwrap();
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    let project = server.factory.get_project(project_id).await.unwrap();
+    let attempt = Attempt::new(&project, "gate answer test");
+    store.insert_attempt(attempt.clone()).await.unwrap();
+    sqlx::query("UPDATE attempts SET stage='specifying' WHERE id=$1")
+        .bind(attempt.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let stage_id = server.factory.board(project_id).await.unwrap().stages[0]
+        .stage
+        .id;
+    let question = "Proceed with generation?";
+    let draft = workbench_core::store::DecisionDraft {
+        id: Uuid::new_v4(),
+        project_id,
+        board_stage_id: stage_id,
+        question: question.into(),
+        kind: "direction".into(),
+        evidence: json!({"gate":"spec"}),
+        attempt_id: attempt.id,
+        options: vec![
+            json!({"value":"proceed", "label":"Proceed"}),
+            json!({"value":"stop", "label":"Stop"}),
+        ],
+        default_applied: None,
+        blocking: "blocks-work".into(),
+        audience: "member".into(),
+        dedupe_key: format!("question:direction:{}", "a".repeat(64)),
+        affected_work_item_ids: Vec::new(),
+        created_at: chrono::Utc::now(),
+    };
+    let decision = store
+        .open_gate_decision(
+            &draft,
+            workbench_core::WorkflowGate::Spec,
+            workbench_core::Stage::AwaitingSpec,
+            workbench_core::GateCheckpoint {
+                resume_stage: workbench_core::Stage::Generating,
+                deployment: None,
+            },
+        )
+        .await
+        .unwrap()
+        .decision;
+
+    let invalid = call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/decisions/{}/answer", decision.id),
+        Some(json!({"answer":"approved"})),
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        store.get_attempt(attempt.id).await.unwrap().unwrap().stage,
+        workbench_core::Stage::AwaitingSpec
+    );
+
+    let answered = json(
+        call(
+            &router,
+            Method::POST,
+            &format!("/api/orgs/{org_id}/decisions/{}/answer", decision.id),
+            Some(json!({"answer":"proceed"})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(answered["answer"], "proceed");
+    assert_schema_keys_match_payload("DecisionAnswerResult", &answered);
+    assert_eq!(answered["attempt"]["id"], attempt.id.to_string());
+    assert_eq!(answered["attempt"]["stage"], "queued");
 }
 
 #[tokio::test]
@@ -1667,6 +2030,7 @@ async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
     )
     .await;
     assert_eq!(answer["subject"], actor_subject);
+    assert_eq!(answer["attempt"], Value::Null);
     let history = json(
         call(
             &router,

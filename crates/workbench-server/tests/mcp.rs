@@ -66,7 +66,7 @@ async fn tool_inventory_is_project_first() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 63);
+    assert_eq!(names.len(), 64);
     assert_eq!(
         names,
         [
@@ -131,6 +131,7 @@ async fn tool_inventory_is_project_first() {
             "search_personas",
             "get_discovery",
             "get_decision_inbox",
+            "get_workflow_gates",
             "get_decision_history",
             "write_discovery",
         ]
@@ -175,6 +176,7 @@ async fn tool_inventory_is_project_first() {
     assert_eq!(required("run_workspace_check"), json!(["id", "check"]));
     assert_eq!(required("publish_workspace"), json!(["id", "title"]));
     assert_eq!(required("get_decision_inbox"), json!(["org_id"]));
+    assert_eq!(required("get_workflow_gates"), json!(["project_id"]));
     assert_eq!(
         required("get_decision_history"),
         json!(["org_id", "decision_id"])
@@ -277,6 +279,15 @@ async fn decision_reads_hide_foreign_org_data_and_answers_are_not_tools() {
         server.factory.clone(),
         workbench_core::Actor::new("outsider", "outsider", Vec::new()),
     );
+    let hidden_gates = outsider
+        .call("get_workflow_gates", json!({"project_id":project.id}))
+        .await
+        .unwrap();
+    assert_eq!(hidden_gates["isError"], true);
+    assert!(!hidden_gates["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("spec"));
 
     for (name, args, expected) in [
         (
@@ -297,7 +308,12 @@ async fn decision_reads_hide_foreign_org_data_and_answers_are_not_tools() {
         assert!(!message.contains("Private Org"), "{message}");
     }
 
-    for name in ["answer_decision", "answer_decisions"] {
+    for name in [
+        "answer_decision",
+        "answer_decisions",
+        "update_workflow_policy",
+        "update_project_workflow_gates",
+    ] {
         assert_eq!(outsider.call(name, json!({})).await.unwrap_err().0, -32602);
     }
 }
@@ -573,6 +589,24 @@ async fn create_and_list_projects() {
         1,
         "invalid calls create nothing"
     );
+
+    let project =
+        payload(&tool_call(&server, "create_project", json!({"name":"Gate reader"})).await);
+    let project_id = Uuid::parse_str(project["id"].as_str().unwrap()).unwrap();
+    let mcp_gates = payload(
+        &tool_call(
+            &server,
+            "get_workflow_gates",
+            json!({"project_id":project_id}),
+        )
+        .await,
+    );
+    let http_gates = server
+        .factory
+        .workflow_settings_for_subject(project_id, "local")
+        .await
+        .unwrap();
+    assert_eq!(mcp_gates, json!(http_gates));
 }
 
 #[tokio::test]

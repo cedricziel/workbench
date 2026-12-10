@@ -9,7 +9,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Json, Router};
 use include_dir::{include_dir, Dir};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -90,6 +90,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/orgs/{org_id}/members", get(list_members))
         .route(
+            "/api/orgs/{org_id}/workflow-policy",
+            get(get_workflow_policy).patch(update_workflow_policy),
+        )
+        .route(
             "/api/orgs/{org_id}/personas",
             get(list_personas).post(create_persona),
         )
@@ -145,6 +149,10 @@ pub fn router(state: AppState) -> Router {
             get(get_project)
                 .patch(rename_project)
                 .delete(delete_project),
+        )
+        .route(
+            "/api/projects/{id}/workflow-gates",
+            get(get_project_workflow_gates).patch(update_project_workflow_gates),
         )
         .route("/api/projects/{id}/board", get(get_board))
         .route(
@@ -1370,6 +1378,23 @@ struct AnswerDecisionRequest {
     resulting_work_item_ids: Vec<Uuid>,
 }
 
+#[derive(Serialize)]
+struct DecisionAnswerResponse {
+    #[serde(flatten)]
+    event: workbench_core::DecisionAnswerEvent,
+    attempt: Option<workbench_core::Attempt>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowPolicyPatch {
+    spec: Option<workbench_core::GateSetting>,
+    preview: Option<workbench_core::GateSetting>,
+    #[serde(rename = "operator-review")]
+    operator_review: Option<workbench_core::GateSetting>,
+    promote: Option<workbench_core::GateSetting>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AnswerDecisionsRequest {
@@ -1411,21 +1436,128 @@ async fn answer_decision(
     Extension(actor): Extension<Actor>,
     AxumPath((org_id, decision_id)): AxumPath<(String, String)>,
     body: Result<Json<Value>, JsonRejection>,
-) -> Result<Json<workbench_core::DecisionAnswerEvent>, ApiError> {
+) -> Result<Json<DecisionAnswerResponse>, ApiError> {
     let org_id = parse_uuid(&org_id, "org")?;
     let decision_id = parse_uuid(&decision_id, "decision")?;
     let request: AnswerDecisionRequest = serde_json::from_value(extract_body(body)?)
         .map_err(|error| ApiError::BadRequest(format!("invalid answer body: {error}")))?;
+    let result = state
+        .factory
+        .answer_decision(
+            org_id,
+            &actor.subject,
+            decision_id,
+            &request.answer,
+            &request.resulting_work_item_ids,
+        )
+        .await?;
+    Ok(Json(DecisionAnswerResponse {
+        event: result.event,
+        attempt: result.attempt,
+    }))
+}
+
+async fn get_workflow_policy(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
+) -> Result<Json<workbench_core::WorkflowPolicy>, ApiError> {
+    let org_id = parse_uuid(&org_id, "org")?;
+    state
+        .factory
+        .workflow_policy(org_id, &actor.subject)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::from(Error::OrgNotFound(org_id)))
+}
+
+async fn update_workflow_policy(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<workbench_core::WorkflowPolicy>, ApiError> {
+    let org_id = parse_uuid(&org_id, "org")?;
+    let value = extract_body(body)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("workflow policy patch must be an object".into()))?;
+    if object.values().any(Value::is_null) {
+        return Err(ApiError::BadRequest(
+            "workflow policy values cannot be null".into(),
+        ));
+    }
+    let patch: WorkflowPolicyPatch = serde_json::from_value(value)
+        .map_err(|error| ApiError::BadRequest(format!("invalid workflow policy: {error}")))?;
     Ok(Json(
         state
             .factory
-            .answer_decision(
+            .update_workflow_policy(
                 org_id,
-                &actor.subject,
-                decision_id,
-                &request.answer,
-                &request.resulting_work_item_ids,
+                &actor,
+                workbench_core::WorkflowPolicyPatch {
+                    spec: patch.spec,
+                    preview: patch.preview,
+                    operator_review: patch.operator_review,
+                    promote: patch.promote,
+                },
             )
+            .await?,
+    ))
+}
+
+async fn get_project_workflow_gates(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<workbench_core::WorkflowSettings>, ApiError> {
+    let project_id = parse_uuid(&id, "project")?;
+    Ok(Json(
+        state
+            .factory
+            .workflow_settings_for_subject(project_id, &actor.subject)
+            .await?,
+    ))
+}
+
+async fn update_project_workflow_gates(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<workbench_core::WorkflowSettings>, ApiError> {
+    let project_id = parse_uuid(&id, "project")?;
+    let body = extract_body(body)?;
+    let object = body
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("workflow gate patch must be an object".into()))?;
+    let mut patch = workbench_core::ProjectWorkflowGatePatch::default();
+    for (name, value) in object {
+        let parsed = if value.is_null() {
+            None
+        } else if let Some(enabled) = value.as_bool() {
+            Some(enabled)
+        } else {
+            return Err(ApiError::BadRequest(format!(
+                "workflow gate {name} must be a boolean or null"
+            )));
+        };
+        match name.as_str() {
+            "spec" => patch.spec = Some(parsed),
+            "preview" => patch.preview = Some(parsed),
+            "operator-review" => patch.operator_review = Some(parsed),
+            "promote" => patch.promote = Some(parsed),
+            _ => {
+                return Err(ApiError::BadRequest(format!(
+                    "unknown workflow gate {name}"
+                )))
+            }
+        }
+    }
+    Ok(Json(
+        state
+            .factory
+            .update_project_workflow_overrides(project_id, &actor, patch)
             .await?,
     ))
 }

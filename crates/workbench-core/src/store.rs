@@ -940,8 +940,61 @@ impl Store for PostgresStore {
         .transpose()
     }
 
-    async fn set_workflow_policy(&self, policy: crate::domain::WorkflowPolicy) -> Result<()> {
-        let changed = sqlx::query(
+    async fn patch_workflow_policy(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        patch: crate::domain::WorkflowPolicyPatch,
+    ) -> Result<crate::domain::WorkflowPolicy> {
+        use crate::domain::{GateSetting, Role, WorkflowPolicy};
+
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        tenancy::require_org_role(&mut tx, org_id, actor_subject, Role::Admin).await?;
+        let row = sqlx::query(
+            "SELECT id, gate_spec_enabled, gate_spec_locked, gate_preview_enabled,
+                    gate_preview_locked, gate_operator_review_enabled,
+                    gate_operator_review_locked, gate_promote_enabled, gate_promote_locked
+             FROM orgs WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(org_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or(Error::OrgNotFound(org_id))?;
+        let mut policy = WorkflowPolicy {
+            org_id,
+            spec: GateSetting {
+                enabled: row.try_get("gate_spec_enabled").map_err(db_err)?,
+                locked: row.try_get("gate_spec_locked").map_err(db_err)?,
+            },
+            preview: GateSetting {
+                enabled: row.try_get("gate_preview_enabled").map_err(db_err)?,
+                locked: row.try_get("gate_preview_locked").map_err(db_err)?,
+            },
+            operator_review: GateSetting {
+                enabled: row
+                    .try_get("gate_operator_review_enabled")
+                    .map_err(db_err)?,
+                locked: row.try_get("gate_operator_review_locked").map_err(db_err)?,
+            },
+            promote: GateSetting {
+                enabled: row.try_get("gate_promote_enabled").map_err(db_err)?,
+                locked: row.try_get("gate_promote_locked").map_err(db_err)?,
+            },
+        };
+        if let Some(value) = patch.spec {
+            policy.spec = value;
+        }
+        if let Some(value) = patch.preview {
+            policy.preview = value;
+        }
+        if let Some(value) = patch.operator_review {
+            policy.operator_review = value;
+        }
+        if let Some(value) = patch.promote {
+            policy.promote = value;
+        }
+        sqlx::query(
             "UPDATE orgs SET gate_spec_enabled=$1, gate_spec_locked=$2,
                     gate_preview_enabled=$3, gate_preview_locked=$4,
                     gate_operator_review_enabled=$5, gate_operator_review_locked=$6,
@@ -957,14 +1010,12 @@ impl Store for PostgresStore {
         .bind(policy.promote.enabled)
         .bind(policy.promote.locked)
         .bind(crate::domain::now())
-        .bind(policy.org_id)
-        .execute(&self.pool)
+        .bind(org_id)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        if changed.rows_affected() == 0 {
-            return Err(Error::OrgNotFound(policy.org_id));
-        }
-        Ok(())
+        tx.commit().await.map_err(db_err)?;
+        Ok(policy)
     }
 
     async fn get_project_workflow_overrides(
@@ -994,9 +1045,10 @@ impl Store for PostgresStore {
         .transpose()
     }
 
-    async fn set_project_workflow_overrides(
+    async fn patch_project_workflow_overrides(
         &self,
-        overrides: crate::domain::ProjectWorkflowOverrides,
+        project_id: crate::domain::ProjectId,
+        patch: crate::domain::ProjectWorkflowGatePatch,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let current = sqlx::query(
@@ -1008,76 +1060,85 @@ impl Store for PostgresStore {
              WHERE p.id=$1 AND p.deleted_at IS NULL AND o.deleted_at IS NULL
              FOR UPDATE OF p, o",
         )
-        .bind(overrides.project_id)
+        .bind(project_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?
-        .ok_or(Error::ProjectNotFound(overrides.project_id))?;
-        for (gate, locked, old, new) in [
+        .ok_or(Error::ProjectNotFound(project_id))?;
+        let mut spec: Option<bool> = current.try_get("gate_spec_override").map_err(db_err)?;
+        let mut preview: Option<bool> = current.try_get("gate_preview_override").map_err(db_err)?;
+        let mut operator_review: Option<bool> = current
+            .try_get("gate_operator_review_override")
+            .map_err(db_err)?;
+        let mut promote: Option<bool> = current.try_get("gate_promote_override").map_err(db_err)?;
+        for (gate, locked, old, patch_value) in [
             (
                 "spec",
                 current
                     .try_get::<bool, _>("gate_spec_locked")
                     .map_err(db_err)?,
-                current
-                    .try_get::<Option<bool>, _>("gate_spec_override")
-                    .map_err(db_err)?,
-                overrides.spec,
+                spec,
+                patch.spec,
             ),
             (
                 "preview",
                 current
                     .try_get::<bool, _>("gate_preview_locked")
                     .map_err(db_err)?,
-                current
-                    .try_get::<Option<bool>, _>("gate_preview_override")
-                    .map_err(db_err)?,
-                overrides.preview,
+                preview,
+                patch.preview,
             ),
             (
                 "operator-review",
                 current
                     .try_get::<bool, _>("gate_operator_review_locked")
                     .map_err(db_err)?,
-                current
-                    .try_get::<Option<bool>, _>("gate_operator_review_override")
-                    .map_err(db_err)?,
-                overrides.operator_review,
+                operator_review,
+                patch.operator_review,
             ),
             (
                 "promote",
                 current
                     .try_get::<bool, _>("gate_promote_locked")
                     .map_err(db_err)?,
-                current
-                    .try_get::<Option<bool>, _>("gate_promote_override")
-                    .map_err(db_err)?,
-                overrides.promote,
+                promote,
+                patch.promote,
             ),
         ] {
-            if locked && old != new {
-                return Err(Error::Conflict(format!(
-                    "workflow gate {gate} is locked by the organization"
-                )));
+            if let Some(new) = patch_value {
+                if locked && old != new {
+                    return Err(Error::Conflict(format!(
+                        "workflow gate {gate} is locked by the organization"
+                    )));
+                }
             }
         }
-        let changed = sqlx::query(
+        if let Some(value) = patch.spec {
+            spec = value;
+        }
+        if let Some(value) = patch.preview {
+            preview = value;
+        }
+        if let Some(value) = patch.operator_review {
+            operator_review = value;
+        }
+        if let Some(value) = patch.promote {
+            promote = value;
+        }
+        sqlx::query(
             "UPDATE projects SET gate_spec_override=$1, gate_preview_override=$2,
                     gate_operator_review_override=$3, gate_promote_override=$4,
                     updated_at=$5 WHERE id=$6 AND deleted_at IS NULL",
         )
-        .bind(overrides.spec)
-        .bind(overrides.preview)
-        .bind(overrides.operator_review)
-        .bind(overrides.promote)
+        .bind(spec)
+        .bind(preview)
+        .bind(operator_review)
+        .bind(promote)
         .bind(crate::domain::now())
-        .bind(overrides.project_id)
+        .bind(project_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        if changed.rows_affected() == 0 {
-            return Err(Error::ProjectNotFound(overrides.project_id));
-        }
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -3078,6 +3139,14 @@ mod tests {
         .execute(&store.pool)
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO memberships (org_id, subject, username, role, created_at)
+             VALUES ($1, 'owner-sub', 'owner', 'owner', now())",
+        )
+        .bind(Uuid::from_u128(1))
+        .execute(&store.pool)
+        .await
+        .unwrap();
         (db, store)
     }
 
@@ -3165,13 +3234,15 @@ mod tests {
         assert_eq!(defaults.preview, None);
 
         store
-            .set_project_workflow_overrides(crate::domain::ProjectWorkflowOverrides {
-                project_id: project.id,
-                spec: Some(true),
-                preview: Some(false),
-                operator_review: None,
-                promote: Some(false),
-            })
+            .patch_project_workflow_overrides(
+                project.id,
+                crate::domain::ProjectWorkflowGatePatch {
+                    spec: Some(Some(true)),
+                    preview: Some(Some(false)),
+                    promote: Some(Some(false)),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         let mut policy = store
@@ -3187,7 +3258,18 @@ mod tests {
             enabled: true,
             locked: true,
         };
-        store.set_workflow_policy(policy).await.unwrap();
+        store
+            .patch_workflow_policy(
+                project.org_id,
+                "owner-sub",
+                crate::domain::WorkflowPolicyPatch {
+                    preview: Some(policy.preview),
+                    promote: Some(policy.promote),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
 
         let effective = store
             .get_workflow_settings(project.id)
@@ -3202,19 +3284,69 @@ mod tests {
         assert!(effective.promote.locked);
         assert!(effective.promote.enabled);
         assert_eq!(effective.promote.project_override, Some(false));
-        let changed_locked_override = crate::domain::ProjectWorkflowOverrides {
-            project_id: project.id,
-            spec: Some(true),
-            preview: Some(false),
-            operator_review: None,
-            promote: None,
-        };
         assert!(matches!(
             store
-                .set_project_workflow_overrides(changed_locked_override)
+                .patch_project_workflow_overrides(
+                    project.id,
+                    crate::domain::ProjectWorkflowGatePatch {
+                        promote: Some(None),
+                        ..Default::default()
+                    }
+                )
                 .await,
             Err(Error::Conflict(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn project_gate_patch_preserves_a_concurrent_change_to_another_locked_gate() {
+        let (_db, store) = store().await;
+        let project = new_project("gate-patch-race");
+        store.insert_project(project.clone()).await.unwrap();
+        store
+            .patch_workflow_policy(
+                project.org_id,
+                "owner-sub",
+                crate::domain::WorkflowPolicyPatch {
+                    spec: Some(crate::domain::GateSetting {
+                        enabled: false,
+                        locked: true,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let stale = store
+            .get_project_workflow_overrides(project.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stale.spec, None);
+
+        sqlx::query("UPDATE projects SET gate_spec_override=true WHERE id=$1")
+            .bind(project.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        store
+            .patch_project_workflow_overrides(
+                project.id,
+                crate::domain::ProjectWorkflowGatePatch {
+                    preview: Some(Some(true)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let current = store
+            .get_project_workflow_overrides(project.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.spec, Some(true));
+        assert_eq!(current.preview, Some(true));
     }
 
     #[tokio::test]
