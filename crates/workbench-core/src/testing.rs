@@ -715,8 +715,9 @@ impl Store for NoWakeupStore {
         &self,
         org_id: uuid::Uuid,
         subject: &str,
+        mark_seen: bool,
     ) -> Result<crate::store::DecisionInbox> {
-        self.inner.decision_inbox(org_id, subject).await
+        self.inner.decision_inbox(org_id, subject, mark_seen).await
     }
     async fn answer_decision(
         &self,
@@ -995,8 +996,9 @@ impl Store for InsertFailingStore {
         &self,
         org_id: uuid::Uuid,
         subject: &str,
+        mark_seen: bool,
     ) -> Result<crate::store::DecisionInbox> {
-        self.inner.decision_inbox(org_id, subject).await
+        self.inner.decision_inbox(org_id, subject, mark_seen).await
     }
     async fn answer_decision(
         &self,

@@ -278,12 +278,15 @@ impl Factory {
         self.store.get_org(id, subject).await
     }
 
+    /// Reads an org inbox and optionally records the returned decision versions
+    /// as seen by this subject.
     pub async fn decision_inbox(
         &self,
         org_id: Uuid,
         subject: &str,
+        mark_seen: bool,
     ) -> Result<crate::store::DecisionInbox> {
-        self.store.decision_inbox(org_id, subject).await
+        self.store.decision_inbox(org_id, subject, mark_seen).await
     }
 
     pub async fn decision_history(

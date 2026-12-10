@@ -69,17 +69,42 @@ The system SHALL provide an inbox for decisions across an org's live projects, g
 
 ### Requirement: Changed-since-last-look digest
 
-The inbox SHALL identify decisions created, updated, or answered since the member's last inbox read. Reading the inbox SHALL advance only that member's last-seen marker. The digest SHALL be computed on demand and SHALL NOT send scheduled notifications.
+The inbox SHALL identify open decisions whose `updated_at` differs from the version last seen by the member, or that have no seen version. It SHALL list answered decisions changed since that member saw an earlier version, with the answerer and answer time. The digest SHALL be computed on demand and SHALL NOT send scheduled notifications.
 
 #### Scenario: Show new changes once
 
 - **WHEN** a member reads after a decision changes and reads again with no intervening change
 - **THEN** the first read marks the decision changed and the second does not
 
-#### Scenario: Keep member cursors independent
+#### Scenario: Report an answer once
+
+- **WHEN** a member saw an open decision and another member answers it
+- **THEN** the inbox lists the answer with its actor and time
+- **AND** a later marked read does not list that answer again
+
+#### Scenario: Read without changing seen versions
+
+- **WHEN** an inbox read uses `mark_seen=false`
+- **THEN** it reports the same changed state on the next read
+
+### Requirement: Inbox reads control seen versions
+
+A read with `mark_seen=true` SHALL record the returned decision versions for that member only. A read with `mark_seen=false` SHALL leave seen versions unchanged. HTTP inbox reads SHALL pass `true`; MCP inbox reads SHALL pass `false`.
+
+#### Scenario: HTTP marks returned decisions seen
+
+- **WHEN** a member reads the inbox over HTTP
+- **THEN** the returned decision versions are marked seen for that member
+
+#### Scenario: MCP leaves member seen versions unchanged
+
+- **WHEN** an agent reads the inbox through MCP
+- **THEN** the member's seen versions are unchanged
+
+#### Scenario: Keep member seen versions independent
 
 - **WHEN** one member reads the inbox
-- **THEN** another member's last-seen marker is unchanged
+- **THEN** another member's seen versions are unchanged
 
 ### Requirement: Member answers
 
@@ -100,9 +125,23 @@ An authenticated org member SHALL answer an open `member`-audience decision thro
 - **WHEN** a member answers a decision in an org they do not belong to
 - **THEN** the operation returns `404` and leaves the decision unchanged
 
+### Requirement: Member answers enforce size and reference limits
+
+An answer SHALL contain at most 4,000 bytes. A member MAY include at most 50 distinct resulting work-item ids from the decision's project, excluding the decision itself.
+
+#### Scenario: Reject an oversized answer
+
+- **WHEN** a member submits an answer over 4,000 bytes
+- **THEN** the request fails without answering the decision
+
+#### Scenario: Reject invalid resulting work references
+
+- **WHEN** resulting ids are duplicated, belong to another project, exceed 50 ids, or include the decision itself
+- **THEN** the request fails without answering the decision
+
 ### Requirement: Bulk answers
 
-The inbox SHALL support atomic bulk approval only for homogeneous `wording-drift` decisions and atomic acknowledgment only for homogeneous `default-applied` decisions. The response SHALL report the outcome for each requested decision. A mixed-kind, inaccessible, invalid, or oversized request SHALL fail without answering any item.
+The inbox SHALL support atomic bulk approval only for homogeneous `wording-drift` decisions and atomic acknowledgment only for homogeneous `default-applied` decisions. The response SHALL report the outcome for each requested decision in request order. A mixed-kind, inaccessible, invalid, or oversized request SHALL fail without answering any item. Bulk failures SHALL return a structured list of every offending `{id, reason}` pair.
 
 #### Scenario: Bulk acknowledge defaults
 

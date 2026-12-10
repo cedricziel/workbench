@@ -5,8 +5,53 @@ use common::*;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use uuid::Uuid;
-use workbench_core::{api, Counts};
+use workbench_core::{
+    api, Attempt, Counts, PostgresStore, Priority, Project, RepositoryOrigin, Store, WorkItemInput,
+};
 use workbench_server::build_info::BuildInfo;
+
+async fn add_decision(
+    server: &workbench_server::Server,
+    store: &PostgresStore,
+    project_id: Uuid,
+    kind: &str,
+    scenario: &str,
+) -> Uuid {
+    let project = server.factory.get_project(project_id).await.unwrap();
+    let board = server.factory.board(project_id).await.unwrap();
+    let stage = board
+        .stages
+        .iter()
+        .map(|column| &column.stage)
+        .find(|stage| !stage.auto_start)
+        .unwrap();
+    let attempt = Attempt::new(&project, "test decision");
+    store.insert_attempt(attempt.clone()).await.unwrap();
+    let options = if kind == "default-applied" || kind == "direction" {
+        vec![json!({"value":"ship", "label":"Ship it"})]
+    } else {
+        Vec::new()
+    };
+    let id = Uuid::new_v4();
+    let digest = id.simple().to_string();
+    let decision = workbench_core::store::DecisionDraft {
+        id,
+        project_id,
+        board_stage_id: stage.id,
+        question: format!("Decision {scenario}"),
+        kind: kind.to_string(),
+        evidence: json!([{"source":"test", "detail":"reviewed"}]),
+        attempt_id: attempt.id,
+        options,
+        default_applied: (kind == "default-applied").then(|| "ship".into()),
+        blocking: "informational".into(),
+        audience: "member".into(),
+        dedupe_key: format!("scenario:{kind}:{digest}{digest}"),
+        affected_work_item_ids: Vec::new(),
+        created_at: chrono::Utc::now(),
+    };
+    store.file_decision(&decision).await.unwrap().decision.id
+}
 
 fn assert_schema_keys_match_payload(schema_name: &str, payload: &Value) {
     let properties = api::component_schema(schema_name).unwrap()["properties"]
@@ -1358,6 +1403,54 @@ async fn openapi_describes_every_registered_operation() {
     assert!(document["openapi"].as_str().unwrap().starts_with("3.1"));
     assert_eq!(document["info"]["title"], "Workbench API");
 
+    for operation in [
+        "get_decision_inbox",
+        "get_decision_history",
+        "answer_decision",
+        "answer_decisions",
+    ] {
+        assert!(api::OPERATIONS.iter().any(|entry| entry.id == operation));
+    }
+    assert!(
+        api::component_schema("DecisionInbox").unwrap()["properties"]
+            .get("answered_since_last_look")
+            .is_some()
+    );
+    assert_eq!(
+        api::component_schema("AnswerDecision").unwrap()["properties"]["answer"]["maxLength"],
+        4000
+    );
+    assert_eq!(
+        api::component_schema("AnswerDecision").unwrap()["properties"]["resulting_work_item_ids"]
+            ["maxItems"],
+        50
+    );
+    assert_eq!(
+        document["paths"]["/api/orgs/{org_id}/decision-inbox"]["get"]["responses"]["200"]
+            ["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DecisionInbox"
+    );
+    assert_eq!(
+        document["paths"]["/api/orgs/{org_id}/decisions/{decision_id}/history"]["get"]["responses"]
+            ["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DecisionHistory"
+    );
+    assert_eq!(
+        document["paths"]["/api/orgs/{org_id}/decisions/{decision_id}/answer"]["post"]
+            ["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/AnswerDecision"
+    );
+    assert_eq!(
+        document["paths"]["/api/orgs/{org_id}/decision-answers"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/AnswerDecisions"
+    );
+    assert_eq!(
+        document["paths"]["/api/orgs/{org_id}/decision-answers"]["post"]["responses"]["default"]
+            ["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DecisionBulkError"
+    );
+
     for operation in api::OPERATIONS {
         let (Some(method), Some(path)) = (operation.method, operation.path) else {
             continue;
@@ -1372,6 +1465,236 @@ async fn openapi_describes_every_registered_operation() {
         assert_eq!(
             document["paths"][path][&method]["operationId"],
             operation.id
+        );
+    }
+}
+
+#[tokio::test]
+async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
+    let (server, _dir, db) = test_server().await;
+    let router = server.router();
+    let org_id = Uuid::parse_str(&default_org_id(&router).await).unwrap();
+    let project = create_project(&router, "Decision project").await;
+    let project_id = Uuid::parse_str(project["id"].as_str().unwrap()).unwrap();
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    let decision_id = add_decision(&server, &store, project_id, "wording-drift", "http-main").await;
+    let other_kind_id = add_decision(
+        &server,
+        &store,
+        project_id,
+        "default-applied",
+        "http-default",
+    )
+    .await;
+    let board = server.factory.board(project_id).await.unwrap();
+    let stage_id = board
+        .stages
+        .iter()
+        .map(|column| &column.stage)
+        .find(|stage| !stage.auto_start)
+        .unwrap()
+        .id;
+    let work_item = server
+        .factory
+        .create_work_item(
+            project_id,
+            WorkItemInput {
+                board_stage_id: stage_id,
+                title: "Regular work".into(),
+                description: String::new(),
+                priority: Priority::Normal,
+                labels: Vec::new(),
+                assignee: None,
+                position: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let inbox_path = format!("/api/orgs/{org_id}/decision-inbox");
+    let first = json(call(&router, Method::GET, &inbox_path, None).await).await;
+    let changed = first["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["decisions"].as_array().unwrap())
+        .find(|item| item["id"] == decision_id.to_string())
+        .unwrap();
+    assert_eq!(changed["changed"], true);
+    let second = json(call(&router, Method::GET, &inbox_path, None).await).await;
+    let unchanged = second["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["decisions"].as_array().unwrap())
+        .find(|item| item["id"] == decision_id.to_string())
+        .unwrap();
+    assert_eq!(unchanged["changed"], false);
+
+    let members = json(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/members"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let actor_subject = members[0]["subject"].as_str().unwrap();
+    let passive_decision_id =
+        add_decision(&server, &store, project_id, "wording-drift", "http-passive").await;
+    let passive = server
+        .factory
+        .decision_inbox(org_id, actor_subject, false)
+        .await
+        .unwrap();
+    assert!(passive
+        .groups
+        .iter()
+        .flat_map(|group| &group.decisions)
+        .any(|item| item.id == passive_decision_id && item.changed));
+    let still_changed = json(call(&router, Method::GET, &inbox_path, None).await).await;
+    assert!(still_changed["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["decisions"].as_array().unwrap())
+        .any(|item| item["id"] == passive_decision_id.to_string() && item["changed"] == true));
+
+    let non_decision_path = format!("/api/orgs/{org_id}/decisions/{}/history", work_item.id);
+    assert_eq!(
+        call(&router, Method::GET, &non_decision_path, None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::POST,
+            &format!("/api/orgs/{org_id}/decisions/{}/answer", work_item.id),
+            Some(json!({"answer":"wrong target"})),
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let oversized_ids = (0..workbench_core::store::MAX_BULK_DECISIONS + 1)
+        .map(|_| Uuid::new_v4().to_string())
+        .collect::<Vec<_>>();
+    let oversized = call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/decision-answers"),
+        Some(json!({"decision_ids":oversized_ids, "kind":"wording-drift"})),
+    )
+    .await;
+    assert_eq!(oversized.status(), StatusCode::BAD_REQUEST);
+    let oversized_body = json(oversized).await;
+    assert_eq!(oversized_body["failures"].as_array().unwrap().len(), 51);
+    assert!(oversized_body["failures"][0]["id"].is_string());
+    assert!(oversized_body["failures"][0]["reason"].is_string());
+
+    let mixed = call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/decision-answers"),
+        Some(json!({
+            "decision_ids":[decision_id, other_kind_id],
+            "kind":"wording-drift"
+        })),
+    )
+    .await;
+    assert_eq!(mixed.status(), StatusCode::CONFLICT);
+    let mixed_body = json(mixed).await;
+    assert_eq!(mixed_body["failures"].as_array().unwrap().len(), 1);
+    assert_eq!(mixed_body["failures"][0]["id"], other_kind_id.to_string());
+
+    let spoofed = call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/decisions/{decision_id}/answer"),
+        Some(json!({"answer":"approved", "subject":"spoofed"})),
+    )
+    .await;
+    assert_eq!(spoofed.status(), StatusCode::BAD_REQUEST);
+    let answer = json(
+        call(
+            &router,
+            Method::POST,
+            &format!("/api/orgs/{org_id}/decisions/{decision_id}/answer"),
+            Some(json!({"answer":"approved"})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(answer["subject"], actor_subject);
+    let answered = json(call(&router, Method::GET, &inbox_path, None).await).await;
+    assert_eq!(
+        answered["answered_since_last_look"][0]["id"],
+        decision_id.to_string()
+    );
+    assert_eq!(
+        answered["answered_since_last_look"][0]["answered_by"],
+        actor_subject
+    );
+    assert!(answered["answered_since_last_look"][0]["answered_at"].is_string());
+    assert!(
+        json(call(&router, Method::GET, &inbox_path, None).await).await["answered_since_last_look"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let foreign_org = store
+        .create_org(Some("Foreign Org"), "foreign-subject", "Foreign")
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{}/decision-inbox", foreign_org.id),
+            None,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let foreign_project = Project::with_org(
+        foreign_org.id,
+        &foreign_org.slug,
+        "foreign-project",
+        "Foreign project",
+        "file:///foreign/project",
+        RepositoryOrigin::Managed,
+    );
+    store.insert_project(foreign_project.clone()).await.unwrap();
+    let foreign_decision = add_decision(
+        &server,
+        &store,
+        foreign_project.id,
+        "wording-drift",
+        "foreign-decision",
+    )
+    .await;
+    for (method, path, body) in [
+        (
+            Method::GET,
+            format!("/api/orgs/{org_id}/decisions/{foreign_decision}/history"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/orgs/{org_id}/decisions/{foreign_decision}/answer"),
+            Some(json!({"answer":"no"})),
+        ),
+    ] {
+        assert_eq!(
+            call(&router, method, &path, body).await.status(),
+            StatusCode::NOT_FOUND
         );
     }
 }

@@ -29,6 +29,6 @@ Agents surface choices and specification mismatches in prose, where they are eas
 - Store decisions as board work items with decision-specific fields, not separate rows linked to cards.
 - Let any org member answer member-audience decisions; reserve admin/owner-only behavior for later policy.
 - Dedupe open records by project plus scenario/discovery identifier, otherwise normalized question and kind; append duplicate evidence.
-- Show a digest on inbox reads based on each member's last-seen timestamp; do not send scheduled notifications.
+- Show a digest on inbox reads based on the decision versions each member has seen; do not send scheduled notifications.
 - Bulk-answer only homogeneous `wording-drift` approvals and `default-applied` acknowledgments, atomically, with a per-item result.
 - Accept agent-emitted mismatches as evidence-bearing candidates; do not claim independent reconciliation detection in this slice.

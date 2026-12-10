@@ -27,8 +27,9 @@ mod discovery;
 mod tenancy;
 pub use crate::domain::DecisionAnswerEvent;
 pub use decisions::{
-    DecisionDraft, DecisionHistory, DecisionInbox, DecisionInboxGroup, DecisionInboxItem,
-    FileDecisionResult, StoredDecision, MAX_BULK_DECISIONS,
+    AnsweredSinceLastLook, DecisionDraft, DecisionHistory, DecisionInbox, DecisionInboxGroup,
+    DecisionInboxItem, FileDecisionResult, StoredDecision, MAX_BULK_DECISIONS,
+    MAX_DECISION_ANSWER_LENGTH, MAX_RESULTING_WORK_ITEMS,
 };
 pub use discovery::DiscoveryBatchOperation;
 
@@ -37,7 +38,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -289,11 +290,15 @@ CREATE TABLE IF NOT EXISTS decision_answer_events (
   FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id)
 );
 
-CREATE TABLE IF NOT EXISTS decision_inbox_cursors (
+DROP TABLE IF EXISTS decision_inbox_cursors;
+
+CREATE TABLE IF NOT EXISTS decision_seen (
   org_id       uuid NOT NULL,
   subject      text NOT NULL,
-  last_seen_at timestamptz NOT NULL,
-  PRIMARY KEY (org_id, subject),
+  decision_id  uuid NOT NULL,
+  seen_updated_at timestamptz NOT NULL,
+  PRIMARY KEY (org_id, subject, decision_id),
+  FOREIGN KEY (decision_id) REFERENCES work_items(id) ON DELETE CASCADE,
   FOREIGN KEY (org_id, subject) REFERENCES memberships(org_id, subject) ON DELETE CASCADE
 );
 
@@ -1289,8 +1294,9 @@ impl Store for PostgresStore {
         &self,
         org_id: Uuid,
         subject: &str,
+        mark_seen: bool,
     ) -> Result<decisions::DecisionInbox> {
-        PostgresStore::decision_inbox(self, org_id, subject).await
+        PostgresStore::decision_inbox(self, org_id, subject, mark_seen).await
     }
 
     async fn answer_decision(

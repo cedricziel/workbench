@@ -47,9 +47,13 @@ Use the existing actor-resolved membership checks for all inbox and answer opera
 
 Support bulk approval only for `wording-drift` and acknowledgment only for `default-applied`. Reject mixed kinds or invalid members as one failed transaction and return the offending ids. Return one per-id result for successful batches. This avoids silently applying a partial decision set. Single answers accept a listed option or free text and answer one decision.
 
-### 7. Digest is a per-member inbox cursor
+### 7. Digest tracks each decision version a member has seen
 
-Store `last_seen_at` per org and subject. Inbox reads return current open decisions plus whether each changed after the cursor, then advance only that reader's cursor. Use on-demand reads rather than scheduled delivery: this directly covers draft churn without introducing a scheduler or repeated notifications.
+Store one `decision_seen` row per org, member, and decision. Compare `seen_updated_at` with the decision's `updated_at`; a missing row or any unequal timestamp means the decision changed. An inbox read with `mark_seen=true` upserts the exact decision versions it returned. The HTTP GET uses `true`. MCP reads use `false` so an agent cannot clear a member's changed marker. Answered decisions appear in `answered_since_last_look` when a member previously saw a different version. The read then marks those returned versions seen.
+
+Use READ COMMITTED for inbox reads. Persist the timestamp returned by each query rather than a later wall-clock value, so a change committed after the read remains changed on the next read. Use `ON CONFLICT DO UPDATE` for seen rows so concurrent reads by one member do not fail. Compare timestamps for equality, not ordering, because the digest tracks versions rather than elapsed time. Do not filter decisions by their creation timestamp; application and database clocks can differ.
+
+Write decision timestamps with database time. Filing, deduplication updates, and answers use `now()` so app clock skew cannot hide a change. Use on-demand reads rather than scheduled delivery.
 
 ### 8. Use the existing operation registry and keep answers HTTP-only
 
@@ -59,15 +63,15 @@ Declare inbox reads and answer writes in `api.rs`; registry entries drive HTTP/O
 
 Use `GET /api/orgs/:org_id/decision-inbox`, `GET /api/orgs/:org_id/decisions/:decision_id/history`, `POST /api/orgs/:org_id/decisions/:decision_id/answer`, and `POST /api/orgs/:org_id/decision-answers` for the inbox, audit read, single answer, and bulk answer. This follows the existing org-scoped routes and gives each registry entry one stable operation. Add only two MCP tools: the inbox and history reads; agent output is filed by the pipeline and human answers remain HTTP-only.
 
-Use the decision kinds `direction`, `wording-drift`, `default-applied`, and `spec-mismatch`, and the audiences `member`, `end-customer`, and `operator`. Only `member` decisions are answerable by org members in this slice. `spec-mismatch` is a candidate kind whose evidence comes from the agent; the factory does not independently compare specifications. The existing member/org cursor is keyed by org and authenticated subject. These choices keep the contract concrete while preserving the proposal's reviewed decisions.
+Use the decision kinds `direction`, `wording-drift`, `default-applied`, and `spec-mismatch`, and the audiences `member`, `end-customer`, and `operator`. Only `member` decisions are answerable by org members in this slice. `spec-mismatch` is a candidate kind whose evidence comes from the agent; the factory does not independently compare specifications. Seen versions are keyed by org, authenticated subject, and decision. These choices keep the contract concrete while preserving the proposal's reviewed decisions.
 
-Blocking levels are the ordered enum `blocks-work`, `blocks-release`, and `informational`; inbox groups use that order. `default-applied` entries require a `default_applied` value, `direction` entries require at least one option, and option values are unique within an entry. Agent field lengths are capped during validation. A valid decision payload is persisted before filing so a later build or deploy failure does not discard relevant questions.
+Blocking levels are the ordered enum `blocks-work`, `blocks-release`, and `informational`; inbox groups use that order. `default-applied` entries require a `default_applied` value, `direction` entries require at least one option, and option values are unique within an entry. Agent field lengths are capped during validation. Answers are limited to 4,000 bytes. A single answer can reference at most 50 distinct work items from its project, and cannot reference its own decision. A valid decision payload is persisted before filing so a later build or deploy failure does not discard relevant questions.
 
 ## Risks / Trade-offs
 
 - **Decision-specific board fields expand work-item storage** → keep shared title, description, priority, labels, assignee, and stage semantics; validate fields by kind and create decisions in a non-auto-start stage.
 - **Agent output can be malformed or overconfident** → validate atomically, retain provenance/evidence, and show entries as questions or mismatch reports rather than treating them as answers.
-- **Timestamp cursors can miss concurrent updates** → advance the cursor and read the digest in one store transaction using a consistent database timestamp.
+- **An update can commit during an inbox read** → store the timestamp returned with each decision, so the newer version remains changed on the next read.
 - **Bulk requests can become too large** → impose a documented item limit and return a clear validation error before mutation.
 
 ## Migration Plan

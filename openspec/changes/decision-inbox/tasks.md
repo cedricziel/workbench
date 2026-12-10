@@ -5,7 +5,7 @@ Each implementation group is a separate reviewable PR, expected to stay below ro
 ## 1. Decision storage and schema (PR 1)
 
 - [x] 1.1 Add decision-specific work-item fields and constraints to the fresh database schema; keep the project and board ownership constraints.
-- [x] 1.2 Add append-only answer events and per-org/member inbox cursors in the same schema; do not add a migration or dual-read path.
+- [x] 1.2 Add append-only answer events and per-org/member decision seen versions in the same schema; do not add a migration or dual-read path.
 - [x] 1.3 Add store-level atomic filing, evidence append, answering, history read, and bulk-answer transactions.
 - [x] 1.4 Add store tests for restart persistence, cross-project/org constraints, deduplication uniqueness, and bulk rollback.
 
@@ -19,7 +19,7 @@ Each implementation group is a separate reviewable PR, expected to stay below ro
 
 ## 3. HTTP inbox and answer routes (PR 3)
 
-- [x] 3.1 Register and implement inbox and decision-history reads with actor-resolved org checks and per-member cursor updates.
+- [x] 3.1 Register and implement inbox and decision-history reads with actor-resolved org checks and per-member seen-version updates.
 - [x] 3.2 Register and implement single answers with option/free-text validation and append-only actor attribution.
 - [x] 3.3 Register and implement homogeneous atomic bulk actions for `wording-drift` approval and `default-applied` acknowledgment, including a documented item limit and per-item results.
 - [x] 3.4 Verify OpenAPI schemas, status codes, inaccessible-org `404` behavior, and atomic invalid-request behavior.

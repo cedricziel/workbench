@@ -4,7 +4,7 @@
 
 ### Requirement: Durable decision records
 
-Decision fields, evidence, attempt references, member inbox cursors, and answer events SHALL be stored in the same factory database as projects, attempts, and boards.
+Decision fields, evidence, attempt references, per-decision member seen versions, and answer events SHALL be stored in the same factory database as projects, attempts, and boards.
 
 #### Scenario: Decision and audit history survive restart
 
@@ -15,7 +15,7 @@ Decision fields, evidence, attempt references, member inbox cursors, and answer 
 #### Scenario: Fresh schema includes decision storage
 
 - **WHEN** the server starts against a fresh database
-- **THEN** decision fields, member inbox cursors, and answer-event storage are available without a migration
+- **THEN** decision fields, member seen-version rows, and answer-event storage are available without a migration
 
 ### Requirement: Decision storage is project-scoped and atomic
 
