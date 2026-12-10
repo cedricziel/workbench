@@ -532,6 +532,7 @@ impl Deployer for FakeDeployer {
 /// back to polling. A store that cannot notify is still correct by contract.
 pub struct NoWakeupStore {
     pub inner: Arc<dyn Store>,
+    pub answer_after_open: Option<String>,
 }
 
 #[async_trait]
@@ -637,6 +638,33 @@ impl Store for NoWakeupStore {
     ) -> Result<crate::domain::Actor> {
         self.inner.actor_for_subject(subject, username).await
     }
+    async fn get_workflow_policy(
+        &self,
+        org_id: uuid::Uuid,
+    ) -> Result<Option<crate::domain::WorkflowPolicy>> {
+        self.inner.get_workflow_policy(org_id).await
+    }
+    async fn set_workflow_policy(&self, policy: crate::domain::WorkflowPolicy) -> Result<()> {
+        self.inner.set_workflow_policy(policy).await
+    }
+    async fn get_project_workflow_overrides(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<crate::domain::ProjectWorkflowOverrides>> {
+        self.inner.get_project_workflow_overrides(project_id).await
+    }
+    async fn set_project_workflow_overrides(
+        &self,
+        overrides: crate::domain::ProjectWorkflowOverrides,
+    ) -> Result<()> {
+        self.inner.set_project_workflow_overrides(overrides).await
+    }
+    async fn get_workflow_settings(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<crate::domain::WorkflowSettings>> {
+        self.inner.get_workflow_settings(project_id).await
+    }
     async fn insert_project(
         &self,
         project: Project,
@@ -717,10 +745,29 @@ impl Store for NoWakeupStore {
         gate: crate::domain::WorkflowGate,
         waiting_stage: crate::domain::Stage,
         checkpoint: crate::domain::GateCheckpoint,
-    ) -> Result<crate::store::FileDecisionResult> {
-        self.inner
+    ) -> Result<crate::store::OpenGateDecisionResult> {
+        let opened = self
+            .inner
             .open_gate_decision(draft, gate, waiting_stage, checkpoint)
-            .await
+            .await?;
+        if let Some(answer) = &self.answer_after_open {
+            let project = self
+                .inner
+                .get_project(opened.attempt.project_id)
+                .await?
+                .ok_or(crate::Error::ProjectNotFound(opened.attempt.project_id))?;
+            self.inner
+                .answer_decision(
+                    project.org_id,
+                    "owner",
+                    opened.decision.id,
+                    answer,
+                    &[],
+                    crate::domain::now(),
+                )
+                .await?;
+        }
+        Ok(opened)
     }
     async fn decision_inbox(
         &self,
@@ -738,7 +785,7 @@ impl Store for NoWakeupStore {
         answer: &str,
         resulting_work_item_ids: &[uuid::Uuid],
         at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<crate::domain::DecisionAnswerEvent> {
+    ) -> Result<crate::store::DecisionAnswerResult> {
         self.inner
             .answer_decision(
                 org_id,
@@ -920,6 +967,33 @@ impl Store for InsertFailingStore {
     ) -> Result<crate::domain::Actor> {
         self.inner.actor_for_subject(subject, username).await
     }
+    async fn get_workflow_policy(
+        &self,
+        org_id: uuid::Uuid,
+    ) -> Result<Option<crate::domain::WorkflowPolicy>> {
+        self.inner.get_workflow_policy(org_id).await
+    }
+    async fn set_workflow_policy(&self, policy: crate::domain::WorkflowPolicy) -> Result<()> {
+        self.inner.set_workflow_policy(policy).await
+    }
+    async fn get_project_workflow_overrides(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<crate::domain::ProjectWorkflowOverrides>> {
+        self.inner.get_project_workflow_overrides(project_id).await
+    }
+    async fn set_project_workflow_overrides(
+        &self,
+        overrides: crate::domain::ProjectWorkflowOverrides,
+    ) -> Result<()> {
+        self.inner.set_project_workflow_overrides(overrides).await
+    }
+    async fn get_workflow_settings(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<crate::domain::WorkflowSettings>> {
+        self.inner.get_workflow_settings(project_id).await
+    }
     async fn insert_project(
         &self,
         _project: Project,
@@ -1009,7 +1083,7 @@ impl Store for InsertFailingStore {
         gate: crate::domain::WorkflowGate,
         waiting_stage: crate::domain::Stage,
         checkpoint: crate::domain::GateCheckpoint,
-    ) -> Result<crate::store::FileDecisionResult> {
+    ) -> Result<crate::store::OpenGateDecisionResult> {
         self.inner
             .open_gate_decision(draft, gate, waiting_stage, checkpoint)
             .await
@@ -1030,7 +1104,7 @@ impl Store for InsertFailingStore {
         answer: &str,
         resulting_work_item_ids: &[uuid::Uuid],
         at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<crate::domain::DecisionAnswerEvent> {
+    ) -> Result<crate::store::DecisionAnswerResult> {
         self.inner
             .answer_decision(
                 org_id,

@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::types::Json;
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{AssertSqlSafe, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 pub const MAX_BULK_DECISIONS: usize = 50;
@@ -45,6 +45,19 @@ pub struct StoredDecision {
 pub struct FileDecisionResult {
     pub decision: StoredDecision,
     pub created: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpenGateDecisionResult {
+    pub decision: StoredDecision,
+    pub attempt: crate::domain::Attempt,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionAnswerResult {
+    pub event: DecisionAnswerEvent,
+    pub project_id: Uuid,
+    pub attempt: Option<crate::domain::Attempt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,7 +454,7 @@ impl PostgresStore {
         gate: crate::domain::WorkflowGate,
         waiting_stage: crate::domain::Stage,
         checkpoint: crate::domain::GateCheckpoint,
-    ) -> Result<FileDecisionResult> {
+    ) -> Result<OpenGateDecisionResult> {
         validate_draft(draft)?;
         let expected = match gate {
             crate::domain::WorkflowGate::Spec => crate::domain::Stage::AwaitingSpec,
@@ -572,32 +585,36 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await
         .map_err(super::constraint_err)?;
-        let changed = sqlx::query(
+        let now = draft.created_at.to_rfc3339();
+        let row = sqlx::query(AssertSqlSafe(format!(
             "UPDATE attempts SET stage=$1, gate_decision_id=$2, gate_checkpoint=$3,
-                    updated_at=$4 WHERE id=$5 AND project_id=$6
-                    AND stage IN ('specifying', 'generating', 'building', 'deploying')",
-        )
+                    logs=logs || jsonb_build_array(jsonb_build_object(
+                      'at', $4::text, 'message', $7::text)),
+                    updated_at=$4::text::timestamptz WHERE id=$5 AND project_id=$6
+                    AND stage IN ('specifying', 'generating', 'building', 'deploying')
+             RETURNING {}",
+            super::ATTEMPT_COLUMNS
+        )))
         .bind(waiting_stage.as_str())
         .bind(decision.id)
         .bind(Json(&checkpoint))
-        .bind(draft.created_at)
+        .bind(&now)
         .bind(draft.attempt_id)
         .bind(draft.project_id)
-        .execute(&mut *tx)
+        .bind(format!("waiting at {} workflow gate", gate.as_str()))
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        if changed.rows_affected() != 1 {
+        let Some(row) = row else {
             return Err(Error::Conflict(
                 "attempt is not at an open gate checkpoint".into(),
             ));
-        }
+        };
+        let attempt = super::attempt_from_row(&row)?;
         item_ids.push(decision.id);
         super::renumber_items(&mut tx, &item_ids).await?;
         tx.commit().await.map_err(db_err)?;
-        Ok(FileDecisionResult {
-            decision,
-            created: true,
-        })
+        Ok(OpenGateDecisionResult { decision, attempt })
     }
 
     pub async fn answer_decision(
@@ -608,7 +625,7 @@ impl PostgresStore {
         answer: &str,
         resulting_work_item_ids: &[Uuid],
         _at: DateTime<Utc>,
-    ) -> Result<DecisionAnswerEvent> {
+    ) -> Result<DecisionAnswerResult> {
         if answer.trim().is_empty() || answer.len() > MAX_DECISION_ANSWER_LENGTH {
             return Err(Error::InvalidRequest(format!(
                 "answer must contain between 1 and {MAX_DECISION_ANSWER_LENGTH} bytes"
@@ -637,6 +654,15 @@ impl PostgresStore {
         let role: String = row.try_get("role").map_err(db_err)?;
         let gate: Option<String> = row.try_get("gate").map_err(db_err)?;
         let gate_attempt_id: Option<Uuid> = row.try_get("attempt_id").map_err(db_err)?;
+        let attempt_stage: Option<String> = if let Some(attempt_id) = gate_attempt_id {
+            sqlx::query_scalar("SELECT stage FROM attempts WHERE id=$1 FOR UPDATE")
+                .bind(attempt_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?
+        } else {
+            None
+        };
         if let Some(gate) = &gate {
             if state != "open" {
                 return Err(Error::Conflict("workflow gate is already answered".into()));
@@ -673,6 +699,7 @@ impl PostgresStore {
         )
         .await?;
         set_answer(&mut tx, decision_id, project_id, subject, answer).await?;
+        let mut updated_attempt = None;
         if let (Some(gate), Some(attempt_id)) = (gate, gate_attempt_id) {
             let next_stage = if answer == "proceed" {
                 "queued"
@@ -681,20 +708,23 @@ impl PostgresStore {
             };
             let reason = format!("stopped at workflow gate: {gate}");
             let now = crate::domain::now().to_rfc3339();
-            let updated = sqlx::query(
+            let updated = sqlx::query(AssertSqlSafe(format!(
                 "UPDATE attempts SET stage=$1, error=CASE WHEN $1='failed' THEN $2 ELSE error END,
                         gate_decision_id=CASE WHEN $1='queued' THEN NULL ELSE gate_decision_id END,
+                        gate_checkpoint=CASE WHEN $1='failed' THEN NULL ELSE gate_checkpoint END,
                         logs=logs || jsonb_build_array(jsonb_build_object(
                           'at', $4::text, 'message', $3::text)),
                         updated_at=$5::text::timestamptz
                  WHERE id=$6 AND project_id=$7 AND gate_decision_id=$8
                    AND stage IN ('awaiting_spec', 'awaiting_preview',
-                                 'awaiting_operator_review', 'awaiting_promote')",
-            )
+                                 'awaiting_operator_review', 'awaiting_promote')
+                 RETURNING {}",
+                super::ATTEMPT_COLUMNS
+            )))
             .bind(next_stage)
             .bind(&reason)
             .bind(if answer == "proceed" {
-                format!("workflow gate {gate} proceeded")
+                format!("resumed after {gate} gate")
             } else {
                 reason
             })
@@ -703,22 +733,31 @@ impl PostgresStore {
             .bind(attempt_id)
             .bind(project_id)
             .bind(decision_id)
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
-            if updated.rows_affected() != 1 {
+            if let Some(updated) = updated {
+                updated_attempt = Some(super::attempt_from_row(&updated)?);
+                sqlx::query("SELECT pg_notify($1, '')")
+                    .bind(super::NOTIFY_CHANNEL)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            } else if !attempt_stage
+                .as_deref()
+                .is_some_and(|stage| matches!(stage, "failed" | "deployed"))
+            {
                 return Err(Error::Conflict(
                     "attempt is no longer waiting at this gate".into(),
                 ));
             }
-            sqlx::query("SELECT pg_notify($1, '')")
-                .bind(super::NOTIFY_CHANNEL)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
         }
         tx.commit().await.map_err(db_err)?;
-        Ok(event)
+        Ok(DecisionAnswerResult {
+            event,
+            project_id,
+            attempt: updated_attempt,
+        })
     }
 
     pub async fn answer_decisions(
@@ -1428,6 +1467,12 @@ mod tests {
             .unwrap();
         assert_eq!(resumed.stage, crate::domain::Stage::Queued);
         assert_eq!(resumed.gate_decision_id, None);
+        let claimed = fixture.store.claim_next_attempt().await.unwrap().unwrap();
+        assert_eq!(claimed.stage, crate::domain::Stage::Generating);
+        assert!(claimed
+            .logs
+            .iter()
+            .any(|line| line.message == "resumed after spec gate"));
         let duplicate_answer = fixture
             .store
             .answer_decision(
@@ -1448,7 +1493,59 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .stage,
-            crate::domain::Stage::Queued
+            crate::domain::Stage::Generating
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_gate_resume_claims_deploying_stage() {
+        let fixture = fixture().await;
+        sqlx::query("UPDATE attempts SET stage='specifying' WHERE id=$1")
+            .bind(fixture.attempt)
+            .execute(&fixture.store.pool)
+            .await
+            .unwrap();
+        let mut draft = gate_draft(&fixture);
+        draft.blocking = "blocks-release".into();
+        let decision = fixture
+            .store
+            .open_gate_decision(
+                &draft,
+                crate::domain::WorkflowGate::Preview,
+                crate::domain::Stage::AwaitingPreview,
+                crate::domain::GateCheckpoint {
+                    resume_stage: crate::domain::Stage::AwaitingPreview,
+                    deployment: Some(crate::domain::Deployment {
+                        url: "https://example.test/".into(),
+                        target: "/tmp/release".into(),
+                        adapter: "fake".into(),
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                decision.decision.id,
+                "proceed",
+                &[],
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+
+        let claimed = fixture.store.claim_next_attempt().await.unwrap().unwrap();
+        assert_eq!(claimed.stage, crate::domain::Stage::Deploying);
+        assert!(claimed
+            .logs
+            .iter()
+            .any(|line| line.message == "resumed after preview gate"));
+        assert_eq!(
+            claimed.gate_checkpoint.unwrap().deployment.unwrap().target,
+            "/tmp/release"
         );
     }
 
@@ -1517,7 +1614,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stopping_gate_keeps_attempt_decision_link() {
+    async fn stopping_gate_keeps_decision_link_and_clears_checkpoint() {
         let fixture = fixture().await;
         sqlx::query("UPDATE attempts SET stage='specifying' WHERE id=$1")
             .bind(fixture.attempt)
@@ -1559,6 +1656,7 @@ mod tests {
             .unwrap();
         assert_eq!(stopped.stage, crate::domain::Stage::Failed);
         assert_eq!(stopped.gate_decision_id, Some(decision.id));
+        assert!(stopped.gate_checkpoint.is_none());
         assert!(stopped.logs.last().unwrap().at.to_rfc3339().contains('T'));
     }
 
@@ -1622,7 +1720,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gate_answer_rolls_back_when_attempt_transition_fails() {
+    async fn gate_answer_closes_decision_when_attempt_is_already_terminal() {
         let fixture = fixture().await;
         sqlx::query("UPDATE attempts SET stage='specifying' WHERE id=$1")
             .bind(fixture.attempt)
@@ -1650,7 +1748,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(fixture
+        fixture
             .store
             .answer_decision(
                 fixture.org,
@@ -1661,21 +1759,28 @@ mod tests {
                 Utc::now(),
             )
             .await
-            .is_err());
+            .unwrap();
         let decision_state: String =
             sqlx::query_scalar("SELECT answer_state FROM work_items WHERE id=$1")
                 .bind(decision.id)
                 .fetch_one(&fixture.store.pool)
                 .await
                 .unwrap();
-        assert_eq!(decision_state, "open");
+        assert_eq!(decision_state, "answered");
         let events: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM decision_answer_events WHERE decision_id=$1")
                 .bind(decision.id)
                 .fetch_one(&fixture.store.pool)
                 .await
                 .unwrap();
-        assert_eq!(events, 0);
+        assert_eq!(events, 1);
+        let unchanged = fixture
+            .store
+            .get_attempt(fixture.attempt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.stage, crate::domain::Stage::Failed);
     }
 
     #[tokio::test]
@@ -2387,14 +2492,14 @@ mod tests {
             .unwrap();
         assert!(
             sqlx::query("UPDATE decision_answer_events SET answer='changed' WHERE id=$1")
-                .bind(event.id)
+                .bind(event.event.id)
                 .execute(&fixture.store.pool)
                 .await
                 .is_err()
         );
         assert!(
             sqlx::query("DELETE FROM decision_answer_events WHERE id=$1")
-                .bind(event.id)
+                .bind(event.event.id)
                 .execute(&fixture.store.pool)
                 .await
                 .is_err()

@@ -12,11 +12,11 @@ Each implementation group is one reviewable PR and should stay below 500 changed
 
 ## 2. Factory gates and continuation (PR 2)
 
-- [ ] 2.1 Add failing Factory tests for each gate checkpoint, disabled defaults, sequential gate order, and `proceed` or `stop` verdicts; verify they fail before implementation.
-- [ ] 2.2 Resolve org policy and project overrides in Factory; verify locked and inherited values select the expected gates.
-- [ ] 2.3 Pause after spec writing or staged deployment by creating a blocking `direction` decision; verify its audience, blocking level, options, attempt link, and awaiting stage.
-- [ ] 2.4 Resume from the saved checkpoint after `proceed` and stop after `stop`; verify completed generation, build, and staging work is not repeated.
-- [ ] 2.5 Preserve awaiting attempts across recovery and wake the queue after an answer; verify restart, answer, and subsequent attempt ordering.
+- [x] 2.1 Add failing Factory tests for each gate checkpoint, disabled defaults, sequential gate order, and `proceed` or `stop` verdicts; verify they fail before implementation.
+- [x] 2.2 Resolve org policy and project overrides in Factory; verify locked and inherited values select the expected gates.
+- [x] 2.3 Pause after spec writing or staged deployment by creating a blocking `direction` decision; verify its audience, blocking level, options, attempt link, and awaiting stage.
+- [x] 2.4 Resume from the saved checkpoint after `proceed` and stop after `stop`; verify completed generation, build, and staging work is not repeated.
+- [x] 2.5 Preserve awaiting attempts across recovery and wake the queue after an answer; verify restart, answer, and subsequent attempt ordering.
 
 ## 3. HTTP and MCP surfaces (PR 3)
 
