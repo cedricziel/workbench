@@ -637,6 +637,33 @@ impl Store for NoWakeupStore {
     ) -> Result<crate::domain::Actor> {
         self.inner.actor_for_subject(subject, username).await
     }
+    async fn get_workflow_policy(
+        &self,
+        org_id: uuid::Uuid,
+    ) -> Result<Option<crate::domain::WorkflowPolicy>> {
+        self.inner.get_workflow_policy(org_id).await
+    }
+    async fn set_workflow_policy(&self, policy: crate::domain::WorkflowPolicy) -> Result<()> {
+        self.inner.set_workflow_policy(policy).await
+    }
+    async fn get_project_workflow_overrides(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<crate::domain::ProjectWorkflowOverrides>> {
+        self.inner.get_project_workflow_overrides(project_id).await
+    }
+    async fn set_project_workflow_overrides(
+        &self,
+        overrides: crate::domain::ProjectWorkflowOverrides,
+    ) -> Result<()> {
+        self.inner.set_project_workflow_overrides(overrides).await
+    }
+    async fn get_workflow_settings(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<crate::domain::WorkflowSettings>> {
+        self.inner.get_workflow_settings(project_id).await
+    }
     async fn insert_project(
         &self,
         project: Project,
@@ -919,6 +946,33 @@ impl Store for InsertFailingStore {
         username: &str,
     ) -> Result<crate::domain::Actor> {
         self.inner.actor_for_subject(subject, username).await
+    }
+    async fn get_workflow_policy(
+        &self,
+        org_id: uuid::Uuid,
+    ) -> Result<Option<crate::domain::WorkflowPolicy>> {
+        self.inner.get_workflow_policy(org_id).await
+    }
+    async fn set_workflow_policy(&self, policy: crate::domain::WorkflowPolicy) -> Result<()> {
+        self.inner.set_workflow_policy(policy).await
+    }
+    async fn get_project_workflow_overrides(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<crate::domain::ProjectWorkflowOverrides>> {
+        self.inner.get_project_workflow_overrides(project_id).await
+    }
+    async fn set_project_workflow_overrides(
+        &self,
+        overrides: crate::domain::ProjectWorkflowOverrides,
+    ) -> Result<()> {
+        self.inner.set_project_workflow_overrides(overrides).await
+    }
+    async fn get_workflow_settings(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<crate::domain::WorkflowSettings>> {
+        self.inner.get_workflow_settings(project_id).await
     }
     async fn insert_project(
         &self,
