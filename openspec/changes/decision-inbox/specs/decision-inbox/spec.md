@@ -55,7 +55,7 @@ Filing SHALL deduplicate open decisions by project and subject. A scenario ident
 
 ### Requirement: Org decision inbox
 
-The system SHALL provide an inbox for decisions across an org's live projects, grouped by blocking level and kind. Access SHALL use the authenticated actor's membership, and a non-member SHALL receive `404`. Any org member SHALL be able to read the inbox and answer a `member`-audience decision.
+The system SHALL provide an inbox for decisions across an org's live projects, grouped by blocking level and kind. Blocking levels SHALL be ordered `blocks-work`, `blocks-release`, then `informational`. Access SHALL use the authenticated actor's membership, and a non-member SHALL receive `404`. Any org member SHALL be able to read the inbox and answer a `member`-audience decision.
 
 #### Scenario: Read inbox
 

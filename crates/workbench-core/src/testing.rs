@@ -207,6 +207,8 @@ impl Repository for FakeRepository {
 #[derive(Default)]
 struct AgentState {
     prompts: Vec<String>,
+    result_contracts: Vec<String>,
+    result: crate::domain::AgentResult,
     specs_seen: Vec<Option<String>>,
     commits_at_generate: Vec<usize>,
     repository: Option<Arc<FakeRepository>>,
@@ -267,6 +269,14 @@ impl FakeAgent {
         self.state().prompts.clone()
     }
 
+    pub fn result_contracts(&self) -> Vec<String> {
+        self.state().result_contracts.clone()
+    }
+
+    pub fn set_result(&self, result: crate::domain::AgentResult) {
+        self.state().result = result;
+    }
+
     pub fn specs_seen(&self) -> Vec<Option<String>> {
         self.state().specs_seen.clone()
     }
@@ -305,9 +315,10 @@ impl Agent for FakeAgent {
         self.max_concurrent.fetch_max(active, Ordering::SeqCst);
 
         let spec = tokio::fs::read_to_string(dir.join("SPEC.md")).await.ok();
-        let (gate, barrier, hold, repository) = {
+        let (gate, barrier, hold, repository, result) = {
             let mut state = self.state();
             state.prompts.push(request.prompt.clone());
+            state.result_contracts.push(request.result_contract.clone());
             state.specs_seen.push(spec);
             self.calls.fetch_add(1, Ordering::SeqCst);
             let repository = state.repository.clone();
@@ -316,6 +327,7 @@ impl Agent for FakeAgent {
                 state.barrier.clone(),
                 state.hold,
                 repository,
+                state.result.clone(),
             )
         };
         if let Some(repository) = repository {
@@ -340,6 +352,7 @@ impl Agent for FakeAgent {
         tokio::fs::write(dir.join("index.html"), &request.prompt).await?;
         Ok(GeneratedProject {
             dir: dir.to_path_buf(),
+            result,
             manifest: Manifest {
                 name: request.name.clone().unwrap_or_else(|| "fake".into()),
                 kind: AppKind::Static,
@@ -686,6 +699,18 @@ impl Store for NoWakeupStore {
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
         self.inner.insert_attempt(attempt).await
     }
+    async fn file_decision(
+        &self,
+        draft: &crate::store::DecisionDraft,
+    ) -> Result<crate::store::FileDecisionResult> {
+        self.inner.file_decision(draft).await
+    }
+    async fn file_decisions(
+        &self,
+        drafts: &[crate::store::DecisionDraft],
+    ) -> Result<Vec<crate::store::FileDecisionResult>> {
+        self.inner.file_decisions(drafts).await
+    }
     async fn insert_attempt_with_revision(
         &self,
         attempt: Attempt,
@@ -902,6 +927,20 @@ impl Store for InsertFailingStore {
 
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
         self.inner.insert_attempt(attempt).await
+    }
+
+    async fn file_decision(
+        &self,
+        draft: &crate::store::DecisionDraft,
+    ) -> Result<crate::store::FileDecisionResult> {
+        self.inner.file_decision(draft).await
+    }
+
+    async fn file_decisions(
+        &self,
+        drafts: &[crate::store::DecisionDraft],
+    ) -> Result<Vec<crate::store::FileDecisionResult>> {
+        self.inner.file_decisions(drafts).await
     }
     async fn insert_attempt_with_revision(
         &self,

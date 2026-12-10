@@ -200,6 +200,7 @@ mod tests {
         GeneratedProject {
             dir: dir.to_path_buf(),
             manifest: manifest(),
+            result: workbench_core::AgentResult::empty(),
         }
     }
 

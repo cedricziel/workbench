@@ -455,6 +455,7 @@ mod tests {
                 &GenerationRequest {
                     prompt: "add a page".into(),
                     name: Some("notes".into()),
+                    result_contract: String::new(),
                 },
                 &worktree,
             )

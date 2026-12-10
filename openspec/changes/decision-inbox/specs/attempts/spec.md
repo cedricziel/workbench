@@ -16,10 +16,11 @@ An agent result SHALL include schema-validated `decisions` and `spec_mismatches`
 - **WHEN** either result array contains an invalid entry or an entry attempts to set an answer
 - **THEN** the result records a validation error
 - **AND** no entries from either array are filed
+- **AND** the attempt retains its structured result and continues through build and deployment
 
 ### Requirement: Decision attempt subject deduplication
 
-The factory SHALL deduplicate open entries within a project by scenario id, otherwise discovery-record id, otherwise normalized question and kind. It SHALL append duplicate evidence. Answered decisions SHALL remain closed; later occurrences SHALL link to the earlier decision.
+The factory SHALL deduplicate open entries within a project by kind and subject. The kind SHALL be part of every subject key: scenario id when present, otherwise discovery-record id, otherwise the normalized question. The normalized subject, including kind, SHALL be stored as a SHA-256 hex digest. It SHALL append duplicate evidence. Answered decisions SHALL remain closed; later occurrences SHALL link to the earlier decision.
 
 #### Scenario: Merge duplicate evidence
 

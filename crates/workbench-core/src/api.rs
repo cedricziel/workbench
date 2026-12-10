@@ -1714,7 +1714,7 @@ fn component_schemas() -> Value {
             "required": [
                 "id", "project_id", "name", "prompt", "stage", "logs",
                 "deployment", "error", "work_item_id", "origin_stage_id",
-                "discovery_revision",
+                "discovery_revision", "agent_result",
                 "created_at", "updated_at"
             ],
             "properties": {
@@ -1732,6 +1732,12 @@ fn component_schemas() -> Value {
                 "logs": {
                     "type": "array",
                     "items": response_schema("LogLine")
+                },
+                "agent_result": {
+                    "oneOf": [
+                        { "$ref": "#/components/schemas/AgentResult" },
+                        { "type": "null" }
+                    ]
                 },
                 "deployment": {
                     "type": ["object", "null"],
@@ -1753,6 +1759,65 @@ fn component_schemas() -> Value {
                 "discovery_revision": { "type": "integer" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "updated_at": { "type": "string", "format": "date-time" }
+            }
+        },
+        "AgentResult": {
+            "type": "object",
+            "required": ["decisions", "spec_mismatches"],
+            "additionalProperties": false,
+            "properties": {
+                "decisions": { "type": "array", "items": response_schema("AgentDecisionResult") },
+                "spec_mismatches": { "type": "array", "items": response_schema("SpecMismatchResult") }
+            }
+        },
+        "AgentDecisionResult": {
+            "type": "object",
+            "required": ["kind", "question", "evidence", "options", "blocking", "audience", "affected_work_item_ids"],
+            "additionalProperties": false,
+            "properties": {
+                "kind": { "type": "string", "enum": ["direction", "wording-drift", "default-applied"] },
+                "question": { "type": "string" },
+                "evidence": { "type": "array", "items": response_schema("DecisionResultEvidence") },
+                "options": { "type": "array", "items": response_schema("DecisionResultOption") },
+                "default_applied": { "type": ["string", "null"] },
+                "blocking": { "type": "string", "enum": ["blocks-work", "blocks-release", "informational"] },
+                "audience": { "type": "string", "enum": ["member", "end-customer", "operator"] },
+                "scenario_id": { "type": ["string", "null"] },
+                "discovery_record_id": { "type": ["string", "null"] },
+                "affected_work_item_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } }
+            }
+        },
+        "SpecMismatchResult": {
+            "type": "object",
+            "required": ["question", "evidence", "blocking", "audience", "affected_work_item_ids"],
+            "additionalProperties": false,
+            "properties": {
+                "question": { "type": "string" },
+                "evidence": { "type": "array", "items": response_schema("DecisionResultEvidence") },
+                "blocking": { "type": "string", "enum": ["blocks-work", "blocks-release", "informational"] },
+                "audience": { "type": "string", "enum": ["member", "end-customer", "operator"] },
+                "scenario_id": { "type": ["string", "null"] },
+                "discovery_record_id": { "type": ["string", "null"] },
+                "affected_work_item_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } }
+            }
+        },
+        "DecisionResultEvidence": {
+            "type": "object",
+            "required": ["source", "detail"],
+            "additionalProperties": false,
+            "properties": {
+                "source": { "type": "string" },
+                "detail": { "type": "string" },
+                "location": { "type": ["string", "null"] }
+            }
+        },
+        "DecisionResultOption": {
+            "type": "object",
+            "required": ["value", "label"],
+            "additionalProperties": false,
+            "properties": {
+                "value": { "type": "string" },
+                "label": { "type": "string" }
             }
         },
         "AttemptList": {

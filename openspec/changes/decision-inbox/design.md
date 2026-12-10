@@ -33,11 +33,11 @@ Represent `kind`, `blocking`, `audience`, and answer state independently. Gate v
 
 ### 3. Accept structured results at the agent boundary
 
-Extend the agent result contract with `decisions[]` and `spec_mismatches[]`. Validate the complete result before writing any entries, then file it through `Factory` and the `Store` port in one transaction. Each entry retains its source attempt and evidence. A mismatch is an agent-reported candidate tied to a scenario and evidence; this slice does not independently compare test assertions with specifications.
+Extend the agent result contract with `decisions[]` and `spec_mismatches[]`. The contract and strict parser live in core; a future model adapter must call `AgentResult::from_json` and include the contract in a constant, delimited system section, with an adapter test. Persist the parsed result on its attempt immediately after generation. Validate every entry and all project references before writing any entries, then file through `Factory` and the `Store` port in one transaction. Invalid results are retained on the attempt, logged with their array and index, and skipped without failing an otherwise good attempt. A mismatch is an agent-reported candidate tied to a scenario and evidence; this slice does not independently compare test assertions with specifications.
 
 ### 4. Dedupe open records by project and subject
 
-Use a scenario id when the entry identifies one, otherwise a discovery-record id, otherwise a canonicalized question plus kind. Scope the uniqueness key to project and open state. Repeated evidence is appended to the existing record. Answered records are not reopened; a later recurrence creates a new record linked to the prior decision. Project scope prevents identical questions in separate projects from sharing state.
+Use a scenario id when the entry identifies one, otherwise a discovery-record id, otherwise a canonicalized question. Every subject includes the decision kind, including scenario and discovery subjects, and the normalized subject is stored as a SHA-256 hex digest so input length cannot exceed index limits. Scope the uniqueness key to project, kind, and open state. Repeated evidence is appended to the existing record. Answered records are not reopened; a later recurrence creates a new record linked to the prior decision. Project scope prevents identical subjects in separate projects from sharing state.
 
 ### 5. Any org member may answer member-audience decisions
 
@@ -60,6 +60,8 @@ Declare inbox reads and answer writes in `api.rs`; registry entries drive HTTP/O
 Use `GET /api/orgs/:org_id/decision-inbox`, `GET /api/orgs/:org_id/decisions/:decision_id/history`, `POST /api/orgs/:org_id/decisions/:decision_id/answer`, and `POST /api/orgs/:org_id/decision-answers` for the inbox, audit read, single answer, and bulk answer. This follows the existing org-scoped routes and gives each registry entry one stable operation. Add only two MCP tools: the inbox and history reads; agent output is filed by the pipeline and human answers remain HTTP-only.
 
 Use the decision kinds `direction`, `wording-drift`, `default-applied`, and `spec-mismatch`, and the audiences `member`, `end-customer`, and `operator`. Only `member` decisions are answerable by org members in this slice. `spec-mismatch` is a candidate kind whose evidence comes from the agent; the factory does not independently compare specifications. The existing member/org cursor is keyed by org and authenticated subject. These choices keep the contract concrete while preserving the proposal's reviewed decisions.
+
+Blocking levels are the ordered enum `blocks-work`, `blocks-release`, and `informational`; inbox groups use that order. `default-applied` entries require a `default_applied` value, `direction` entries require at least one option, and option values are unique within an entry. Agent field lengths are capped during validation. A valid decision payload is persisted before filing so a later build or deploy failure does not discard relevant questions.
 
 ## Risks / Trade-offs
 
