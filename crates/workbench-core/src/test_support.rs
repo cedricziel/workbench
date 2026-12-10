@@ -6,6 +6,11 @@
 //! without paying that cost per test. This is compiled for this crate's tests
 //! and, behind the `test-support` feature, for the integration test binaries of
 //! the other crates.
+//!
+//! Set `WORKBENCH_TEST_POSTGRES_URL` to a database URL on a running server,
+//! such as `postgres://workbench@127.0.0.1:5432/postgres`, to skip the
+//! container. Tests create their databases on that server, so the role needs
+//! `CREATEDB`.
 
 use sqlx::Connection;
 use std::sync::{Arc, LazyLock, Weak};
@@ -22,6 +27,8 @@ const TAG: &str = "17-alpine";
 /// own pool. The default of 100 is close enough to be worth raising.
 const MAX_CONNECTIONS: u32 = 300;
 
+const EXTERNAL_URL: &str = "WORKBENCH_TEST_POSTGRES_URL";
+
 /// The container every test in this process shares. The strong reference lives
 /// in the `TestDatabase`s, so the last one to drop takes the container with it
 /// and a finished test binary leaves nothing behind.
@@ -30,9 +37,9 @@ static SESSION: LazyLock<tokio::sync::Mutex<Weak<Session>>> =
 
 struct Session {
     /// Held for as long as the session lives; dropping it removes the
-    /// container.
-    _container: ContainerAsync<GenericImage>,
-    /// `postgres://user:password@host:port`, without a database.
+    /// container. `None` when the tests use an external server.
+    _container: Option<ContainerAsync<GenericImage>>,
+    /// The server URL without a database, e.g. `postgres://user:password@host:port`.
     base_url: String,
     /// The database Postgres creates itself, used to create the others.
     maintenance: String,
@@ -40,6 +47,19 @@ struct Session {
 
 impl Session {
     async fn start() -> Self {
+        if let Ok(maintenance) = std::env::var(EXTERNAL_URL) {
+            let base_url = maintenance
+                .rsplit_once('/')
+                .unwrap_or_else(|| panic!("{EXTERNAL_URL} must name a database"))
+                .0
+                .to_string();
+            wait_until_accepting(&maintenance).await;
+            return Self {
+                _container: None,
+                base_url,
+                maintenance,
+            };
+        }
         let container = match start_container().await {
             Ok(container) => container,
             // A busy Docker daemon occasionally refuses a create request.
@@ -61,7 +81,7 @@ impl Session {
         let maintenance = format!("{base_url}/workbench");
         wait_until_accepting(&maintenance).await;
         Self {
-            _container: container,
+            _container: Some(container),
             base_url,
             maintenance,
         }
