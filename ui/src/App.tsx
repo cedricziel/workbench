@@ -115,6 +115,8 @@ export default function App() {
   const [destination, setDestination] = useState<Destination>(
     () => readLocation().destination,
   );
+  const destinationRef = useRef(destination);
+  destinationRef.current = destination;
   const [attemptId, setAttemptId] = useState(() => readLocation().attemptId);
   const [decisionId, setDecisionId] = useState(() => readLocation().decisionId);
   const [boardItemId, setBoardItemId] = useState<string | null>(null);
@@ -194,14 +196,14 @@ export default function App() {
     if (changedOrg) {
       setProjectId("");
       setDecisionId(null);
-      if (destination === "decision-inbox") {
+      if (destinationRef.current === "decision-inbox") {
         window.history.replaceState({}, "", "/decision-inbox");
       } else {
         window.history.replaceState({}, "", "/");
         setDestination("overview");
       }
     }
-  }, [destination, orgId, refreshProjects]);
+  }, [orgId, refreshProjects]);
 
   useEffect(() => {
     try {
