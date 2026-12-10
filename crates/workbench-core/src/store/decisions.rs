@@ -932,7 +932,7 @@ mod tests {
         let edited = fixture.store.update_work_item(edited).await.unwrap();
         assert_eq!(
             edited.decision.as_ref().unwrap().options,
-            vec![serde_json::json!("Label A"), serde_json::json!("Label B")]
+            filed.decision.options
         );
         let board = fixture.store.board(fixture.project).await.unwrap();
         let card = board.stages[0]
