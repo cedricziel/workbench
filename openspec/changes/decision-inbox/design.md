@@ -53,7 +53,13 @@ Store `last_seen_at` per org and subject. Inbox reads return current open decisi
 
 ### 8. Use the existing operation registry and keep answers HTTP-only
 
-Declare inbox reads and answer writes in `api.rs`; registry entries drive HTTP/OpenAPI and MCP where appropriate. Expose read and filing/history tools only when their actor context is available. Keep answer operations HTTP-only, matching discovery approval: a model must not answer its own decision. Chat presents structured decision cards from the same records.
+Declare inbox reads and answer writes in `api.rs`; registry entries drive HTTP/OpenAPI and MCP where appropriate. Expose `get_decision_inbox` and `get_decision_history` as org-member-scoped read tools. Agent filing occurs only through validated attempt results, so there is no separate MCP filing tool. Keep answer operations HTTP-only, matching discovery approval: a model must not answer its own decision. Chat presents structured decision cards from the same records.
+
+### 9. Resolve unspecified contract details
+
+Use `GET /api/orgs/:org_id/decision-inbox`, `GET /api/orgs/:org_id/decisions/:decision_id/history`, `POST /api/orgs/:org_id/decisions/:decision_id/answer`, and `POST /api/orgs/:org_id/decision-answers` for the inbox, audit read, single answer, and bulk answer. This follows the existing org-scoped routes and gives each registry entry one stable operation. Add only two MCP tools: the inbox and history reads; agent output is filed by the pipeline and human answers remain HTTP-only.
+
+Use the decision kinds `direction`, `wording-drift`, `default-applied`, and `spec-mismatch`, and the audiences `member`, `end-customer`, and `operator`. Only `member` decisions are answerable by org members in this slice. `spec-mismatch` is a candidate kind whose evidence comes from the agent; the factory does not independently compare specifications. The existing member/org cursor is keyed by org and authenticated subject. These choices keep the contract concrete while preserving the proposal's reviewed decisions.
 
 ## Risks / Trade-offs
 
