@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, Barrier, Notify};
+use uuid::Uuid;
 
 #[derive(Default)]
 struct RepositoryState {
@@ -644,8 +645,15 @@ impl Store for NoWakeupStore {
     ) -> Result<Option<crate::domain::WorkflowPolicy>> {
         self.inner.get_workflow_policy(org_id).await
     }
-    async fn set_workflow_policy(&self, policy: crate::domain::WorkflowPolicy) -> Result<()> {
-        self.inner.set_workflow_policy(policy).await
+    async fn patch_workflow_policy(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        patch: crate::domain::WorkflowPolicyPatch,
+    ) -> Result<crate::domain::WorkflowPolicy> {
+        self.inner
+            .patch_workflow_policy(org_id, actor_subject, patch)
+            .await
     }
     async fn get_project_workflow_overrides(
         &self,
@@ -653,11 +661,14 @@ impl Store for NoWakeupStore {
     ) -> Result<Option<crate::domain::ProjectWorkflowOverrides>> {
         self.inner.get_project_workflow_overrides(project_id).await
     }
-    async fn set_project_workflow_overrides(
+    async fn patch_project_workflow_overrides(
         &self,
-        overrides: crate::domain::ProjectWorkflowOverrides,
+        project_id: ProjectId,
+        patch: crate::domain::ProjectWorkflowGatePatch,
     ) -> Result<()> {
-        self.inner.set_project_workflow_overrides(overrides).await
+        self.inner
+            .patch_project_workflow_overrides(project_id, patch)
+            .await
     }
     async fn get_workflow_settings(
         &self,
@@ -973,8 +984,15 @@ impl Store for InsertFailingStore {
     ) -> Result<Option<crate::domain::WorkflowPolicy>> {
         self.inner.get_workflow_policy(org_id).await
     }
-    async fn set_workflow_policy(&self, policy: crate::domain::WorkflowPolicy) -> Result<()> {
-        self.inner.set_workflow_policy(policy).await
+    async fn patch_workflow_policy(
+        &self,
+        org_id: Uuid,
+        actor_subject: &str,
+        patch: crate::domain::WorkflowPolicyPatch,
+    ) -> Result<crate::domain::WorkflowPolicy> {
+        self.inner
+            .patch_workflow_policy(org_id, actor_subject, patch)
+            .await
     }
     async fn get_project_workflow_overrides(
         &self,
@@ -982,11 +1000,14 @@ impl Store for InsertFailingStore {
     ) -> Result<Option<crate::domain::ProjectWorkflowOverrides>> {
         self.inner.get_project_workflow_overrides(project_id).await
     }
-    async fn set_project_workflow_overrides(
+    async fn patch_project_workflow_overrides(
         &self,
-        overrides: crate::domain::ProjectWorkflowOverrides,
+        project_id: ProjectId,
+        patch: crate::domain::ProjectWorkflowGatePatch,
     ) -> Result<()> {
-        self.inner.set_project_workflow_overrides(overrides).await
+        self.inner
+            .patch_project_workflow_overrides(project_id, patch)
+            .await
     }
     async fn get_workflow_settings(
         &self,

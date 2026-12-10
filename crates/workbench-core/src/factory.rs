@@ -333,9 +333,9 @@ impl Factory {
     pub async fn workflow_policy(
         &self,
         org_id: Uuid,
-        actor: &Actor,
+        subject: &str,
     ) -> Result<Option<crate::domain::WorkflowPolicy>> {
-        if self.store.get_org(org_id, &actor.subject).await?.is_none() {
+        if self.store.get_org(org_id, subject).await?.is_none() {
             return Ok(None);
         }
         self.store.get_workflow_policy(org_id).await
@@ -345,55 +345,29 @@ impl Factory {
         &self,
         org_id: Uuid,
         actor: &Actor,
-        policy: crate::domain::WorkflowPolicy,
+        patch: crate::domain::WorkflowPolicyPatch,
     ) -> Result<crate::domain::WorkflowPolicy> {
         if self.store.get_org(org_id, &actor.subject).await?.is_none() {
             return Err(Error::OrgNotFound(org_id));
         }
-        let can_update = actor.local
-            || actor.memberships.iter().any(|membership| {
-                membership.org_id == org_id && membership.role >= crate::domain::Role::Admin
-            });
-        if !can_update {
-            return Err(Error::Forbidden(
-                "workflow policy requires org admin or owner".into(),
-            ));
-        }
-        if policy.org_id != org_id {
-            return Err(Error::InvalidRequest("org id does not match path".into()));
-        }
-        self.store.set_workflow_policy(policy.clone()).await?;
-        Ok(policy)
+        self.store
+            .patch_workflow_policy(org_id, &actor.subject, patch)
+            .await
     }
 
     pub async fn update_project_workflow_overrides(
         &self,
         project_id: ProjectId,
         actor: &Actor,
-        overrides: crate::domain::ProjectWorkflowOverrides,
+        patch: crate::domain::ProjectWorkflowGatePatch,
     ) -> Result<crate::domain::WorkflowSettings> {
         self.get_project_for_subject(project_id, &actor.subject)
             .await?;
-        if overrides.project_id != project_id {
-            return Err(Error::InvalidRequest(
-                "project id does not match path".into(),
-            ));
-        }
-        self.store.set_project_workflow_overrides(overrides).await?;
+        self.store
+            .patch_project_workflow_overrides(project_id, patch)
+            .await?;
         self.store
             .get_workflow_settings(project_id)
-            .await?
-            .ok_or(Error::ProjectNotFound(project_id))
-    }
-
-    pub async fn project_workflow_overrides_for_subject(
-        &self,
-        project_id: ProjectId,
-        subject: &str,
-    ) -> Result<crate::domain::ProjectWorkflowOverrides> {
-        self.get_project_for_subject(project_id, subject).await?;
-        self.store
-            .get_project_workflow_overrides(project_id)
             .await?
             .ok_or(Error::ProjectNotFound(project_id))
     }
@@ -2886,21 +2860,23 @@ mod tests {
     }
 
     async fn enable_gates(h: &Harness, gates: &[WorkflowGate]) {
-        let mut policy = h
-            .store
-            .get_workflow_policy(h.project_org_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let enabled = crate::domain::GateSetting {
+            enabled: true,
+            locked: false,
+        };
+        let mut patch = crate::domain::WorkflowPolicyPatch::default();
         for gate in gates {
             match gate {
-                WorkflowGate::Spec => policy.spec.enabled = true,
-                WorkflowGate::Preview => policy.preview.enabled = true,
-                WorkflowGate::OperatorReview => policy.operator_review.enabled = true,
-                WorkflowGate::Promote => policy.promote.enabled = true,
+                WorkflowGate::Spec => patch.spec = Some(enabled),
+                WorkflowGate::Preview => patch.preview = Some(enabled),
+                WorkflowGate::OperatorReview => patch.operator_review = Some(enabled),
+                WorkflowGate::Promote => patch.promote = Some(enabled),
             }
         }
-        h.store.set_workflow_policy(policy).await.unwrap();
+        h.store
+            .patch_workflow_policy(h.project_org_id, "owner", patch)
+            .await
+            .unwrap();
     }
 
     async fn gate_decision(h: &Harness, stage: Stage) -> crate::store::DecisionInboxItem {
@@ -4205,23 +4181,30 @@ mod tests {
     async fn factory_resolves_inherited_project_and_locked_gate_values() {
         let h = harness().await;
         let project = h.create_project(Some("notes")).await.unwrap();
-        let mut policy = h
-            .store
-            .get_workflow_policy(h.project_org_id)
-            .await
-            .unwrap()
-            .unwrap();
-        policy.preview.enabled = true;
-        policy.promote.enabled = true;
-        h.store.set_workflow_policy(policy.clone()).await.unwrap();
+        let policy_patch = crate::domain::WorkflowPolicyPatch {
+            preview: Some(crate::domain::GateSetting {
+                enabled: true,
+                locked: false,
+            }),
+            promote: Some(crate::domain::GateSetting {
+                enabled: true,
+                locked: false,
+            }),
+            ..Default::default()
+        };
         h.store
-            .set_project_workflow_overrides(crate::domain::ProjectWorkflowOverrides {
-                project_id: project.id,
-                spec: Some(true),
-                preview: Some(false),
-                operator_review: None,
-                promote: None,
-            })
+            .patch_workflow_policy(h.project_org_id, "owner", policy_patch)
+            .await
+            .unwrap();
+        h.store
+            .patch_project_workflow_overrides(
+                project.id,
+                crate::domain::ProjectWorkflowGatePatch {
+                    spec: Some(Some(true)),
+                    preview: Some(Some(false)),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
 
@@ -4235,8 +4218,20 @@ mod tests {
         assert!(!inherited.preview.enabled);
         assert!(inherited.promote.enabled);
 
-        policy.preview.locked = true;
-        h.store.set_workflow_policy(policy).await.unwrap();
+        h.store
+            .patch_workflow_policy(
+                h.project_org_id,
+                "owner",
+                crate::domain::WorkflowPolicyPatch {
+                    preview: Some(crate::domain::GateSetting {
+                        enabled: true,
+                        locked: true,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         let locked = h
             .factory
             .get_workflow_settings(project.id)

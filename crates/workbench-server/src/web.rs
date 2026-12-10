@@ -1390,6 +1390,7 @@ struct DecisionAnswerResponse {
 struct WorkflowPolicyPatch {
     spec: Option<workbench_core::GateSetting>,
     preview: Option<workbench_core::GateSetting>,
+    #[serde(rename = "operator-review")]
     operator_review: Option<workbench_core::GateSetting>,
     promote: Option<workbench_core::GateSetting>,
 }
@@ -1464,7 +1465,7 @@ async fn get_workflow_policy(
     let org_id = parse_uuid(&org_id, "org")?;
     state
         .factory
-        .workflow_policy(org_id, &actor)
+        .workflow_policy(org_id, &actor.subject)
         .await?
         .map(Json)
         .ok_or_else(|| ApiError::from(Error::OrgNotFound(org_id)))
@@ -1477,29 +1478,30 @@ async fn update_workflow_policy(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<workbench_core::WorkflowPolicy>, ApiError> {
     let org_id = parse_uuid(&org_id, "org")?;
-    let patch: WorkflowPolicyPatch = serde_json::from_value(extract_body(body)?)
+    let value = extract_body(body)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| ApiError::BadRequest("workflow policy patch must be an object".into()))?;
+    if object.values().any(Value::is_null) {
+        return Err(ApiError::BadRequest(
+            "workflow policy values cannot be null".into(),
+        ));
+    }
+    let patch: WorkflowPolicyPatch = serde_json::from_value(value)
         .map_err(|error| ApiError::BadRequest(format!("invalid workflow policy: {error}")))?;
-    let mut policy = state
-        .factory
-        .workflow_policy(org_id, &actor)
-        .await?
-        .ok_or_else(|| ApiError::from(Error::OrgNotFound(org_id)))?;
-    if let Some(value) = patch.spec {
-        policy.spec = value;
-    }
-    if let Some(value) = patch.preview {
-        policy.preview = value;
-    }
-    if let Some(value) = patch.operator_review {
-        policy.operator_review = value;
-    }
-    if let Some(value) = patch.promote {
-        policy.promote = value;
-    }
     Ok(Json(
         state
             .factory
-            .update_workflow_policy(org_id, &actor, policy)
+            .update_workflow_policy(
+                org_id,
+                &actor,
+                workbench_core::WorkflowPolicyPatch {
+                    spec: patch.spec,
+                    preview: patch.preview,
+                    operator_review: patch.operator_review,
+                    promote: patch.promote,
+                },
+            )
             .await?,
     ))
 }
@@ -1529,10 +1531,7 @@ async fn update_project_workflow_gates(
     let object = body
         .as_object()
         .ok_or_else(|| ApiError::BadRequest("workflow gate patch must be an object".into()))?;
-    let mut overrides = state
-        .factory
-        .project_workflow_overrides_for_subject(project_id, &actor.subject)
-        .await?;
+    let mut patch = workbench_core::ProjectWorkflowGatePatch::default();
     for (name, value) in object {
         let parsed = if value.is_null() {
             None
@@ -1544,10 +1543,10 @@ async fn update_project_workflow_gates(
             )));
         };
         match name.as_str() {
-            "spec" => overrides.spec = parsed,
-            "preview" => overrides.preview = parsed,
-            "operator_review" => overrides.operator_review = parsed,
-            "promote" => overrides.promote = parsed,
+            "spec" => patch.spec = Some(parsed),
+            "preview" => patch.preview = Some(parsed),
+            "operator-review" => patch.operator_review = Some(parsed),
+            "promote" => patch.promote = Some(parsed),
             _ => {
                 return Err(ApiError::BadRequest(format!(
                     "unknown workflow gate {name}"
@@ -1558,7 +1557,7 @@ async fn update_project_workflow_gates(
     Ok(Json(
         state
             .factory
-            .update_project_workflow_overrides(project_id, &actor, overrides)
+            .update_project_workflow_overrides(project_id, &actor, patch)
             .await?,
     ))
 }

@@ -1494,6 +1494,26 @@ async fn openapi_describes_every_registered_operation() {
     assert!(
         api::component_schema("DecisionAnswerResult").unwrap()["properties"]["attempt"].is_object()
     );
+    assert!(
+        api::component_schema("DecisionAnswerResult").unwrap()["properties"]["attempt"]
+            .get("anyOf")
+            .is_some()
+    );
+    assert!(
+        api::component_schema("WorkflowPolicy").unwrap()["properties"]
+            .get("operator-review")
+            .is_some()
+    );
+    assert!(
+        api::component_schema("WorkflowPolicy").unwrap()["properties"]
+            .get("operator_review")
+            .is_none()
+    );
+    assert!(
+        api::component_schema("WorkflowPolicyPatch").unwrap()["properties"]
+            .get("operator-review")
+            .is_some()
+    );
     assert_eq!(
         api::component_schema("WorkItem").unwrap()["properties"]["decision"]["$ref"],
         "#/components/schemas/WorkItemDecision"
@@ -1549,7 +1569,8 @@ async fn workflow_gate_routes_expose_policy_and_effective_settings() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(policy["spec"]["enabled"], false);
-    assert_eq!(policy["operator_review"]["locked"], false);
+    assert_eq!(policy["operator-review"]["locked"], false);
+    assert_schema_keys_match_payload("WorkflowPolicy", &policy);
 
     let (status, gates) = api_json(
         &router,
@@ -1562,17 +1583,22 @@ async fn workflow_gate_routes_expose_policy_and_effective_settings() {
     assert_eq!(gates["spec"]["org_enabled"], false);
     assert_eq!(gates["spec"]["project_override"], Value::Null);
     assert_eq!(gates["spec"]["enabled"], false);
+    assert_schema_keys_match_payload("WorkflowSettings", &gates);
 
     let (status, policy) = api_json(
         &router,
         Method::PATCH,
         &format!("/api/orgs/{org_id}/workflow-policy"),
-        Some(json!({"spec":{"enabled":true,"locked":true}})),
+        Some(json!({
+            "spec":{"enabled":true,"locked":true},
+            "operator-review":{"enabled":true,"locked":false}
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(policy["spec"]["enabled"], true);
     assert_eq!(policy["spec"]["locked"], true);
+    assert_eq!(policy["operator-review"]["enabled"], true);
     let locked = call(
         &router,
         Method::PATCH,
@@ -1581,6 +1607,12 @@ async fn workflow_gate_routes_expose_policy_and_effective_settings() {
     )
     .await;
     assert_eq!(locked.status(), StatusCode::CONFLICT);
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    sqlx::query("UPDATE projects SET gate_spec_override=true WHERE id=$1")
+        .bind(Uuid::parse_str(project_id).unwrap())
+        .execute(store.pool())
+        .await
+        .unwrap();
     let (status, unlocked_override) = api_json(
         &router,
         Method::PATCH,
@@ -1591,22 +1623,92 @@ async fn workflow_gate_routes_expose_policy_and_effective_settings() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(unlocked_override["preview"]["project_override"], true);
     assert_eq!(unlocked_override["preview"]["enabled"], true);
-    let member = workbench_core::Actor::new("local", "local", Vec::new());
-    let policy = server
-        .factory
-        .workflow_policy(Uuid::parse_str(&org_id).unwrap(), &member)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        server
-            .factory
-            .update_workflow_policy(Uuid::parse_str(&org_id).unwrap(), &member, policy)
-            .await,
-        Err(workbench_core::Error::Forbidden(_))
-    ));
+    assert_eq!(unlocked_override["spec"]["project_override"], true);
 
-    let store = PostgresStore::connect(db.url()).await.unwrap();
+    let (status, inherited) = api_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/projects/{project_id}/workflow-gates"),
+        Some(json!({"preview":null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(inherited["preview"]["project_override"], Value::Null);
+
+    for invalid in [
+        json!({"unknown-gate":true}),
+        json!({"preview":"yes"}),
+        json!({"operator_review":true}),
+        json!([]),
+    ] {
+        assert_eq!(
+            call(
+                &router,
+                Method::PATCH,
+                &format!("/api/projects/{project_id}/workflow-gates"),
+                Some(invalid),
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{org_id}/workflow-policy"),
+            Some(json!({"spec":null})),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{org_id}/workflow-policy"),
+            Some(json!({"operator_review":{"enabled":true,"locked":false}})),
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    sqlx::query("UPDATE memberships SET role='member' WHERE org_id=$1 AND subject='local'")
+        .bind(Uuid::parse_str(&org_id).unwrap())
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let before_forbidden = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/orgs/{org_id}/workflow-policy"),
+        None,
+    )
+    .await
+    .1;
+    assert_eq!(
+        call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{org_id}/workflow-policy"),
+            Some(json!({"preview":{"enabled":true,"locked":false}})),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let after_forbidden = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/orgs/{org_id}/workflow-policy"),
+        None,
+    )
+    .await
+    .1;
+    assert_eq!(after_forbidden, before_forbidden);
     let foreign_org = store
         .create_org(Some("Foreign policy"), "foreign", "Foreign")
         .await
@@ -1617,6 +1719,17 @@ async fn workflow_gate_routes_expose_policy_and_effective_settings() {
             Method::GET,
             &format!("/api/orgs/{}/workflow-policy", foreign_org.id),
             None,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::PATCH,
+            &format!("/api/orgs/{}/workflow-policy", foreign_org.id),
+            Some(json!({"preview":{"enabled":true,"locked":false}})),
         )
         .await
         .status(),
@@ -1637,6 +1750,17 @@ async fn workflow_gate_routes_expose_policy_and_effective_settings() {
             Method::GET,
             &format!("/api/projects/{}/workflow-gates", foreign_project.id),
             None,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &router,
+            Method::PATCH,
+            &format!("/api/projects/{}/workflow-gates", foreign_project.id),
+            Some(json!({"preview":true})),
         )
         .await
         .status(),
@@ -1721,6 +1845,7 @@ async fn gate_answer_returns_attempt_and_rejects_invalid_verdicts() {
     )
     .await;
     assert_eq!(answered["answer"], "proceed");
+    assert_schema_keys_match_payload("DecisionAnswerResult", &answered);
     assert_eq!(answered["attempt"]["id"], attempt.id.to_string());
     assert_eq!(answered["attempt"]["stage"], "queued");
 }

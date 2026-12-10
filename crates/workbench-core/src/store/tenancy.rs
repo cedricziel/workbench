@@ -587,7 +587,7 @@ async fn org_role(tx: &mut Transaction<'_, Postgres>, org_id: Uuid, subject: &st
         .ok_or(Error::OrgNotFound(org_id))
 }
 
-async fn require_org_role(
+pub(super) async fn require_org_role(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     subject: &str,

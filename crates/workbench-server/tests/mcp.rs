@@ -312,6 +312,7 @@ async fn decision_reads_hide_foreign_org_data_and_answers_are_not_tools() {
         "answer_decision",
         "answer_decisions",
         "update_workflow_policy",
+        "update_project_workflow_gates",
     ] {
         assert_eq!(outsider.call(name, json!({})).await.unwrap_err().0, -32602);
     }
