@@ -923,6 +923,10 @@ pub enum Stage {
     Generating,
     Building,
     Deploying,
+    AwaitingSpec,
+    AwaitingPreview,
+    AwaitingOperatorReview,
+    AwaitingPromote,
     Deployed,
     Failed,
 }
@@ -940,6 +944,10 @@ impl Stage {
             Stage::Generating => "generating",
             Stage::Building => "building",
             Stage::Deploying => "deploying",
+            Stage::AwaitingSpec => "awaiting_spec",
+            Stage::AwaitingPreview => "awaiting_preview",
+            Stage::AwaitingOperatorReview => "awaiting_operator_review",
+            Stage::AwaitingPromote => "awaiting_promote",
             Stage::Deployed => "deployed",
             Stage::Failed => "failed",
         }
@@ -952,6 +960,10 @@ impl Stage {
             "generating" => Stage::Generating,
             "building" => Stage::Building,
             "deploying" => Stage::Deploying,
+            "awaiting_spec" => Stage::AwaitingSpec,
+            "awaiting_preview" => Stage::AwaitingPreview,
+            "awaiting_operator_review" => Stage::AwaitingOperatorReview,
+            "awaiting_promote" => Stage::AwaitingPromote,
             "deployed" => Stage::Deployed,
             "failed" => Stage::Failed,
             _ => return None,
@@ -1345,6 +1357,8 @@ pub struct Attempt {
     pub origin_stage_id: Option<Uuid>,
     /// The persisted attempt's discovery counter; zero only before insertion.
     pub discovery_revision: i64,
+    pub gate_decision_id: Option<Uuid>,
+    pub gate_checkpoint: Option<GateCheckpoint>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -1368,6 +1382,8 @@ impl Attempt {
             work_item_id: None,
             origin_stage_id: None,
             discovery_revision: 0,
+            gate_decision_id: None,
+            gate_checkpoint: None,
             created_at: now,
             updated_at: now,
         }
@@ -1381,6 +1397,80 @@ impl Attempt {
         });
         self.updated_at = now;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+/// A named checkpoint at which an attempt may wait for a decision.
+pub enum WorkflowGate {
+    Spec,
+    Preview,
+    OperatorReview,
+    Promote,
+}
+
+impl WorkflowGate {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spec => "spec",
+            Self::Preview => "preview",
+            Self::OperatorReview => "operator-review",
+            Self::Promote => "promote",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The organization's enabled value and whether projects may override it.
+pub struct GateSetting {
+    pub enabled: bool,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Persisted gate policy for one organization.
+pub struct WorkflowPolicy {
+    pub org_id: Uuid,
+    pub spec: GateSetting,
+    pub preview: GateSetting,
+    pub operator_review: GateSetting,
+    pub promote: GateSetting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Nullable project choices; `None` means inherit the organization value.
+pub struct ProjectWorkflowOverrides {
+    pub project_id: ProjectId,
+    pub spec: Option<bool>,
+    pub preview: Option<bool>,
+    pub operator_review: Option<bool>,
+    pub promote: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Both policy sources and the resolved value returned for a gate.
+pub struct EffectiveGateSetting {
+    pub org_enabled: bool,
+    pub locked: bool,
+    pub project_override: Option<bool>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The effective configuration of all workflow gates for a project.
+pub struct WorkflowSettings {
+    pub project_id: ProjectId,
+    pub spec: EffectiveGateSetting,
+    pub preview: EffectiveGateSetting,
+    pub operator_review: EffectiveGateSetting,
+    pub promote: EffectiveGateSetting,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Durable resume position and staged candidate retained while an attempt waits.
+pub struct GateCheckpoint {
+    pub resume_stage: Stage,
+    pub deployment: Option<Deployment>,
 }
 
 pub type BoardStageId = Uuid;
@@ -2482,6 +2572,10 @@ mod tests {
             Stage::Generating,
             Stage::Building,
             Stage::Deploying,
+            Stage::AwaitingSpec,
+            Stage::AwaitingPreview,
+            Stage::AwaitingOperatorReview,
+            Stage::AwaitingPromote,
             Stage::Deployed,
             Stage::Failed,
         ] {

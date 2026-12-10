@@ -190,6 +190,44 @@ pub trait Store: Send + Sync {
     /// Resolves the memberships for a subject authenticated by a session.
     async fn actor_for_subject(&self, subject: &str, username: &str) -> Result<Actor>;
 
+    /// Reads the persisted gate policy for a live organization.
+    async fn get_workflow_policy(
+        &self,
+        org_id: Uuid,
+    ) -> Result<Option<crate::domain::WorkflowPolicy>> {
+        let _ = org_id;
+        Err(crate::Error::Store("workflow gates unavailable".into()))
+    }
+    /// Replaces all gate settings for an existing organization.
+    async fn set_workflow_policy(&self, policy: crate::domain::WorkflowPolicy) -> Result<()> {
+        let _ = policy;
+        Err(crate::Error::Store("workflow gates unavailable".into()))
+    }
+    /// Reads nullable gate overrides for a live project.
+    async fn get_project_workflow_overrides(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<crate::domain::ProjectWorkflowOverrides>> {
+        let _ = project_id;
+        Err(crate::Error::Store("workflow gates unavailable".into()))
+    }
+    /// Replaces unlocked project overrides, rejecting changes to locked gates.
+    async fn set_project_workflow_overrides(
+        &self,
+        overrides: crate::domain::ProjectWorkflowOverrides,
+    ) -> Result<()> {
+        let _ = overrides;
+        Err(crate::Error::Store("workflow gates unavailable".into()))
+    }
+    /// Resolves policy and overrides for a live project.
+    async fn get_workflow_settings(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<crate::domain::WorkflowSettings>> {
+        let _ = project_id;
+        Err(crate::Error::Store("workflow gates unavailable".into()))
+    }
+
     async fn get_discovery(&self, _: ProjectId) -> Result<DiscoveryWorkingSet> {
         Err(crate::Error::Store("discovery storage unavailable".into()))
     }
@@ -370,6 +408,14 @@ pub trait Store: Send + Sync {
         &self,
         drafts: &[crate::store::DecisionDraft],
     ) -> Result<Vec<crate::store::FileDecisionResult>>;
+    /// Creates a gate decision and moves its attempt to the matching wait state atomically.
+    async fn open_gate_decision(
+        &self,
+        draft: &crate::store::DecisionDraft,
+        gate: crate::domain::WorkflowGate,
+        waiting_stage: crate::domain::Stage,
+        checkpoint: crate::domain::GateCheckpoint,
+    ) -> Result<crate::store::FileDecisionResult>;
     /// Reads open and newly answered decisions. When `mark_seen` is true, the
     /// store records the versions returned by this read for this member.
     async fn decision_inbox(

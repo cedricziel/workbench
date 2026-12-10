@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgListener, PgPool, PgPoolOptions, PgRow};
 use sqlx::types::Json;
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{AssertSqlSafe, Postgres, Row, Transaction};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -39,7 +39,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 12;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -71,6 +71,16 @@ CREATE TABLE IF NOT EXISTS orgs (
   deleted_at timestamptz
 );
 
+ALTER TABLE orgs
+  ADD COLUMN IF NOT EXISTS gate_spec_enabled boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS gate_spec_locked boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS gate_preview_enabled boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS gate_preview_locked boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS gate_operator_review_enabled boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS gate_operator_review_locked boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS gate_promote_enabled boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS gate_promote_locked boolean NOT NULL DEFAULT false;
+
 CREATE TABLE IF NOT EXISTS projects (
   seq            bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
   id             uuid PRIMARY KEY,
@@ -86,6 +96,12 @@ CREATE TABLE IF NOT EXISTS projects (
   deleted_at     timestamptz,
   UNIQUE (org_id, id)
 );
+
+ALTER TABLE projects
+  ADD COLUMN IF NOT EXISTS gate_spec_override boolean,
+  ADD COLUMN IF NOT EXISTS gate_preview_override boolean,
+  ADD COLUMN IF NOT EXISTS gate_operator_review_override boolean,
+  ADD COLUMN IF NOT EXISTS gate_promote_override boolean;
 
 CREATE UNIQUE INDEX IF NOT EXISTS projects_org_slug_key
   ON projects (org_id, slug);
@@ -215,6 +231,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   work_item_id    uuid,
   origin_stage_id uuid,
   discovery_revision bigint NOT NULL,
+  gate_decision_id uuid,
+  gate_checkpoint jsonb,
   created_at      timestamptz NOT NULL,
   updated_at      timestamptz NOT NULL,
   UNIQUE (project_id, id),
@@ -224,7 +242,33 @@ CREATE TABLE IF NOT EXISTS attempts (
     ON DELETE SET NULL (origin_stage_id)
 );
 
-ALTER TABLE attempts ADD COLUMN IF NOT EXISTS agent_result jsonb;
+ALTER TABLE attempts
+  ADD COLUMN IF NOT EXISTS agent_result jsonb,
+  ADD COLUMN IF NOT EXISTS gate_decision_id uuid,
+  ADD COLUMN IF NOT EXISTS gate_checkpoint jsonb;
+
+CREATE TABLE IF NOT EXISTS attempt_gate_decisions (
+  decision_id uuid PRIMARY KEY,
+  project_id uuid NOT NULL,
+  attempt_id uuid NOT NULL,
+  gate text NOT NULL CHECK (gate IN ('spec', 'preview', 'operator-review', 'promote')),
+  created_at timestamptz NOT NULL,
+  FOREIGN KEY (project_id, attempt_id) REFERENCES attempts(project_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id) ON DELETE CASCADE,
+  UNIQUE (attempt_id, gate)
+);
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'attempts_gate_decision_fk'
+  ) THEN
+    ALTER TABLE attempts ADD CONSTRAINT attempts_gate_decision_fk
+      FOREIGN KEY (gate_decision_id) REFERENCES attempt_gate_decisions(decision_id);
+  END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS attempt_gate_decisions_by_attempt
+  ON attempt_gate_decisions(attempt_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS decision_evidence (
   seq         bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
@@ -531,13 +575,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS workspaces_one_open_per_thread
 
 CREATE INDEX IF NOT EXISTS attempts_by_project ON attempts(project_id, seq DESC);
 CREATE INDEX IF NOT EXISTS attempts_queued ON attempts(seq) WHERE stage = 'queued';
+DROP INDEX IF EXISTS attempts_one_running_per_project;
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_running_per_project
   ON attempts(project_id)
-  WHERE stage IN ('specifying', 'generating', 'building', 'deploying');
+  WHERE stage IN ('specifying', 'generating', 'building', 'deploying', 'awaiting_spec',
+                  'awaiting_preview', 'awaiting_operator_review', 'awaiting_promote');
+DROP INDEX IF EXISTS attempts_one_active_per_work_item;
 CREATE UNIQUE INDEX IF NOT EXISTS attempts_one_active_per_work_item
   ON attempts(work_item_id)
   WHERE work_item_id IS NOT NULL
-    AND stage IN ('queued', 'specifying', 'generating', 'building', 'deploying');
+    AND stage IN ('queued', 'specifying', 'generating', 'building', 'deploying', 'awaiting_spec',
+                  'awaiting_preview', 'awaiting_operator_review', 'awaiting_promote');
 CREATE INDEX IF NOT EXISTS board_stages_by_project
   ON board_stages(project_id, position, seq);
 CREATE INDEX IF NOT EXISTS work_items_by_stage
@@ -563,6 +611,10 @@ pub struct PostgresStore {
 /// "the queue may have grown", and a missed message is recovered by the poll.
 const NOTIFY_CHANNEL: &str = "workbench_attempts";
 
+// These fixed column lists are the only SQL fragments interpolated below.
+const ATTEMPT_COLUMNS: &str = "id, project_id, name, prompt, stage, logs, error, deployment, agent_result, work_item_id, origin_stage_id, discovery_revision, gate_decision_id, gate_checkpoint, created_at, updated_at";
+const ATTEMPT_COLUMNS_A: &str = "a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error, a.deployment, a.agent_result, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.gate_decision_id, a.gate_checkpoint, a.created_at, a.updated_at";
+
 /// Claims the oldest queued attempt whose project has nothing running. Skips
 /// locked rows so concurrent workers take different attempts. The partial
 /// unique index on running attempts is the real guard: two workers can both
@@ -578,7 +630,8 @@ WITH next AS (
     AND NOT EXISTS (
       SELECT 1 FROM attempts running
       WHERE running.project_id = a.project_id
-        AND running.stage IN ('specifying', 'generating', 'building', 'deploying'))
+        AND running.stage IN ('specifying', 'generating', 'building', 'deploying', 'awaiting_spec',
+                              'awaiting_preview', 'awaiting_operator_review', 'awaiting_promote'))
     -- Only a project's oldest queued attempt is eligible. SKIP LOCKED would
     -- otherwise pass over an older attempt that a concurrent claim has locked
     -- and let the newer one win the one-running-per-project index.
@@ -593,8 +646,7 @@ WITH next AS (
 )
 UPDATE attempts SET stage = 'specifying', updated_at = now()
 WHERE id = (SELECT id FROM next)
-RETURNING id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
-          work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
+RETURNING {ATTEMPT_COLUMNS}
 "#;
 
 impl fmt::Debug for PostgresStore {
@@ -840,6 +892,249 @@ impl Store for PostgresStore {
         username: &str,
     ) -> Result<crate::domain::Actor> {
         PostgresStore::actor_for_subject(self, subject, username).await
+    }
+
+    async fn get_workflow_policy(
+        &self,
+        org_id: Uuid,
+    ) -> Result<Option<crate::domain::WorkflowPolicy>> {
+        let row = sqlx::query(
+            "SELECT id, gate_spec_enabled, gate_spec_locked, gate_preview_enabled,
+                    gate_preview_locked, gate_operator_review_enabled,
+                    gate_operator_review_locked, gate_promote_enabled, gate_promote_locked
+             FROM orgs WHERE id=$1 AND deleted_at IS NULL",
+        )
+        .bind(org_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(|row| {
+            use crate::domain::{GateSetting, WorkflowPolicy};
+            Ok(WorkflowPolicy {
+                org_id: row.try_get("id").map_err(db_err)?,
+                spec: GateSetting {
+                    enabled: row.try_get("gate_spec_enabled").map_err(db_err)?,
+                    locked: row.try_get("gate_spec_locked").map_err(db_err)?,
+                },
+                preview: GateSetting {
+                    enabled: row.try_get("gate_preview_enabled").map_err(db_err)?,
+                    locked: row.try_get("gate_preview_locked").map_err(db_err)?,
+                },
+                operator_review: GateSetting {
+                    enabled: row
+                        .try_get("gate_operator_review_enabled")
+                        .map_err(db_err)?,
+                    locked: row.try_get("gate_operator_review_locked").map_err(db_err)?,
+                },
+                promote: GateSetting {
+                    enabled: row.try_get("gate_promote_enabled").map_err(db_err)?,
+                    locked: row.try_get("gate_promote_locked").map_err(db_err)?,
+                },
+            })
+        })
+        .transpose()
+    }
+
+    async fn set_workflow_policy(&self, policy: crate::domain::WorkflowPolicy) -> Result<()> {
+        let changed = sqlx::query(
+            "UPDATE orgs SET gate_spec_enabled=$1, gate_spec_locked=$2,
+                    gate_preview_enabled=$3, gate_preview_locked=$4,
+                    gate_operator_review_enabled=$5, gate_operator_review_locked=$6,
+                    gate_promote_enabled=$7, gate_promote_locked=$8, updated_at=$9
+             WHERE id=$10 AND deleted_at IS NULL",
+        )
+        .bind(policy.spec.enabled)
+        .bind(policy.spec.locked)
+        .bind(policy.preview.enabled)
+        .bind(policy.preview.locked)
+        .bind(policy.operator_review.enabled)
+        .bind(policy.operator_review.locked)
+        .bind(policy.promote.enabled)
+        .bind(policy.promote.locked)
+        .bind(crate::domain::now())
+        .bind(policy.org_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if changed.rows_affected() == 0 {
+            return Err(Error::OrgNotFound(policy.org_id));
+        }
+        Ok(())
+    }
+
+    async fn get_project_workflow_overrides(
+        &self,
+        project_id: crate::domain::ProjectId,
+    ) -> Result<Option<crate::domain::ProjectWorkflowOverrides>> {
+        let row = sqlx::query(
+            "SELECT id, gate_spec_override, gate_preview_override,
+                    gate_operator_review_override, gate_promote_override
+             FROM projects WHERE id=$1 AND deleted_at IS NULL",
+        )
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(|row| {
+            Ok(crate::domain::ProjectWorkflowOverrides {
+                project_id: row.try_get("id").map_err(db_err)?,
+                spec: row.try_get("gate_spec_override").map_err(db_err)?,
+                preview: row.try_get("gate_preview_override").map_err(db_err)?,
+                operator_review: row
+                    .try_get("gate_operator_review_override")
+                    .map_err(db_err)?,
+                promote: row.try_get("gate_promote_override").map_err(db_err)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn set_project_workflow_overrides(
+        &self,
+        overrides: crate::domain::ProjectWorkflowOverrides,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let current = sqlx::query(
+            "SELECT o.gate_spec_locked, o.gate_preview_locked,
+                    o.gate_operator_review_locked, o.gate_promote_locked,
+                    p.gate_spec_override, p.gate_preview_override,
+                    p.gate_operator_review_override, p.gate_promote_override
+             FROM projects p JOIN orgs o ON o.id=p.org_id
+             WHERE p.id=$1 AND p.deleted_at IS NULL AND o.deleted_at IS NULL
+             FOR UPDATE OF p, o",
+        )
+        .bind(overrides.project_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or(Error::ProjectNotFound(overrides.project_id))?;
+        for (gate, locked, old, new) in [
+            (
+                "spec",
+                current
+                    .try_get::<bool, _>("gate_spec_locked")
+                    .map_err(db_err)?,
+                current
+                    .try_get::<Option<bool>, _>("gate_spec_override")
+                    .map_err(db_err)?,
+                overrides.spec,
+            ),
+            (
+                "preview",
+                current
+                    .try_get::<bool, _>("gate_preview_locked")
+                    .map_err(db_err)?,
+                current
+                    .try_get::<Option<bool>, _>("gate_preview_override")
+                    .map_err(db_err)?,
+                overrides.preview,
+            ),
+            (
+                "operator-review",
+                current
+                    .try_get::<bool, _>("gate_operator_review_locked")
+                    .map_err(db_err)?,
+                current
+                    .try_get::<Option<bool>, _>("gate_operator_review_override")
+                    .map_err(db_err)?,
+                overrides.operator_review,
+            ),
+            (
+                "promote",
+                current
+                    .try_get::<bool, _>("gate_promote_locked")
+                    .map_err(db_err)?,
+                current
+                    .try_get::<Option<bool>, _>("gate_promote_override")
+                    .map_err(db_err)?,
+                overrides.promote,
+            ),
+        ] {
+            if locked && old != new {
+                return Err(Error::Conflict(format!(
+                    "workflow gate {gate} is locked by the organization"
+                )));
+            }
+        }
+        let changed = sqlx::query(
+            "UPDATE projects SET gate_spec_override=$1, gate_preview_override=$2,
+                    gate_operator_review_override=$3, gate_promote_override=$4,
+                    updated_at=$5 WHERE id=$6 AND deleted_at IS NULL",
+        )
+        .bind(overrides.spec)
+        .bind(overrides.preview)
+        .bind(overrides.operator_review)
+        .bind(overrides.promote)
+        .bind(crate::domain::now())
+        .bind(overrides.project_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if changed.rows_affected() == 0 {
+            return Err(Error::ProjectNotFound(overrides.project_id));
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get_workflow_settings(
+        &self,
+        project_id: crate::domain::ProjectId,
+    ) -> Result<Option<crate::domain::WorkflowSettings>> {
+        use crate::domain::{EffectiveGateSetting, WorkflowSettings};
+        let row = sqlx::query(
+            "SELECT p.id, o.gate_spec_enabled, o.gate_spec_locked, p.gate_spec_override,
+                    o.gate_preview_enabled, o.gate_preview_locked, p.gate_preview_override,
+                    o.gate_operator_review_enabled, o.gate_operator_review_locked,
+                    p.gate_operator_review_override, o.gate_promote_enabled,
+                    o.gate_promote_locked, p.gate_promote_override
+             FROM projects p JOIN orgs o ON o.id=p.org_id
+             WHERE p.id=$1 AND p.deleted_at IS NULL AND o.deleted_at IS NULL",
+        )
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(|row| {
+            let setting = |enabled: bool, locked: bool, project_override: Option<bool>| {
+                EffectiveGateSetting {
+                    org_enabled: enabled,
+                    locked,
+                    project_override,
+                    enabled: if locked {
+                        enabled
+                    } else {
+                        project_override.unwrap_or(enabled)
+                    },
+                }
+            };
+            Ok(WorkflowSettings {
+                project_id: row.try_get("id").map_err(db_err)?,
+                spec: setting(
+                    row.try_get("gate_spec_enabled").map_err(db_err)?,
+                    row.try_get("gate_spec_locked").map_err(db_err)?,
+                    row.try_get("gate_spec_override").map_err(db_err)?,
+                ),
+                preview: setting(
+                    row.try_get("gate_preview_enabled").map_err(db_err)?,
+                    row.try_get("gate_preview_locked").map_err(db_err)?,
+                    row.try_get("gate_preview_override").map_err(db_err)?,
+                ),
+                operator_review: setting(
+                    row.try_get("gate_operator_review_enabled")
+                        .map_err(db_err)?,
+                    row.try_get("gate_operator_review_locked").map_err(db_err)?,
+                    row.try_get("gate_operator_review_override")
+                        .map_err(db_err)?,
+                ),
+                promote: setting(
+                    row.try_get("gate_promote_enabled").map_err(db_err)?,
+                    row.try_get("gate_promote_locked").map_err(db_err)?,
+                    row.try_get("gate_promote_override").map_err(db_err)?,
+                ),
+            })
+        })
+        .transpose()
     }
 
     async fn get_discovery(
@@ -1291,6 +1586,16 @@ impl Store for PostgresStore {
         PostgresStore::file_decisions(self, drafts).await
     }
 
+    async fn open_gate_decision(
+        &self,
+        draft: &DecisionDraft,
+        gate: crate::domain::WorkflowGate,
+        waiting_stage: Stage,
+        checkpoint: crate::domain::GateCheckpoint,
+    ) -> Result<FileDecisionResult> {
+        PostgresStore::open_gate_decision(self, draft, gate, waiting_stage, checkpoint).await
+    }
+
     async fn decision_inbox(
         &self,
         org_id: Uuid,
@@ -1350,30 +1655,28 @@ impl Store for PostgresStore {
     }
 
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
-        let row = sqlx::query(
-            "SELECT a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
-                    a.deployment, a.agent_result, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.created_at,
-                    a.updated_at
-             FROM attempts a JOIN projects p ON p.id = a.project_id
-             WHERE a.id = $1 AND p.deleted_at IS NULL",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let query = format!(
+            "SELECT {ATTEMPT_COLUMNS_A} FROM attempts a
+             JOIN projects p ON p.id = a.project_id
+             WHERE a.id = $1 AND p.deleted_at IS NULL"
+        );
+        let row = sqlx::query(AssertSqlSafe(query))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
         row.as_ref().map(attempt_from_row).transpose()
     }
 
     async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>> {
-        let rows = sqlx::query(
-            "SELECT id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
-                    work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
-             FROM attempts WHERE project_id = $1 ORDER BY seq DESC",
-        )
-        .bind(project)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let query = format!(
+            "SELECT {ATTEMPT_COLUMNS} FROM attempts WHERE project_id = $1 ORDER BY seq DESC"
+        );
+        let rows = sqlx::query(AssertSqlSafe(query))
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         rows.iter().map(attempt_from_row).collect()
     }
 
@@ -1382,8 +1685,9 @@ impl Store for PostgresStore {
             "UPDATE attempts
              SET name = $1, prompt = $2, stage = $3, logs = $4, error = $5,
                  deployment = $6, agent_result = $7, work_item_id = $8, origin_stage_id = $9,
-                 discovery_revision = $10, updated_at = $11
-             WHERE id = $12",
+                 discovery_revision = $10, gate_decision_id = $11, gate_checkpoint = $12,
+                 updated_at = $13
+             WHERE id = $14",
         )
         .bind(&attempt.name)
         .bind(&attempt.prompt)
@@ -1395,6 +1699,8 @@ impl Store for PostgresStore {
         .bind(attempt.work_item_id)
         .bind(attempt.origin_stage_id)
         .bind(attempt.discovery_revision)
+        .bind(attempt.gate_decision_id)
+        .bind(attempt.gate_checkpoint.as_ref().map(Json))
         .bind(attempt.updated_at)
         .bind(attempt.id)
         .execute(&self.pool)
@@ -1404,7 +1710,11 @@ impl Store for PostgresStore {
     }
 
     async fn claim_next_attempt(&self) -> Result<Option<Attempt>> {
-        match sqlx::query(CLAIM_NEXT).fetch_optional(&self.pool).await {
+        let query = CLAIM_NEXT.replace("{ATTEMPT_COLUMNS}", ATTEMPT_COLUMNS);
+        match sqlx::query(AssertSqlSafe(query))
+            .fetch_optional(&self.pool)
+            .await
+        {
             Ok(Some(row)) => Ok(Some(attempt_from_row(&row)?)),
             Ok(None) => Ok(None),
             // Another worker claimed a queued attempt of the same project first,
@@ -1421,7 +1731,7 @@ impl Store for PostgresStore {
     async fn fail_running_attempts(&self, reason: &str) -> Result<Vec<Attempt>> {
         let now = crate::domain::now();
         let message = format!("failed: {reason}");
-        let rows = sqlx::query(
+        let query = format!(
             "UPDATE attempts
              SET stage = 'failed',
                  error = $1,
@@ -1429,16 +1739,16 @@ impl Store for PostgresStore {
                    jsonb_build_object('at', $2::text, 'message', $3::text)),
                  updated_at = $4
              WHERE stage IN ('specifying', 'generating', 'building', 'deploying')
-                 RETURNING id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
-                       work_item_id, origin_stage_id, discovery_revision, created_at, updated_at",
-        )
-        .bind(reason)
-        .bind(now.to_rfc3339())
-        .bind(message)
-        .bind(now)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+                 RETURNING {ATTEMPT_COLUMNS}"
+        );
+        let rows = sqlx::query(AssertSqlSafe(query))
+            .bind(reason)
+            .bind(now.to_rfc3339())
+            .bind(message)
+            .bind(now)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         rows.iter().map(attempt_from_row).collect()
     }
 
@@ -1615,19 +1925,17 @@ impl BoardStore for PostgresStore {
             .iter()
             .map(work_item_from_row)
             .collect::<Result<Vec<_>>>()?;
-        let attempt_rows = sqlx::query(
-            "SELECT DISTINCT ON (work_item_id)
-                    a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
-                    a.deployment, a.agent_result, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.created_at,
-                    a.updated_at
+        let attempt_query = format!(
+            "SELECT DISTINCT ON (work_item_id) {ATTEMPT_COLUMNS_A}
              FROM attempts a
              WHERE a.project_id = $1 AND a.work_item_id IS NOT NULL
-             ORDER BY a.work_item_id, a.seq DESC",
-        )
-        .bind(project)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+             ORDER BY a.work_item_id, a.seq DESC"
+        );
+        let attempt_rows = sqlx::query(AssertSqlSafe(attempt_query))
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         let mut latest: HashMap<WorkItemId, Attempt> = HashMap::new();
         for row in &attempt_rows {
             let attempt = attempt_from_row(row)?;
@@ -1685,18 +1993,17 @@ impl BoardStore for PostgresStore {
             return Ok(None);
         };
         let item = work_item_from_row(&row)?;
-        let attempts = sqlx::query(
-            "SELECT id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
-                    work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
-             FROM attempts WHERE work_item_id = $1 ORDER BY seq DESC",
-        )
-        .bind(item.id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?
-        .iter()
-        .map(attempt_from_row)
-        .collect::<Result<Vec<_>>>()?;
+        let query = format!(
+            "SELECT {ATTEMPT_COLUMNS} FROM attempts WHERE work_item_id = $1 ORDER BY seq DESC"
+        );
+        let attempts = sqlx::query(AssertSqlSafe(query))
+            .bind(item.id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?
+            .iter()
+            .map(attempt_from_row)
+            .collect::<Result<Vec<_>>>()?;
         Ok(Some(WorkItemDetail { item, attempts }))
     }
 
@@ -1805,7 +2112,8 @@ impl BoardStore for PostgresStore {
         let active: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM attempts
              WHERE work_item_id = $1
-               AND stage IN ('queued', 'specifying', 'generating', 'building', 'deploying')
+               AND stage IN ('queued', 'specifying', 'generating', 'building', 'deploying', 'awaiting_spec',
+                             'awaiting_preview', 'awaiting_operator_review', 'awaiting_promote')
              LIMIT 1",
         )
         .bind(item)
@@ -1937,18 +2245,18 @@ impl BoardStore for PostgresStore {
     }
 
     async fn active_attempt(&self, item: WorkItemId) -> Result<Option<Attempt>> {
-        let row = sqlx::query(
-            "SELECT id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
-                    work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
-             FROM attempts
+        let query = format!(
+            "SELECT {ATTEMPT_COLUMNS} FROM attempts
              WHERE work_item_id = $1
-               AND stage IN ('queued', 'specifying', 'generating', 'building', 'deploying')
-             ORDER BY seq DESC LIMIT 1",
-        )
-        .bind(item)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
+               AND stage IN ('queued', 'specifying', 'generating', 'building', 'deploying', 'awaiting_spec',
+                             'awaiting_preview', 'awaiting_operator_review', 'awaiting_promote')
+             ORDER BY seq DESC LIMIT 1"
+        );
+        let row = sqlx::query(AssertSqlSafe(query))
+            .bind(item)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
         row.as_ref().map(attempt_from_row).transpose()
     }
 
@@ -2698,6 +3006,8 @@ fn attempt_from_row(row: &PgRow) -> Result<Attempt> {
     let logs: Json<Vec<LogLine>> = row.try_get("logs").map_err(db_err)?;
     let deployment: Option<Json<Deployment>> = row.try_get("deployment").map_err(db_err)?;
     let agent_result: Option<Json<AgentResult>> = row.try_get("agent_result").map_err(db_err)?;
+    let gate_checkpoint: Option<Json<crate::domain::GateCheckpoint>> =
+        row.try_get("gate_checkpoint").map_err(db_err)?;
     Ok(Attempt {
         id: row.try_get("id").map_err(db_err)?,
         project_id: row.try_get("project_id").map_err(db_err)?,
@@ -2711,6 +3021,8 @@ fn attempt_from_row(row: &PgRow) -> Result<Attempt> {
         work_item_id: row.try_get("work_item_id").map_err(db_err)?,
         origin_stage_id: row.try_get("origin_stage_id").map_err(db_err)?,
         discovery_revision: row.try_get("discovery_revision").map_err(db_err)?,
+        gate_decision_id: row.try_get("gate_decision_id").map_err(db_err)?,
+        gate_checkpoint: gate_checkpoint.map(|json| json.0),
         created_at: row
             .try_get::<DateTime<Utc>, _>("created_at")
             .map_err(db_err)?,
@@ -2812,6 +3124,140 @@ mod tests {
             target: "/data/deployments/project/attempt".into(),
             adapter: "local".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn workflow_policy_defaults_to_disabled_and_unlocked() {
+        let (_db, store) = store().await;
+        let policy = store
+            .get_workflow_policy(Uuid::from_u128(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(policy.org_id, Uuid::from_u128(1));
+        for gate in [
+            policy.spec,
+            policy.preview,
+            policy.operator_review,
+            policy.promote,
+        ] {
+            assert!(!gate.enabled);
+            assert!(!gate.locked);
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_settings_inherit_overrides_and_respect_org_locks() {
+        let (_db, store) = store().await;
+        let project = new_project("gates");
+        store.insert_project(project.clone()).await.unwrap();
+        let defaults = store
+            .get_project_workflow_overrides(project.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(defaults.spec, None);
+        assert_eq!(defaults.preview, None);
+
+        store
+            .set_project_workflow_overrides(crate::domain::ProjectWorkflowOverrides {
+                project_id: project.id,
+                spec: Some(true),
+                preview: Some(false),
+                operator_review: None,
+                promote: Some(false),
+            })
+            .await
+            .unwrap();
+        let mut policy = store
+            .get_workflow_policy(project.org_id)
+            .await
+            .unwrap()
+            .unwrap();
+        policy.preview = crate::domain::GateSetting {
+            enabled: true,
+            locked: false,
+        };
+        policy.promote = crate::domain::GateSetting {
+            enabled: true,
+            locked: true,
+        };
+        store.set_workflow_policy(policy).await.unwrap();
+
+        let effective = store
+            .get_workflow_settings(project.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(effective.spec.enabled);
+        assert!(effective.preview.org_enabled);
+        assert!(!effective.preview.enabled);
+        assert_eq!(effective.operator_review.project_override, None);
+        assert!(!effective.operator_review.enabled);
+        assert!(effective.promote.locked);
+        assert!(effective.promote.enabled);
+        assert_eq!(effective.promote.project_override, Some(false));
+        let changed_locked_override = crate::domain::ProjectWorkflowOverrides {
+            project_id: project.id,
+            spec: Some(true),
+            preview: Some(false),
+            operator_review: None,
+            promote: None,
+        };
+        assert!(matches!(
+            store
+                .set_project_workflow_overrides(changed_locked_override)
+                .await,
+            Err(Error::Conflict(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn waiting_attempt_persists_checkpoint_and_reserves_project() {
+        let (_db, store) = store().await;
+        let waiting_project = new_project("waiting");
+        let other_project = new_project("other-gate");
+        store.insert_project(waiting_project.clone()).await.unwrap();
+        store.insert_project(other_project.clone()).await.unwrap();
+        let stage = board_stage(&store, &waiting_project, "Gate review").await;
+        let item = work_item(&store, &waiting_project, stage, "Review me").await;
+
+        let mut waiting = Attempt::new(&waiting_project, "spec then wait");
+        waiting.stage = Stage::AwaitingPreview;
+        waiting.work_item_id = Some(item);
+        waiting.origin_stage_id = Some(stage);
+        waiting.gate_checkpoint = Some(crate::domain::GateCheckpoint {
+            resume_stage: Stage::AwaitingPromote,
+            deployment: Some(deployment()),
+        });
+        store.insert_attempt(waiting.clone()).await.unwrap();
+        let queued = Attempt::new(&waiting_project, "must wait behind review");
+        let other = Attempt::new(&other_project, "other project can proceed");
+        store.insert_attempt(queued.clone()).await.unwrap();
+        store.insert_attempt(other.clone()).await.unwrap();
+
+        let reconnected = PostgresStore::connect(_db.url()).await.unwrap();
+        let restored = reconnected.get_attempt(waiting.id).await.unwrap().unwrap();
+        assert_eq!(restored.stage, Stage::AwaitingPreview);
+        assert_eq!(restored.gate_decision_id, None);
+        assert_eq!(restored.gate_checkpoint, waiting.gate_checkpoint);
+        assert_eq!(
+            reconnected.active_attempt(item).await.unwrap().unwrap().id,
+            waiting.id
+        );
+        assert_eq!(
+            reconnected.claim_next_attempt().await.unwrap().unwrap().id,
+            other.id
+        );
+        assert_eq!(
+            reconnected
+                .get_attempt(queued.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .stage,
+            Stage::Queued
+        );
     }
 
     /// Inserts a board stage directly; the board store belongs to another
@@ -3145,8 +3591,32 @@ mod tests {
         let mut failed = Attempt::new(&other, "failed");
         failed.stage = Stage::Failed;
         failed.error = Some("earlier failure".into());
+        let mut awaiting = Vec::new();
+        for (index, stage) in [
+            Stage::AwaitingSpec,
+            Stage::AwaitingPreview,
+            Stage::AwaitingOperatorReview,
+            Stage::AwaitingPromote,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let waiting_project = new_project(&format!("waiting-{index}"));
+            store.insert_project(waiting_project.clone()).await.unwrap();
+            let mut attempt = Attempt::new(&waiting_project, "awaiting gate");
+            attempt.stage = stage;
+            let checkpoint = crate::domain::GateCheckpoint {
+                resume_stage: Stage::Building,
+                deployment: Some(deployment()),
+            };
+            attempt.gate_checkpoint = Some(checkpoint.clone());
+            awaiting.push((attempt, checkpoint));
+        }
 
         for attempt in [&queued, &generating, &deployed, &failed] {
+            store.insert_attempt(attempt.clone()).await.unwrap();
+        }
+        for (attempt, _) in &awaiting {
             store.insert_attempt(attempt.clone()).await.unwrap();
         }
 
@@ -3181,6 +3651,13 @@ mod tests {
         assert_eq!(failed.stage, Stage::Failed);
         assert_eq!(failed.error.as_deref(), Some("earlier failure"));
         assert_eq!(failed.logs.len(), 1);
+
+        for (attempt, checkpoint) in awaiting {
+            let restored = store.get_attempt(attempt.id).await.unwrap().unwrap();
+            assert_eq!(restored.stage, attempt.stage);
+            assert_eq!(restored.gate_checkpoint, Some(checkpoint));
+            assert_eq!(restored.logs.len(), 1);
+        }
 
         assert_eq!(
             store
@@ -3886,6 +4363,52 @@ mod tests {
         .unwrap();
         assert!(has_kind);
         assert_eq!(marker_versions(migrated.pool()).await, vec![SCHEMA_VERSION]);
+    }
+
+    #[tokio::test]
+    async fn stale_schema_marker_restores_gate_columns_table_and_index() {
+        let (db, store) = store().await;
+        sqlx::query(
+            "ALTER TABLE attempts DROP CONSTRAINT attempts_gate_decision_fk,
+             DROP COLUMN gate_decision_id, DROP COLUMN gate_checkpoint",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query("DROP TABLE attempt_gate_decisions")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX IF EXISTS attempt_gate_decisions_by_attempt")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workbench_schema SET version = version - 1")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let restored = PostgresStore::connect(db.url()).await.unwrap();
+        for column in ["gate_decision_id", "gate_checkpoint"] {
+            let present: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+                 WHERE table_name='attempts' AND column_name=$1)",
+            )
+            .bind(column)
+            .fetch_one(restored.pool())
+            .await
+            .unwrap();
+            assert!(present, "missing attempts.{column}");
+        }
+        assert!(table_exists(restored.pool(), "attempt_gate_decisions").await);
+        let index_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_indexes
+             WHERE tablename='attempt_gate_decisions'",
+        )
+        .fetch_one(restored.pool())
+        .await
+        .unwrap();
+        assert!(index_count >= 3);
     }
 
     #[tokio::test]

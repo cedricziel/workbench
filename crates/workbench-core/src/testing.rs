@@ -711,6 +711,17 @@ impl Store for NoWakeupStore {
     ) -> Result<Vec<crate::store::FileDecisionResult>> {
         self.inner.file_decisions(drafts).await
     }
+    async fn open_gate_decision(
+        &self,
+        draft: &crate::store::DecisionDraft,
+        gate: crate::domain::WorkflowGate,
+        waiting_stage: crate::domain::Stage,
+        checkpoint: crate::domain::GateCheckpoint,
+    ) -> Result<crate::store::FileDecisionResult> {
+        self.inner
+            .open_gate_decision(draft, gate, waiting_stage, checkpoint)
+            .await
+    }
     async fn decision_inbox(
         &self,
         org_id: uuid::Uuid,
@@ -991,6 +1002,17 @@ impl Store for InsertFailingStore {
         drafts: &[crate::store::DecisionDraft],
     ) -> Result<Vec<crate::store::FileDecisionResult>> {
         self.inner.file_decisions(drafts).await
+    }
+    async fn open_gate_decision(
+        &self,
+        draft: &crate::store::DecisionDraft,
+        gate: crate::domain::WorkflowGate,
+        waiting_stage: crate::domain::Stage,
+        checkpoint: crate::domain::GateCheckpoint,
+    ) -> Result<crate::store::FileDecisionResult> {
+        self.inner
+            .open_gate_decision(draft, gate, waiting_stage, checkpoint)
+            .await
     }
     async fn decision_inbox(
         &self,

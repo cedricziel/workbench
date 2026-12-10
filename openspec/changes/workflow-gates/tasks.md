@@ -4,11 +4,11 @@ Each implementation group is one reviewable PR and should stay below 500 changed
 
 ## 1. Gate storage and schema (PR 1)
 
-- [ ] 1.1 Add failing store tests for default org policy, nullable project overrides, locks, and effective settings; verify they fail before implementation.
-- [ ] 1.2 Add gate policy and project override records to the Store ports and Postgres schema batch; use `ADD COLUMN IF NOT EXISTS`, bump `SCHEMA_VERSION`, and verify fresh schema plus marker-row rerun tests.
-- [ ] 1.3 Add durable attempt checkpoint and gate-to-decision linkage storage; verify waiting state, deployment checkpoint, and decision linkage survive reconnect.
-- [ ] 1.4 Add store transactions for opening a gate and answering it; verify answer and attempt transition commit atomically and invalid or duplicate answers roll back.
-- [ ] 1.5 Update attempt claim indexes and active-attempt queries; verify waiting attempts are not claimable but continue to reserve their project.
+- [x] 1.1 Add failing store tests for default org policy, nullable project overrides, locks, and effective settings; verify they fail before implementation.
+- [x] 1.2 Add gate policy and project override records to the Store ports and Postgres schema batch; use `ADD COLUMN IF NOT EXISTS`, bump `SCHEMA_VERSION`, and verify fresh schema plus marker-row rerun tests.
+- [x] 1.3 Add durable attempt checkpoint and gate-to-decision linkage storage; verify waiting state, deployment checkpoint, and decision linkage survive reconnect.
+- [x] 1.4 Add store transactions for opening a gate and answering it; verify answer and attempt transition commit atomically and invalid or duplicate answers roll back.
+- [x] 1.5 Update attempt claim indexes and active-attempt queries; verify waiting attempts are not claimable but continue to reserve their project.
 
 ## 2. Factory gates and continuation (PR 2)
 
