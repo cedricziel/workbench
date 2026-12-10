@@ -253,6 +253,36 @@ working set in the console; there is no MCP approval tool. Approval uses
 revision. HTTP clients can apply batches with `write_discovery_batch` at
 `POST /api/projects/<project-id>/discovery/operations`.
 
+## Workflow gates
+
+Organizations start with `spec`, `preview`, `operator-review`, and `promote`
+disabled. Owners and admins can update organization settings with
+`PATCH /api/orgs/:org_id/workflow-policy`; each gate value has `enabled` and
+`locked` booleans. Any member can set an unlocked project override with
+`PATCH /api/projects/:id/workflow-gates`. Send `true` or `false` to set an
+override, or `null` to inherit the organization value. An organization lock
+always wins over a project override. The matching `GET` routes return the
+policy and effective values.
+
+Enabled gates pause attempts in order: `spec`, `preview`, `operator-review`,
+then `promote`. The attempt stages are `awaiting_spec`, `awaiting_preview`,
+`awaiting_operator_review`, and `awaiting_promote`. Each gate appears as a
+`direction` decision in the organization inbox with `proceed` and `stop`
+options. Any member can answer member-audience gates. Only owners and admins
+can answer `operator-review` decisions. Use the existing route:
+`POST /api/orgs/:org_id/decisions/:decision_id/answer` with
+`{"answer":"proceed"}` or `{"answer":"stop"}`. `proceed` resumes from the
+saved checkpoint; `stop` ends the attempt as `failed`.
+
+Gate waits and checkpoints survive a restart. Answers resume completed work
+without repeating generation, build, or staging. An attempt interrupted during
+active work still fails during recovery. The `preview` gate reviews a staged
+candidate before activation, but has no preview URL or separate runtime yet. A
+preview URL is planned with `oci-build-and-deploy`.
+
+MCP clients can read effective settings with `get_workflow_gates`, passing
+`project_id`. Policy updates and decision answers are HTTP-only.
+
 ## Configuration
 
 | Variable                                  | Default                       | Purpose                                                                                                         |
