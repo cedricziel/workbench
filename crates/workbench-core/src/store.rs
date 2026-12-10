@@ -26,7 +26,10 @@ mod decisions;
 mod discovery;
 mod tenancy;
 pub use crate::domain::DecisionAnswerEvent;
-pub use decisions::{DecisionDraft, DecisionHistory, FileDecisionResult, StoredDecision};
+pub use decisions::{
+    DecisionDraft, DecisionHistory, DecisionInbox, DecisionInboxGroup, DecisionInboxItem,
+    FileDecisionResult, StoredDecision, MAX_BULK_DECISIONS,
+};
 pub use discovery::DiscoveryBatchOperation;
 
 /// Serializes schema creation across processes starting at the same time.
@@ -1280,6 +1283,55 @@ impl Store for PostgresStore {
 
     async fn file_decisions(&self, drafts: &[DecisionDraft]) -> Result<Vec<FileDecisionResult>> {
         PostgresStore::file_decisions(self, drafts).await
+    }
+
+    async fn decision_inbox(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+    ) -> Result<decisions::DecisionInbox> {
+        PostgresStore::decision_inbox(self, org_id, subject).await
+    }
+
+    async fn answer_decision(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+        answer: &str,
+        resulting_work_item_ids: &[Uuid],
+        at: DateTime<Utc>,
+    ) -> Result<DecisionAnswerEvent> {
+        PostgresStore::answer_decision(
+            self,
+            org_id,
+            subject,
+            decision_id,
+            answer,
+            resulting_work_item_ids,
+            at,
+        )
+        .await
+    }
+
+    async fn answer_decisions(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_ids: &[Uuid],
+        kind: &str,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<DecisionAnswerEvent>> {
+        PostgresStore::answer_decisions(self, org_id, subject, decision_ids, kind, at).await
+    }
+
+    async fn decision_history(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+    ) -> Result<DecisionHistory> {
+        PostgresStore::decision_history(self, org_id, subject, decision_id).await
     }
 
     async fn insert_attempt_with_revision(

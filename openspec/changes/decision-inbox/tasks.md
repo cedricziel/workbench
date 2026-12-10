@@ -19,10 +19,10 @@ Each implementation group is a separate reviewable PR, expected to stay below ro
 
 ## 3. HTTP inbox and answer routes (PR 3)
 
-- [ ] 3.1 Register and implement inbox and decision-history reads with actor-resolved org checks and per-member cursor updates.
-- [ ] 3.2 Register and implement single answers with option/free-text validation and append-only actor attribution.
-- [ ] 3.3 Register and implement homogeneous atomic bulk actions for `wording-drift` approval and `default-applied` acknowledgment, including a documented item limit and per-item results.
-- [ ] 3.4 Verify OpenAPI schemas, status codes, inaccessible-org `404` behavior, and atomic invalid-request behavior.
+- [x] 3.1 Register and implement inbox and decision-history reads with actor-resolved org checks and per-member cursor updates.
+- [x] 3.2 Register and implement single answers with option/free-text validation and append-only actor attribution.
+- [x] 3.3 Register and implement homogeneous atomic bulk actions for `wording-drift` approval and `default-applied` acknowledgment, including a documented item limit and per-item results.
+- [x] 3.4 Verify OpenAPI schemas, status codes, inaccessible-org `404` behavior, and atomic invalid-request behavior.
 
 ## 4. MCP read tools (PR 4)
 

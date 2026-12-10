@@ -51,6 +51,37 @@ pub struct DecisionHistory {
     pub events: Vec<DecisionAnswerEvent>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionInboxItem {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub project_slug: String,
+    pub project_name: String,
+    pub question: String,
+    pub kind: String,
+    pub blocking: String,
+    pub audience: String,
+    pub options: Vec<Value>,
+    pub default_applied: Option<String>,
+    pub answer_state: String,
+    pub evidence: Vec<Value>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionInboxGroup {
+    pub blocking: String,
+    pub kind: String,
+    pub decisions: Vec<DecisionInboxItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionInbox {
+    pub groups: Vec<DecisionInboxGroup>,
+}
+
 struct NewAnswerEvent<'a> {
     org_id: Uuid,
     project_id: Uuid,
@@ -62,6 +93,123 @@ struct NewAnswerEvent<'a> {
 }
 
 impl PostgresStore {
+    pub async fn decision_inbox(&self, org_id: Uuid, subject: &str) -> Result<DecisionInbox> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM orgs o JOIN memberships m ON m.org_id=o.id
+             WHERE o.id=$1 AND o.deleted_at IS NULL AND m.subject=$2)",
+        )
+        .bind(org_id)
+        .bind(subject)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if !member {
+            return Err(Error::OrgNotFound(org_id));
+        }
+        let at: DateTime<Utc> = sqlx::query_scalar("SELECT transaction_timestamp()")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let last_seen: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT last_seen_at FROM decision_inbox_cursors WHERE org_id=$1 AND subject=$2",
+        )
+        .bind(org_id)
+        .bind(subject)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let rows = sqlx::query(
+            "SELECT wi.id, wi.project_id, p.slug AS project_slug, p.name AS project_name,
+                    wi.question, wi.decision_kind, wi.blocking, wi.audience, wi.options,
+                    wi.default_applied, wi.answer_state, wi.created_at, wi.updated_at
+             FROM work_items wi JOIN projects p ON p.id=wi.project_id
+             WHERE p.org_id=$1 AND p.deleted_at IS NULL AND wi.kind='decision'
+               AND wi.answer_state='open' AND wi.created_at <= $2
+             ORDER BY CASE wi.blocking WHEN 'blocks-work' THEN 0
+                       WHEN 'blocks-release' THEN 1 ELSE 2 END,
+                      wi.decision_kind, p.slug, wi.created_at, wi.id",
+        )
+        .bind(org_id)
+        .bind(at)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: Uuid = row.try_get("id").map_err(db_err)?;
+            let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(db_err)?;
+            let evidence_rows = sqlx::query(
+                "SELECT evidence FROM decision_evidence WHERE decision_id=$1 ORDER BY seq",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            items.push(DecisionInboxItem {
+                id,
+                project_id: row.try_get("project_id").map_err(db_err)?,
+                project_slug: row.try_get("project_slug").map_err(db_err)?,
+                project_name: row.try_get("project_name").map_err(db_err)?,
+                question: row.try_get("question").map_err(db_err)?,
+                kind: row.try_get("decision_kind").map_err(db_err)?,
+                blocking: row.try_get("blocking").map_err(db_err)?,
+                audience: row.try_get("audience").map_err(db_err)?,
+                options: row
+                    .try_get::<Json<Vec<Value>>, _>("options")
+                    .map_err(db_err)?
+                    .0,
+                default_applied: row.try_get("default_applied").map_err(db_err)?,
+                answer_state: row.try_get("answer_state").map_err(db_err)?,
+                evidence: evidence_rows
+                    .iter()
+                    .map(|row| {
+                        row.try_get::<Json<Value>, _>("evidence")
+                            .map(|value| value.0)
+                            .map_err(db_err)
+                    })
+                    .collect::<Result<_>>()?,
+                created_at: row.try_get("created_at").map_err(db_err)?,
+                changed: last_seen.is_none_or(|seen| updated_at > seen),
+                updated_at,
+            });
+        }
+        sqlx::query(
+            "INSERT INTO decision_inbox_cursors (org_id, subject, last_seen_at)
+             VALUES ($1, $2, $3) ON CONFLICT (org_id, subject)
+             DO UPDATE SET last_seen_at=EXCLUDED.last_seen_at",
+        )
+        .bind(org_id)
+        .bind(subject)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        let mut groups: Vec<DecisionInboxGroup> = Vec::new();
+        for decision in items {
+            if groups.last().is_none_or(|group| {
+                group.blocking != decision.blocking || group.kind != decision.kind
+            }) {
+                groups.push(DecisionInboxGroup {
+                    blocking: decision.blocking.clone(),
+                    kind: decision.kind.clone(),
+                    decisions: Vec::new(),
+                });
+            }
+            groups
+                .last_mut()
+                .expect("group was inserted")
+                .decisions
+                .push(decision);
+        }
+        Ok(DecisionInbox { groups })
+    }
+
     pub async fn file_decision(&self, draft: &DecisionDraft) -> Result<FileDecisionResult> {
         self.file_decisions(std::slice::from_ref(draft))
             .await?
@@ -260,6 +408,18 @@ impl PostgresStore {
             return Err(Error::InvalidRequest("decision ids must be unique".into()));
         }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM orgs o JOIN memberships m ON m.org_id=o.id
+             WHERE o.id=$1 AND o.deleted_at IS NULL AND m.subject=$2)",
+        )
+        .bind(org_id)
+        .bind(subject)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if !member {
+            return Err(Error::OrgNotFound(org_id));
+        }
         let rows = sqlx::query(
             "SELECT wi.id, wi.project_id, wi.kind, wi.decision_kind, wi.answer_state, wi.audience
              FROM work_items wi JOIN projects p ON p.id=wi.project_id
@@ -742,6 +902,54 @@ mod tests {
         assert_eq!(history.events.len(), 1);
         assert_eq!(history.events[0].subject, fixture.subject);
         assert!(history.events[0].resulting_work_item_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inbox_advances_only_the_readers_cursor_and_hides_foreign_orgs() {
+        let fixture = fixture().await;
+        let filed = fixture
+            .store
+            .file_decision(&draft(&fixture, "scenario:inbox"))
+            .await
+            .unwrap();
+        let first = fixture
+            .store
+            .decision_inbox(fixture.org, &fixture.subject)
+            .await
+            .unwrap();
+        assert_eq!(first.groups.len(), 1);
+        assert!(first.groups[0].decisions[0].changed);
+        assert_eq!(first.groups[0].decisions[0].id, filed.decision.id);
+        assert_eq!(first.groups[0].decisions[0].evidence.len(), 1);
+
+        let second = fixture
+            .store
+            .decision_inbox(fixture.org, &fixture.subject)
+            .await
+            .unwrap();
+        assert!(!second.groups[0].decisions[0].changed);
+
+        sqlx::query(
+            "INSERT INTO memberships (org_id, subject, username, role, created_at)
+             VALUES ($1, 'member-2', 'member-2', 'member', now())",
+        )
+        .bind(fixture.org)
+        .execute(&fixture.store.pool)
+        .await
+        .unwrap();
+        let other_reader = fixture
+            .store
+            .decision_inbox(fixture.org, "member-2")
+            .await
+            .unwrap();
+        assert!(other_reader.groups[0].decisions[0].changed);
+
+        let error = fixture
+            .store
+            .decision_inbox(fixture.foreign_org, &fixture.subject)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::OrgNotFound(id) if id == fixture.foreign_org));
     }
 
     #[tokio::test]

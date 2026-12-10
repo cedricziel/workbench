@@ -711,6 +711,55 @@ impl Store for NoWakeupStore {
     ) -> Result<Vec<crate::store::FileDecisionResult>> {
         self.inner.file_decisions(drafts).await
     }
+    async fn decision_inbox(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+    ) -> Result<crate::store::DecisionInbox> {
+        self.inner.decision_inbox(org_id, subject).await
+    }
+    async fn answer_decision(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+        decision_id: uuid::Uuid,
+        answer: &str,
+        resulting_work_item_ids: &[uuid::Uuid],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::domain::DecisionAnswerEvent> {
+        self.inner
+            .answer_decision(
+                org_id,
+                subject,
+                decision_id,
+                answer,
+                resulting_work_item_ids,
+                at,
+            )
+            .await
+    }
+    async fn answer_decisions(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+        decision_ids: &[uuid::Uuid],
+        kind: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<crate::domain::DecisionAnswerEvent>> {
+        self.inner
+            .answer_decisions(org_id, subject, decision_ids, kind, at)
+            .await
+    }
+    async fn decision_history(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+        decision_id: uuid::Uuid,
+    ) -> Result<crate::store::DecisionHistory> {
+        self.inner
+            .decision_history(org_id, subject, decision_id)
+            .await
+    }
     async fn insert_attempt_with_revision(
         &self,
         attempt: Attempt,
@@ -941,6 +990,55 @@ impl Store for InsertFailingStore {
         drafts: &[crate::store::DecisionDraft],
     ) -> Result<Vec<crate::store::FileDecisionResult>> {
         self.inner.file_decisions(drafts).await
+    }
+    async fn decision_inbox(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+    ) -> Result<crate::store::DecisionInbox> {
+        self.inner.decision_inbox(org_id, subject).await
+    }
+    async fn answer_decision(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+        decision_id: uuid::Uuid,
+        answer: &str,
+        resulting_work_item_ids: &[uuid::Uuid],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::domain::DecisionAnswerEvent> {
+        self.inner
+            .answer_decision(
+                org_id,
+                subject,
+                decision_id,
+                answer,
+                resulting_work_item_ids,
+                at,
+            )
+            .await
+    }
+    async fn answer_decisions(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+        decision_ids: &[uuid::Uuid],
+        kind: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<crate::domain::DecisionAnswerEvent>> {
+        self.inner
+            .answer_decisions(org_id, subject, decision_ids, kind, at)
+            .await
+    }
+    async fn decision_history(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+        decision_id: uuid::Uuid,
+    ) -> Result<crate::store::DecisionHistory> {
+        self.inner
+            .decision_history(org_id, subject, decision_id)
+            .await
     }
     async fn insert_attempt_with_revision(
         &self,
