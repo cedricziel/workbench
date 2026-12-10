@@ -1957,21 +1957,80 @@ impl Factory {
         result: &AgentResult,
         attempt: &Attempt,
         project: &Project,
-    ) -> Result<()> {
-        result.validate()?;
+    ) -> Vec<String> {
+        let mut errors = result.validation_errors();
         if result.decisions.is_empty() && result.spec_mismatches.is_empty() {
-            return Ok(());
+            return errors;
         }
-        let stage = self
-            .board
-            .list_stages(project.id)
-            .await?
-            .into_iter()
-            .find(|stage| !stage.auto_start)
-            .ok_or_else(|| Error::Store("project has no non-auto-start decision stage".into()))?;
+        for (array, index, ids) in result
+            .decisions
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| ("decisions", index, entry.affected_work_item_ids.as_slice()))
+            .chain(
+                result
+                    .spec_mismatches
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| {
+                        (
+                            "spec_mismatches",
+                            index,
+                            entry.affected_work_item_ids.as_slice(),
+                        )
+                    }),
+            )
+        {
+            let mut seen = HashSet::with_capacity(ids.len());
+            for id in ids {
+                if !seen.insert(id) {
+                    errors.push(format!(
+                        "{array}[{index}]: affected_work_item_ids contains a duplicate id"
+                    ));
+                    continue;
+                }
+                match self.board.work_item(project.id, *id).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => errors.push(format!(
+                        "{array}[{index}]: affected_work_item_ids references an unknown or foreign-project item"
+                    )),
+                    Err(error) => errors.push(format!(
+                        "{array}[{index}]: could not validate affected_work_item_ids: {error}"
+                    )),
+                }
+            }
+        }
+        let stage = match self.board.list_stages(project.id).await {
+            Ok(stages) => stages.into_iter().find(|stage| !stage.auto_start),
+            Err(error) => {
+                let path = if result.decisions.is_empty() {
+                    "spec_mismatches[0]"
+                } else {
+                    "decisions[0]"
+                };
+                errors.push(format!("{path}: could not validate target stage: {error}"));
+                None
+            }
+        };
+        if stage.is_none() {
+            for index in 0..result.decisions.len() {
+                errors.push(format!(
+                    "decisions[{index}]: project has no non-auto-start decision stage"
+                ));
+            }
+            for index in 0..result.spec_mismatches.len() {
+                errors.push(format!(
+                    "spec_mismatches[{index}]: project has no non-auto-start decision stage"
+                ));
+            }
+        }
+        if !errors.is_empty() {
+            return errors;
+        }
+        let stage = stage.expect("stage availability was validated");
         let mut drafts = Vec::with_capacity(result.decisions.len() + result.spec_mismatches.len());
-        for entry in &result.decisions {
-            drafts.push(decision_draft(
+        for (index, entry) in result.decisions.iter().enumerate() {
+            match decision_draft(
                 attempt,
                 project,
                 &stage,
@@ -1987,10 +2046,15 @@ impl Factory {
                     discovery_record_id: entry.discovery_record_id.as_deref(),
                     affected_work_item_ids: &entry.affected_work_item_ids,
                 },
-            )?);
+            ) {
+                Ok(draft) => drafts.push(draft),
+                Err(error) => errors.push(format!(
+                    "decisions[{index}]: could not validate decision fields: {error}"
+                )),
+            }
         }
-        for entry in &result.spec_mismatches {
-            drafts.push(decision_draft(
+        for (index, entry) in result.spec_mismatches.iter().enumerate() {
+            match decision_draft(
                 attempt,
                 project,
                 &stage,
@@ -2006,10 +2070,25 @@ impl Factory {
                     discovery_record_id: entry.discovery_record_id.as_deref(),
                     affected_work_item_ids: &entry.affected_work_item_ids,
                 },
-            )?);
+            ) {
+                Ok(draft) => drafts.push(draft),
+                Err(error) => errors.push(format!(
+                    "spec_mismatches[{index}]: could not validate decision fields: {error}"
+                )),
+            }
         }
-        self.store.file_decisions(&drafts).await?;
-        Ok(())
+        if !errors.is_empty() {
+            return errors;
+        }
+        if let Err(error) = self.store.file_decisions(&drafts).await {
+            let path = if result.decisions.is_empty() {
+                "spec_mismatches[0]"
+            } else {
+                "decisions[0]"
+            };
+            errors.push(format!("{path}: could not file agent result: {error}"));
+        }
+        errors
     }
 
     async fn execute(&self, attempt: &mut Attempt, project: &Project) -> Result<()> {
@@ -2073,8 +2152,14 @@ impl Factory {
             )
             .await?;
             let generated = self.agent.generate(&request, &worktree).await?;
-            self.file_agent_result(&generated.result, attempt, project)
-                .await?;
+            attempt.agent_result = Some(generated.result.clone());
+            self.persist_attempt(attempt).await?;
+            for error in self
+                .file_agent_result(&generated.result, attempt, project)
+                .await
+            {
+                attempt.log(error);
+            }
             let summary = attempt.prompt.lines().next().unwrap_or_default().trim();
             self.repository
                 .commit_and_push(project, attempt.id, &worktree, summary)
@@ -3006,7 +3091,7 @@ mod tests {
                     label: "Map".into(),
                 }],
                 default_applied: None,
-                blocking: crate::domain::DecisionBlockingLevel("normal".into()),
+                blocking: crate::domain::DecisionBlockingLevel::BlocksWork,
                 audience: DecisionAudience::Member,
                 scenario_id: Some("route-choice".into()),
                 discovery_record_id: None,
@@ -3019,7 +3104,7 @@ mod tests {
                     detail: "The implementation uses a different route.".into(),
                     location: Some("Routes".into()),
                 }],
-                blocking: crate::domain::DecisionBlockingLevel("high".into()),
+                blocking: crate::domain::DecisionBlockingLevel::Informational,
                 audience: DecisionAudience::Member,
                 scenario_id: None,
                 discovery_record_id: Some("route-requirement".into()),
@@ -3051,6 +3136,182 @@ mod tests {
         assert!(decisions
             .iter()
             .any(|decision| decision.kind == "spec-mismatch"));
+        let persisted = h.store.get_attempt(attempt.id).await.unwrap().unwrap();
+        let persisted_result = persisted.agent_result.unwrap();
+        assert_eq!(persisted_result.decisions.len(), 1);
+        assert_eq!(persisted_result.spec_mismatches.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn malformed_agent_decision_is_logged_without_failing_or_filing() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        h.agent.set_result(AgentResult {
+            decisions: vec![crate::domain::AgentDecision {
+                kind: DecisionKind::Direction,
+                question: "Which route should the app use?".into(),
+                evidence: vec![crate::domain::DecisionEvidence {
+                    source: "request".into(),
+                    detail: "The request names two routes.".into(),
+                    location: None,
+                }],
+                options: Vec::new(),
+                default_applied: None,
+                blocking: crate::domain::DecisionBlockingLevel::BlocksWork,
+                audience: DecisionAudience::Member,
+                scenario_id: Some("route-choice".into()),
+                discovery_record_id: None,
+                affected_work_item_ids: Vec::new(),
+            }],
+            spec_mismatches: Vec::new(),
+        });
+
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "build a map app")
+            .await
+            .unwrap();
+        let attempt = wait_terminal(h.store.as_ref(), submitted.id).await;
+        assert_eq!(attempt.stage, Stage::Deployed);
+        assert!(attempt
+            .logs
+            .iter()
+            .any(|line| line.message.contains("decisions[0]:")));
+        assert_eq!(
+            attempt.agent_result.unwrap().decisions.len(),
+            1,
+            "the original structured result stays on the attempt"
+        );
+        let board = h.store.board(project.id).await.unwrap();
+        assert!(board
+            .stages
+            .iter()
+            .flat_map(|stage| &stage.items)
+            .all(|item| item.item.decision.is_none()));
+    }
+
+    #[tokio::test]
+    async fn filed_agent_decisions_survive_a_later_build_failure() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        h.agent.set_result(AgentResult {
+            decisions: vec![crate::domain::AgentDecision {
+                kind: DecisionKind::Direction,
+                question: "Which route should the app use?".into(),
+                evidence: vec![crate::domain::DecisionEvidence {
+                    source: "request".into(),
+                    detail: "The request names two routes.".into(),
+                    location: None,
+                }],
+                options: vec![DecisionOption {
+                    value: "map".into(),
+                    label: "Map".into(),
+                }],
+                default_applied: None,
+                blocking: crate::domain::DecisionBlockingLevel::BlocksWork,
+                audience: DecisionAudience::Member,
+                scenario_id: Some("route-choice".into()),
+                discovery_record_id: None,
+                affected_work_item_ids: Vec::new(),
+            }],
+            spec_mismatches: Vec::new(),
+        });
+        h.builder.fail();
+
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "build a map app")
+            .await
+            .unwrap();
+        let attempt = wait_terminal(h.store.as_ref(), submitted.id).await;
+        assert_eq!(attempt.stage, Stage::Failed);
+        assert_eq!(attempt.agent_result.unwrap().decisions.len(), 1);
+        let board = h.store.board(project.id).await.unwrap();
+        assert_eq!(
+            board
+                .stages
+                .iter()
+                .flat_map(|stage| &stage.items)
+                .filter(|item| item.item.decision.is_some())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn agent_result_rejects_answer_fields() {
+        let result = r#"{"decisions":[{"kind":"direction","question":"Choose","evidence":[{"source":"request","detail":"Two choices."}],"options":[{"value":"a","label":"A"}],"blocking":"blocks-work","audience":"member","answer":"a"}],"spec_mismatches":[]}"#;
+        assert!(AgentResult::from_json(result).is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_decisions_with_the_same_subject_stay_project_scoped() {
+        let h = harness().await;
+        let first = h.create_project(Some("first")).await.unwrap();
+        let second = h.create_project(Some("second")).await.unwrap();
+        let result = || AgentResult {
+            decisions: vec![crate::domain::AgentDecision {
+                kind: DecisionKind::Direction,
+                question: "Which route should the app use?".into(),
+                evidence: vec![crate::domain::DecisionEvidence {
+                    source: "request".into(),
+                    detail: "The request names two routes.".into(),
+                    location: None,
+                }],
+                options: vec![DecisionOption {
+                    value: "map".into(),
+                    label: "Map".into(),
+                }],
+                default_applied: None,
+                blocking: crate::domain::DecisionBlockingLevel::BlocksWork,
+                audience: DecisionAudience::Member,
+                scenario_id: Some("shared-route".into()),
+                discovery_record_id: None,
+                affected_work_item_ids: Vec::new(),
+            }],
+            spec_mismatches: Vec::new(),
+        };
+
+        h.agent.set_result(result());
+        let first_attempt = h
+            .factory
+            .submit_attempt(first.id, "build the first app")
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_terminal(h.store.as_ref(), first_attempt.id)
+                .await
+                .stage,
+            Stage::Deployed
+        );
+        h.agent.set_result(result());
+        let second_attempt = h
+            .factory
+            .submit_attempt(second.id, "build the second app")
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_terminal(h.store.as_ref(), second_attempt.id)
+                .await
+                .stage,
+            Stage::Deployed
+        );
+
+        let first_decisions = h.store.board(first.id).await.unwrap().stages;
+        let second_decisions = h.store.board(second.id).await.unwrap().stages;
+        let first_id = first_decisions
+            .iter()
+            .flat_map(|stage| &stage.items)
+            .find(|item| item.item.decision.is_some())
+            .map(|item| item.item.id)
+            .unwrap();
+        let second_id = second_decisions
+            .iter()
+            .flat_map(|stage| &stage.items)
+            .find(|item| item.item.decision.is_some())
+            .map(|item| item.item.id)
+            .unwrap();
+        assert_ne!(first_id, second_id);
     }
 
     #[tokio::test]

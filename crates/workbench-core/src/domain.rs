@@ -1038,13 +1038,21 @@ pub struct DecisionOption {
     pub label: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct DecisionBlockingLevel(pub String);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecisionBlockingLevel {
+    BlocksWork,
+    BlocksRelease,
+    Informational,
+}
 
 impl DecisionBlockingLevel {
-    pub fn as_str(&self) -> &str {
-        &self.0
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BlocksWork => "blocks-work",
+            Self::BlocksRelease => "blocks-release",
+            Self::Informational => "informational",
+        }
     }
 }
 
@@ -1105,60 +1113,122 @@ impl AgentResult {
     }
 
     pub fn validate(&self) -> crate::Result<()> {
-        for decision in &self.decisions {
-            if decision.kind == DecisionKind::SpecMismatch {
-                return Err(crate::Error::Agent(
-                    "spec mismatches must use the spec_mismatches array".into(),
-                ));
-            }
-            validate_agent_entry(
-                &decision.question,
-                &decision.evidence,
-                decision.blocking.as_str(),
-                &decision.options,
-                decision.default_applied.as_deref(),
-                decision.scenario_id.as_deref(),
-                decision.discovery_record_id.as_deref(),
-            )?;
-        }
-        for mismatch in &self.spec_mismatches {
-            validate_agent_entry(
-                &mismatch.question,
-                &mismatch.evidence,
-                mismatch.blocking.as_str(),
-                &[],
-                None,
-                mismatch.scenario_id.as_deref(),
-                mismatch.discovery_record_id.as_deref(),
-            )?;
+        if let Some(error) = self.validation_errors().into_iter().next() {
+            return Err(crate::Error::Agent(error));
         }
         Ok(())
     }
+
+    pub fn validation_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (index, decision) in self.decisions.iter().enumerate() {
+            if decision.kind == DecisionKind::SpecMismatch {
+                errors.push(format!(
+                    "decisions[{index}]: spec mismatches must use the spec_mismatches array"
+                ));
+                continue;
+            }
+            if let Err(error) = validate_agent_entry(AgentEntryValidation {
+                kind: decision.kind,
+                question: &decision.question,
+                evidence: &decision.evidence,
+                options: &decision.options,
+                default_applied: decision.default_applied.as_deref(),
+                scenario_id: decision.scenario_id.as_deref(),
+                discovery_record_id: decision.discovery_record_id.as_deref(),
+            }) {
+                errors.push(format!("decisions[{index}]: {error}"));
+            }
+        }
+        for (index, mismatch) in self.spec_mismatches.iter().enumerate() {
+            if let Err(error) = validate_agent_entry(AgentEntryValidation {
+                kind: DecisionKind::SpecMismatch,
+                question: &mismatch.question,
+                evidence: &mismatch.evidence,
+                options: &[],
+                default_applied: None,
+                scenario_id: mismatch.scenario_id.as_deref(),
+                discovery_record_id: mismatch.discovery_record_id.as_deref(),
+            }) {
+                errors.push(format!("spec_mismatches[{index}]: {error}"));
+            }
+        }
+        errors
+    }
 }
 
-fn validate_agent_entry(
-    question: &str,
-    evidence: &[DecisionEvidence],
-    blocking: &str,
-    options: &[DecisionOption],
-    default_applied: Option<&str>,
-    scenario_id: Option<&str>,
-    discovery_record_id: Option<&str>,
-) -> crate::Result<()> {
+const MAX_DECISION_QUESTION_LENGTH: usize = 4_000;
+const MAX_DECISION_EVIDENCE_SOURCE_LENGTH: usize = 200;
+const MAX_DECISION_EVIDENCE_DETAIL_LENGTH: usize = 4_000;
+const MAX_DECISION_LOCATION_LENGTH: usize = 1_000;
+const MAX_DECISION_OPTION_VALUE_LENGTH: usize = 200;
+const MAX_DECISION_OPTION_LABEL_LENGTH: usize = 500;
+const MAX_DECISION_DEFAULT_LENGTH: usize = 200;
+const MAX_DECISION_SUBJECT_ID_LENGTH: usize = 200;
+
+struct AgentEntryValidation<'a> {
+    kind: DecisionKind,
+    question: &'a str,
+    evidence: &'a [DecisionEvidence],
+    options: &'a [DecisionOption],
+    default_applied: Option<&'a str>,
+    scenario_id: Option<&'a str>,
+    discovery_record_id: Option<&'a str>,
+}
+
+fn validate_agent_entry(entry: AgentEntryValidation<'_>) -> crate::Result<()> {
+    let AgentEntryValidation {
+        kind,
+        question,
+        evidence,
+        options,
+        default_applied,
+        scenario_id,
+        discovery_record_id,
+    } = entry;
     let valid_evidence = !evidence.is_empty()
-        && evidence
-            .iter()
-            .all(|item| !item.source.trim().is_empty() && !item.detail.trim().is_empty());
-    let valid_options = options
+        && evidence.iter().all(|item| {
+            !item.source.trim().is_empty()
+                && item.source.len() <= MAX_DECISION_EVIDENCE_SOURCE_LENGTH
+                && !item.detail.trim().is_empty()
+                && item.detail.len() <= MAX_DECISION_EVIDENCE_DETAIL_LENGTH
+                && item
+                    .location
+                    .as_ref()
+                    .is_none_or(|location| location.len() <= MAX_DECISION_LOCATION_LENGTH)
+        });
+    let valid_options = options.iter().all(|option| {
+        !option.value.trim().is_empty()
+            && option.value.len() <= MAX_DECISION_OPTION_VALUE_LENGTH
+            && !option.label.trim().is_empty()
+            && option.label.len() <= MAX_DECISION_OPTION_LABEL_LENGTH
+    });
+    let unique_option_values = options
         .iter()
-        .all(|option| !option.value.trim().is_empty() && !option.label.trim().is_empty());
+        .map(|option| option.value.trim())
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        == options.len();
+    let valid_kind_fields = match kind {
+        DecisionKind::Direction => !options.is_empty(),
+        DecisionKind::DefaultApplied => default_applied.is_some(),
+        DecisionKind::WordingDrift | DecisionKind::SpecMismatch => true,
+    };
     if question.trim().is_empty()
+        || question.len() > MAX_DECISION_QUESTION_LENGTH
         || !valid_evidence
-        || blocking.trim().is_empty()
         || !valid_options
-        || default_applied.is_some_and(|value| !options.iter().any(|option| option.value == value))
-        || scenario_id.is_some_and(|id| id.trim().is_empty())
-        || discovery_record_id.is_some_and(|id| id.trim().is_empty())
+        || !unique_option_values
+        || !valid_kind_fields
+        || default_applied.is_some_and(|value| {
+            value.trim().is_empty()
+                || value.len() > MAX_DECISION_DEFAULT_LENGTH
+                || !options.iter().any(|option| option.value == value)
+        })
+        || scenario_id
+            .is_some_and(|id| id.trim().is_empty() || id.len() > MAX_DECISION_SUBJECT_ID_LENGTH)
+        || discovery_record_id
+            .is_some_and(|id| id.trim().is_empty() || id.len() > MAX_DECISION_SUBJECT_ID_LENGTH)
     {
         return Err(crate::Error::Agent("invalid decision result entry".into()));
     }
@@ -1200,23 +1270,35 @@ pub fn decision_dedupe_key(
     question: &str,
 ) -> String {
     if let Some(id) = scenario_id.map(str::trim).filter(|id| !id.is_empty()) {
-        return format!("scenario:{}", id);
+        return format!(
+            "scenario:{}:{}",
+            kind.as_str(),
+            crate::webhook::sha256_hex(format!("{}:scenario:{id}", kind.as_str()).as_bytes())
+        );
     }
     if let Some(id) = discovery_record_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        return format!("discovery:{}", id);
+        return format!(
+            "discovery:{}:{}",
+            kind.as_str(),
+            crate::webhook::sha256_hex(format!("{}:discovery:{id}", kind.as_str()).as_bytes())
+        );
     }
     let normalized = question
         .split_whitespace()
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ");
-    format!("question:{}:{normalized}", kind.as_str())
+    format!(
+        "question:{}:{}",
+        kind.as_str(),
+        crate::webhook::sha256_hex(format!("{}:question:{normalized}", kind.as_str()).as_bytes())
+    )
 }
 
-pub const AGENT_RESULT_CONTRACT: &str = r#"Return a JSON object with required `decisions` and `spec_mismatches` arrays, including empty arrays when there are no entries. Each decision has `kind` (`direction`, `wording-drift`, or `default-applied`), `question`, non-empty `evidence` (objects with `source`, `detail`, optional `location`), `options` (objects with `value` and `label`), optional `default_applied`, non-empty `blocking`, and `audience` (`member`, `end-customer`, or `operator`). Each spec mismatch has `question`, non-empty `evidence`, non-empty `blocking`, `audience`, and optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Both entry types may include optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Do not include answer fields or unlisted fields."#;
+pub const AGENT_RESULT_CONTRACT: &str = r#"Return a JSON object with required `decisions` and `spec_mismatches` arrays, including empty arrays when there are no entries. Each decision has `kind` (`direction`, `wording-drift`, or `default-applied`), `question`, non-empty `evidence` (objects with `source`, `detail`, optional `location`), `options` (objects with unique `value` and `label`), optional `default_applied` (required for `default-applied` and selected from `options`), `blocking` (`blocks-work`, `blocks-release`, or `informational`), and `audience` (`member`, `end-customer`, or `operator`). A `direction` decision requires at least one option. Each spec mismatch has `question`, non-empty `evidence`, `blocking` (`blocks-work`, `blocks-release`, or `informational`), `audience`, and optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Both entry types may include optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Do not include answer fields or unlisted fields."#;
 
 /// Output of the agent stage: a directory plus the manifest it wrote.
 #[derive(Debug, Clone)]
@@ -1254,6 +1336,7 @@ pub struct Attempt {
     pub logs: Vec<LogLine>,
     pub deployment: Option<Deployment>,
     pub error: Option<String>,
+    pub agent_result: Option<AgentResult>,
     /// Work item this attempt builds, when it came from a board.
     #[serde(default)]
     pub work_item_id: Option<Uuid>,
@@ -1281,6 +1364,7 @@ impl Attempt {
             }],
             deployment: None,
             error: None,
+            agent_result: None,
             work_item_id: None,
             origin_stage_id: None,
             discovery_revision: 0,
@@ -2583,8 +2667,8 @@ mod tenancy_domain_tests {
 
         for invalid in [
             r#"{"decisions":[]}"#,
-            r#"{"decisions":[{"kind":"direction","question":"Choose","evidence":[],"options":[],"blocking":"normal","audience":"member","answer":"yes"}],"spec_mismatches":[]}"#,
-            r#"{"decisions":[{"kind":"direction","question":"Choose","evidence":[],"options":[],"blocking":"normal","audience":"member"}],"spec_mismatches":[]}"#,
+            r#"{"decisions":[{"kind":"direction","question":"Choose","evidence":[],"options":[],"blocking":"blocks-work","audience":"member","answer":"yes"}],"spec_mismatches":[]}"#,
+            r#"{"decisions":[{"kind":"direction","question":"Choose","evidence":[],"options":[],"blocking":"blocks-work","audience":"member"}],"spec_mismatches":[]}"#,
         ] {
             assert!(AgentResult::from_json(invalid).is_err());
         }
@@ -2592,7 +2676,7 @@ mod tenancy_domain_tests {
 
     #[test]
     fn agent_result_parses_both_structured_entry_types() {
-        let payload = r#"{"decisions":[{"kind":"direction","question":"Choose a route","evidence":[{"source":"request","detail":"Two routes are named."}],"options":[{"value":"map","label":"Map"}],"blocking":"normal","audience":"member","scenario_id":"route-choice"}],"spec_mismatches":[{"question":"Does the route match the spec?","evidence":[{"source":"SPEC.md","detail":"The route differs."}],"blocking":"high","audience":"operator","discovery_record_id":"route-requirement"}]}"#;
+        let payload = r#"{"decisions":[{"kind":"direction","question":"Choose a route","evidence":[{"source":"request","detail":"Two routes are named."}],"options":[{"value":"map","label":"Map"}],"blocking":"blocks-work","audience":"member","scenario_id":"route-choice"}],"spec_mismatches":[{"question":"Does the route match the spec?","evidence":[{"source":"SPEC.md","detail":"The route differs."}],"blocking":"informational","audience":"operator","discovery_record_id":"route-requirement"}]}"#;
         let result = AgentResult::from_json(payload).unwrap();
         assert_eq!(result.decisions.len(), 1);
         assert_eq!(result.spec_mismatches.len(), 1);
@@ -2600,31 +2684,66 @@ mod tenancy_domain_tests {
 
     #[test]
     fn decision_subject_prefers_scenario_then_discovery_then_normalized_question() {
-        assert_eq!(
-            decision_dedupe_key(
-                DecisionKind::Direction,
-                Some(" case-1 "),
-                Some("job-1"),
-                "Q"
-            ),
-            "scenario:case-1"
+        let scenario = decision_dedupe_key(
+            DecisionKind::Direction,
+            Some(" case-1 "),
+            Some("job-1"),
+            "Q",
         );
+        assert!(scenario.starts_with("scenario:direction:"));
         assert_eq!(
-            decision_dedupe_key(DecisionKind::Direction, None, Some(" job-1 "), "Q"),
-            "discovery:job-1"
-        );
-        assert_eq!(
-            decision_dedupe_key(DecisionKind::Direction, None, None, "  Pick\n A   Route? "),
-            "question:direction:pick a route?"
+            scenario,
+            decision_dedupe_key(DecisionKind::Direction, Some("case-1"), None, "other")
         );
         assert_ne!(
-            decision_dedupe_key(
-                DecisionKind::WordingDrift,
-                None,
-                None,
-                "  Pick\n A   Route?"
-            ),
-            "question:direction:pick a route?"
+            scenario,
+            decision_dedupe_key(DecisionKind::WordingDrift, Some("case-1"), None, "other")
         );
+        assert!(
+            decision_dedupe_key(DecisionKind::Direction, None, Some(" job-1 "), "Q")
+                .starts_with("discovery:direction:")
+        );
+        let question =
+            decision_dedupe_key(DecisionKind::Direction, None, None, "  Pick\n A   Route? ");
+        assert!(question.starts_with("question:direction:"));
+        assert_eq!(
+            question,
+            decision_dedupe_key(DecisionKind::Direction, None, None, "pick a route?")
+        );
+        assert!(question.len() < 100);
+        assert!(
+            decision_dedupe_key(
+                DecisionKind::Direction,
+                Some(&"x".repeat(10_000)),
+                None,
+                "Q"
+            )
+            .len()
+                < 100
+        );
+    }
+
+    #[test]
+    fn agent_result_validation_enforces_kind_fields_and_unique_options() {
+        let valid_evidence = r#"[{"source":"request","detail":"The request names two routes."}]"#;
+        for decisions in [
+            format!(
+                r#"[{{"kind":"direction","question":"Choose","evidence":{valid_evidence},"options":[],"blocking":"blocks-work","audience":"member"}}]"#
+            ),
+            format!(
+                r#"[{{"kind":"default-applied","question":"Choose","evidence":{valid_evidence},"options":[{{"value":"a","label":"A"}}],"blocking":"blocks-work","audience":"member"}}]"#
+            ),
+            format!(
+                r#"[{{"kind":"wording-drift","question":"Choose","evidence":{valid_evidence},"options":[{{"value":"a","label":"A"}},{{"value":" a ","label":"Duplicate"}}],"blocking":"blocks-work","audience":"member"}}]"#
+            ),
+            format!(
+                r#"[{{"kind":"direction","question":"{}","evidence":{valid_evidence},"options":[{{"value":"a","label":"A"}}],"blocking":"blocks-work","audience":"member"}}]"#,
+                "q".repeat(MAX_DECISION_QUESTION_LENGTH + 1)
+            ),
+        ] {
+            let payload = format!(r#"{{"decisions":{decisions},"spec_mismatches":[]}}"#);
+            let errors = AgentResult::from_json(&payload).unwrap_err().to_string();
+            assert!(errors.contains("decisions[0]"), "{errors}");
+        }
     }
 }

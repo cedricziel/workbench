@@ -363,17 +363,13 @@ pub trait Store: Send + Sync {
     /// Files one validated agent decision and its attempt evidence atomically.
     async fn file_decision(
         &self,
-        _: &crate::store::DecisionDraft,
-    ) -> Result<crate::store::FileDecisionResult> {
-        Err(crate::Error::Store("decision filing unavailable".into()))
-    }
+        draft: &crate::store::DecisionDraft,
+    ) -> Result<crate::store::FileDecisionResult>;
     /// Files all entries in one transaction after validating their project references.
     async fn file_decisions(
         &self,
-        _: &[crate::store::DecisionDraft],
-    ) -> Result<Vec<crate::store::FileDecisionResult>> {
-        Err(crate::Error::Store("decision filing unavailable".into()))
-    }
+        drafts: &[crate::store::DecisionDraft],
+    ) -> Result<Vec<crate::store::FileDecisionResult>>;
     /// Pins the current discovery snapshot and inserts the attempt atomically.
     async fn insert_attempt_with_revision(
         &self,

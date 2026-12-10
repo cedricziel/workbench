@@ -1,5 +1,5 @@
 use super::{db_err, PostgresStore};
-use crate::domain::DecisionAnswerEvent;
+use crate::domain::{DecisionAnswerEvent, DecisionOption};
 use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -119,10 +119,10 @@ impl PostgresStore {
              VALUES ($1, $2, $3, $4, 'decision', $12, $5, $4, $6, $7, $8, $9,
                      'open', $10,
                      (SELECT id FROM work_items
-                      WHERE project_id=$2 AND dedupe_key=$10
+                      WHERE project_id=$2 AND decision_kind=$5 AND dedupe_key=$10
                         AND kind='decision' AND answer_state='answered'
                       ORDER BY answered_at DESC, seq DESC LIMIT 1), $11, $11)
-             ON CONFLICT (project_id, dedupe_key)
+            ON CONFLICT (project_id, decision_kind, dedupe_key)
                WHERE kind='decision' AND answer_state='open'
              DO UPDATE SET updated_at=EXCLUDED.updated_at
              RETURNING id, project_id, question, decision_kind, answer_state, created_at, updated_at,
@@ -386,12 +386,61 @@ fn validate_draft(draft: &DecisionDraft) -> Result<()> {
             "unsupported decision audience".into(),
         ));
     }
+    if !matches!(
+        draft.blocking.as_str(),
+        "blocks-work" | "blocks-release" | "informational"
+    ) {
+        return Err(Error::InvalidRequest(
+            "unsupported decision blocking level".into(),
+        ));
+    }
     if draft.question.trim().is_empty()
+        || draft.question.len() > 4_000
         || draft.dedupe_key.trim().is_empty()
+        || draft.dedupe_key.len() > 100
         || draft.blocking.trim().is_empty()
     {
         return Err(Error::InvalidRequest(
             "decision question, subject, and blocking level are required".into(),
+        ));
+    }
+    let subject_prefix = ["scenario", "discovery", "question"]
+        .into_iter()
+        .map(|subject| format!("{subject}:{}:", draft.kind))
+        .any(|prefix| {
+            draft
+                .dedupe_key
+                .strip_prefix(&prefix)
+                .is_some_and(|digest| {
+                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        });
+    if !subject_prefix {
+        return Err(Error::InvalidRequest(
+            "decision subject key must include its kind and SHA-256 digest".into(),
+        ));
+    }
+    let options: Vec<DecisionOption> =
+        serde_json::from_value(serde_json::Value::Array(draft.options.clone()))
+            .map_err(|_| Error::InvalidRequest("invalid decision options".into()))?;
+    let option_values: std::collections::HashSet<_> =
+        options.iter().map(|option| option.value.trim()).collect();
+    if options.iter().any(|option| {
+        option.value.trim().is_empty()
+            || option.value.len() > 200
+            || option.label.trim().is_empty()
+            || option.label.len() > 500
+    }) || option_values.len() != options.len()
+        || (draft.kind == "direction" && options.is_empty())
+        || (draft.kind == "default-applied" && draft.default_applied.is_none())
+        || draft.default_applied.as_ref().is_some_and(|value| {
+            value.trim().is_empty()
+                || value.len() > 200
+                || !options.iter().any(|option| option.value == *value)
+        })
+    {
+        return Err(Error::InvalidRequest(
+            "invalid decision options or default".into(),
         ));
     }
     Ok(())
@@ -629,11 +678,19 @@ mod tests {
             kind: "wording-drift".into(),
             evidence: serde_json::json!({"text": "The spec uses two names."}),
             attempt_id: fixture.attempt,
-            options: vec![serde_json::json!("Label A"), serde_json::json!("Label B")],
+            options: vec![
+                serde_json::json!({"value": "label-a", "label": "Label A"}),
+                serde_json::json!({"value": "label-b", "label": "Label B"}),
+            ],
             default_applied: None,
-            blocking: "normal".into(),
+            blocking: "blocks-work".into(),
             audience: "member".into(),
-            dedupe_key: dedupe_key.into(),
+            dedupe_key: crate::domain::decision_dedupe_key(
+                crate::domain::DecisionKind::WordingDrift,
+                Some(dedupe_key),
+                None,
+                "",
+            ),
             affected_work_item_ids: Vec::new(),
             created_at: Utc::now(),
         }
@@ -736,6 +793,12 @@ mod tests {
         let fixture = fixture().await;
         let mut initial = draft(&fixture, "scenario:recurs");
         initial.kind = "direction".into();
+        initial.dedupe_key = crate::domain::decision_dedupe_key(
+            crate::domain::DecisionKind::Direction,
+            Some("scenario:recurs"),
+            None,
+            "",
+        );
         let first = fixture.store.file_decision(&initial).await.unwrap();
         fixture
             .store
@@ -750,11 +813,10 @@ mod tests {
             .await
             .unwrap();
 
-        let recurring = fixture
-            .store
-            .file_decision(&draft(&fixture, "scenario:recurs"))
-            .await
-            .unwrap();
+        let mut recurring_draft = initial.clone();
+        recurring_draft.id = Uuid::new_v4();
+        recurring_draft.created_at = Utc::now();
+        let recurring = fixture.store.file_decision(&recurring_draft).await.unwrap();
         assert!(recurring.created);
         let previous: Uuid =
             sqlx::query_scalar("SELECT previous_decision_id FROM work_items WHERE id=$1")
@@ -772,12 +834,27 @@ mod tests {
 
         let mut other_kind_draft = draft(&fixture, "scenario:recurs");
         other_kind_draft.kind = "spec-mismatch".into();
+        other_kind_draft.dedupe_key = crate::domain::decision_dedupe_key(
+            crate::domain::DecisionKind::SpecMismatch,
+            Some("scenario:recurs"),
+            None,
+            "",
+        );
         let other_kind = fixture
             .store
             .file_decision(&other_kind_draft)
             .await
             .unwrap();
-        assert_eq!(other_kind.decision.id, recurring.decision.id);
+        assert_ne!(other_kind.decision.id, recurring.decision.id);
+        let mut duplicate_other_kind_draft = other_kind_draft.clone();
+        duplicate_other_kind_draft.id = Uuid::new_v4();
+        duplicate_other_kind_draft.created_at = Utc::now();
+        let duplicate_other_kind = fixture
+            .store
+            .file_decision(&duplicate_other_kind_draft)
+            .await
+            .unwrap();
+        assert_eq!(other_kind.decision.id, duplicate_other_kind.decision.id);
 
         let mut other_project = draft(&fixture, "scenario:recurs");
         other_project.project_id = fixture.foreign_project;
@@ -1142,6 +1219,12 @@ mod tests {
             .unwrap();
         let mut other_kind = draft(&fixture, "scenario:second");
         other_kind.kind = "direction".into();
+        other_kind.dedupe_key = crate::domain::decision_dedupe_key(
+            crate::domain::DecisionKind::Direction,
+            Some("scenario:second"),
+            None,
+            "",
+        );
         let second = fixture.store.file_decision(&other_kind).await.unwrap();
         let error = fixture
             .store

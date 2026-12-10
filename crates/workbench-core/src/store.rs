@@ -1,8 +1,8 @@
 use crate::auth::{Identity, Session, SessionStore};
 use crate::domain::{
-    Approval, ApprovalStatus, Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn,
-    BoardStageId, ChatRole, CodeWorkspace, CodeWorkspaceId, CodeWorkspaceStatus, Counts,
-    Deployment, LogLine, MessageStatus, NewThreadMessage, Origin, Overview, Persona,
+    AgentResult, Approval, ApprovalStatus, Attempt, AttemptId, Board, BoardItem, BoardStage,
+    BoardStageColumn, BoardStageId, ChatRole, CodeWorkspace, CodeWorkspaceId, CodeWorkspaceStatus,
+    Counts, Deployment, LogLine, MessageStatus, NewThreadMessage, Origin, Overview, Persona,
     PersonaVersion, Priority, Project, ProjectId, ProjectOverview, RepositoryOrigin, RosterEntry,
     Stage, StageCount, Thread, ThreadDetail, ThreadId, ThreadMessage, WorkItem, WorkItemDecision,
     WorkItemDetail, WorkItemId,
@@ -34,7 +34,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -184,7 +184,7 @@ END $$;
 
 DROP INDEX IF EXISTS work_items_open_decision_subject;
 CREATE UNIQUE INDEX IF NOT EXISTS work_items_open_decision_subject
-  ON work_items(project_id, dedupe_key)
+  ON work_items(project_id, decision_kind, dedupe_key)
   WHERE kind = 'decision' AND answer_state = 'open';
 
 CREATE TABLE IF NOT EXISTS decision_affected_work_items (
@@ -206,6 +206,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   logs            jsonb NOT NULL,
   error           text,
   deployment      jsonb,
+  agent_result    jsonb,
   work_item_id    uuid,
   origin_stage_id uuid,
   discovery_revision bigint NOT NULL,
@@ -217,6 +218,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   FOREIGN KEY (project_id, origin_stage_id) REFERENCES board_stages(project_id, id)
     ON DELETE SET NULL (origin_stage_id)
 );
+
+ALTER TABLE attempts ADD COLUMN IF NOT EXISTS agent_result jsonb;
 
 CREATE TABLE IF NOT EXISTS decision_evidence (
   seq         bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
@@ -581,7 +584,7 @@ WITH next AS (
 )
 UPDATE attempts SET stage = 'specifying', updated_at = now()
 WHERE id = (SELECT id FROM next)
-RETURNING id, project_id, name, prompt, stage, logs, error, deployment,
+RETURNING id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
           work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
 "#;
 
@@ -1290,7 +1293,7 @@ impl Store for PostgresStore {
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
         let row = sqlx::query(
             "SELECT a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
-                    a.deployment, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.created_at,
+                    a.deployment, a.agent_result, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.created_at,
                     a.updated_at
              FROM attempts a JOIN projects p ON p.id = a.project_id
              WHERE a.id = $1 AND p.deleted_at IS NULL",
@@ -1304,7 +1307,7 @@ impl Store for PostgresStore {
 
     async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>> {
         let rows = sqlx::query(
-            "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
+            "SELECT id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
                     work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
              FROM attempts WHERE project_id = $1 ORDER BY seq DESC",
         )
@@ -1319,9 +1322,9 @@ impl Store for PostgresStore {
         sqlx::query(
             "UPDATE attempts
              SET name = $1, prompt = $2, stage = $3, logs = $4, error = $5,
-                 deployment = $6, work_item_id = $7, origin_stage_id = $8,
-                 discovery_revision = $9, updated_at = $10
-             WHERE id = $11",
+                 deployment = $6, agent_result = $7, work_item_id = $8, origin_stage_id = $9,
+                 discovery_revision = $10, updated_at = $11
+             WHERE id = $12",
         )
         .bind(&attempt.name)
         .bind(&attempt.prompt)
@@ -1329,6 +1332,7 @@ impl Store for PostgresStore {
         .bind(Json(&attempt.logs))
         .bind(&attempt.error)
         .bind(attempt.deployment.as_ref().map(Json))
+        .bind(attempt.agent_result.as_ref().map(Json))
         .bind(attempt.work_item_id)
         .bind(attempt.origin_stage_id)
         .bind(attempt.discovery_revision)
@@ -1366,7 +1370,7 @@ impl Store for PostgresStore {
                    jsonb_build_object('at', $2::text, 'message', $3::text)),
                  updated_at = $4
              WHERE stage IN ('specifying', 'generating', 'building', 'deploying')
-             RETURNING id, project_id, name, prompt, stage, logs, error, deployment,
+                 RETURNING id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
                        work_item_id, origin_stage_id, discovery_revision, created_at, updated_at",
         )
         .bind(reason)
@@ -1555,7 +1559,7 @@ impl BoardStore for PostgresStore {
         let attempt_rows = sqlx::query(
             "SELECT DISTINCT ON (work_item_id)
                     a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
-                    a.deployment, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.created_at,
+                    a.deployment, a.agent_result, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.created_at,
                     a.updated_at
              FROM attempts a
              WHERE a.project_id = $1 AND a.work_item_id IS NOT NULL
@@ -1623,7 +1627,7 @@ impl BoardStore for PostgresStore {
         };
         let item = work_item_from_row(&row)?;
         let attempts = sqlx::query(
-            "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
+            "SELECT id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
                     work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
              FROM attempts WHERE work_item_id = $1 ORDER BY seq DESC",
         )
@@ -1875,7 +1879,7 @@ impl BoardStore for PostgresStore {
 
     async fn active_attempt(&self, item: WorkItemId) -> Result<Option<Attempt>> {
         let row = sqlx::query(
-            "SELECT id, project_id, name, prompt, stage, logs, error, deployment,
+            "SELECT id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
                     work_item_id, origin_stage_id, discovery_revision, created_at, updated_at
              FROM attempts
              WHERE work_item_id = $1
@@ -2634,6 +2638,7 @@ fn attempt_from_row(row: &PgRow) -> Result<Attempt> {
         .ok_or_else(|| Error::Store(format!("unknown attempt stage {stage:?} in the database")))?;
     let logs: Json<Vec<LogLine>> = row.try_get("logs").map_err(db_err)?;
     let deployment: Option<Json<Deployment>> = row.try_get("deployment").map_err(db_err)?;
+    let agent_result: Option<Json<AgentResult>> = row.try_get("agent_result").map_err(db_err)?;
     Ok(Attempt {
         id: row.try_get("id").map_err(db_err)?,
         project_id: row.try_get("project_id").map_err(db_err)?,
@@ -2643,6 +2648,7 @@ fn attempt_from_row(row: &PgRow) -> Result<Attempt> {
         logs: logs.0,
         error: row.try_get("error").map_err(db_err)?,
         deployment: deployment.map(|json| json.0),
+        agent_result: agent_result.map(|json| json.0),
         work_item_id: row.try_get("work_item_id").map_err(db_err)?,
         origin_stage_id: row.try_get("origin_stage_id").map_err(db_err)?,
         discovery_revision: row.try_get("discovery_revision").map_err(db_err)?,

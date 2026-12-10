@@ -12,7 +12,8 @@ Each implementation group is a separate reviewable PR, expected to stay below ro
 ## 2. Domain and attempt result parsing (PR 2)
 
 - [x] 2.1 Add decision kinds, audiences, evidence, options, defaults, blocking levels, answer state, and answer event domain types.
-- [x] 2.2 Extend the agent result schema and prompt contract with required `decisions[]` and `spec_mismatches[]`; reject answer fields and malformed entries.
+- [x] 2.2 Define the core agent result contract and strict `AgentResult::from_json` parser for required `decisions[]` and `spec_mismatches[]`; reject answer fields and malformed entries.
+- [ ] Follow-up: The first agent adapter that parses model output must call `AgentResult::from_json`, include the contract in a constant, delimited system section, and add an adapter test for the contract and parsed result.
 - [x] 2.3 Validate both arrays before any filing, link entries to their source attempt, and file via the Factory and Store ports.
 - [x] 2.4 Implement project-scoped subject deduplication, evidence append, and answered-record recurrence links; test scenario id, discovery id, normalized-question fallback, and project isolation.
 

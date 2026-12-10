@@ -699,6 +699,18 @@ impl Store for NoWakeupStore {
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
         self.inner.insert_attempt(attempt).await
     }
+    async fn file_decision(
+        &self,
+        draft: &crate::store::DecisionDraft,
+    ) -> Result<crate::store::FileDecisionResult> {
+        self.inner.file_decision(draft).await
+    }
+    async fn file_decisions(
+        &self,
+        drafts: &[crate::store::DecisionDraft],
+    ) -> Result<Vec<crate::store::FileDecisionResult>> {
+        self.inner.file_decisions(drafts).await
+    }
     async fn insert_attempt_with_revision(
         &self,
         attempt: Attempt,
@@ -915,6 +927,20 @@ impl Store for InsertFailingStore {
 
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
         self.inner.insert_attempt(attempt).await
+    }
+
+    async fn file_decision(
+        &self,
+        draft: &crate::store::DecisionDraft,
+    ) -> Result<crate::store::FileDecisionResult> {
+        self.inner.file_decision(draft).await
+    }
+
+    async fn file_decisions(
+        &self,
+        drafts: &[crate::store::DecisionDraft],
+    ) -> Result<Vec<crate::store::FileDecisionResult>> {
+        self.inner.file_decisions(drafts).await
     }
     async fn insert_attempt_with_revision(
         &self,
