@@ -27,10 +27,10 @@ mod discovery;
 mod tenancy;
 pub use crate::domain::DecisionAnswerEvent;
 pub use decisions::{
-    AnsweredSinceLastLook, DecisionAffectedWorkItem, DecisionDetail, DecisionDraft,
-    DecisionEvidenceDetail, DecisionHistory, DecisionInbox, DecisionInboxGroup, DecisionInboxItem,
-    FileDecisionResult, StoredDecision, MAX_BULK_DECISIONS, MAX_DECISION_ANSWER_LENGTH,
-    MAX_RESULTING_WORK_ITEMS,
+    AnsweredSinceLastLook, DecisionAffectedWorkItem, DecisionAnswerResult, DecisionDetail,
+    DecisionDraft, DecisionEvidenceDetail, DecisionHistory, DecisionInbox, DecisionInboxGroup,
+    DecisionInboxItem, FileDecisionResult, OpenGateDecisionResult, StoredDecision,
+    MAX_BULK_DECISIONS, MAX_DECISION_ANSWER_LENGTH, MAX_RESULTING_WORK_ITEMS,
 };
 pub use discovery::DiscoveryBatchOperation;
 
@@ -644,7 +644,12 @@ WITH next AS (
   FOR UPDATE OF a SKIP LOCKED
   LIMIT 1
 )
-UPDATE attempts SET stage = 'specifying', updated_at = now()
+UPDATE attempts SET stage = CASE
+      WHEN gate_checkpoint->'deployment' IS NOT NULL
+       AND gate_checkpoint->'deployment' <> 'null'::jsonb THEN 'deploying'
+      ELSE COALESCE(gate_checkpoint->>'resume_stage', 'specifying')
+    END,
+    updated_at = now()
 WHERE id = (SELECT id FROM next)
 RETURNING {ATTEMPT_COLUMNS}
 "#;
@@ -1592,7 +1597,7 @@ impl Store for PostgresStore {
         gate: crate::domain::WorkflowGate,
         waiting_stage: Stage,
         checkpoint: crate::domain::GateCheckpoint,
-    ) -> Result<FileDecisionResult> {
+    ) -> Result<decisions::OpenGateDecisionResult> {
         PostgresStore::open_gate_decision(self, draft, gate, waiting_stage, checkpoint).await
     }
 
@@ -1613,7 +1618,7 @@ impl Store for PostgresStore {
         answer: &str,
         resulting_work_item_ids: &[Uuid],
         at: DateTime<Utc>,
-    ) -> Result<DecisionAnswerEvent> {
+    ) -> Result<decisions::DecisionAnswerResult> {
         PostgresStore::answer_decision(
             self,
             org_id,

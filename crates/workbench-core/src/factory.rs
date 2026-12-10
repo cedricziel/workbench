@@ -308,7 +308,7 @@ impl Factory {
         answer: &str,
         resulting_work_item_ids: &[Uuid],
     ) -> Result<crate::domain::DecisionAnswerEvent> {
-        let event = self
+        let result = self
             .store
             .answer_decision(
                 org_id,
@@ -319,8 +319,15 @@ impl Factory {
                 crate::domain::now(),
             )
             .await?;
+        if let Some(attempt) = result.attempt {
+            self.publish(Event::AttemptUpdated(attempt));
+        }
+        self.touch_project(result.project_id).await?;
+        self.publish(Event::BoardUpdated {
+            project_id: result.project_id,
+        });
         self.notify.notify_one();
-        Ok(event)
+        Ok(result.event)
     }
 
     /// Resolves the organization policy and project overrides for one live project.
@@ -2165,6 +2172,7 @@ impl Factory {
 
     async fn execute(&self, attempt: &mut Attempt, project: &Project) -> Result<bool> {
         let worktree = self.paths.worktrees_dir().join(attempt.id.to_string());
+        let workflow_settings = self.get_workflow_settings(project.id).await?;
         let request = GenerationRequest {
             prompt: attempt.prompt.clone(),
             name: Some(attempt.name.clone()),
@@ -2179,6 +2187,7 @@ impl Factory {
                         project,
                         deployment.clone(),
                         checkpoint.resume_stage,
+                        workflow_settings.as_ref(),
                     )
                     .await;
             }
@@ -2187,6 +2196,12 @@ impl Factory {
         let resume_generation = checkpoint
             .as_ref()
             .is_some_and(|checkpoint| checkpoint.resume_stage == Stage::Generating);
+        if resume_generation && !worktree.exists() {
+            return Err(Error::Repository(format!(
+                "attempt worktree is missing while resuming spec gate: {}",
+                attempt.id
+            )));
+        }
         if !resume_generation {
             if worktree.exists() {
                 tokio::fs::remove_dir_all(&worktree).await?;
@@ -2243,6 +2258,7 @@ impl Factory {
                         resume_stage: Stage::Generating,
                         deployment: None,
                     },
+                    workflow_settings.as_ref(),
                 )
                 .await?
             {
@@ -2305,8 +2321,14 @@ impl Factory {
         .instrument(tracing::info_span!("deploying"))
         .await?;
 
-        self.continue_staged_candidate(attempt, project, deployment, Stage::Deploying)
-            .await
+        self.continue_staged_candidate(
+            attempt,
+            project,
+            deployment,
+            Stage::Deploying,
+            workflow_settings.as_ref(),
+        )
+        .await
     }
 
     async fn continue_staged_candidate(
@@ -2315,6 +2337,7 @@ impl Factory {
         project: &Project,
         deployment: Deployment,
         previous_gate: Stage,
+        settings: Option<&crate::domain::WorkflowSettings>,
     ) -> Result<bool> {
         let gates = [
             (WorkflowGate::Preview, Stage::AwaitingPreview),
@@ -2345,6 +2368,7 @@ impl Factory {
                         resume_stage: waiting_stage,
                         deployment: Some(deployment.clone()),
                     },
+                    settings,
                 )
                 .await?
             {
@@ -2387,10 +2411,10 @@ impl Factory {
         gate: WorkflowGate,
         waiting_stage: Stage,
         checkpoint: GateCheckpoint,
+        settings: Option<&crate::domain::WorkflowSettings>,
     ) -> Result<bool> {
-        let settings = self.get_workflow_settings(project.id).await?;
         let Some(settings) = settings else {
-            return Err(Error::ProjectNotFound(project.id));
+            return Ok(false);
         };
         let enabled = match gate {
             WorkflowGate::Spec => settings.spec.enabled,
@@ -2423,8 +2447,8 @@ impl Factory {
             .as_ref()
             .map(|deployment| {
                 format!(
-                    "The staged candidate uses adapter {} and target {}. No separate preview URL is available.",
-                    deployment.adapter, deployment.target
+                    "The staged candidate uses adapter {} for attempt {}. No separate preview URL is available.",
+                    deployment.adapter, attempt.id
                 )
             })
             .unwrap_or_else(|| "SPEC.md is committed and generation has not started.".into());
@@ -2459,11 +2483,8 @@ impl Factory {
             .store
             .open_gate_decision(&draft, gate, waiting_stage, checkpoint.clone())
             .await?;
-        attempt.stage = waiting_stage;
-        attempt.gate_decision_id = Some(result.decision.id);
-        attempt.gate_checkpoint = Some(checkpoint);
-        attempt.log(format!("waiting at {} workflow gate", gate.as_str()));
-        self.persist_attempt(attempt).await?;
+        *attempt = result.attempt.clone();
+        self.publish(Event::AttemptUpdated(result.attempt));
         Ok(true)
     }
 
@@ -4159,7 +4180,10 @@ mod tests {
             .await
             .unwrap();
         let waiting = wait_stage(h.store.as_ref(), submitted.id, Stage::AwaitingSpec).await;
+        wait_workers_idle(&h.factory).await;
+        assert_eq!(h.factory.in_flight(), 0);
         assert_eq!(h.agent.calls(), 0);
+        assert!(waiting.deployment.is_none());
         assert_eq!(
             waiting.gate_checkpoint.as_ref().unwrap().resume_stage,
             Stage::Generating
@@ -4179,16 +4203,59 @@ mod tests {
             vec!["proceed", "stop"]
         );
 
+        let mut events = h.factory.subscribe();
         h.factory
             .answer_decision(h.project_org_id, "owner", decision.id, "proceed", &[])
             .await
             .unwrap();
+        let mut saw_attempt = false;
+        let mut saw_board = false;
+        while !saw_attempt || !saw_board {
+            let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            saw_attempt |= matches!(event.event, Event::AttemptUpdated(_));
+            saw_board |= matches!(event.event, Event::BoardUpdated { .. });
+        }
         assert_eq!(
             wait_terminal(h.store.as_ref(), submitted.id).await.stage,
             Stage::Deployed
         );
+        let resumed = h.store.get_attempt(submitted.id).await.unwrap().unwrap();
+        assert!(resumed
+            .logs
+            .iter()
+            .any(|line| line.message == "resumed after spec gate"));
         assert_eq!(h.agent.calls(), 1);
         assert_eq!(h.repository.commits(), 2);
+    }
+
+    #[tokio::test]
+    async fn gate_answer_after_open_commit_is_not_overwritten() {
+        let h = harness_with_store(|store| {
+            Arc::new(NoWakeupStore {
+                inner: store,
+                answer_after_open: Some("stop".into()),
+            })
+        })
+        .await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        enable_gates(&h, &[WorkflowGate::Spec]).await;
+
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let final_attempt = wait_terminal(h.store.as_ref(), submitted.id).await;
+        assert_eq!(final_attempt.stage, Stage::Failed);
+        assert_eq!(
+            final_attempt.error.as_deref(),
+            Some("stopped at workflow gate: spec")
+        );
+        assert!(final_attempt.gate_checkpoint.is_none());
+        assert_eq!(h.agent.calls(), 0);
     }
 
     #[tokio::test]
@@ -4215,7 +4282,11 @@ mod tests {
             (Stage::AwaitingOperatorReview, "operator"),
             (Stage::AwaitingPromote, "member"),
         ] {
-            wait_stage(h.store.as_ref(), submitted.id, stage).await;
+            let waiting = wait_stage(h.store.as_ref(), submitted.id, stage).await;
+            wait_workers_idle(&h.factory).await;
+            assert_eq!(h.factory.in_flight(), 0);
+            assert!(h.deployer.activated().is_empty());
+            assert!(waiting.deployment.is_none());
             let decision = gate_decision(&h, stage).await;
             assert_eq!(decision.audience, audience);
             h.factory
@@ -4230,6 +4301,12 @@ mod tests {
         assert_eq!(h.builder.calls(), 1);
         assert_eq!(h.deployer.staged(), vec![submitted.id]);
         assert_eq!(h.deployer.activated(), vec![submitted.id]);
+        for gate in ["preview", "operator-review", "promote"] {
+            assert!(deployed
+                .logs
+                .iter()
+                .any(|line| line.message == format!("resumed after {gate} gate")));
+        }
     }
 
     #[tokio::test]
@@ -4243,6 +4320,20 @@ mod tests {
             .await
             .unwrap();
         let waiting = wait_stage(h.store.as_ref(), submitted.id, Stage::AwaitingPreview).await;
+        let successor = h
+            .factory
+            .submit_attempt(project.id, "successor")
+            .await
+            .unwrap();
+        assert_eq!(
+            h.store
+                .get_attempt(successor.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .stage,
+            Stage::Queued
+        );
         assert_eq!(h.factory.recover().await.unwrap(), 0);
         assert_eq!(
             h.store
@@ -4261,11 +4352,115 @@ mod tests {
             .unwrap();
         let failed = wait_terminal(h.store.as_ref(), submitted.id).await;
         assert_eq!(failed.stage, Stage::Failed);
+        assert!(failed.gate_checkpoint.is_none());
         assert_eq!(
             failed.error.as_deref(),
             Some("stopped at workflow gate: preview")
         );
         assert_eq!(h.deployer.activated(), Vec::<AttemptId>::new());
+        let successor_waiting =
+            wait_stage(h.store.as_ref(), successor.id, Stage::AwaitingPreview).await;
+        assert_eq!(successor_waiting.stage, Stage::AwaitingPreview);
+        assert_eq!(h.agent.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn defaults_off_creates_no_gate_decision() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_terminal(h.store.as_ref(), submitted.id).await.stage,
+            Stage::Deployed
+        );
+        let inbox = h
+            .factory
+            .decision_inbox(h.project_org_id, "owner", false)
+            .await
+            .unwrap();
+        assert!(inbox.groups.iter().all(|group| group.decisions.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn stopping_at_gate_does_not_retry_work_item() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        enable_gates(&h, &[WorkflowGate::Preview]).await;
+        let board = h.factory.board(project.id).await.unwrap();
+        let item = h
+            .factory
+            .create_work_item(
+                project.id,
+                item_input(board.stages[1].stage.id, "reviewed card"),
+            )
+            .await
+            .unwrap();
+        let waiting = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let detail = h.factory.work_item(project.id, item.id).await.unwrap();
+                if detail
+                    .attempts
+                    .first()
+                    .is_some_and(|attempt| attempt.stage == Stage::AwaitingPreview)
+                {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("work item did not reach its preview gate");
+        let decision = gate_decision(&h, Stage::AwaitingPreview).await;
+
+        h.factory
+            .answer_decision(h.project_org_id, "owner", decision.id, "stop", &[])
+            .await
+            .unwrap();
+        let stopped = wait_terminal(h.store.as_ref(), waiting.attempts[0].id).await;
+        wait_workers_idle(&h.factory).await;
+        let settled = h.factory.work_item(project.id, item.id).await.unwrap();
+        assert_eq!(stopped.stage, Stage::Failed);
+        assert_eq!(settled.item.retry_count, 0);
+        assert_eq!(settled.attempts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn spec_resume_fails_when_attempt_worktree_is_missing() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        enable_gates(&h, &[WorkflowGate::Spec]).await;
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        wait_stage(h.store.as_ref(), submitted.id, Stage::AwaitingSpec).await;
+        tokio::fs::remove_dir_all(
+            h._dir
+                .path()
+                .join("data/worktrees")
+                .join(submitted.id.to_string()),
+        )
+        .await
+        .unwrap();
+
+        let decision = gate_decision(&h, Stage::AwaitingSpec).await;
+        h.factory
+            .answer_decision(h.project_org_id, "owner", decision.id, "proceed", &[])
+            .await
+            .unwrap();
+        let failed = wait_terminal(h.store.as_ref(), submitted.id).await;
+        assert_eq!(failed.stage, Stage::Failed);
+        assert!(failed
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("attempt worktree is missing"));
+        assert_eq!(h.agent.calls(), 0);
     }
 
     #[tokio::test]
@@ -4849,7 +5044,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_missed_wakeup_is_recovered_by_the_poll() {
-        let h = harness_with_store(|store| Arc::new(NoWakeupStore { inner: store })).await;
+        let h = harness_with_store(|store| {
+            Arc::new(NoWakeupStore {
+                inner: store,
+                answer_after_open: None,
+            })
+        })
+        .await;
         let project = h.create_project(Some("notes")).await.unwrap();
         let attempt = h
             .store

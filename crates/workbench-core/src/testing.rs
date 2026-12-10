@@ -532,6 +532,7 @@ impl Deployer for FakeDeployer {
 /// back to polling. A store that cannot notify is still correct by contract.
 pub struct NoWakeupStore {
     pub inner: Arc<dyn Store>,
+    pub answer_after_open: Option<String>,
 }
 
 #[async_trait]
@@ -744,10 +745,29 @@ impl Store for NoWakeupStore {
         gate: crate::domain::WorkflowGate,
         waiting_stage: crate::domain::Stage,
         checkpoint: crate::domain::GateCheckpoint,
-    ) -> Result<crate::store::FileDecisionResult> {
-        self.inner
+    ) -> Result<crate::store::OpenGateDecisionResult> {
+        let opened = self
+            .inner
             .open_gate_decision(draft, gate, waiting_stage, checkpoint)
-            .await
+            .await?;
+        if let Some(answer) = &self.answer_after_open {
+            let project = self
+                .inner
+                .get_project(opened.attempt.project_id)
+                .await?
+                .ok_or(crate::Error::ProjectNotFound(opened.attempt.project_id))?;
+            self.inner
+                .answer_decision(
+                    project.org_id,
+                    "owner",
+                    opened.decision.id,
+                    answer,
+                    &[],
+                    crate::domain::now(),
+                )
+                .await?;
+        }
+        Ok(opened)
     }
     async fn decision_inbox(
         &self,
@@ -765,7 +785,7 @@ impl Store for NoWakeupStore {
         answer: &str,
         resulting_work_item_ids: &[uuid::Uuid],
         at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<crate::domain::DecisionAnswerEvent> {
+    ) -> Result<crate::store::DecisionAnswerResult> {
         self.inner
             .answer_decision(
                 org_id,
@@ -1063,7 +1083,7 @@ impl Store for InsertFailingStore {
         gate: crate::domain::WorkflowGate,
         waiting_stage: crate::domain::Stage,
         checkpoint: crate::domain::GateCheckpoint,
-    ) -> Result<crate::store::FileDecisionResult> {
+    ) -> Result<crate::store::OpenGateDecisionResult> {
         self.inner
             .open_gate_decision(draft, gate, waiting_stage, checkpoint)
             .await
@@ -1084,7 +1104,7 @@ impl Store for InsertFailingStore {
         answer: &str,
         resulting_work_item_ids: &[uuid::Uuid],
         at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<crate::domain::DecisionAnswerEvent> {
+    ) -> Result<crate::store::DecisionAnswerResult> {
         self.inner
             .answer_decision(
                 org_id,

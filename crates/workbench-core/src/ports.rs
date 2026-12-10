@@ -415,7 +415,7 @@ pub trait Store: Send + Sync {
         gate: crate::domain::WorkflowGate,
         waiting_stage: crate::domain::Stage,
         checkpoint: crate::domain::GateCheckpoint,
-    ) -> Result<crate::store::FileDecisionResult>;
+    ) -> Result<crate::store::OpenGateDecisionResult>;
     /// Reads open and newly answered decisions. When `mark_seen` is true, the
     /// store records the versions returned by this read for this member.
     async fn decision_inbox(
@@ -432,7 +432,7 @@ pub trait Store: Send + Sync {
         answer: &str,
         resulting_work_item_ids: &[Uuid],
         at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<crate::domain::DecisionAnswerEvent>;
+    ) -> Result<crate::store::DecisionAnswerResult>;
     async fn answer_decisions(
         &self,
         org_id: Uuid,
