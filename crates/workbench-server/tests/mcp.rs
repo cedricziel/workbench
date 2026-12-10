@@ -130,9 +130,9 @@ async fn tool_inventory_is_project_first() {
             "wait_for_attempt",
             "search_personas",
             "get_discovery",
-            "write_discovery",
             "get_decision_inbox",
             "get_decision_history",
+            "write_discovery",
         ]
     );
 
