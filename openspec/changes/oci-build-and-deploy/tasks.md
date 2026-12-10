@@ -51,5 +51,5 @@ Each group is one reviewable PR. Keep each implementation PR below 500 changed l
 
 ## Follow-up
 
-- Update the worker-fleet plan when it is available so workers own build execution and the control plane owns registry coordination and deployment.
+- If `worker-fleet` lands first, carry the OCI image layout through its build-output archive; otherwise the in-process builder uses the same control-plane registry path.
 - Keep custom domains, managed services, and factory self-deployment on separate changes.

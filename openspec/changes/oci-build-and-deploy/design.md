@@ -4,7 +4,7 @@
 
 Workbench's current `Builder::build` turns a `GeneratedProject` into a local `Artifact`. `Deployer::stage` materializes an immutable version, `activate` changes the current deployment, and `deactivate` removes the current pointer. `StaticBuilder` copies a tree, while `LocalDeployer` stores trees and a pointer under the data directory. Those implementations establish the two-phase behavior, but they serve apps on the factory origin and do not run app processes.
 
-The factory design already calls for an app spec, a registry, a container deployer, an `Ingress` port, and an apps domain. The in-flight `workflow-gates` change stages a candidate before its preview gate but currently says no preview URL exists. This change supplies a real candidate URL. The requested `worker-fleet` change is not present in this checkout, so this plan preserves the worker boundary described in the architecture: workers own sandboxed build execution, while the control plane owns registry coordination, deployment staging, and activation.
+The factory design already calls for an app spec, a registry, a container deployer, an `Ingress` port, and an apps domain. The in-flight `workflow-gates` change stages a candidate before its preview gate but currently says no preview URL exists. This change supplies a real candidate URL. This plan follows the `worker-fleet` change: workers own sandboxed build execution and hand results back as attempt-scoped archives, while the control plane owns registry coordination, deployment staging, and activation.
 
 ## Goals and non-goals
 
@@ -77,9 +77,9 @@ After a candidate passes health checks, register its preview host and include th
 
 ### Keep the worker build and control-plane deployment responsibilities separate
 
-Workers receive a build request and return a registry digest plus sanitized build result. They do not receive runtime credentials, mutate routes, or activate deployments. The control plane owns the `Registry`, `Deployer`, and `Ingress` ports and drives stage, gate, activation, and rollback. In the first deployment, worker and runtime endpoints may refer to the same host, but credentials and APIs stay separate.
+Workers receive a build request and upload the resulting OCI image layout as a `worker-fleet` build-output archive, with a sanitized build result. The control plane validates the archive, pushes it through the `Registry` port, and records the resolved digest. They do not receive runtime credentials, mutate routes, or activate deployments. The control plane owns the `Registry`, `Deployer`, and `Ingress` ports and drives stage, gate, activation, and rollback. In the first deployment, worker and runtime endpoints may refer to the same host, but credentials and APIs stay separate.
 
-This is compatible with the planned worker fleet while remaining implementable with the current in-process pipeline and fake worker boundary. No `worker-fleet` plan exists in this checkout; its eventual proposal must adopt this ownership split or revise it explicitly.
+This matches the `worker-fleet` archive handoff and stays implementable with the current in-process pipeline before that change lands: the in-process builder hands the OCI layout to the same control-plane registry path.
 
 ### Make fake adapters the CI contract
 
