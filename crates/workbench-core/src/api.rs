@@ -1275,14 +1275,30 @@ pub const OPERATIONS: &[Operation] = &[
         "approve_discovery_revision", "Approve the current discovery working set.", "POST",
         "/api/projects/{id}/discovery/revisions", None, "DiscoveryRevision", &[200, 201],
     ),
-    http_operation(
+    with_mcp(http_operation(
         "get_decision_inbox", "Read open decisions and changes since the caller last saw them.", "GET",
         "/api/orgs/{org_id}/decision-inbox", None, "DecisionInbox", &[200],
-    ),
-    http_operation(
+    ), McpTool {
+        name: "get_decision_inbox",
+        title: "Get decision inbox",
+        description: "Read open decisions and changes since the caller last saw them. This read does not mark decisions seen for a member.",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        input_schema: r#"{"type":"object","properties":{"org_id":{"type":"string","format":"uuid"}},"required":["org_id"],"additionalProperties":false}"#,
+    }),
+    with_mcp(http_operation(
         "get_decision_history", "Read an organization's decision and append-only answer history.", "GET",
         "/api/orgs/{org_id}/decisions/{decision_id}/history", None, "DecisionHistory", &[200],
-    ),
+    ), McpTool {
+        name: "get_decision_history",
+        title: "Get decision history",
+        description: "Read one decision and its append-only answer history from an organization you belong to.",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        input_schema: r#"{"type":"object","properties":{"org_id":{"type":"string","format":"uuid"},"decision_id":{"type":"string","format":"uuid"}},"required":["org_id","decision_id"],"additionalProperties":false}"#,
+    }),
     http_operation(
         "answer_decision", "Record a member answer for one open decision.", "POST",
         "/api/orgs/{org_id}/decisions/{decision_id}/answer", Some("AnswerDecision"), "DecisionAnswerEvent", &[200],
@@ -2553,7 +2569,7 @@ mod tests {
     }
 
     #[test]
-    fn decision_http_contract_is_registered_without_publishing_answer_tools() {
+    fn decision_read_contract_is_registered_for_http_and_mcp_only() {
         let expected = [
             (
                 "get_decision_inbox",
@@ -2583,10 +2599,11 @@ mod tests {
                 .unwrap();
             assert_eq!(operation.method, Some(method));
             assert_eq!(operation.path, Some(path));
-            assert!(
-                operation.mcp.is_none(),
-                "{id} is outside this HTTP-only slice"
-            );
+            if id.starts_with("get_") {
+                assert!(operation.mcp.is_some(), "{id} is available through MCP");
+            } else {
+                assert!(operation.mcp.is_none(), "{id} remains HTTP-only");
+            }
         }
         let schemas = component_schemas();
         assert_eq!(
@@ -2594,14 +2611,26 @@ mod tests {
             50
         );
         let tools = mcp_tools()["tools"].as_array().unwrap().clone();
+        let inbox = tools
+            .iter()
+            .find(|tool| tool["name"] == "get_decision_inbox")
+            .expect("MCP decision inbox tool");
+        assert_eq!(inbox["inputSchema"]["required"], json!(["org_id"]));
+        assert_eq!(inbox["outputSchema"]["type"], "object");
+        assert_eq!(inbox["annotations"]["readOnlyHint"], true);
+        let history = tools
+            .iter()
+            .find(|tool| tool["name"] == "get_decision_history")
+            .expect("MCP decision history tool");
+        assert_eq!(
+            history["inputSchema"]["required"],
+            json!(["org_id", "decision_id"])
+        );
+        assert_eq!(history["outputSchema"]["type"], "object");
+        assert_eq!(history["annotations"]["readOnlyHint"], true);
         assert!(tools.iter().all(|tool| !matches!(
             tool["name"].as_str(),
-            Some(
-                "get_decision_inbox"
-                    | "get_decision_history"
-                    | "answer_decision"
-                    | "answer_decisions"
-            )
+            Some("answer_decision" | "answer_decisions")
         )));
     }
 

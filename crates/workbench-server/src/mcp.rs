@@ -421,6 +421,44 @@ impl Toolset {
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
+            "get_decision_inbox" => {
+                if let Err(err) = only_keys(object, &["org_id"]) {
+                    return Ok(err);
+                }
+                let org_id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .decision_inbox(org_id, &self.actor.subject, false)
+                    .await
+                {
+                    Ok(inbox) => Ok(tool_result(json!(inbox), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_decision_history" => {
+                if let Err(err) = only_keys(object, &["org_id", "decision_id"]) {
+                    return Ok(err);
+                }
+                let org_id = match uuid_arg(object, "org_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let decision_id = match uuid_arg(object, "decision_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .decision_history(org_id, &self.actor.subject, decision_id)
+                    .await
+                {
+                    Ok(history) => Ok(tool_result(json!(history), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
             "get_discovery" => {
                 if let Err(err) = only_keys(object, &["project_id"]) {
                     return Ok(err);

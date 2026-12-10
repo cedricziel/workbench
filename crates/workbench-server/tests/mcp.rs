@@ -11,7 +11,8 @@ use rmcp::ServerHandler;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
-use workbench_core::{api, Attempt, Counts, Stage};
+use workbench_core::store::DecisionDraft;
+use workbench_core::{api, Attempt, Counts, PostgresStore, Stage, Store};
 use workbench_server::build_info::BuildInfo;
 use workbench_server::mcp::{Toolset, WorkbenchHandler};
 use workbench_server::Server;
@@ -65,6 +66,7 @@ async fn tool_inventory_is_project_first() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
+    assert_eq!(names.len(), 63);
     assert_eq!(
         names,
         [
@@ -129,6 +131,8 @@ async fn tool_inventory_is_project_first() {
             "search_personas",
             "get_discovery",
             "write_discovery",
+            "get_decision_inbox",
+            "get_decision_history",
         ]
     );
 
@@ -170,10 +174,132 @@ async fn tool_inventory_is_project_first() {
     assert_eq!(required("get_workspace_diff"), json!(["id"]));
     assert_eq!(required("run_workspace_check"), json!(["id", "check"]));
     assert_eq!(required("publish_workspace"), json!(["id", "title"]));
+    assert_eq!(required("get_decision_inbox"), json!(["org_id"]));
+    assert_eq!(
+        required("get_decision_history"),
+        json!(["org_id", "decision_id"])
+    );
+    let inbox = tools
+        .iter()
+        .find(|tool| tool["name"] == "get_decision_inbox")
+        .unwrap();
+    assert_eq!(inbox["title"], "Get decision inbox");
+    assert_eq!(inbox["annotations"]["readOnlyHint"], true);
+    assert_eq!(inbox["annotations"]["idempotentHint"], true);
+    assert_eq!(
+        inbox["inputSchema"]["properties"]["org_id"]["format"],
+        "uuid"
+    );
+    let history = tools
+        .iter()
+        .find(|tool| tool["name"] == "get_decision_history")
+        .unwrap();
+    assert_eq!(history["title"], "Get decision history");
+    assert_eq!(history["annotations"]["readOnlyHint"], true);
+    assert_eq!(
+        history["inputSchema"]["properties"]["decision_id"]["format"],
+        "uuid"
+    );
     let approval = Toolset::new(server.factory.clone())
         .call("approve_discovery", json!({ "project_id": Uuid::new_v4() }))
         .await;
     assert_eq!(approval.unwrap_err().0, -32602);
+}
+
+#[tokio::test]
+async fn decision_reads_hide_foreign_org_data_and_answers_are_not_tools() {
+    let (server, _dir, _db) = test_server().await;
+    let org = server
+        .factory
+        .create_org(Some("Private Org"), "owner", "owner")
+        .await
+        .unwrap();
+    let project = server
+        .factory
+        .create_project(org.id, "owner", Some("Private Project"))
+        .await
+        .unwrap();
+    let stage = server
+        .factory
+        .list_stages(project.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|stage| !stage.auto_start)
+        .unwrap();
+    let attempt = Attempt::new(&project, "A decision source");
+    let attempt_id = attempt.id;
+    let store = PostgresStore::connect(_db.url()).await.unwrap();
+    store.insert_attempt(attempt).await.unwrap();
+    let mut draft = DecisionDraft {
+        id: Uuid::new_v4(),
+        project_id: project.id,
+        board_stage_id: stage.id,
+        question: "Should this remain private?".into(),
+        kind: "direction".into(),
+        evidence: json!({"summary": "private evidence"}),
+        attempt_id,
+        options: vec![json!({"value": "keep", "label": "Keep"})],
+        default_applied: None,
+        blocking: "informational".into(),
+        audience: "member".into(),
+        dedupe_key: format!("question:direction:{}", "a".repeat(64)),
+        affected_work_item_ids: Vec::new(),
+        created_at: workbench_core::domain::now(),
+    };
+    store.file_decision(&draft).await.unwrap();
+    server
+        .factory
+        .decision_inbox(org.id, "owner", true)
+        .await
+        .unwrap();
+    draft.evidence = json!({"summary": "new private evidence"});
+    store.file_decision(&draft).await.unwrap();
+
+    let member = Toolset::with_actor(
+        server.factory.clone(),
+        workbench_core::Actor::new("owner", "owner", Vec::new()),
+    );
+    let result = member
+        .call("get_decision_inbox", json!({"org_id": org.id}))
+        .await
+        .unwrap();
+    let inbox = payload(&result);
+    assert_eq!(inbox["groups"][0]["decisions"][0]["changed"], true);
+    let still_changed = server
+        .factory
+        .decision_inbox(org.id, "owner", false)
+        .await
+        .unwrap();
+    assert!(still_changed.groups[0].decisions[0].changed);
+
+    let outsider = Toolset::with_actor(
+        server.factory.clone(),
+        workbench_core::Actor::new("outsider", "outsider", Vec::new()),
+    );
+
+    for (name, args, expected) in [
+        (
+            "get_decision_inbox",
+            json!({"org_id": org.id}),
+            "org not found",
+        ),
+        (
+            "get_decision_history",
+            json!({"org_id": org.id, "decision_id": draft.id}),
+            "work item not found",
+        ),
+    ] {
+        let result = outsider.call(name, args).await.unwrap();
+        assert_eq!(result["isError"], true);
+        let message = result["content"][0]["text"].as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains("Private Org"), "{message}");
+    }
+
+    for name in ["answer_decision", "answer_decisions"] {
+        assert_eq!(outsider.call(name, json!({})).await.unwrap_err().0, -32602);
+    }
 }
 
 #[tokio::test]
