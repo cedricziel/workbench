@@ -1,4 +1,5 @@
 import { requireOk } from "./auth";
+import type { Attempt } from "./attempts";
 
 export type DecisionOption = { value: string; label: string };
 export type DecisionEvidence = {
@@ -49,6 +50,7 @@ export type AnswerEvent = {
   answer: string;
   subject: string;
   created_at: string;
+  attempt: Attempt | null;
 };
 export type BulkFailure = { id: string; reason: string };
 
