@@ -111,7 +111,7 @@ impl PostgresStore {
              VALUES ($1, $2, $3, $4, 'decision', $12, $5, $4, $6, $7, $8, $9,
                      'open', $10,
                      (SELECT id FROM work_items
-                      WHERE project_id=$2 AND decision_kind=$5 AND dedupe_key=$10
+                      WHERE project_id=$2 AND dedupe_key=$10
                         AND kind='decision' AND answer_state='answered'
                       ORDER BY answered_at DESC, seq DESC LIMIT 1), $11, $11)
              ON CONFLICT (project_id, decision_kind, dedupe_key)
@@ -1119,7 +1119,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(error, Error::InvalidRequest(_)), "{error:?}");
+        assert!(matches!(error, Error::Conflict(_)), "{error:?}");
 
         let states: Vec<String> =
             sqlx::query_scalar("SELECT answer_state FROM work_items WHERE id=ANY($1) ORDER BY id")

@@ -692,6 +692,9 @@ async fn apply_schema(pool: &PgPool) -> std::result::Result<(), sqlx::Error> {
         return tx.commit().await;
     }
     sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM workbench_schema")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("INSERT INTO workbench_schema (version) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(SCHEMA_VERSION)
         .execute(&mut *tx)
