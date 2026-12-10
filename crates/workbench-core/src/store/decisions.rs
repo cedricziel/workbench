@@ -932,7 +932,7 @@ mod tests {
         let edited = fixture.store.update_work_item(edited).await.unwrap();
         assert_eq!(
             edited.decision.as_ref().unwrap().options,
-            filed.decision.options
+            draft(&fixture, "scenario:move").options
         );
         let board = fixture.store.board(fixture.project).await.unwrap();
         let card = board.stages[0]
