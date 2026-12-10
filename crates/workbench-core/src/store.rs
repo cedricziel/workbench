@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgListener, PgPool, PgPoolOptions, PgRow};
 use sqlx::types::Json;
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{AssertSqlSafe, Postgres, Row, Transaction};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -39,7 +39,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 12;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -257,6 +257,18 @@ CREATE TABLE IF NOT EXISTS attempt_gate_decisions (
   FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id) ON DELETE CASCADE,
   UNIQUE (attempt_id, gate)
 );
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'attempts_gate_decision_fk'
+  ) THEN
+    ALTER TABLE attempts ADD CONSTRAINT attempts_gate_decision_fk
+      FOREIGN KEY (gate_decision_id) REFERENCES attempt_gate_decisions(decision_id);
+  END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS attempt_gate_decisions_by_attempt
+  ON attempt_gate_decisions(attempt_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS decision_evidence (
   seq         bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
@@ -599,6 +611,10 @@ pub struct PostgresStore {
 /// "the queue may have grown", and a missed message is recovered by the poll.
 const NOTIFY_CHANNEL: &str = "workbench_attempts";
 
+// These fixed column lists are the only SQL fragments interpolated below.
+const ATTEMPT_COLUMNS: &str = "id, project_id, name, prompt, stage, logs, error, deployment, agent_result, work_item_id, origin_stage_id, discovery_revision, gate_decision_id, gate_checkpoint, created_at, updated_at";
+const ATTEMPT_COLUMNS_A: &str = "a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error, a.deployment, a.agent_result, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.gate_decision_id, a.gate_checkpoint, a.created_at, a.updated_at";
+
 /// Claims the oldest queued attempt whose project has nothing running. Skips
 /// locked rows so concurrent workers take different attempts. The partial
 /// unique index on running attempts is the real guard: two workers can both
@@ -630,8 +646,7 @@ WITH next AS (
 )
 UPDATE attempts SET stage = 'specifying', updated_at = now()
 WHERE id = (SELECT id FROM next)
-RETURNING id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
-          work_item_id, origin_stage_id, discovery_revision, gate_decision_id, gate_checkpoint, created_at, updated_at
+RETURNING {ATTEMPT_COLUMNS}
 "#;
 
 impl fmt::Debug for PostgresStore {
@@ -1640,30 +1655,28 @@ impl Store for PostgresStore {
     }
 
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
-        let row = sqlx::query(
-            "SELECT a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
-                    a.deployment, a.agent_result, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.created_at,
-                    a.updated_at
-             FROM attempts a JOIN projects p ON p.id = a.project_id
-             WHERE a.id = $1 AND p.deleted_at IS NULL",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let query = format!(
+            "SELECT {ATTEMPT_COLUMNS_A} FROM attempts a
+             JOIN projects p ON p.id = a.project_id
+             WHERE a.id = $1 AND p.deleted_at IS NULL"
+        );
+        let row = sqlx::query(AssertSqlSafe(query))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
         row.as_ref().map(attempt_from_row).transpose()
     }
 
     async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>> {
-        let rows = sqlx::query(
-            "SELECT id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
-                    work_item_id, origin_stage_id, discovery_revision, gate_decision_id, gate_checkpoint, created_at, updated_at
-             FROM attempts WHERE project_id = $1 ORDER BY seq DESC",
-        )
-        .bind(project)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let query = format!(
+            "SELECT {ATTEMPT_COLUMNS} FROM attempts WHERE project_id = $1 ORDER BY seq DESC"
+        );
+        let rows = sqlx::query(AssertSqlSafe(query))
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         rows.iter().map(attempt_from_row).collect()
     }
 
@@ -1697,7 +1710,11 @@ impl Store for PostgresStore {
     }
 
     async fn claim_next_attempt(&self) -> Result<Option<Attempt>> {
-        match sqlx::query(CLAIM_NEXT).fetch_optional(&self.pool).await {
+        let query = CLAIM_NEXT.replace("{ATTEMPT_COLUMNS}", ATTEMPT_COLUMNS);
+        match sqlx::query(AssertSqlSafe(query))
+            .fetch_optional(&self.pool)
+            .await
+        {
             Ok(Some(row)) => Ok(Some(attempt_from_row(&row)?)),
             Ok(None) => Ok(None),
             // Another worker claimed a queued attempt of the same project first,
@@ -1714,7 +1731,7 @@ impl Store for PostgresStore {
     async fn fail_running_attempts(&self, reason: &str) -> Result<Vec<Attempt>> {
         let now = crate::domain::now();
         let message = format!("failed: {reason}");
-        let rows = sqlx::query(
+        let query = format!(
             "UPDATE attempts
              SET stage = 'failed',
                  error = $1,
@@ -1722,16 +1739,16 @@ impl Store for PostgresStore {
                    jsonb_build_object('at', $2::text, 'message', $3::text)),
                  updated_at = $4
              WHERE stage IN ('specifying', 'generating', 'building', 'deploying')
-                 RETURNING id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
-                       work_item_id, origin_stage_id, discovery_revision, gate_decision_id, gate_checkpoint, created_at, updated_at",
-        )
-        .bind(reason)
-        .bind(now.to_rfc3339())
-        .bind(message)
-        .bind(now)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+                 RETURNING {ATTEMPT_COLUMNS}"
+        );
+        let rows = sqlx::query(AssertSqlSafe(query))
+            .bind(reason)
+            .bind(now.to_rfc3339())
+            .bind(message)
+            .bind(now)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         rows.iter().map(attempt_from_row).collect()
     }
 
@@ -1908,19 +1925,17 @@ impl BoardStore for PostgresStore {
             .iter()
             .map(work_item_from_row)
             .collect::<Result<Vec<_>>>()?;
-        let attempt_rows = sqlx::query(
-            "SELECT DISTINCT ON (work_item_id)
-                    a.id, a.project_id, a.name, a.prompt, a.stage, a.logs, a.error,
-                    a.deployment, a.agent_result, a.work_item_id, a.origin_stage_id, a.discovery_revision, a.created_at,
-                    a.updated_at
+        let attempt_query = format!(
+            "SELECT DISTINCT ON (work_item_id) {ATTEMPT_COLUMNS_A}
              FROM attempts a
              WHERE a.project_id = $1 AND a.work_item_id IS NOT NULL
-             ORDER BY a.work_item_id, a.seq DESC",
-        )
-        .bind(project)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+             ORDER BY a.work_item_id, a.seq DESC"
+        );
+        let attempt_rows = sqlx::query(AssertSqlSafe(attempt_query))
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
         let mut latest: HashMap<WorkItemId, Attempt> = HashMap::new();
         for row in &attempt_rows {
             let attempt = attempt_from_row(row)?;
@@ -1978,18 +1993,17 @@ impl BoardStore for PostgresStore {
             return Ok(None);
         };
         let item = work_item_from_row(&row)?;
-        let attempts = sqlx::query(
-            "SELECT id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
-                    work_item_id, origin_stage_id, discovery_revision, gate_decision_id, gate_checkpoint, created_at, updated_at
-             FROM attempts WHERE work_item_id = $1 ORDER BY seq DESC",
-        )
-        .bind(item.id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?
-        .iter()
-        .map(attempt_from_row)
-        .collect::<Result<Vec<_>>>()?;
+        let query = format!(
+            "SELECT {ATTEMPT_COLUMNS} FROM attempts WHERE work_item_id = $1 ORDER BY seq DESC"
+        );
+        let attempts = sqlx::query(AssertSqlSafe(query))
+            .bind(item.id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?
+            .iter()
+            .map(attempt_from_row)
+            .collect::<Result<Vec<_>>>()?;
         Ok(Some(WorkItemDetail { item, attempts }))
     }
 
@@ -2231,19 +2245,18 @@ impl BoardStore for PostgresStore {
     }
 
     async fn active_attempt(&self, item: WorkItemId) -> Result<Option<Attempt>> {
-        let row = sqlx::query(
-            "SELECT id, project_id, name, prompt, stage, logs, error, deployment, agent_result,
-                    work_item_id, origin_stage_id, discovery_revision, gate_decision_id, gate_checkpoint, created_at, updated_at
-             FROM attempts
+        let query = format!(
+            "SELECT {ATTEMPT_COLUMNS} FROM attempts
              WHERE work_item_id = $1
                AND stage IN ('queued', 'specifying', 'generating', 'building', 'deploying', 'awaiting_spec',
                              'awaiting_preview', 'awaiting_operator_review', 'awaiting_promote')
-             ORDER BY seq DESC LIMIT 1",
-        )
-        .bind(item)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
+             ORDER BY seq DESC LIMIT 1"
+        );
+        let row = sqlx::query(AssertSqlSafe(query))
+            .bind(item)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
         row.as_ref().map(attempt_from_row).transpose()
     }
 
@@ -3213,7 +3226,6 @@ mod tests {
         waiting.stage = Stage::AwaitingPreview;
         waiting.work_item_id = Some(item);
         waiting.origin_stage_id = Some(stage);
-        waiting.gate_decision_id = Some(Uuid::new_v4());
         waiting.gate_checkpoint = Some(crate::domain::GateCheckpoint {
             resume_stage: Stage::AwaitingPromote,
             deployment: Some(deployment()),
@@ -3227,7 +3239,7 @@ mod tests {
         let reconnected = PostgresStore::connect(_db.url()).await.unwrap();
         let restored = reconnected.get_attempt(waiting.id).await.unwrap().unwrap();
         assert_eq!(restored.stage, Stage::AwaitingPreview);
-        assert_eq!(restored.gate_decision_id, waiting.gate_decision_id);
+        assert_eq!(restored.gate_decision_id, None);
         assert_eq!(restored.gate_checkpoint, waiting.gate_checkpoint);
         assert_eq!(
             reconnected.active_attempt(item).await.unwrap().unwrap().id,
@@ -3579,8 +3591,32 @@ mod tests {
         let mut failed = Attempt::new(&other, "failed");
         failed.stage = Stage::Failed;
         failed.error = Some("earlier failure".into());
+        let mut awaiting = Vec::new();
+        for (index, stage) in [
+            Stage::AwaitingSpec,
+            Stage::AwaitingPreview,
+            Stage::AwaitingOperatorReview,
+            Stage::AwaitingPromote,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let waiting_project = new_project(&format!("waiting-{index}"));
+            store.insert_project(waiting_project.clone()).await.unwrap();
+            let mut attempt = Attempt::new(&waiting_project, "awaiting gate");
+            attempt.stage = stage;
+            let checkpoint = crate::domain::GateCheckpoint {
+                resume_stage: Stage::Building,
+                deployment: Some(deployment()),
+            };
+            attempt.gate_checkpoint = Some(checkpoint.clone());
+            awaiting.push((attempt, checkpoint));
+        }
 
         for attempt in [&queued, &generating, &deployed, &failed] {
+            store.insert_attempt(attempt.clone()).await.unwrap();
+        }
+        for (attempt, _) in &awaiting {
             store.insert_attempt(attempt.clone()).await.unwrap();
         }
 
@@ -3615,6 +3651,13 @@ mod tests {
         assert_eq!(failed.stage, Stage::Failed);
         assert_eq!(failed.error.as_deref(), Some("earlier failure"));
         assert_eq!(failed.logs.len(), 1);
+
+        for (attempt, checkpoint) in awaiting {
+            let restored = store.get_attempt(attempt.id).await.unwrap().unwrap();
+            assert_eq!(restored.stage, attempt.stage);
+            assert_eq!(restored.gate_checkpoint, Some(checkpoint));
+            assert_eq!(restored.logs.len(), 1);
+        }
 
         assert_eq!(
             store
@@ -4320,6 +4363,52 @@ mod tests {
         .unwrap();
         assert!(has_kind);
         assert_eq!(marker_versions(migrated.pool()).await, vec![SCHEMA_VERSION]);
+    }
+
+    #[tokio::test]
+    async fn stale_schema_marker_restores_gate_columns_table_and_index() {
+        let (db, store) = store().await;
+        sqlx::query(
+            "ALTER TABLE attempts DROP CONSTRAINT attempts_gate_decision_fk,
+             DROP COLUMN gate_decision_id, DROP COLUMN gate_checkpoint",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query("DROP TABLE attempt_gate_decisions")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX IF EXISTS attempt_gate_decisions_by_attempt")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workbench_schema SET version = version - 1")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let restored = PostgresStore::connect(db.url()).await.unwrap();
+        for column in ["gate_decision_id", "gate_checkpoint"] {
+            let present: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+                 WHERE table_name='attempts' AND column_name=$1)",
+            )
+            .bind(column)
+            .fetch_one(restored.pool())
+            .await
+            .unwrap();
+            assert!(present, "missing attempts.{column}");
+        }
+        assert!(table_exists(restored.pool(), "attempt_gate_decisions").await);
+        let index_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_indexes
+             WHERE tablename='attempt_gate_decisions'",
+        )
+        .fetch_one(restored.pool())
+        .await
+        .unwrap();
+        assert!(index_count >= 3);
     }
 
     #[tokio::test]

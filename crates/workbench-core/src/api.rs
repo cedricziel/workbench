@@ -1759,12 +1759,26 @@ fn component_schemas() -> Value {
                 "adapter": { "type": "string" }
             }
         },
+        "GateCheckpoint": {
+            "type": "object",
+            "required": ["resume_stage", "deployment"],
+            "properties": {
+                "resume_stage": { "type": "string" },
+                "deployment": {
+                    "oneOf": [
+                        { "$ref": "#/components/schemas/Deployment" },
+                        { "type": "null" }
+                    ]
+                }
+            }
+        },
         "Attempt": {
             "type": "object",
             "required": [
                 "id", "project_id", "name", "prompt", "stage", "logs",
                 "deployment", "error", "work_item_id", "origin_stage_id",
                 "discovery_revision", "agent_result",
+                "gate_decision_id", "gate_checkpoint",
                 "created_at", "updated_at"
             ],
             "properties": {
@@ -1776,7 +1790,8 @@ fn component_schemas() -> Value {
                     "type": "string",
                     "enum": [
                         "queued", "specifying", "generating", "building", "deploying",
-                        "deployed", "failed"
+                        "deployed", "failed", "awaiting_spec", "awaiting_preview",
+                        "awaiting_operator_review", "awaiting_promote"
                     ]
                 },
                 "logs": {
@@ -1786,6 +1801,16 @@ fn component_schemas() -> Value {
                 "agent_result": {
                     "oneOf": [
                         { "$ref": "#/components/schemas/AgentResult" },
+                        { "type": "null" }
+                    ]
+                },
+                "gate_decision_id": {
+                    "type": ["string", "null"],
+                    "format": "uuid"
+                },
+                "gate_checkpoint": {
+                    "oneOf": [
+                        { "$ref": "#/components/schemas/GateCheckpoint" },
                         { "type": "null" }
                     ]
                 },

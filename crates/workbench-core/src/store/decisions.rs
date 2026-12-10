@@ -478,6 +478,12 @@ impl PostgresStore {
                 "invalid workflow gate decision".into(),
             ));
         }
+        let dedupe_key = crate::domain::decision_dedupe_key(
+            crate::domain::DecisionKind::Direction,
+            Some(&format!("gate:{}:{}", draft.attempt_id, gate.as_str())),
+            None,
+            "",
+        );
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let project_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE id=$1 AND deleted_at IS NULL)",
@@ -524,12 +530,24 @@ impl PostgresStore {
         .bind(&draft.default_applied)
         .bind(&draft.blocking)
         .bind(&draft.audience)
-        .bind(&draft.dedupe_key)
+        .bind(&dedupe_key)
         .bind(draft.created_at)
         .fetch_one(&mut *tx)
         .await
         .map_err(super::constraint_err)?;
         let decision = map_decision(&row)?;
+        for affected_id in &draft.affected_work_item_ids {
+            sqlx::query(
+                "INSERT INTO decision_affected_work_items (project_id, decision_id, affected_work_item_id)
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(draft.project_id)
+            .bind(decision.id)
+            .bind(affected_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(super::constraint_err)?;
+        }
         sqlx::query(
             "INSERT INTO decision_evidence (project_id, decision_id, attempt_id, evidence, created_at)
              VALUES ($1, $2, $3, $4, $5)",
@@ -662,12 +680,14 @@ impl PostgresStore {
                 "failed"
             };
             let reason = format!("stopped at workflow gate: {gate}");
+            let now = crate::domain::now().to_rfc3339();
             let updated = sqlx::query(
                 "UPDATE attempts SET stage=$1, error=CASE WHEN $1='failed' THEN $2 ELSE error END,
-                        gate_decision_id=NULL,
+                        gate_decision_id=CASE WHEN $1='queued' THEN NULL ELSE gate_decision_id END,
                         logs=logs || jsonb_build_array(jsonb_build_object(
-                          'at', now()::text, 'message', $3::text)), updated_at=now()
-                 WHERE id=$4 AND project_id=$5 AND gate_decision_id=$6
+                          'at', $4::text, 'message', $3::text)),
+                        updated_at=$5::text::timestamptz
+                 WHERE id=$6 AND project_id=$7 AND gate_decision_id=$8
                    AND stage IN ('awaiting_spec', 'awaiting_preview',
                                  'awaiting_operator_review', 'awaiting_promote')",
             )
@@ -678,6 +698,8 @@ impl PostgresStore {
             } else {
                 reason
             })
+            .bind(&now)
+            .bind(&now)
             .bind(attempt_id)
             .bind(project_id)
             .bind(decision_id)
@@ -689,13 +711,11 @@ impl PostgresStore {
                     "attempt is no longer waiting at this gate".into(),
                 ));
             }
-            if answer == "proceed" {
-                sqlx::query("SELECT pg_notify($1, '')")
-                    .bind(super::NOTIFY_CHANNEL)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-            }
+            sqlx::query("SELECT pg_notify($1, '')")
+                .bind(super::NOTIFY_CHANNEL)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(event)
@@ -1378,7 +1398,7 @@ mod tests {
                 Utc::now(),
             )
             .await;
-        assert!(invalid.is_err());
+        assert!(matches!(invalid, Err(Error::InvalidRequest(_))));
         let waiting = fixture
             .store
             .get_attempt(fixture.attempt)
@@ -1408,7 +1428,7 @@ mod tests {
             .unwrap();
         assert_eq!(resumed.stage, crate::domain::Stage::Queued);
         assert_eq!(resumed.gate_decision_id, None);
-        assert!(fixture
+        let duplicate_answer = fixture
             .store
             .answer_decision(
                 fixture.org,
@@ -1418,8 +1438,8 @@ mod tests {
                 &[],
                 Utc::now(),
             )
-            .await
-            .is_err());
+            .await;
+        assert!(matches!(duplicate_answer, Err(Error::Conflict(_))));
         let reconnected = PostgresStore::connect(fixture._db.url()).await.unwrap();
         assert_eq!(
             reconnected
@@ -1430,6 +1450,175 @@ mod tests {
                 .stage,
             crate::domain::Stage::Queued
         );
+    }
+
+    #[tokio::test]
+    async fn agent_direction_decision_does_not_block_gate_with_same_question() {
+        let fixture = fixture().await;
+        sqlx::query("UPDATE attempts SET stage='specifying' WHERE id=$1")
+            .bind(fixture.attempt)
+            .execute(&fixture.store.pool)
+            .await
+            .unwrap();
+        let agent_decision = gate_draft(&fixture);
+        fixture.store.file_decision(&agent_decision).await.unwrap();
+
+        let affected = fixture
+            .store
+            .create_work_item(crate::domain::WorkItem {
+                id: Uuid::new_v4(),
+                project_id: fixture.project,
+                board_stage_id: fixture.stage,
+                title: "Affected work".into(),
+                description: String::new(),
+                priority: crate::domain::Priority::Normal,
+                labels: vec![],
+                assignee: None,
+                position: 0,
+                retry_count: 0,
+                decision: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let mut gate_draft = gate_draft(&fixture);
+        gate_draft.affected_work_item_ids.push(affected.id);
+        let gate = fixture
+            .store
+            .open_gate_decision(
+                &gate_draft,
+                crate::domain::WorkflowGate::Spec,
+                crate::domain::Stage::AwaitingSpec,
+                crate::domain::GateCheckpoint {
+                    resume_stage: crate::domain::Stage::Generating,
+                    deployment: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_ne!(gate.decision.id, agent_decision.id);
+        let dedupe_keys: Vec<String> =
+            sqlx::query_scalar("SELECT dedupe_key FROM work_items WHERE id = ANY($1)")
+                .bind(vec![agent_decision.id, gate.decision.id])
+                .fetch_all(&fixture.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(dedupe_keys.len(), 2);
+        assert_ne!(dedupe_keys[0], dedupe_keys[1]);
+        let linked_affected: Uuid = sqlx::query_scalar(
+            "SELECT affected_work_item_id FROM decision_affected_work_items WHERE decision_id=$1",
+        )
+        .bind(gate.decision.id)
+        .fetch_one(&fixture.store.pool)
+        .await
+        .unwrap();
+        assert_eq!(linked_affected, affected.id);
+    }
+
+    #[tokio::test]
+    async fn stopping_gate_keeps_attempt_decision_link() {
+        let fixture = fixture().await;
+        sqlx::query("UPDATE attempts SET stage='specifying' WHERE id=$1")
+            .bind(fixture.attempt)
+            .execute(&fixture.store.pool)
+            .await
+            .unwrap();
+        let decision = fixture
+            .store
+            .open_gate_decision(
+                &gate_draft(&fixture),
+                crate::domain::WorkflowGate::Spec,
+                crate::domain::Stage::AwaitingSpec,
+                crate::domain::GateCheckpoint {
+                    resume_stage: crate::domain::Stage::Generating,
+                    deployment: None,
+                },
+            )
+            .await
+            .unwrap()
+            .decision;
+
+        fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                decision.id,
+                "stop",
+                &[],
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let stopped = fixture
+            .store
+            .get_attempt(fixture.attempt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped.stage, crate::domain::Stage::Failed);
+        assert_eq!(stopped.gate_decision_id, Some(decision.id));
+        assert!(stopped.logs.last().unwrap().at.to_rfc3339().contains('T'));
+    }
+
+    #[tokio::test]
+    async fn operator_review_requires_admin_or_owner() {
+        let fixture = fixture().await;
+        sqlx::query("UPDATE attempts SET stage='specifying' WHERE id=$1")
+            .bind(fixture.attempt)
+            .execute(&fixture.store.pool)
+            .await
+            .unwrap();
+        let mut draft = gate_draft(&fixture);
+        draft.audience = "operator".into();
+        draft.blocking = "blocks-release".into();
+        let decision = fixture
+            .store
+            .open_gate_decision(
+                &draft,
+                crate::domain::WorkflowGate::OperatorReview,
+                crate::domain::Stage::AwaitingOperatorReview,
+                crate::domain::GateCheckpoint {
+                    resume_stage: crate::domain::Stage::Building,
+                    deployment: None,
+                },
+            )
+            .await
+            .unwrap()
+            .decision;
+
+        let denied = fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                decision.id,
+                "proceed",
+                &[],
+                Utc::now(),
+            )
+            .await;
+        assert!(matches!(denied, Err(Error::Forbidden(_))));
+
+        sqlx::query("UPDATE memberships SET role='admin' WHERE org_id=$1 AND subject=$2")
+            .bind(fixture.org)
+            .bind(&fixture.subject)
+            .execute(&fixture.store.pool)
+            .await
+            .unwrap();
+        fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                decision.id,
+                "proceed",
+                &[],
+                Utc::now(),
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

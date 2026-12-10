@@ -1357,9 +1357,7 @@ pub struct Attempt {
     pub origin_stage_id: Option<Uuid>,
     /// The persisted attempt's discovery counter; zero only before insertion.
     pub discovery_revision: i64,
-    #[serde(default)]
     pub gate_decision_id: Option<Uuid>,
-    #[serde(default)]
     pub gate_checkpoint: Option<GateCheckpoint>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -2574,6 +2572,10 @@ mod tests {
             Stage::Generating,
             Stage::Building,
             Stage::Deploying,
+            Stage::AwaitingSpec,
+            Stage::AwaitingPreview,
+            Stage::AwaitingOperatorReview,
+            Stage::AwaitingPromote,
             Stage::Deployed,
             Stage::Failed,
         ] {

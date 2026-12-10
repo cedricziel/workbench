@@ -415,10 +415,7 @@ pub trait Store: Send + Sync {
         gate: crate::domain::WorkflowGate,
         waiting_stage: crate::domain::Stage,
         checkpoint: crate::domain::GateCheckpoint,
-    ) -> Result<crate::store::FileDecisionResult> {
-        let _ = (draft, gate, waiting_stage, checkpoint);
-        Err(crate::Error::Store("workflow gates unavailable".into()))
-    }
+    ) -> Result<crate::store::FileDecisionResult>;
     /// Reads open and newly answered decisions. When `mark_seen` is true, the
     /// store records the versions returned by this read for this member.
     async fn decision_inbox(
