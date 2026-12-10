@@ -1735,7 +1735,11 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+        assert!(
+            matches!(&error, Error::DecisionBulkFailures { failures, conflict: true }
+                if failures.len() == 1 && failures[0].id == second.decision.id),
+            "{error:?}"
+        );
 
         let states: Vec<String> =
             sqlx::query_scalar("SELECT answer_state FROM work_items WHERE id=ANY($1) ORDER BY id")
