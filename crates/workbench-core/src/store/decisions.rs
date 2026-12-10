@@ -49,8 +49,46 @@ pub struct FileDecisionResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionHistory {
-    pub decision: StoredDecision,
+    pub decision: DecisionDetail,
     pub events: Vec<DecisionAnswerEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionDetail {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub project_slug: String,
+    pub project_name: String,
+    pub title: String,
+    pub question: String,
+    pub kind: String,
+    pub evidence: Vec<DecisionEvidenceDetail>,
+    pub options: Vec<Value>,
+    pub default_applied: Option<String>,
+    pub blocking: String,
+    pub audience: String,
+    pub answer_state: String,
+    pub answer: Option<String>,
+    pub answered_by: Option<String>,
+    pub answered_at: Option<DateTime<Utc>>,
+    pub dedupe_key: String,
+    pub previous_decision_id: Option<Uuid>,
+    pub affected_work_items: Vec<DecisionAffectedWorkItem>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionEvidenceDetail {
+    pub attempt_id: Uuid,
+    pub evidence: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionAffectedWorkItem {
+    pub id: Uuid,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +105,8 @@ pub struct DecisionInboxItem {
     pub default_applied: Option<String>,
     pub answer_state: String,
     pub evidence: Vec<Value>,
+    pub source_attempt_ids: Vec<Uuid>,
+    pub affected_work_item_ids: Vec<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub changed: bool,
@@ -153,12 +193,27 @@ impl PostgresStore {
             let seen_updated_at: Option<DateTime<Utc>> =
                 row.try_get("seen_updated_at").map_err(db_err)?;
             let evidence_rows = sqlx::query(
-                "SELECT evidence FROM decision_evidence WHERE decision_id=$1 ORDER BY seq",
+                "SELECT attempt_id, evidence FROM decision_evidence WHERE decision_id=$1 ORDER BY seq",
             )
             .bind(id)
             .fetch_all(&mut *tx)
             .await
             .map_err(db_err)?;
+            let affected_work_item_ids = sqlx::query_scalar(
+                "SELECT affected_work_item_id FROM decision_affected_work_items
+                 WHERE decision_id=$1 ORDER BY affected_work_item_id",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let mut source_attempt_ids: Vec<Uuid> = Vec::new();
+            for evidence_row in &evidence_rows {
+                let attempt_id = evidence_row.try_get("attempt_id").map_err(db_err)?;
+                if !source_attempt_ids.contains(&attempt_id) {
+                    source_attempt_ids.push(attempt_id);
+                }
+            }
             items.push(DecisionInboxItem {
                 id,
                 project_id: row.try_get("project_id").map_err(db_err)?,
@@ -182,6 +237,8 @@ impl PostgresStore {
                             .map_err(db_err)
                     })
                     .collect::<Result<_>>()?,
+                source_attempt_ids,
+                affected_work_item_ids,
                 created_at: row.try_get("created_at").map_err(db_err)?,
                 changed: seen_updated_at.is_none_or(|seen| updated_at != seen),
                 updated_at,
@@ -587,7 +644,11 @@ impl PostgresStore {
     ) -> Result<DecisionHistory> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let decision_row = sqlx::query(
-            "SELECT wi.id, wi.project_id, wi.question, wi.decision_kind, wi.answer_state, wi.created_at, wi.updated_at
+            "SELECT wi.id, wi.project_id, p.slug AS project_slug, p.name AS project_name,
+                    wi.title, wi.question, wi.decision_kind, wi.options, wi.default_applied,
+                    wi.blocking, wi.audience, wi.answer_state, wi.answer, wi.answered_by,
+                    wi.answered_at, wi.dedupe_key, wi.previous_decision_id,
+                    wi.created_at, wi.updated_at
              FROM work_items wi JOIN projects p ON p.id=wi.project_id
              JOIN memberships m ON m.org_id=p.org_id AND m.subject=$2
              WHERE p.org_id=$1 AND wi.id=$3 AND wi.kind='decision' AND p.deleted_at IS NULL",
@@ -599,7 +660,75 @@ impl PostgresStore {
         .await
         .map_err(db_err)?
         .ok_or(Error::WorkItemNotFound(decision_id))?;
-        let decision = map_decision(&decision_row)?;
+        let evidence_rows = sqlx::query(
+            "SELECT attempt_id, evidence, created_at FROM decision_evidence
+             WHERE decision_id=$1 ORDER BY seq",
+        )
+        .bind(decision_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let mut evidence = Vec::new();
+        for row in evidence_rows {
+            let attempt_id = row.try_get("attempt_id").map_err(db_err)?;
+            let created_at = row.try_get("created_at").map_err(db_err)?;
+            let entries = match row.try_get::<Json<Value>, _>("evidence").map_err(db_err)?.0 {
+                Value::Array(entries) => entries,
+                entry => vec![entry],
+            };
+            evidence.extend(entries.into_iter().map(|evidence| DecisionEvidenceDetail {
+                attempt_id,
+                evidence,
+                created_at,
+            }));
+        }
+        let affected_rows = sqlx::query(
+            "SELECT wi.id, wi.title FROM decision_affected_work_items affected
+             JOIN work_items wi ON wi.project_id=affected.project_id
+               AND wi.id=affected.affected_work_item_id
+             WHERE affected.decision_id=$1 ORDER BY wi.seq",
+        )
+        .bind(decision_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let affected_work_items = affected_rows
+            .iter()
+            .map(|row| {
+                Ok(DecisionAffectedWorkItem {
+                    id: row.try_get("id").map_err(db_err)?,
+                    title: row.try_get("title").map_err(db_err)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let decision = DecisionDetail {
+            id: decision_row.try_get("id").map_err(db_err)?,
+            project_id: decision_row.try_get("project_id").map_err(db_err)?,
+            project_slug: decision_row.try_get("project_slug").map_err(db_err)?,
+            project_name: decision_row.try_get("project_name").map_err(db_err)?,
+            title: decision_row.try_get("title").map_err(db_err)?,
+            question: decision_row.try_get("question").map_err(db_err)?,
+            kind: decision_row.try_get("decision_kind").map_err(db_err)?,
+            evidence,
+            options: decision_row
+                .try_get::<Json<Vec<Value>>, _>("options")
+                .map_err(db_err)?
+                .0,
+            default_applied: decision_row.try_get("default_applied").map_err(db_err)?,
+            blocking: decision_row.try_get("blocking").map_err(db_err)?,
+            audience: decision_row.try_get("audience").map_err(db_err)?,
+            answer_state: decision_row.try_get("answer_state").map_err(db_err)?,
+            answer: decision_row.try_get("answer").map_err(db_err)?,
+            answered_by: decision_row.try_get("answered_by").map_err(db_err)?,
+            answered_at: decision_row.try_get("answered_at").map_err(db_err)?,
+            dedupe_key: decision_row.try_get("dedupe_key").map_err(db_err)?,
+            previous_decision_id: decision_row
+                .try_get("previous_decision_id")
+                .map_err(db_err)?,
+            affected_work_items,
+            created_at: decision_row.try_get("created_at").map_err(db_err)?,
+            updated_at: decision_row.try_get("updated_at").map_err(db_err)?,
+        };
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, decision_id, subject, answer, resulting_work_item_ids, created_at
              FROM decision_answer_events WHERE org_id=$1 AND decision_id=$2 ORDER BY seq",
@@ -959,11 +1088,28 @@ mod tests {
     #[tokio::test]
     async fn filing_deduplicates_and_answer_history_survives_reconnect() {
         let fixture = fixture().await;
-        let first = fixture
+        let affected = fixture
             .store
-            .file_decision(&draft(&fixture, "scenario:one"))
+            .create_work_item(crate::domain::WorkItem {
+                id: Uuid::new_v4(),
+                project_id: fixture.project,
+                board_stage_id: fixture.stage,
+                title: "Affected work".into(),
+                description: String::new(),
+                priority: crate::domain::Priority::Normal,
+                labels: vec![],
+                assignee: None,
+                position: 0,
+                retry_count: 0,
+                decision: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
             .await
             .unwrap();
+        let mut decision_draft = draft(&fixture, "scenario:one");
+        decision_draft.affected_work_item_ids.push(affected.id);
+        let first = fixture.store.file_decision(&decision_draft).await.unwrap();
         let duplicate = fixture
             .store
             .file_decision(&draft(&fixture, "scenario:one"))
@@ -979,6 +1125,14 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(evidence_count, 2);
+        let inbox = fixture
+            .store
+            .decision_inbox(fixture.org, &fixture.subject, false)
+            .await
+            .unwrap();
+        let inbox_item = &inbox.groups[0].decisions[0];
+        assert_eq!(inbox_item.source_attempt_ids, vec![fixture.attempt]);
+        assert_eq!(inbox_item.affected_work_item_ids, vec![affected.id]);
 
         fixture
             .store
@@ -999,6 +1153,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(history.decision.answer_state, "answered");
+        assert_eq!(history.decision.evidence.len(), 2);
+        assert!(history
+            .decision
+            .evidence
+            .iter()
+            .all(|evidence| evidence.attempt_id == fixture.attempt));
+        assert_eq!(
+            history.decision.affected_work_items,
+            vec![DecisionAffectedWorkItem {
+                id: affected.id,
+                title: "Affected work".into(),
+            }]
+        );
         assert_eq!(history.events.len(), 1);
         assert_eq!(history.events[0].subject, fixture.subject);
         assert!(history.events[0].resulting_work_item_ids.is_empty());

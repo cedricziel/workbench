@@ -32,6 +32,7 @@ Each implementation group is a separate reviewable PR, expected to stay below ro
 
 ## 5. Console inbox and board cards (PR 5)
 
+- [x] 5.0 Expose decision detail fields for the console.
 - [ ] 5.1 Add the org-scoped Decision Inbox destination after Chat; support inbox access without a selected project.
 - [ ] 5.2 Render decisions on project boards and show evidence, options, defaults, affected work, provenance, and answer state in detail.
 - [ ] 5.3 Add the changed digest markers, single answer controls, and permitted homogeneous bulk actions.

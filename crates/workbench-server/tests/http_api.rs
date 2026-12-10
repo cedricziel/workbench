@@ -1436,6 +1436,24 @@ async fn openapi_describes_every_registered_operation() {
         "#/components/schemas/DecisionHistory"
     );
     assert_eq!(
+        api::component_schema("DecisionHistory").unwrap()["properties"]["decision"]["$ref"],
+        "#/components/schemas/DecisionDetail"
+    );
+    assert!(
+        api::component_schema("DecisionInboxItem").unwrap()["properties"]
+            .get("source_attempt_ids")
+            .is_some()
+    );
+    assert!(
+        api::component_schema("DecisionInboxItem").unwrap()["properties"]
+            .get("affected_work_item_ids")
+            .is_some()
+    );
+    assert_eq!(
+        api::component_schema("WorkItem").unwrap()["properties"]["decision"]["$ref"],
+        "#/components/schemas/WorkItemDecision"
+    );
+    assert_eq!(
         document["paths"]["/api/orgs/{org_id}/decisions/{decision_id}/answer"]["post"]
             ["requestBody"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/AnswerDecision"
@@ -1510,6 +1528,22 @@ async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
         )
         .await
         .unwrap();
+    sqlx::query(
+        "INSERT INTO decision_affected_work_items (project_id, decision_id, affected_work_item_id)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(project_id)
+    .bind(decision_id)
+    .bind(work_item.id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let source_attempt_id: Uuid =
+        sqlx::query_scalar("SELECT attempt_id FROM decision_evidence WHERE decision_id=$1")
+            .bind(decision_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
 
     let inbox_path = format!("/api/orgs/{org_id}/decision-inbox");
     let first = json(call(&router, Method::GET, &inbox_path, None).await).await;
@@ -1521,6 +1555,8 @@ async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
         .find(|item| item["id"] == decision_id.to_string())
         .unwrap();
     assert_eq!(changed["changed"], true);
+    assert_eq!(changed["source_attempt_ids"], json!([source_attempt_id]));
+    assert_eq!(changed["affected_work_item_ids"], json!([work_item.id]));
     let second = json(call(&router, Method::GET, &inbox_path, None).await).await;
     let unchanged = second["groups"]
         .as_array()
@@ -1631,6 +1667,31 @@ async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
     )
     .await;
     assert_eq!(answer["subject"], actor_subject);
+    let history = json(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/decisions/{decision_id}/history"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let decision = &history["decision"];
+    assert_eq!(decision["project_slug"], project["slug"]);
+    assert_eq!(decision["title"], "Decision http-main");
+    assert_eq!(
+        decision["evidence"][0]["attempt_id"],
+        source_attempt_id.to_string()
+    );
+    assert!(decision["evidence"][0]["created_at"].is_string());
+    assert_eq!(
+        decision["affected_work_items"][0]["id"],
+        work_item.id.to_string()
+    );
+    assert_eq!(decision["affected_work_items"][0]["title"], "Regular work");
+    assert_eq!(decision["answer_state"], "answered");
+    assert_eq!(history["events"][0]["resulting_work_item_ids"], json!([]));
     let answered = json(call(&router, Method::GET, &inbox_path, None).await).await;
     assert_eq!(
         answered["answered_since_last_look"][0]["id"],

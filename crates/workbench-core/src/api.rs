@@ -1577,11 +1577,13 @@ fn component_schemas() -> Value {
         "DecisionBulkError": { "type":"object", "required":["error"], "properties":{"error":{"type":"string"},"failures":{"type":"array","items":{"$ref":"#/components/schemas/DecisionBulkFailure"}}} },
         "AnsweredSinceLastLook": { "type":"object", "required":["id","project_id","project_slug","project_name","question","kind","answered_by","answered_at"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"project_slug":{"type":"string"},"project_name":{"type":"string"},"question":{"type":"string"},"kind":{"type":"string"},"answered_by":{"type":"string"},"answered_at":{"type":"string","format":"date-time"}} },
         "DecisionInboxGroup": { "type":"object", "required":["blocking","kind","decisions"], "properties":{"blocking":{"type":"string","enum":["blocks-work","blocks-release","informational"]},"kind":{"type":"string","enum":["direction","wording-drift","default-applied","spec-mismatch"]},"decisions":{"type":"array","items":{"$ref":"#/components/schemas/DecisionInboxItem"}}} },
-        "DecisionInboxItem": { "type":"object", "required":["id","project_id","project_slug","project_name","question","kind","blocking","audience","options","default_applied","answer_state","evidence","created_at","updated_at","changed"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"project_slug":{"type":"string"},"project_name":{"type":"string"},"question":{"type":"string"},"kind":{"type":"string"},"blocking":{"type":"string"},"audience":{"type":"string"},"options":{"type":"array","items":{"type":"object"}},"default_applied":{"type":["string","null"]},"answer_state":{"type":"string","enum":["open","answered"]},"evidence":{"type":"array","items":{"type":"object"}},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"changed":{"type":"boolean"}} },
-        "DecisionStored": { "type":"object", "required":["id","project_id","question","kind","answer_state","created_at","updated_at"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"question":{"type":"string"},"kind":{"type":"string"},"answer_state":{"type":"string"},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}} },
+        "DecisionInboxItem": { "type":"object", "required":["id","project_id","project_slug","project_name","question","kind","blocking","audience","options","default_applied","answer_state","evidence","source_attempt_ids","affected_work_item_ids","created_at","updated_at","changed"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"project_slug":{"type":"string"},"project_name":{"type":"string"},"question":{"type":"string"},"kind":{"type":"string"},"blocking":{"type":"string"},"audience":{"type":"string"},"options":{"type":"array","items":{"type":"object"}},"default_applied":{"type":["string","null"]},"answer_state":{"type":"string","enum":["open","answered"]},"evidence":{"type":"array","items":{"type":"object"}},"source_attempt_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"affected_work_item_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"changed":{"type":"boolean"}} },
+        "DecisionEvidenceDetail": { "type":"object", "required":["attempt_id","evidence","created_at"], "properties":{"attempt_id":{"type":"string","format":"uuid"},"evidence":{"type":"object"},"created_at":{"type":"string","format":"date-time"}} },
+        "DecisionAffectedWorkItem": { "type":"object", "required":["id","title"], "properties":{"id":{"type":"string","format":"uuid"},"title":{"type":"string"}} },
+        "DecisionDetail": { "type":"object", "required":["id","project_id","project_slug","project_name","title","question","kind","evidence","options","default_applied","blocking","audience","answer_state","answer","answered_by","answered_at","dedupe_key","previous_decision_id","affected_work_items","created_at","updated_at"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"project_slug":{"type":"string"},"project_name":{"type":"string"},"title":{"type":"string"},"question":{"type":"string"},"kind":{"type":"string"},"evidence":{"type":"array","items":{"$ref":"#/components/schemas/DecisionEvidenceDetail"}},"options":{"type":"array","items":{"type":"object"}},"default_applied":{"type":["string","null"]},"blocking":{"type":"string"},"audience":{"type":"string"},"answer_state":{"type":"string","enum":["open","answered"]},"answer":{"type":["string","null"]},"answered_by":{"type":["string","null"]},"answered_at":{"type":["string","null"],"format":"date-time"},"dedupe_key":{"type":"string"},"previous_decision_id":{"type":["string","null"],"format":"uuid"},"affected_work_items":{"type":"array","items":{"$ref":"#/components/schemas/DecisionAffectedWorkItem"}},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}} },
         "DecisionAnswerEvent": { "type":"object", "required":["id","org_id","project_id","decision_id","subject","answer","resulting_work_item_ids","created_at"], "properties":{"id":{"type":"string","format":"uuid"},"org_id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"decision_id":{"type":"string","format":"uuid"},"subject":{"type":"string"},"answer":{"type":"string"},"resulting_work_item_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"created_at":{"type":"string","format":"date-time"}} },
         "DecisionAnswerEventList": { "type":"array", "items":{"$ref":"#/components/schemas/DecisionAnswerEvent"} },
-        "DecisionHistory": { "type":"object", "required":["decision","events"], "properties":{"decision":{"$ref":"#/components/schemas/DecisionStored"},"events":{"$ref":"#/components/schemas/DecisionAnswerEventList"}} },
+        "DecisionHistory": { "type":"object", "required":["decision","events"], "properties":{"decision":{"$ref":"#/components/schemas/DecisionDetail"},"events":{"$ref":"#/components/schemas/DecisionAnswerEventList"}} },
         "AnswerDecision": { "type":"object", "required":["answer"], "additionalProperties":false, "properties":{"answer":{"type":"string","minLength":1,"maxLength":4000},"resulting_work_item_ids":{"type":"array","maxItems":50,"uniqueItems":true,"items":{"type":"string","format":"uuid"}}} },
         "AnswerDecisions": { "type":"object", "required":["decision_ids","kind"], "additionalProperties":false, "properties":{"decision_ids":{"type":"array","minItems":1,"maxItems":50,"uniqueItems":true,"items":{"type":"string","format":"uuid"}},"kind":{"type":"string","enum":["wording-drift","default-applied"]}} },
         "Org": { "type": "object", "required": ["id", "slug", "name", "created_by", "created_at", "updated_at", "deleted_at"], "properties": { "id": {"type":"string","format":"uuid"}, "slug":{"type":"string"}, "name":{"type":"string"}, "created_by":{"type":"string"}, "created_at":{"type":"string","format":"date-time"}, "updated_at":{"type":"string","format":"date-time"}, "deleted_at":{"type":["string","null"],"format":"date-time"} } },
@@ -1917,8 +1919,31 @@ fn component_schemas() -> Value {
                 "assignee": { "type": ["string", "null"] },
                 "position": { "type": "integer", "minimum": 0 },
                 "retry_count": { "type": "integer", "minimum": 0 },
+                "decision": { "$ref": "#/components/schemas/WorkItemDecision" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "updated_at": { "type": "string", "format": "date-time" }
+            }
+        },
+        "WorkItemDecision": {
+            "type": "object",
+            "required": [
+                "kind", "question", "options", "default_applied", "blocking",
+                "audience", "answer_state", "answer", "answered_by", "answered_at",
+                "dedupe_key", "previous_decision_id"
+            ],
+            "properties": {
+                "kind": { "type": "string", "enum": ["direction", "wording-drift", "default-applied", "spec-mismatch"] },
+                "question": { "type": "string" },
+                "options": { "type": "array", "items": { "type": "object" } },
+                "default_applied": { "type": ["string", "null"] },
+                "blocking": { "type": "string", "enum": ["blocks-work", "blocks-release", "informational"] },
+                "audience": { "type": "string", "enum": ["member", "end-customer", "operator"] },
+                "answer_state": { "type": "string", "enum": ["open", "answered"] },
+                "answer": { "type": ["string", "null"] },
+                "answered_by": { "type": ["string", "null"] },
+                "answered_at": { "type": ["string", "null"], "format": "date-time" },
+                "dedupe_key": { "type": "string" },
+                "previous_decision_id": { "type": ["string", "null"], "format": "uuid" }
             }
         },
         "BoardItem": {
@@ -2609,6 +2634,20 @@ mod tests {
         assert_eq!(
             schemas["AnswerDecisions"]["properties"]["decision_ids"]["maxItems"],
             50
+        );
+        assert_eq!(
+            schemas["DecisionHistory"]["properties"]["decision"]["$ref"],
+            "#/components/schemas/DecisionDetail"
+        );
+        assert_eq!(
+            schemas["DecisionDetail"]["properties"]["evidence"]["items"]["$ref"],
+            "#/components/schemas/DecisionEvidenceDetail"
+        );
+        assert!(schemas["DecisionInboxItem"]["properties"]["source_attempt_ids"].is_object());
+        assert!(schemas["DecisionInboxItem"]["properties"]["affected_work_item_ids"].is_object());
+        assert_eq!(
+            schemas["WorkItem"]["properties"]["decision"]["$ref"],
+            "#/components/schemas/WorkItemDecision"
         );
         let tools = mcp_tools()["tools"].as_array().unwrap().clone();
         let inbox = tools
