@@ -1287,6 +1287,30 @@ pub const OPERATIONS: &[Operation] = &[
         idempotent: true,
         input_schema: r#"{"type":"object","properties":{"org_id":{"type":"string","format":"uuid"}},"required":["org_id"],"additionalProperties":false}"#,
     }),
+    http_operation(
+        "get_workflow_policy", "Read an organization's workflow gate policy.", "GET",
+        "/api/orgs/{org_id}/workflow-policy", None, "WorkflowPolicy", &[200],
+    ),
+    http_operation(
+        "update_workflow_policy", "Update an organization's workflow gate policy.", "PATCH",
+        "/api/orgs/{org_id}/workflow-policy", Some("WorkflowPolicyPatch"), "WorkflowPolicy", &[200],
+    ),
+    with_mcp(http_operation(
+        "get_workflow_gates", "Read effective workflow gates for a project.", "GET",
+        "/api/projects/{id}/workflow-gates", None, "WorkflowSettings", &[200],
+    ), McpTool {
+        name: "get_workflow_gates",
+        title: "Get workflow gates",
+        description: "Read the organization policy, project overrides, locks, and effective settings for a project you can access.",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string","format":"uuid"}},"required":["project_id"],"additionalProperties":false}"#,
+    }),
+    http_operation(
+        "update_project_workflow_gates", "Update project workflow gate overrides.", "PATCH",
+        "/api/projects/{id}/workflow-gates", Some("ProjectWorkflowGatePatch"), "WorkflowSettings", &[200],
+    ),
     with_mcp(http_operation(
         "get_decision_history", "Read an organization's decision and append-only answer history.", "GET",
         "/api/orgs/{org_id}/decisions/{decision_id}/history", None, "DecisionHistory", &[200],
@@ -1301,7 +1325,7 @@ pub const OPERATIONS: &[Operation] = &[
     }),
     http_operation(
         "answer_decision", "Record a member answer for one open decision.", "POST",
-        "/api/orgs/{org_id}/decisions/{decision_id}/answer", Some("AnswerDecision"), "DecisionAnswerEvent", &[200],
+        "/api/orgs/{org_id}/decisions/{decision_id}/answer", Some("AnswerDecision"), "DecisionAnswerResult", &[200],
     ),
     http_operation(
         "answer_decisions", "Atomically approve or acknowledge a homogeneous batch of up to 50 decisions.", "POST",
@@ -1583,8 +1607,15 @@ fn component_schemas() -> Value {
         "DecisionDetail": { "type":"object", "required":["id","project_id","project_slug","project_name","title","question","kind","evidence","options","default_applied","blocking","audience","answer_state","answer","answered_by","answered_at","dedupe_key","previous_decision_id","affected_work_items","created_at","updated_at"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"project_slug":{"type":"string"},"project_name":{"type":"string"},"title":{"type":"string"},"question":{"type":"string"},"kind":{"type":"string"},"evidence":{"type":"array","items":{"$ref":"#/components/schemas/DecisionEvidenceDetail"}},"options":{"type":"array","items":{"type":"object"}},"default_applied":{"type":["string","null"]},"blocking":{"type":"string"},"audience":{"type":"string"},"answer_state":{"type":"string","enum":["open","answered"]},"answer":{"type":["string","null"]},"answered_by":{"type":["string","null"]},"answered_at":{"type":["string","null"],"format":"date-time"},"dedupe_key":{"type":"string"},"previous_decision_id":{"type":["string","null"],"format":"uuid"},"affected_work_items":{"type":"array","items":{"$ref":"#/components/schemas/DecisionAffectedWorkItem"}},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}} },
         "DecisionAnswerEvent": { "type":"object", "required":["id","org_id","project_id","decision_id","subject","answer","resulting_work_item_ids","created_at"], "properties":{"id":{"type":"string","format":"uuid"},"org_id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"decision_id":{"type":"string","format":"uuid"},"subject":{"type":"string"},"answer":{"type":"string"},"resulting_work_item_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"created_at":{"type":"string","format":"date-time"}} },
         "DecisionAnswerEventList": { "type":"array", "items":{"$ref":"#/components/schemas/DecisionAnswerEvent"} },
+        "DecisionAnswerResult": { "type":"object", "required":["id","org_id","project_id","decision_id","subject","answer","resulting_work_item_ids","created_at","attempt"], "properties":{"id":{"type":"string","format":"uuid"},"org_id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"decision_id":{"type":"string","format":"uuid"},"subject":{"type":"string"},"answer":{"type":"string"},"resulting_work_item_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"created_at":{"type":"string","format":"date-time"},"attempt":{"oneOf":[{"$ref":"#/components/schemas/Attempt"},{"type":"null"}]}} },
         "DecisionHistory": { "type":"object", "required":["decision","events"], "properties":{"decision":{"$ref":"#/components/schemas/DecisionDetail"},"events":{"$ref":"#/components/schemas/DecisionAnswerEventList"}} },
         "AnswerDecision": { "type":"object", "required":["answer"], "additionalProperties":false, "properties":{"answer":{"type":"string","minLength":1,"maxLength":4000},"resulting_work_item_ids":{"type":"array","maxItems":50,"uniqueItems":true,"items":{"type":"string","format":"uuid"}}} },
+        "GateSetting": { "type":"object", "required":["enabled","locked"], "additionalProperties":false, "properties":{"enabled":{"type":"boolean"},"locked":{"type":"boolean"}} },
+        "WorkflowPolicy": { "type":"object", "required":["org_id","spec","preview","operator_review","promote"], "properties":{"org_id":{"type":"string","format":"uuid"},"spec":{"$ref":"#/components/schemas/GateSetting"},"preview":{"$ref":"#/components/schemas/GateSetting"},"operator_review":{"$ref":"#/components/schemas/GateSetting"},"promote":{"$ref":"#/components/schemas/GateSetting"}} },
+        "WorkflowPolicyPatch": { "type":"object", "additionalProperties":false, "properties":{"spec":{"$ref":"#/components/schemas/GateSetting"},"preview":{"$ref":"#/components/schemas/GateSetting"},"operator_review":{"$ref":"#/components/schemas/GateSetting"},"promote":{"$ref":"#/components/schemas/GateSetting"}} },
+        "EffectiveGateSetting": { "type":"object", "required":["org_enabled","locked","project_override","enabled"], "properties":{"org_enabled":{"type":"boolean"},"locked":{"type":"boolean"},"project_override":{"type":["boolean","null"]},"enabled":{"type":"boolean"}} },
+        "WorkflowSettings": { "type":"object", "required":["project_id","spec","preview","operator_review","promote"], "properties":{"project_id":{"type":"string","format":"uuid"},"spec":{"$ref":"#/components/schemas/EffectiveGateSetting"},"preview":{"$ref":"#/components/schemas/EffectiveGateSetting"},"operator_review":{"$ref":"#/components/schemas/EffectiveGateSetting"},"promote":{"$ref":"#/components/schemas/EffectiveGateSetting"}} },
+        "ProjectWorkflowGatePatch": { "type":"object", "additionalProperties":false, "properties":{"spec":{"type":["boolean","null"]},"preview":{"type":["boolean","null"]},"operator_review":{"type":["boolean","null"]},"promote":{"type":["boolean","null"]}} },
         "AnswerDecisions": { "type":"object", "required":["decision_ids","kind"], "additionalProperties":false, "properties":{"decision_ids":{"type":"array","minItems":1,"maxItems":50,"uniqueItems":true,"items":{"type":"string","format":"uuid"}},"kind":{"type":"string","enum":["wording-drift","default-applied"]}} },
         "Org": { "type": "object", "required": ["id", "slug", "name", "created_by", "created_at", "updated_at", "deleted_at"], "properties": { "id": {"type":"string","format":"uuid"}, "slug":{"type":"string"}, "name":{"type":"string"}, "created_by":{"type":"string"}, "created_at":{"type":"string","format":"date-time"}, "updated_at":{"type":"string","format":"date-time"}, "deleted_at":{"type":["string","null"],"format":"date-time"} } },
         "OrgList": { "type":"array", "items":{"$ref":"#/components/schemas/Org"} },

@@ -459,6 +459,23 @@ impl Toolset {
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
+            "get_workflow_gates" => {
+                if let Err(err) = only_keys(object, &["project_id"]) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                match self
+                    .factory
+                    .workflow_settings_for_subject(project_id, &self.actor.subject)
+                    .await
+                {
+                    Ok(settings) => Ok(tool_result(json!(settings), false)),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
             "get_discovery" => {
                 if let Err(err) = only_keys(object, &["project_id"]) {
                     return Ok(err);

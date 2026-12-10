@@ -24,7 +24,7 @@ use crate::skills::{self, SkillFileContent};
 use crate::store::DecisionDraft;
 use crate::webhook::{Delivery, DeliveryStatus, WebhookEvent, WebhookReceipt};
 use crate::workspaces;
-use crate::{Error, Result};
+use crate::{Actor, Error, Result};
 use opentelemetry::metrics::{Histogram, Meter};
 use opentelemetry::KeyValue;
 use std::collections::{HashMap, HashSet};
@@ -307,7 +307,7 @@ impl Factory {
         decision_id: Uuid,
         answer: &str,
         resulting_work_item_ids: &[Uuid],
-    ) -> Result<crate::domain::DecisionAnswerEvent> {
+    ) -> Result<crate::store::DecisionAnswerResult> {
         let result = self
             .store
             .answer_decision(
@@ -319,7 +319,7 @@ impl Factory {
                 crate::domain::now(),
             )
             .await?;
-        if let Some(attempt) = result.attempt {
+        if let Some(attempt) = result.attempt.clone() {
             self.publish(Event::AttemptUpdated(attempt));
         }
         self.touch_project(result.project_id).await?;
@@ -327,7 +327,87 @@ impl Factory {
             project_id: result.project_id,
         });
         self.notify.notify_one();
-        Ok(result.event)
+        Ok(result)
+    }
+
+    pub async fn workflow_policy(
+        &self,
+        org_id: Uuid,
+        actor: &Actor,
+    ) -> Result<Option<crate::domain::WorkflowPolicy>> {
+        if self.store.get_org(org_id, &actor.subject).await?.is_none() {
+            return Ok(None);
+        }
+        self.store.get_workflow_policy(org_id).await
+    }
+
+    pub async fn update_workflow_policy(
+        &self,
+        org_id: Uuid,
+        actor: &Actor,
+        policy: crate::domain::WorkflowPolicy,
+    ) -> Result<crate::domain::WorkflowPolicy> {
+        if self.store.get_org(org_id, &actor.subject).await?.is_none() {
+            return Err(Error::OrgNotFound(org_id));
+        }
+        let can_update = actor.local
+            || actor.memberships.iter().any(|membership| {
+                membership.org_id == org_id && membership.role >= crate::domain::Role::Admin
+            });
+        if !can_update {
+            return Err(Error::Forbidden(
+                "workflow policy requires org admin or owner".into(),
+            ));
+        }
+        if policy.org_id != org_id {
+            return Err(Error::InvalidRequest("org id does not match path".into()));
+        }
+        self.store.set_workflow_policy(policy.clone()).await?;
+        Ok(policy)
+    }
+
+    pub async fn update_project_workflow_overrides(
+        &self,
+        project_id: ProjectId,
+        actor: &Actor,
+        overrides: crate::domain::ProjectWorkflowOverrides,
+    ) -> Result<crate::domain::WorkflowSettings> {
+        self.get_project_for_subject(project_id, &actor.subject)
+            .await?;
+        if overrides.project_id != project_id {
+            return Err(Error::InvalidRequest(
+                "project id does not match path".into(),
+            ));
+        }
+        self.store.set_project_workflow_overrides(overrides).await?;
+        self.store
+            .get_workflow_settings(project_id)
+            .await?
+            .ok_or(Error::ProjectNotFound(project_id))
+    }
+
+    pub async fn project_workflow_overrides_for_subject(
+        &self,
+        project_id: ProjectId,
+        subject: &str,
+    ) -> Result<crate::domain::ProjectWorkflowOverrides> {
+        self.get_project_for_subject(project_id, subject).await?;
+        self.store
+            .get_project_workflow_overrides(project_id)
+            .await?
+            .ok_or(Error::ProjectNotFound(project_id))
+    }
+
+    pub async fn workflow_settings_for_subject(
+        &self,
+        project_id: ProjectId,
+        subject: &str,
+    ) -> Result<crate::domain::WorkflowSettings> {
+        self.get_project_for_subject(project_id, subject).await?;
+        self.store
+            .get_workflow_settings(project_id)
+            .await?
+            .ok_or(Error::ProjectNotFound(project_id))
     }
 
     /// Resolves the organization policy and project overrides for one live project.

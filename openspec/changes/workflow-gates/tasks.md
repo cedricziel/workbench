@@ -20,11 +20,11 @@ Each implementation group is one reviewable PR and should stay below 500 changed
 
 ## 3. HTTP and MCP surfaces (PR 3)
 
-- [ ] 3.1 Add failing route and registry tests for org policy, project overrides, and effective gate reads; verify they fail before implementation.
-- [ ] 3.2 Register and implement `GET/PATCH /api/orgs/:org_id/workflow-policy` and `GET/PATCH /api/projects/:id/workflow-gates`; verify role checks, lock conflicts, validation, and inaccessible-org `404` responses.
-- [ ] 3.3 Add `get_workflow_gates` to the shared operation registry; verify HTTP and MCP return the same effective configuration and foreign projects expose no values.
-- [ ] 3.4 Extend the existing decision answer operation for gate verdicts; verify it returns the updated attempt, rejects invalid verdicts, and remains absent from MCP.
-- [ ] 3.5 Verify OpenAPI shapes and the exact MCP tool inventory for these operations.
+- [x] 3.1 Add failing route and registry tests for org policy, project overrides, and effective gate reads; verify they fail before implementation.
+- [x] 3.2 Register and implement `GET/PATCH /api/orgs/:org_id/workflow-policy` and `GET/PATCH /api/projects/:id/workflow-gates`; verify role checks, lock conflicts, validation, and inaccessible-org `404` responses.
+- [x] 3.3 Add `get_workflow_gates` to the shared operation registry; verify HTTP and MCP return the same effective configuration and foreign projects expose no values.
+- [x] 3.4 Extend the existing decision answer operation for gate verdicts; verify it returns the updated attempt, rejects invalid verdicts, and remains absent from MCP.
+- [x] 3.5 Verify OpenAPI shapes and the exact MCP tool inventory for these operations.
 
 ## 4. Console policy and gate decisions (PR 4)
 
