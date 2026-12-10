@@ -42,4 +42,4 @@ Each implementation group is a separate reviewable PR, expected to stay below ro
 
 - [x] 6.1 Update architecture/API documentation and the verify skill with the decision fields, routes, MCP reads, and answer restrictions.
 - [x] 6.2 Add the decision inbox behavioral smoke path covering structured filing, deduplication, changed digest, a human answer, and history.
-- [ ] 6.3 Run the documented focused checks for the changed surfaces and `openspec validate decision-inbox --strict`.
+- [x] 6.3 Run the documented focused checks for the changed surfaces and `openspec validate decision-inbox --strict`.
