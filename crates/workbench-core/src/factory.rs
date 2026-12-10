@@ -4380,6 +4380,7 @@ mod tests {
         assert_eq!(h.agent.calls(), 1);
         assert_eq!(h.builder.calls(), 1);
         assert_eq!(h.deployer.staged(), vec![submitted.id]);
+        wait_workers_idle(&h.factory).await;
         assert_eq!(h.deployer.activated(), vec![submitted.id]);
         for gate in ["preview", "operator-review", "promote"] {
             assert!(deployed
@@ -4593,6 +4594,7 @@ mod tests {
             wait_terminal(h.store.as_ref(), second.id).await.stage,
             Stage::Deployed
         );
+        wait_workers_idle(&h.factory).await;
         assert_eq!(h.deployer.activated(), vec![first.id, second.id]);
     }
 
