@@ -28,33 +28,36 @@ The UI build writes into `crates/workbench-server/static/` and is embedded by
 
 ## 2. HTTP pipeline smoke test
 
-Use an ephemeral port, a temp data dir, and a throwaway Postgres container;
-never reuse `.workbench`, a fixed port, or a shared database. Clean up the
-process, container, and directory even on failure.
+Use an ephemeral port, a temp data dir, and a throwaway database on the local
+Postgres server. Set `WORKBENCH_TEST_POSTGRES_URL` to a database where the
+current user can create and drop databases. Never reuse `.workbench`, a fixed
+port, or a shared database. Clean up the process, database, and directory even
+on failure.
 
 ```sh
 set -euo pipefail
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-verify.XXXXXX")
 DB=workbench-verify-$$
+BASE_DATABASE_URL="${WORKBENCH_TEST_POSTGRES_URL:-postgres://workbench@127.0.0.1:55433/workbench}"
+DATABASE_URL=$(python3 - "$BASE_DATABASE_URL" "$DB" <<'PY'
+from urllib.parse import urlsplit, urlunsplit
+import sys
+base, database = sys.argv[1:]
+url = urlsplit(base)
+print(urlunsplit((url.scheme, url.netloc, "/" + database, url.query, url.fragment)))
+PY
+)
 PID=
 EVENTS_PID=
 cleanup() {
   if [ -n "$EVENTS_PID" ]; then kill "$EVENTS_PID" 2>/dev/null || true; fi
   if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi
-  docker rm -f "$DB" >/dev/null 2>&1 || true
+  dropdb --if-exists --maintenance-db="$BASE_DATABASE_URL" "$DB" >/dev/null 2>&1 || true
   rm -rf "$DATA"
 }
 trap cleanup EXIT
-docker run -d --name "$DB" -p 127.0.0.1::5432 \
-  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench \
-  -e POSTGRES_DB=workbench postgres:17-alpine >/dev/null
-DB_PORT=$(docker port "$DB" 5432/tcp | head -1 | sed 's/.*://')
-for _ in $(seq 1 60); do
-  docker exec "$DB" psql -U workbench -d workbench -c 'SELECT 1' >/dev/null 2>&1 && break
-  sleep 0.5
-done
-DATABASE_URL="postgres://workbench:workbench@127.0.0.1:$DB_PORT/workbench"
+createdb --maintenance-db="$BASE_DATABASE_URL" "$DB"
 cargo build -p workbench-server
 WORKBENCH_ADDR=127.0.0.1:$PORT WORKBENCH_DATA_DIR="$DATA" \
 WORKBENCH_DATABASE_URL="$DATABASE_URL" \
@@ -178,7 +181,7 @@ MEMBER_TWO=verify-member-two
 DIRECTION_KEY=$(python3 -c 'import hashlib; print("question:direction:" + hashlib.sha256(b"direction:question:which menu layout? ".strip().lower()).hexdigest())')
 WORDING_ONE_KEY=$(python3 -c 'import hashlib; print("question:wording-drift:" + hashlib.sha256(b"wording-drift:question:use the shorter title?").hexdigest())')
 WORDING_TWO_KEY=$(python3 -c 'import hashlib; print("question:wording-drift:" + hashlib.sha256(b"wording-drift:question:keep the original heading?").hexdigest())')
-docker exec -i "$DB" psql -U workbench -d workbench \
+psql "$DATABASE_URL" \
   -v org_id="$ORG_ID" -v project_id="$PROJECT_ID" -v attempt_id="$ATTEMPT_ID" \
   -v direction_id="$DIRECTION_ID" -v wording_one_id="$WORDING_ONE_ID" \
   -v wording_two_id="$WORDING_TWO_ID" -v direction_key="$DIRECTION_KEY" \
@@ -222,7 +225,7 @@ curl -fsS "$INBOX_URL" | python3 -c 'import json,sys; d=json.load(sys.stdin); xs
 
 # A newer version appears changed through MCP. The following HTTP read must
 # still report it changed, proving that MCP did not mark it seen.
-docker exec "$DB" psql -U workbench -d workbench \
+psql "$DATABASE_URL" \
   -c "UPDATE work_items SET updated_at=clock_timestamp() WHERE id='$DIRECTION_ID'" >/dev/null
 curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
@@ -406,7 +409,112 @@ built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
 `POST /mcp` must answer `server/discover`, expose the same 64 tools, and read a project resource, and `/api/chat` must stream `[DONE]`
 with a model configured or return `503` without one.
 
-## 3. Auth smoke test
+## 3. Workflow gates smoke test
+
+This test uses a throwaway local Postgres database, data directory, and port. It
+enables the `spec` gate through the policy API, checks its MCP read, and answers
+two inbox decisions. The first attempt must deploy after `proceed`; the second
+must fail after `stop`.
+
+```sh
+set -euo pipefail
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-gates.XXXXXX")
+DB=workbench-gates-$$
+BASE_DATABASE_URL="${WORKBENCH_TEST_POSTGRES_URL:-postgres://workbench@127.0.0.1:55433/workbench}"
+DATABASE_URL=$(python3 - "$BASE_DATABASE_URL" "$DB" <<'PY'
+from urllib.parse import urlsplit, urlunsplit
+import sys
+base, database = sys.argv[1:]
+url = urlsplit(base)
+print(urlunsplit((url.scheme, url.netloc, "/" + database, url.query, url.fragment)))
+PY
+)
+PID=
+cleanup() {
+  if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi
+  dropdb --if-exists --maintenance-db="$BASE_DATABASE_URL" "$DB" >/dev/null 2>&1 || true
+  rm -rf "$DATA"
+}
+trap cleanup EXIT
+createdb --maintenance-db="$BASE_DATABASE_URL" "$DB"
+cargo build -p workbench-server
+WORKBENCH_ADDR=127.0.0.1:$PORT WORKBENCH_DATA_DIR="$DATA" \
+WORKBENCH_DATABASE_URL="$DATABASE_URL" \
+WORKBENCH_MODEL_BASE_URL="${WORKBENCH_MODEL_BASE_URL:-}" \
+WORKBENCH_MODEL="${WORKBENCH_MODEL:-}" \
+WORKBENCH_MODEL_API_KEY="${WORKBENCH_MODEL_API_KEY:-}" \
+  ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
+PID=$!
+READY=
+for _ in $(seq 1 100); do
+  if curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then READY=1; break; fi
+  sleep 0.1
+done
+[ "$READY" = 1 ] || { cat "$DATA/server.log"; exit 1; }
+BASE="http://127.0.0.1:$PORT"
+
+ORG=$(curl -fsS -X POST "$BASE/api/orgs" -H 'content-type: application/json' \
+  -d '{"name":"Gate Smoke Org"}')
+ORG_ID=$(printf '%s' "$ORG" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -fsS -X PATCH "$BASE/api/orgs/$ORG_ID/workflow-policy" \
+  -H 'content-type: application/json' \
+  -d '{"spec":{"enabled":true,"locked":false}}' \
+  | python3 -c 'import json,sys; assert json.load(sys.stdin)["spec"]["enabled"]'
+PROJECT=$(curl -fsS -X POST "$BASE/api/orgs/$ORG_ID/projects" \
+  -H 'content-type: application/json' -d '{"name":"Gate Smoke"}')
+PROJECT_ID=$(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+
+# The MCP HTTP transport requires mcp-name for tools/call.
+curl -fsS -X POST "$BASE/mcp" \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -H 'mcp-protocol-version: 2026-07-28' -H 'mcp-method: tools/call' \
+  -H 'mcp-name: get_workflow_gates' \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_workflow_gates\",\"arguments\":{\"project_id\":\"$PROJECT_ID\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}" \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; d=json.loads(r["content"][0]["text"]); assert d["spec"]["enabled"] and d["spec"]["org_enabled"], d'
+
+run_gate_attempt() {
+  verdict=$1
+  prompt=$2
+  attempt=$(curl -fsS -X POST "$BASE/api/projects/$PROJECT_ID/attempts" \
+    -H 'content-type: application/json' -d "{\"prompt\":\"$prompt\"}")
+  attempt_id=$(printf '%s' "$attempt" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+  stage=
+  for _ in $(seq 1 200); do
+    stage=$(curl -fsS "$BASE/api/attempts/$attempt_id" \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)["stage"])')
+    [ "$stage" = awaiting_spec ] && break
+    sleep 0.1
+  done
+  [ "$stage" = awaiting_spec ]
+  inbox=$(curl -fsS "$BASE/api/orgs/$ORG_ID/decision-inbox")
+  decision_id=$(printf '%s' "$inbox" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+xs=[x for group in d["groups"] for x in group["decisions"]]
+x=next(x for x in xs if sys.argv[1] in x["source_attempt_ids"] and "spec workflow gate" in x["question"])
+assert x["audience"] == "member" and x["answer_state"] == "open", x
+assert {o["value"] for o in x["options"]} == {"proceed", "stop"}, x
+print(x["id"])
+' "$attempt_id")
+  curl -fsS -X POST "$BASE/api/orgs/$ORG_ID/decisions/$decision_id/answer" \
+    -H 'content-type: application/json' -d "{\"answer\":\"$verdict\"}" \
+    | python3 -c 'import json,sys; assert json.load(sys.stdin)["answer"] == sys.argv[1]' "$verdict"
+  stage=
+  for _ in $(seq 1 300); do
+    stage=$(curl -fsS "$BASE/api/attempts/$attempt_id" \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)["stage"])')
+    case "$stage" in deployed|failed) break ;; esac
+    sleep 0.1
+  done
+  if [ "$verdict" = proceed ]; then [ "$stage" = deployed ]; else [ "$stage" = failed ]; fi
+}
+
+run_gate_attempt proceed 'gate proceed smoke'
+run_gate_attempt stop 'gate stop smoke'
+```
+
+## 4. Auth smoke test
 
 No live identity provider is needed: startup does not contact the issuer, so
 this exercises the middleware, stored-token lookup, and public routes.
@@ -478,7 +586,7 @@ curl -fsS -H 'authorization: Bearer smoke-token' -D - -o /dev/null "http://127.0
   | grep -qi '^cache-control: private, max-age=31536000, immutable'
 ```
 
-## 4. MCP smoke test
+## 5. MCP smoke test
 
 ```sh
 set -euo pipefail
@@ -648,7 +756,7 @@ size and `sha256:` digest, the skill directory must list `references/` as
 `inode/directory`, and an unknown skill must be `-32602`. MCP stdout must
 contain only JSON-RPC lines; the driver reads one line per request.
 
-## 5. Container smoke test (requires Docker)
+## 6. Container smoke test (requires Docker)
 
 ```sh
 set -euo pipefail
@@ -682,7 +790,7 @@ healthy, serve `/api/health`, and serve the built console shell. Create a
 project and submit an attempt as in step 2; the local bare-repository adapter
 needs no Forgejo variables.
 
-## 6. Deployment script
+## 7. Deployment script
 
 `python3 scripts/test_deploy_truenas.py` (step 1) covers the hive MCP deploy
 contract with a mock: initialize and session header, authorization, `apps`
@@ -692,7 +800,7 @@ validation. A live deploy needs `TRUENAS_API_KEY` and network access to
 `https://hive-mcp.58lab.org/mcp`; see `docs/deployment.md`. Do not run a live
 deploy as part of routine checks.
 
-## 7. Webhook smoke test
+## 8. Webhook smoke test
 
 Starts a throwaway Postgres container and server, signs a GitHub delivery, and
 checks storage, retry idempotency, a tampered signature, and trigger dispatch
@@ -826,7 +934,7 @@ print("webhooks OK")
 PY
 ```
 
-## 8. Telemetry relay smoke test
+## 9. Telemetry relay smoke test
 
 Starts a throwaway mock collector, a throwaway Postgres container, and a server
 pointed at the collector, on ports the OS picks.

@@ -48,11 +48,12 @@ client (web / HTTP / MCP / chat)
 ```
 
 An attempt moves `queued → specifying → generating → building → deploying → deployed`,
-or ends in `failed` with the error recorded. `deployed` and `failed` are
-terminal. Each transition appends a log line and updates `updated_at`, so any
-surface sees the same progress. `Factory` records the attempt as `deployed`
-before the deployment pointer is switched; content is never served before that
-point.
+or pauses at an enabled workflow gate in `awaiting_spec`, `awaiting_preview`,
+`awaiting_operator_review`, or `awaiting_promote`. A stopped gate or an error
+ends in `failed`. `deployed` and `failed` are terminal. Each transition appends
+a log line and updates `updated_at`, so any surface sees the same progress.
+`Factory` records the attempt as `deployed` before the deployment pointer is
+switched; content is never served before that point.
 
 Queue membership is the attempt row itself: a worker claims the oldest `queued`
 attempt whose project has nothing running, with `FOR UPDATE SKIP LOCKED`, and the
@@ -60,9 +61,10 @@ claim moves it to `specifying` in the same statement. A partial unique index
 enforces one running attempt per project, so the invariant holds with any number
 of workers or processes. Attempts on one project run one at a time in submission
 order; attempts on different projects share a pool bounded by
-`WORKBENCH_CONCURRENCY`. A queued attempt survives a restart and runs when
-dispatch starts; only an attempt interrupted mid-stage is marked `failed`. See
-_Startup and recovery_.
+`WORKBENCH_CONCURRENCY`. Queued attempts survive a restart and run when
+dispatch starts. Gate waits also survive and keep their project reserved;
+answers queue the attempt to continue from its saved checkpoint. An attempt
+interrupted during active work is marked `failed`. See _Startup and recovery_.
 
 `specifying` reads the immutable `discovery_revision` pinned when the attempt
 was created. It renders that snapshot into the Product intent section, asks the
@@ -72,6 +74,35 @@ was created. It renders that snapshot into the Product intent section, asks the
 The pipeline lives in `workbench-core::Factory`; surfaces never call adapters
 directly. That is what makes the standard path enforceable: adding a new
 surface cannot skip stages.
+
+### Workflow gates
+
+Each organization starts with `spec`, `preview`, `operator-review`, and
+`promote` disabled and unlocked. Owners and admins can update organization
+policy with `GET/PATCH /api/orgs/:org_id/workflow-policy`. Each policy entry has
+`enabled` and `locked` booleans. Any member can set an unlocked project override
+with `GET/PATCH /api/projects/:id/workflow-gates`; send a boolean to set an
+override or `null` to inherit the organization value. A locked organization
+setting wins over the project override. Reads include the organization value,
+lock, project override, and effective `enabled` value.
+
+The gates run in the order `spec`, `preview`, `operator-review`, `promote`.
+`spec` pauses after `SPEC.md` is committed and before generation. The other
+gates pause after the candidate is staged and before activation. Each pause
+creates a blocking `direction` decision with `proceed` and `stop` options in
+the existing decision inbox. Any organization member can answer member-audience
+gates. Only an admin or owner can answer `operator-review`, whose audience is
+`operator`. Answers use `POST /api/orgs/:org_id/decisions/:decision_id/answer`
+with `{"answer":"proceed"}` or `{"answer":"stop"}`. `proceed` queues the
+attempt from its saved checkpoint. `stop` fails it with a gate-stop reason.
+
+The `preview` gate identifies the staged attempt and deployment adapter, but
+does not provide a preview URL. The current deployer has no separate preview
+runtime; a preview URL is planned with `oci-build-and-deploy`.
+
+Gate waits and their checkpoints persist across restarts. An answer resumes
+without repeating completed generation, build, or staging work. Attempts
+interrupted during active stages still fail during startup recovery.
 
 ## Domain model
 
@@ -358,9 +389,10 @@ change there; no surface or pipeline code moves.
    the schema under an advisory lock unless the `workbench_schema` version
    marker is already current (then no DDL runs), and subscribe to the queue's
    notification channel.
-2. Mark every attempt in `generating`, `building`, or `deploying` `failed` with
-   "attempt interrupted by restart" and append a log line; `queued` attempts
-   stay queued, and terminal attempts are untouched.
+2. Mark every attempt in `specifying`, `generating`, `building`, or `deploying`
+   `failed` with "attempt interrupted by restart" and append a log line. Keep
+   `queued` and `awaiting_*` attempts, including their gate checkpoints.
+   Terminal attempts are untouched.
 3. Point each live project's `current` at its newest `deployed` attempt, or
    delete the pointer when there is none. Soft-deleted projects are left alone.
 4. Prune expired auth sessions when authentication is enabled.
@@ -490,8 +522,12 @@ and write every project. That remains on the roadmap.
 | POST   | `/api/projects/:id/work-items/:item_id/start`                      | Start a linked attempt.                              |
 | GET    | `/api/orgs/:org_id/decision-inbox`                                  | Open decisions and decisions answered since the member's last look; marks returned versions seen. |
 | GET    | `/api/orgs/:org_id/decisions/:decision_id/history`                  | Decision detail and append-only answer events.      |
-| POST   | `/api/orgs/:org_id/decisions/:decision_id/answer`                   | Answer one open member-audience decision.            |
+| POST   | `/api/orgs/:org_id/decisions/:decision_id/answer`                   | Answer one authorized open decision, including a workflow gate. |
 | POST   | `/api/orgs/:org_id/decision-answers`                                | Approve wording drift or acknowledge defaults in one homogeneous batch of up to 50. |
+| GET    | `/api/orgs/:org_id/workflow-policy`                                 | Read the organization's enabled and locked values for each gate. |
+| PATCH  | `/api/orgs/:org_id/workflow-policy`                                 | Update policy with a gate key and `{ "enabled": true, "locked": false }`; keys include `operator-review`. |
+| GET    | `/api/projects/:id/workflow-gates`                                  | Read policy, project overrides, locks, and effective values. |
+| PATCH  | `/api/projects/:id/workflow-gates`                                  | Set boolean overrides or clear one with `null`, for example `{ "preview": null }`. |
 | POST   | `/api/workspaces`                                                  | `{ thread_id }` → `201` open workspace.              |
 | DELETE | `/api/workspaces/:id`                                              | Close a workspace and remove its checkout.           |
 | GET    | `/api/workspaces/:id/files?path=`                                  | List files under a relative path.                    |
@@ -653,7 +689,8 @@ agents.
 
 ### MCP (stdio and HTTP)
 
-Tools (generated from the operation registry, plus `wait_for_attempt`):
+The MCP surface exposes 64 tools, generated from the operation registry plus
+`wait_for_attempt`:
 
 | Tool                    | Arguments                                              | Result                                                                |
 | ----------------------- | ------------------------------------------------------ | --------------------------------------------------------------------- |
@@ -666,6 +703,7 @@ Tools (generated from the operation registry, plus `wait_for_attempt`):
 | `submit_attempt`        | `project_id`, `prompt`                                 | Queued attempt JSON.                                                  |
 | `list_attempts`         | `id` (project)                                         | Attempt array, newest first.                                          |
 | `get_attempt`           | `id` (attempt)                                         | Attempt JSON with stage/logs.                                         |
+| `get_workflow_gates`    | `project_id`                                           | Org policy, project overrides, locks, and effective gate settings.    |
 | `wait_for_attempt`      | `id`, `timeout_ms?`                                    | Attempt when terminal or the timeout elapses (default 60s, max 300s). |
 | `get_overview`          | —                                                      | Live project summaries with stage counts and attention.               |
 | `get_board`             | `id` (project)                                         | Ordered stages, items, and latest attempts.                           |
@@ -755,11 +793,12 @@ external agents is immediately available in the console. The server supports
 protocol revision `2026-07-28` only; `server/discover` reports it and legacy
 `initialize` handshakes are refused.
 
-MCP exposes the read-only `get_decision_inbox` and `get_decision_history`
-tools. An inbox read through MCP never marks a member's decisions seen. Single
-and bulk answers are HTTP-only. Any organization member can answer a
-`member`-audience decision; other audiences cannot be answered through these
-member operations. Bulk answers contain one decision kind: approve
+MCP exposes the read-only `get_decision_inbox`, `get_decision_history`, and
+`get_workflow_gates` tools. An inbox read through MCP never marks a member's
+decisions seen. Policy updates and single or bulk answers are HTTP-only. Any
+organization member can answer a `member`-audience decision. An `operator`
+decision can be answered only by an org admin or owner. Bulk answers contain
+one decision kind: approve
 `wording-drift` decisions or acknowledge `default-applied` decisions. A batch
 contains at most 50 decisions.
 
