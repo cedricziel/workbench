@@ -26,9 +26,9 @@ Each implementation group is a separate reviewable PR, expected to stay below ro
 
 ## 4. MCP read tools (PR 4)
 
-- [ ] 4.1 Add `get_decision_inbox` and `get_decision_history` through the shared operation registry with transport actor context and matching schemas.
-- [ ] 4.2 Keep filing on the attempt-result path and keep single/bulk answer operations HTTP-only.
-- [ ] 4.3 Verify the exact registry-derived inventory, tool metadata, cross-transport parity, and foreign-org behavior.
+- [x] 4.1 Add `get_decision_inbox` and `get_decision_history` through the shared operation registry with transport actor context and matching schemas.
+- [x] 4.2 Keep filing on the attempt-result path and keep single/bulk answer operations HTTP-only.
+- [x] 4.3 Verify the exact registry-derived inventory, tool metadata, cross-transport parity, and foreign-org behavior.
 
 ## 5. Console inbox and board cards (PR 5)
 
