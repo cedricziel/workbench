@@ -4,8 +4,8 @@ use crate::domain::{
     BoardStageId, ChatRole, CodeWorkspace, CodeWorkspaceId, CodeWorkspaceStatus, Counts,
     Deployment, LogLine, MessageStatus, NewThreadMessage, Origin, Overview, Persona,
     PersonaVersion, Priority, Project, ProjectId, ProjectOverview, RepositoryOrigin, RosterEntry,
-    Stage, StageCount, Thread, ThreadDetail, ThreadId, ThreadMessage, WorkItem, WorkItemDetail,
-    WorkItemId,
+    Stage, StageCount, Thread, ThreadDetail, ThreadId, ThreadMessage, WorkItem, WorkItemDecision,
+    WorkItemDetail, WorkItemId,
 };
 use crate::ports::{BoardStore, ConversationStore, Store};
 use crate::{Error, Result};
@@ -25,7 +25,9 @@ use uuid::Uuid;
 mod decisions;
 mod discovery;
 mod tenancy;
-pub use decisions::{DecisionAnswerEvent, DecisionDraft, DecisionHistory, StoredDecision};
+pub use decisions::{
+    DecisionAnswerEvent, DecisionDraft, DecisionHistory, FileDecisionResult, StoredDecision,
+};
 pub use discovery::DiscoveryBatchOperation;
 
 /// Serializes schema creation across processes starting at the same time.
@@ -139,7 +141,8 @@ CREATE TABLE IF NOT EXISTS work_items (
   updated_at     timestamptz NOT NULL,
   UNIQUE (project_id, id),
   FOREIGN KEY (project_id, board_stage_id) REFERENCES board_stages(project_id, id),
-  FOREIGN KEY (project_id, previous_decision_id) REFERENCES work_items(project_id, id),
+  CONSTRAINT work_items_previous_decision_fk
+    FOREIGN KEY (project_id, previous_decision_id) REFERENCES work_items(project_id, id),
   CHECK ((kind = 'work' AND decision_kind IS NULL AND question IS NULL AND options IS NULL
           AND default_applied IS NULL AND blocking IS NULL AND audience IS NULL
           AND answer_state IS NULL AND answer IS NULL AND answered_by IS NULL
@@ -150,11 +153,40 @@ CREATE TABLE IF NOT EXISTS work_items (
           AND length(btrim(question)) > 0 AND length(btrim(dedupe_key)) > 0
           AND jsonb_typeof(options) = 'array'
           AND ((answer_state = 'open' AND answer IS NULL AND answered_by IS NULL AND answered_at IS NULL)
-            OR (answer_state = 'answered' AND answer IS NOT NULL AND answered_by IS NOT NULL AND answered_at IS NOT NULL))))
+            OR (answer_state = 'answered' AND answer IS NOT NULL AND length(btrim(answer)) > 0
+                AND answered_by IS NOT NULL AND answered_at IS NOT NULL))))
 );
 
+ALTER TABLE work_items
+  ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'work',
+  ADD COLUMN IF NOT EXISTS decision_kind text,
+  ADD COLUMN IF NOT EXISTS question text,
+  ADD COLUMN IF NOT EXISTS options jsonb,
+  ADD COLUMN IF NOT EXISTS default_applied text,
+  ADD COLUMN IF NOT EXISTS blocking text,
+  ADD COLUMN IF NOT EXISTS audience text,
+  ADD COLUMN IF NOT EXISTS answer_state text,
+  ADD COLUMN IF NOT EXISTS answer text,
+  ADD COLUMN IF NOT EXISTS answered_by text,
+  ADD COLUMN IF NOT EXISTS answered_at timestamptz,
+  ADD COLUMN IF NOT EXISTS dedupe_key text,
+  ADD COLUMN IF NOT EXISTS previous_decision_id uuid;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'work_items_previous_decision_fk'
+      AND conrelid = 'work_items'::regclass
+  ) THEN
+    ALTER TABLE work_items ADD CONSTRAINT work_items_previous_decision_fk
+      FOREIGN KEY (project_id, previous_decision_id) REFERENCES work_items(project_id, id);
+  END IF;
+END $$;
+
+DROP INDEX IF EXISTS work_items_open_decision_subject;
 CREATE UNIQUE INDEX IF NOT EXISTS work_items_open_decision_subject
-  ON work_items(project_id, dedupe_key) WHERE kind = 'decision' AND answer_state = 'open';
+  ON work_items(project_id, decision_kind, dedupe_key)
+  WHERE kind = 'decision' AND answer_state = 'open';
 
 CREATE TABLE IF NOT EXISTS decision_affected_work_items (
   project_id          uuid NOT NULL,
@@ -245,7 +277,7 @@ CREATE TABLE IF NOT EXISTS decision_answer_events (
   project_id  uuid NOT NULL,
   decision_id uuid NOT NULL,
   subject     text NOT NULL,
-  answer      text NOT NULL,
+  answer      text NOT NULL CHECK (length(btrim(answer)) > 0),
   resulting_work_item_ids uuid[] NOT NULL DEFAULT '{}',
   created_at  timestamptz NOT NULL,
   FOREIGN KEY (org_id, project_id) REFERENCES projects(org_id, id),
@@ -267,6 +299,10 @@ DROP TRIGGER IF EXISTS decision_answer_events_append_only ON decision_answer_eve
 CREATE TRIGGER decision_answer_events_append_only
   BEFORE UPDATE OR DELETE ON decision_answer_events
   FOR EACH ROW EXECUTE FUNCTION reject_decision_event_mutation();
+DROP TRIGGER IF EXISTS decision_answer_events_no_truncate ON decision_answer_events;
+CREATE TRIGGER decision_answer_events_no_truncate
+  BEFORE TRUNCATE ON decision_answer_events
+  FOR EACH STATEMENT EXECUTE FUNCTION reject_decision_event_mutation();
 
 CREATE TABLE IF NOT EXISTS invites (
   id          uuid PRIMARY KEY,
@@ -1407,6 +1443,20 @@ impl BoardStore for PostgresStore {
         let Some(current) = stages.iter().position(|row| row.id == stage.id) else {
             return Err(Error::BoardStageNotFound(stage.id));
         };
+        if stage.auto_start {
+            let decisions: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM work_items WHERE board_stage_id=$1 AND kind='decision'",
+            )
+            .bind(stage.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if decisions > 0 {
+                return Err(Error::Conflict(
+                    "a stage containing decisions cannot enable auto-start".into(),
+                ));
+            }
+        }
         validate_route(&stages, stage.id, stage.on_success_stage_id)?;
         let mut ids: Vec<BoardStageId> = stages.iter().map(|row| row.id).collect();
         ids.remove(current);
@@ -1477,7 +1527,10 @@ impl BoardStore for PostgresStore {
         let stages = self.list_stages(project).await?;
         let item_rows = sqlx::query(
             "SELECT id, project_id, board_stage_id, title, description, priority,
-                    labels, assignee, position, retry_count, created_at, updated_at
+                    labels, assignee, position, retry_count, kind, decision_kind, question,
+                    options, default_applied, blocking, audience, answer_state, answer,
+                    answered_by, answered_at, dedupe_key, previous_decision_id,
+                    created_at, updated_at
              FROM work_items WHERE project_id = $1
              ORDER BY board_stage_id, position, seq",
         )
@@ -1544,7 +1597,10 @@ impl BoardStore for PostgresStore {
     ) -> Result<Option<WorkItemDetail>> {
         let row = sqlx::query(
             "SELECT id, project_id, board_stage_id, title, description, priority,
-                    labels, assignee, position, retry_count, created_at, updated_at
+                    labels, assignee, position, retry_count, kind, decision_kind, question,
+                    options, default_applied, blocking, audience, answer_state, answer,
+                    answered_by, answered_at, dedupe_key, previous_decision_id,
+                    created_at, updated_at
              FROM work_items WHERE id = $1 AND project_id = $2",
         )
         .bind(item)
@@ -1645,7 +1701,7 @@ impl BoardStore for PostgresStore {
     async fn delete_work_item(&self, project: ProjectId, item: WorkItemId) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query(
-            "SELECT board_stage_id FROM work_items
+            "SELECT board_stage_id, kind FROM work_items
              WHERE id = $1 AND project_id = $2 FOR UPDATE",
         )
         .bind(item)
@@ -1657,6 +1713,22 @@ impl BoardStore for PostgresStore {
             return Err(Error::WorkItemNotFound(item));
         };
         let stage: BoardStageId = row.try_get("board_stage_id").map_err(db_err)?;
+        let kind: String = row.try_get("kind").map_err(db_err)?;
+        if kind == "decision" {
+            let references: i64 = sqlx::query_scalar(
+                "SELECT (SELECT COUNT(*) FROM decision_answer_events WHERE decision_id=$1)
+                     + (SELECT COUNT(*) FROM work_items WHERE previous_decision_id=$1)",
+            )
+            .bind(item)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if references > 0 {
+                return Err(Error::Conflict(
+                    "decision with answer history or recurrence links cannot be deleted".into(),
+                ));
+            }
+        }
         let active: Option<Uuid> = sqlx::query_scalar(
             "SELECT id FROM attempts
              WHERE work_item_id = $1
@@ -1677,7 +1749,12 @@ impl BoardStore for PostgresStore {
             .bind(project)
             .execute(&mut *tx)
             .await
-            .map_err(db_err)?;
+            .map_err(|error| match &error {
+                sqlx::Error::Database(database) if database.code().as_deref() == Some("23503") => {
+                    Error::Conflict("work item is referenced by decision history".into())
+                }
+                _ => db_err(error),
+            })?;
         let ids: Vec<WorkItemId> = lock_item_ids(&mut tx, stage)
             .await?
             .into_iter()
@@ -1698,7 +1775,10 @@ impl BoardStore for PostgresStore {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query(
             "SELECT id, project_id, board_stage_id, title, description, priority,
-                    labels, assignee, position, retry_count, created_at, updated_at
+                    labels, assignee, position, retry_count, kind, decision_kind, question,
+                    options, default_applied, blocking, audience, answer_state, answer,
+                    answered_by, answered_at, dedupe_key, previous_decision_id,
+                    created_at, updated_at
              FROM work_items WHERE id = $1 AND project_id = $2 FOR UPDATE",
         )
         .bind(item)
@@ -1710,15 +1790,21 @@ impl BoardStore for PostgresStore {
             return Err(Error::WorkItemNotFound(item));
         };
         let mut moved = work_item_from_row(&row)?;
-        let target =
-            sqlx::query("SELECT id FROM board_stages WHERE id = $1 AND project_id = $2 FOR UPDATE")
-                .bind(stage)
-                .bind(project)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_err)?;
-        if target.is_none() {
+        let target = sqlx::query(
+            "SELECT id, auto_start FROM board_stages WHERE id = $1 AND project_id = $2 FOR UPDATE",
+        )
+        .bind(stage)
+        .bind(project)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(target) = target else {
             return Err(Error::BoardStageNotFound(stage));
+        };
+        if moved.decision.is_some() && target.try_get::<bool, _>("auto_start").map_err(db_err)? {
+            return Err(Error::Conflict(
+                "decisions cannot be moved into an auto-start stage".into(),
+            ));
         }
         let source = moved.board_stage_id;
         let mut source_ids = lock_item_ids(&mut tx, source).await?;
@@ -1992,6 +2078,27 @@ fn stage_from_row(row: &PgRow) -> Result<BoardStage> {
 
 fn work_item_from_row(row: &PgRow) -> Result<WorkItem> {
     let priority: String = row.try_get("priority").map_err(db_err)?;
+    let kind: String = row.try_get("kind").map_err(db_err)?;
+    let decision = if kind == "decision" {
+        let options: Option<Json<Vec<serde_json::Value>>> =
+            row.try_get("options").map_err(db_err)?;
+        Some(WorkItemDecision {
+            kind: row.try_get("decision_kind").map_err(db_err)?,
+            question: row.try_get("question").map_err(db_err)?,
+            options: options.map(|value| value.0).unwrap_or_default(),
+            default_applied: row.try_get("default_applied").map_err(db_err)?,
+            blocking: row.try_get("blocking").map_err(db_err)?,
+            audience: row.try_get("audience").map_err(db_err)?,
+            answer_state: row.try_get("answer_state").map_err(db_err)?,
+            answer: row.try_get("answer").map_err(db_err)?,
+            answered_by: row.try_get("answered_by").map_err(db_err)?,
+            answered_at: row.try_get("answered_at").map_err(db_err)?,
+            dedupe_key: row.try_get("dedupe_key").map_err(db_err)?,
+            previous_decision_id: row.try_get("previous_decision_id").map_err(db_err)?,
+        })
+    } else {
+        None
+    };
     Ok(WorkItem {
         id: row.try_get("id").map_err(db_err)?,
         project_id: row.try_get("project_id").map_err(db_err)?,
@@ -2004,6 +2111,7 @@ fn work_item_from_row(row: &PgRow) -> Result<WorkItem> {
         assignee: row.try_get("assignee").map_err(db_err)?,
         position: row.try_get("position").map_err(db_err)?,
         retry_count: row.try_get("retry_count").map_err(db_err)?,
+        decision,
         created_at: row.try_get("created_at").map_err(db_err)?,
         updated_at: row.try_get("updated_at").map_err(db_err)?,
     })
@@ -3676,6 +3784,33 @@ mod tests {
         assert!(marker_versions(upgraded.pool())
             .await
             .contains(&SCHEMA_VERSION));
+
+        sqlx::query(
+            "ALTER TABLE work_items DROP COLUMN kind CASCADE,
+             DROP COLUMN decision_kind CASCADE, DROP COLUMN question CASCADE,
+             DROP COLUMN options CASCADE, DROP COLUMN default_applied CASCADE,
+             DROP COLUMN blocking CASCADE, DROP COLUMN audience CASCADE,
+             DROP COLUMN answer_state CASCADE, DROP COLUMN answer CASCADE,
+             DROP COLUMN answered_by CASCADE, DROP COLUMN answered_at CASCADE,
+             DROP COLUMN dedupe_key CASCADE, DROP COLUMN previous_decision_id CASCADE",
+        )
+        .execute(upgraded.pool())
+        .await
+        .unwrap();
+        sqlx::query("UPDATE workbench_schema SET version=6")
+            .execute(upgraded.pool())
+            .await
+            .unwrap();
+        let migrated = PostgresStore::connect(db.url()).await.unwrap();
+        let has_kind: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+             WHERE table_name='work_items' AND column_name='kind')",
+        )
+        .fetch_one(migrated.pool())
+        .await
+        .unwrap();
+        assert!(has_kind);
+        assert_eq!(marker_versions(migrated.pool()).await, vec![SCHEMA_VERSION]);
     }
 
     #[tokio::test]
