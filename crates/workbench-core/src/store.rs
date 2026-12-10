@@ -22,8 +22,10 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod decisions;
 mod discovery;
 mod tenancy;
+pub use decisions::{DecisionAnswerEvent, DecisionDraft, DecisionHistory, StoredDecision};
 pub use discovery::DiscoveryBatchOperation;
 
 /// Serializes schema creation across processes starting at the same time.
@@ -31,7 +33,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -75,7 +77,8 @@ CREATE TABLE IF NOT EXISTS projects (
   url            text NOT NULL,
   created_at     timestamptz NOT NULL,
   updated_at     timestamptz NOT NULL,
-  deleted_at     timestamptz
+  deleted_at     timestamptz,
+  UNIQUE (org_id, id)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS projects_org_slug_key
@@ -112,6 +115,7 @@ CREATE TABLE IF NOT EXISTS work_items (
   project_id     uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   board_stage_id uuid NOT NULL,
   title          text NOT NULL,
+  kind           text NOT NULL DEFAULT 'work' CHECK (kind IN ('work', 'decision')),
   description    text NOT NULL DEFAULT '',
   priority       text NOT NULL DEFAULT 'normal'
                  CHECK (priority IN ('low', 'normal', 'high', 'urgent')),
@@ -119,10 +123,46 @@ CREATE TABLE IF NOT EXISTS work_items (
   assignee       text,
   position       integer NOT NULL,
   retry_count    integer NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+  decision_kind  text CHECK (decision_kind IN ('direction', 'wording-drift', 'default-applied', 'spec-mismatch')),
+  question       text,
+  options        jsonb,
+  default_applied text,
+  blocking       text,
+  audience       text CHECK (audience IN ('member', 'end-customer', 'operator')),
+  answer_state   text CHECK (answer_state IN ('open', 'answered')),
+  answer         text,
+  answered_by    text,
+  answered_at    timestamptz,
+  dedupe_key     text,
+  previous_decision_id uuid,
   created_at     timestamptz NOT NULL,
   updated_at     timestamptz NOT NULL,
   UNIQUE (project_id, id),
-  FOREIGN KEY (project_id, board_stage_id) REFERENCES board_stages(project_id, id)
+  FOREIGN KEY (project_id, board_stage_id) REFERENCES board_stages(project_id, id),
+  FOREIGN KEY (project_id, previous_decision_id) REFERENCES work_items(project_id, id),
+  CHECK ((kind = 'work' AND decision_kind IS NULL AND question IS NULL AND options IS NULL
+          AND default_applied IS NULL AND blocking IS NULL AND audience IS NULL
+          AND answer_state IS NULL AND answer IS NULL AND answered_by IS NULL
+          AND answered_at IS NULL AND dedupe_key IS NULL AND previous_decision_id IS NULL)
+      OR (kind = 'decision' AND decision_kind IS NOT NULL AND question IS NOT NULL
+          AND options IS NOT NULL AND blocking IS NOT NULL AND audience IS NOT NULL
+          AND answer_state IS NOT NULL AND dedupe_key IS NOT NULL
+          AND length(btrim(question)) > 0 AND length(btrim(dedupe_key)) > 0
+          AND jsonb_typeof(options) = 'array'
+          AND ((answer_state = 'open' AND answer IS NULL AND answered_by IS NULL AND answered_at IS NULL)
+            OR (answer_state = 'answered' AND answer IS NOT NULL AND answered_by IS NOT NULL AND answered_at IS NOT NULL))))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS work_items_open_decision_subject
+  ON work_items(project_id, dedupe_key) WHERE kind = 'decision' AND answer_state = 'open';
+
+CREATE TABLE IF NOT EXISTS decision_affected_work_items (
+  project_id          uuid NOT NULL,
+  decision_id         uuid NOT NULL,
+  affected_work_item_id uuid NOT NULL,
+  PRIMARY KEY (project_id, decision_id, affected_work_item_id),
+  FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id, affected_work_item_id) REFERENCES work_items(project_id, id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -140,10 +180,22 @@ CREATE TABLE IF NOT EXISTS attempts (
   discovery_revision bigint NOT NULL,
   created_at      timestamptz NOT NULL,
   updated_at      timestamptz NOT NULL,
+  UNIQUE (project_id, id),
   FOREIGN KEY (project_id, work_item_id) REFERENCES work_items(project_id, id)
     ON DELETE SET NULL (work_item_id),
   FOREIGN KEY (project_id, origin_stage_id) REFERENCES board_stages(project_id, id)
     ON DELETE SET NULL (origin_stage_id)
+);
+
+CREATE TABLE IF NOT EXISTS decision_evidence (
+  seq         bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  project_id  uuid NOT NULL,
+  decision_id uuid NOT NULL,
+  attempt_id  uuid NOT NULL,
+  evidence    jsonb NOT NULL,
+  created_at  timestamptz NOT NULL,
+  FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id, attempt_id) REFERENCES attempts(project_id, id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS threads (
@@ -185,6 +237,36 @@ CREATE TABLE IF NOT EXISTS memberships (
   created_at timestamptz NOT NULL,
   PRIMARY KEY (org_id, subject)
 );
+
+CREATE TABLE IF NOT EXISTS decision_answer_events (
+  seq         bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
+  id          uuid PRIMARY KEY,
+  org_id      uuid NOT NULL,
+  project_id  uuid NOT NULL,
+  decision_id uuid NOT NULL,
+  subject     text NOT NULL,
+  answer      text NOT NULL,
+  resulting_work_item_ids uuid[] NOT NULL DEFAULT '{}',
+  created_at  timestamptz NOT NULL,
+  FOREIGN KEY (org_id, project_id) REFERENCES projects(org_id, id),
+  FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id)
+);
+
+CREATE TABLE IF NOT EXISTS decision_inbox_cursors (
+  org_id       uuid NOT NULL,
+  subject      text NOT NULL,
+  last_seen_at timestamptz NOT NULL,
+  PRIMARY KEY (org_id, subject),
+  FOREIGN KEY (org_id, subject) REFERENCES memberships(org_id, subject) ON DELETE CASCADE
+);
+
+CREATE OR REPLACE FUNCTION reject_decision_event_mutation() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'decision answer events are append-only'; END $$;
+
+DROP TRIGGER IF EXISTS decision_answer_events_append_only ON decision_answer_events;
+CREATE TRIGGER decision_answer_events_append_only
+  BEFORE UPDATE OR DELETE ON decision_answer_events
+  FOR EACH ROW EXECUTE FUNCTION reject_decision_event_mutation();
 
 CREATE TABLE IF NOT EXISTS invites (
   id          uuid PRIMARY KEY,
