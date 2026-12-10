@@ -749,12 +749,15 @@ mod tests {
 
         let mut other_project = draft(&fixture, "scenario:recurs");
         other_project.project_id = fixture.foreign_project;
-        other_project.board_stage_id =
-            sqlx::query_scalar("SELECT id FROM board_stages WHERE project_id=$1")
-                .bind(fixture.foreign_project)
-                .fetch_one(&fixture.store.pool)
-                .await
-                .unwrap();
+        other_project.board_stage_id = sqlx::query_scalar(
+            "INSERT INTO board_stages (id, project_id, name, position, created_at, updated_at)
+                 VALUES ($1, $2, 'Backlog', 0, now(), now()) RETURNING id",
+        )
+        .bind(Uuid::new_v4())
+        .bind(fixture.foreign_project)
+        .fetch_one(&fixture.store.pool)
+        .await
+        .unwrap();
         other_project.attempt_id = fixture.foreign_attempt;
         let separate = fixture.store.file_decision(&other_project).await.unwrap();
         assert_ne!(separate.decision.id, recurring.decision.id);
