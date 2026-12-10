@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Board } from "./board";
+import type { Board, BoardItem } from "./board";
 import { BoardPage } from "./BoardPage";
 import { LiveStateContext, type LiveContextValue } from "./live";
 import { ShellContext } from "./shell";
@@ -138,6 +138,46 @@ describe("BoardPage", () => {
     expect(screen.getByText("No attempts yet.")).toBeInTheDocument();
   });
 
+  it("keeps decision cards out of auto-start moves", async () => {
+    const decisionCard: BoardItem = {
+      ...board.stages[0].items[0],
+      id: "decision-1",
+      title: "Choose a sign-in method",
+      decision: {
+        kind: "direction",
+        question: "Choose a sign-in method",
+        options: [],
+        default_applied: null,
+        blocking: "blocks-work",
+        audience: "member",
+        answer_state: "open",
+        answer: null,
+        answered_by: null,
+        answered_at: null,
+        dedupe_key: "decision-key",
+        previous_decision_id: null,
+      },
+    };
+    vi.mocked(getBoard).mockResolvedValueOnce({
+      ...board,
+      stages: board.stages.map((stage, index) =>
+        index === 0 ? { ...stage, items: [decisionCard] } : stage,
+      ),
+    });
+    vi.mocked(getWorkItem).mockResolvedValueOnce({
+      ...decisionCard,
+      attempts: [],
+    });
+    renderBoard();
+    const card = await screen.findByText("Choose a sign-in method");
+    expect(card.closest("article")).toHaveAttribute("draggable", "false");
+    fireEvent.click(card);
+    const stagePicker = await screen.findByRole("combobox", {
+      name: "Move to stage",
+    });
+    expect(stagePicker.querySelector("option[value='progress']")).toBeNull();
+  });
+
   it("filters cards by label", async () => {
     renderBoard();
     await screen.findByText("Write docs");
@@ -146,5 +186,44 @@ describe("BoardPage", () => {
     });
     expect(screen.queryByText("Write docs")).not.toBeInTheDocument();
     expect(screen.getByText("Backlog")).toBeInTheDocument();
+  });
+
+  it("marks decision cards and does not offer a start action", async () => {
+    const decisionBoard = structuredClone(board);
+    decisionBoard.stages[0].items.push({
+      ...board.stages[0].items[0],
+      id: "decision-1",
+      title: "Pick a login method",
+      decision: {
+        kind: "direction",
+        question: "Pick a login method",
+        options: [{ value: "email", label: "Email" }],
+        default_applied: null,
+        blocking: "blocks-work",
+        audience: "member",
+        answer_state: "open",
+        answer: null,
+        answered_by: null,
+        answered_at: null,
+        dedupe_key: "key",
+        previous_decision_id: null,
+      },
+    });
+    vi.mocked(getBoard).mockResolvedValue(decisionBoard);
+    vi.mocked(getWorkItem).mockImplementation(async (_projectId, itemId) => ({
+      ...(itemId === "decision-1"
+        ? decisionBoard.stages[0].items[1]
+        : decisionBoard.stages[0].items[0]),
+      attempts: [],
+    }));
+    renderBoard();
+    expect(await screen.findByText("Decision · direction")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Pick a login method"));
+    expect(
+      await screen.findByText("Decision cards cannot be started."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "start" }),
+    ).not.toBeInTheDocument();
   });
 });

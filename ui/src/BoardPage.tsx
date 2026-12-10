@@ -34,7 +34,7 @@ const PRIORITIES: Priority[] = ["low", "normal", "high", "urgent"];
 function isActive(attempt: Attempt | null | undefined): boolean {
   return Boolean(
     attempt &&
-    ["queued", "generating", "building", "deploying"].includes(attempt.stage),
+      ["queued", "generating", "building", "deploying"].includes(attempt.stage),
   );
 }
 
@@ -52,7 +52,15 @@ function updateLatest(board: Board, attempt: Attempt): Board {
   };
 }
 
-export function BoardPage() {
+export function BoardPage({
+  focusItemId,
+  onFocused,
+  onOpenDecision,
+}: {
+  focusItemId?: string | null;
+  onFocused?: () => void;
+  onOpenDecision?: (decisionId: string) => void;
+} = {}) {
   const { projectId, projects, selectProject } = useShell();
   const { subscribe } = useLiveProjects();
   const [board, setBoard] = useState<Board | null>(null);
@@ -63,6 +71,13 @@ export function BoardPage() {
   const [assigneeFilter, setAssigneeFilter] = useState("");
 
   const project = projects.find((item) => item.id === projectId);
+  const openItem = useCallback(
+    (item: BoardItem) => {
+      if (item.decision && onOpenDecision) onOpenDecision(item.id);
+      else setSelected(item.id);
+    },
+    [onOpenDecision],
+  );
 
   const load = useCallback(async () => {
     if (!projectId) {
@@ -85,6 +100,12 @@ export function BoardPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!focusItemId) return;
+    setSelected(focusItemId);
+    onFocused?.();
+  }, [focusItemId, onFocused]);
 
   useEffect(
     () =>
@@ -204,9 +225,15 @@ export function BoardPage() {
               projectId={projectId}
               stage={stage}
               stages={filtered.stages}
+              decisionIds={new Set(
+                (board?.stages ?? [])
+                  .flatMap((column) => column.items)
+                  .filter((item) => item.decision)
+                  .map((item) => item.id),
+              )}
               index={index}
               onChanged={() => void load()}
-              onOpen={setSelected}
+              onOpen={openItem}
             />
           ))}
           <div className="board-add-stage">
@@ -224,6 +251,7 @@ export function BoardPage() {
           subscribe={subscribe}
           onClose={() => setSelected(null)}
           onChanged={() => void load()}
+          onOpenDecision={onOpenDecision}
         />
       ) : null}
     </div>
@@ -234,6 +262,7 @@ function StageColumn({
   projectId,
   stage,
   stages,
+  decisionIds,
   index,
   onChanged,
   onOpen,
@@ -241,9 +270,10 @@ function StageColumn({
   projectId: string;
   stage: BoardStageColumn;
   stages: BoardStageColumn[];
+  decisionIds: ReadonlySet<string>;
   index: number;
   onChanged: () => void;
-  onOpen: (id: string) => void;
+  onOpen: (item: BoardItem) => void;
 }) {
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
@@ -276,6 +306,7 @@ function StageColumn({
     event.stopPropagation();
     const itemId = event.dataTransfer.getData("text/work-item");
     if (!itemId) return;
+    if (stage.auto_start && decisionIds.has(itemId)) return;
     try {
       await moveWorkItem(projectId, itemId, stage.id, position);
       onChanged();
@@ -321,14 +352,18 @@ function StageColumn({
         />
       ) : null}
 
-      {error ? <p className="banner small">{error}</p> : null}
+      {error ? (
+        <p className="banner small" role="alert">
+          {error}
+        </p>
+      ) : null}
 
       <div className="cards">
         {stage.items.map((item, position) => (
           <Card
             key={item.id}
             item={item}
-            onOpen={() => onOpen(item.id)}
+            onOpen={() => onOpen(item)}
             onDrop={(event) => void drop(event, position)}
           />
         ))}
@@ -362,9 +397,13 @@ function Card({
   const active = isActive(attempt);
   return (
     <article
-      className={`card ${attempt?.stage ?? "idle"}`}
-      draggable
+      className={`card ${item.decision ? "decision-card" : (attempt?.stage ?? "idle")}`}
+      draggable={!item.decision}
       onDragStart={(event) => {
+        if (item.decision) {
+          event.preventDefault();
+          return;
+        }
         event.dataTransfer.setData("text/work-item", item.id);
         event.dataTransfer.effectAllowed = "move";
       }}
@@ -380,7 +419,11 @@ function Card({
       }}
     >
       <div className="card-top">
-        <span className={`priority ${item.priority}`}>{item.priority}</span>
+        {item.decision ? (
+          <span className="decision-kind">Decision · {item.decision.kind}</span>
+        ) : (
+          <span className={`priority ${item.priority}`}>{item.priority}</span>
+        )}
         {attempt ? (
           <span className={`stage-badge ${attempt.stage}`}>
             {active ? <span className="spinner" aria-hidden="true" /> : null}
@@ -581,6 +624,7 @@ function CardPanel({
   subscribe,
   onClose,
   onChanged,
+  onOpenDecision,
 }: {
   projectId: string;
   slug: string;
@@ -589,6 +633,7 @@ function CardPanel({
   subscribe: ReturnType<typeof useLiveProjects>["subscribe"];
   onClose: () => void;
   onChanged: () => void;
+  onOpenDecision?: (decisionId: string) => void;
 }) {
   const [detail, setDetail] = useState<WorkItemDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -639,6 +684,9 @@ function CardPanel({
   );
 
   const active = detail?.attempts.some((attempt) => isActive(attempt)) ?? false;
+  const movableStages = detail?.decision
+    ? stages.filter((stage) => !stage.auto_start)
+    : stages;
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
@@ -663,6 +711,13 @@ function CardPanel({
   };
 
   const move = async () => {
+    if (
+      detail?.decision &&
+      stages.find((stage) => stage.id === stageId)?.auto_start
+    ) {
+      setError("Decision cards cannot be moved into auto-start stages.");
+      return;
+    }
     setError(null);
     try {
       await moveWorkItem(
@@ -792,21 +847,62 @@ function CardPanel({
                 <button type="button" onClick={() => setEditing(true)}>
                   edit
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void start()}
-                  disabled={active}
-                >
-                  start
-                </button>
+                {!detail.decision ? (
+                  <button
+                    type="button"
+                    onClick={() => void start()}
+                    disabled={active}
+                  >
+                    start
+                  </button>
+                ) : (
+                  <span className="muted">
+                    Decision cards cannot be started.
+                  </span>
+                )}
               </div>
+              {detail.decision ? (
+                <section
+                  className="decision-summary"
+                  aria-label="Decision details"
+                >
+                  <h4>
+                    {detail.decision.kind} · {detail.decision.blocking}
+                  </h4>
+                  <p>{detail.decision.question}</p>
+                  <p>
+                    Audience: {detail.decision.audience} · Answer:{" "}
+                    {detail.decision.answer_state}
+                  </p>
+                  {detail.decision.default_applied ? (
+                    <p>Default applied: {detail.decision.default_applied}</p>
+                  ) : null}
+                  {detail.decision.options.length ? (
+                    <p>
+                      Options:{" "}
+                      {detail.decision.options
+                        .map((option) => option.label)
+                        .join(", ")}
+                    </p>
+                  ) : null}
+                  {onOpenDecision ? (
+                    <button
+                      type="button"
+                      className="ghost"
+                      onClick={() => onOpenDecision(itemId)}
+                    >
+                      Open in Decision Inbox
+                    </button>
+                  ) : null}
+                </section>
+              ) : null}
               <div className="move-row">
                 <select
                   value={stageId}
                   onChange={(event) => setStageId(event.target.value)}
                   aria-label="Move to stage"
                 >
-                  {stages.map((stage) => (
+                  {movableStages.map((stage) => (
                     <option key={stage.id} value={stage.id}>
                       {stage.name}
                     </option>
@@ -823,6 +919,9 @@ function CardPanel({
                   type="button"
                   className="ghost"
                   onClick={() => void move()}
+                  disabled={Boolean(
+                    detail.decision && movableStages.length === 0,
+                  )}
                 >
                   move
                 </button>

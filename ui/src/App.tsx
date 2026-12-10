@@ -4,6 +4,7 @@ import { AttemptsPage } from "./AttemptsPage";
 import { BoardPage } from "./BoardPage";
 import { ChatPage } from "./ChatPage";
 import { DiscoveryPage } from "./DiscoveryPage";
+import { DecisionInboxPage } from "./DecisionInboxPage";
 import { getDiscovery, isUnapproved } from "./discovery";
 import { OverviewPage } from "./OverviewPage";
 import { ProjectSidebar } from "./ProjectSidebar";
@@ -22,7 +23,13 @@ import { ShellContext } from "./shell";
 const STORAGE_KEY = "workbench.project";
 const ORG_STORAGE_KEY = "workbench.org";
 
-type Destination = "overview" | "board" | "discovery" | "chat" | "attempts";
+type Destination =
+  | "overview"
+  | "board"
+  | "discovery"
+  | "chat"
+  | "decision-inbox"
+  | "attempts";
 
 type Identity = {
   authenticated: boolean;
@@ -46,11 +53,25 @@ function readLocation(): {
   destination: Destination;
   slug: string | null;
   attemptId: string | null;
+  decisionId: string | null;
 } {
+  if (window.location.pathname === "/decision-inbox")
+    return {
+      destination: "decision-inbox",
+      slug: null,
+      attemptId: null,
+      decisionId: new URLSearchParams(window.location.search).get("decision"),
+    };
   const match = window.location.pathname.match(
     /^\/projects\/([^/]+)(?:\/(board|discovery|chat)|\/(attempts)(?:\/([^/]+))?)?\/?$/,
   );
-  if (!match) return { destination: "overview", slug: null, attemptId: null };
+  if (!match)
+    return {
+      destination: "overview",
+      slug: null,
+      attemptId: null,
+      decisionId: null,
+    };
   return {
     destination: match[3]
       ? "attempts"
@@ -61,6 +82,7 @@ function readLocation(): {
           : "board",
     slug: decodeURIComponent(match[1]),
     attemptId: match[4] ? decodeURIComponent(match[4]) : null,
+    decisionId: null,
   };
 }
 
@@ -87,25 +109,37 @@ export default function App() {
   const previousOrgId = useRef("");
   const [identity, setIdentity] = useState<Identity | null>(null);
   const [discoveryUnapproved, setDiscoveryUnapproved] = useState(false);
-  const discoveryRefreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const discoveryRefreshTimer = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
   const [destination, setDestination] = useState<Destination>(
     () => readLocation().destination,
   );
+  const destinationRef = useRef(destination);
+  destinationRef.current = destination;
   const [attemptId, setAttemptId] = useState(() => readLocation().attemptId);
+  const [decisionId, setDecisionId] = useState(() => readLocation().decisionId);
+  const [boardItemId, setBoardItemId] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void listOrgs().then((items) => {
-      if (cancelled) return;
-      setOrgs(items);
-      setOrgId((current) =>
-        items.some((org) => org.id === current) ? current : (items[0]?.id ?? ""),
+    void listOrgs()
+      .then((items) => {
+        if (cancelled) return;
+        setOrgs(items);
+        setOrgId((current) =>
+          items.some((org) => org.id === current)
+            ? current
+            : (items[0]?.id ?? ""),
+        );
+      })
+      .catch((error) =>
+        setActionError(
+          error instanceof Error
+            ? error.message
+            : "failed to load organizations",
+        ),
       );
-    }).catch((error) =>
-      setActionError(
-        error instanceof Error ? error.message : "failed to load organizations",
-      ),
-    );
     return () => {
       cancelled = true;
     };
@@ -124,16 +158,21 @@ export default function App() {
   }, [projectId]);
 
   const refreshDiscoveryAfterChatWrite = useCallback(() => {
-    if (discoveryRefreshTimer.current) clearTimeout(discoveryRefreshTimer.current);
+    if (discoveryRefreshTimer.current)
+      clearTimeout(discoveryRefreshTimer.current);
     discoveryRefreshTimer.current = setTimeout(() => {
       discoveryRefreshTimer.current = null;
       void refreshDiscoveryStatus();
     }, 250);
   }, [refreshDiscoveryStatus]);
 
-  useEffect(() => () => {
-    if (discoveryRefreshTimer.current) clearTimeout(discoveryRefreshTimer.current);
-  }, []);
+  useEffect(
+    () => () => {
+      if (discoveryRefreshTimer.current)
+        clearTimeout(discoveryRefreshTimer.current);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (discoveryRefreshTimer.current) {
@@ -144,7 +183,8 @@ export default function App() {
   }, [refreshDiscoveryStatus]);
 
   useEffect(() => {
-    const changedOrg = previousOrgId.current !== "" && previousOrgId.current !== orgId;
+    const changedOrg =
+      previousOrgId.current !== "" && previousOrgId.current !== orgId;
     previousOrgId.current = orgId;
     try {
       if (orgId) localStorage.setItem(ORG_STORAGE_KEY, orgId);
@@ -155,8 +195,13 @@ export default function App() {
     if (orgId) void refreshProjects(orgId);
     if (changedOrg) {
       setProjectId("");
-      window.history.replaceState({}, "", "/");
-      setDestination("overview");
+      setDecisionId(null);
+      if (destinationRef.current === "decision-inbox") {
+        window.history.replaceState({}, "", "/decision-inbox");
+      } else {
+        window.history.replaceState({}, "", "/");
+        setDestination("overview");
+      }
     }
   }, [orgId, refreshProjects]);
 
@@ -184,6 +229,7 @@ export default function App() {
       const route = readLocation();
       setDestination(route.destination);
       setAttemptId(route.attemptId);
+      setDecisionId(route.decisionId);
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -194,10 +240,12 @@ export default function App() {
     const route = readLocation();
     if (route.destination === "overview") {
       setDestination("overview");
+      setDecisionId(null);
       return;
     }
     if (!route.slug) {
       setDestination(route.destination);
+      setDecisionId(route.decisionId);
       return;
     }
     const project = projects.find((item) => item.slug === route.slug);
@@ -205,6 +253,7 @@ export default function App() {
       if (project.id !== projectId) setProjectId(project.id);
       setDestination(route.destination);
       setAttemptId(route.attemptId);
+      setDecisionId(route.decisionId);
     } else {
       window.history.replaceState({}, "", "/");
       setDestination("overview");
@@ -235,12 +284,15 @@ export default function App() {
       const active =
         project ?? projects.find((item) => item.id === projectId) ?? null;
       const path =
-        next !== "overview" && active
-          ? `/projects/${active.slug}/${next}`
-          : "/";
+        next === "decision-inbox"
+          ? "/decision-inbox"
+          : next !== "overview" && active
+            ? `/projects/${active.slug}/${next}`
+            : "/";
       window.history.pushState({}, "", path);
       setDestination(next);
       setAttemptId(null);
+      setDecisionId(null);
     },
     [projectId, projects],
   );
@@ -264,7 +316,7 @@ export default function App() {
       rememberProject(project);
       setProjectId(project.id);
       setAttemptId(null);
-      if (destination !== "overview") {
+      if (destination !== "overview" && destination !== "decision-inbox") {
         window.history.pushState(
           {},
           "",
@@ -280,7 +332,11 @@ export default function App() {
       setProjectId(id);
       setAttemptId(null);
       const project = projects.find((item) => item.id === id);
-      if (destination !== "overview" && project) {
+      if (
+        destination !== "overview" &&
+        destination !== "decision-inbox" &&
+        project
+      ) {
         window.history.pushState(
           {},
           "",
@@ -289,6 +345,30 @@ export default function App() {
       }
     },
     [destination, projects],
+  );
+
+  const openDecision = useCallback((id: string) => {
+    window.history.pushState(
+      {},
+      "",
+      `/decision-inbox?decision=${encodeURIComponent(id)}`,
+    );
+    setDestination("decision-inbox");
+    setDecisionId(id);
+  }, []);
+
+  const openDecisionBoard = useCallback(
+    (item: { id: string; project_id: string; project_slug: string }) => {
+      const project = projects.find((entry) => entry.id === item.project_id);
+      if (!project) return;
+      rememberProject(project);
+      setProjectId(project.id);
+      setBoardItemId(item.id);
+      window.history.pushState({}, "", `/projects/${project.slug}/board`);
+      setDestination("board");
+      setDecisionId(null);
+    },
+    [projects, rememberProject],
   );
 
   const handleCreate = async (name: string): Promise<string | null> => {
@@ -301,7 +381,7 @@ export default function App() {
       rememberProject(project);
       setProjectId(project.id);
       setAttemptId(null);
-      if (destination !== "overview") {
+      if (destination !== "overview" && destination !== "decision-inbox") {
         window.history.pushState(
           {},
           "",
@@ -388,12 +468,18 @@ export default function App() {
               type="button"
               className={destination === "discovery" ? "active" : ""}
               aria-current={destination === "discovery" ? "page" : undefined}
-              aria-label={discoveryUnapproved ? "Discovery, unapproved changes" : "Discovery"}
+              aria-label={
+                discoveryUnapproved
+                  ? "Discovery, unapproved changes"
+                  : "Discovery"
+              }
               onClick={() => navigate("discovery")}
             >
               Discovery
               {discoveryUnapproved ? (
-                <span className="rail-marker" title="Unapproved changes">Unapproved</span>
+                <span className="rail-marker" title="Unapproved changes">
+                  Unapproved
+                </span>
               ) : null}
             </button>
             <button
@@ -403,6 +489,16 @@ export default function App() {
               onClick={() => navigate("chat")}
             >
               Chat
+            </button>
+            <button
+              type="button"
+              className={destination === "decision-inbox" ? "active" : ""}
+              aria-current={
+                destination === "decision-inbox" ? "page" : undefined
+              }
+              onClick={() => navigate("decision-inbox")}
+            >
+              Decision Inbox
             </button>
             <button
               type="button"
@@ -457,13 +553,32 @@ export default function App() {
             }
           >
             {destination === "overview" ? (
-              <OverviewPage onOpenBoard={(project) => navigate("board", project)} />
+              <OverviewPage
+                onOpenBoard={(project) => navigate("board", project)}
+              />
             ) : destination === "board" ? (
-              <BoardPage />
+              <BoardPage
+                focusItemId={boardItemId}
+                onFocused={() => setBoardItemId(null)}
+                onOpenDecision={openDecision}
+              />
             ) : destination === "discovery" ? (
               <DiscoveryPage onUnapprovedChange={setDiscoveryUnapproved} />
             ) : destination === "attempts" ? (
               <AttemptsPage attemptId={attemptId} />
+            ) : destination === "decision-inbox" ? (
+              <DecisionInboxPage
+                orgId={orgId}
+                decisionId={decisionId}
+                onSelectDecision={(id) => {
+                  const path = id
+                    ? `/decision-inbox?decision=${encodeURIComponent(id)}`
+                    : "/decision-inbox";
+                  window.history.pushState({}, "", path);
+                  setDecisionId(id);
+                }}
+                onOpenBoard={openDecisionBoard}
+              />
             ) : (
               <ChatPage onDiscoveryChanged={refreshDiscoveryAfterChatWrite} />
             )}

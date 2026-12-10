@@ -27,14 +27,21 @@ describe("navigation rail", () => {
     const current = rail.querySelectorAll('[aria-current="page"]');
     expect(current).toHaveLength(1);
     expect(current[0]).toHaveTextContent("Overview");
-    expect(screen.getByRole("button", { name: "Attempts" })).not.toHaveAttribute(
-      "aria-current",
-    );
+    expect(
+      screen.getByRole("button", { name: "Attempts" }),
+    ).not.toHaveAttribute("aria-current");
   });
 });
 
 describe("navigation rail on a phone", () => {
-  const labels = ["Overview", "Board", "Discovery", "Chat", "Attempts"];
+  const labels = [
+    "Overview",
+    "Board",
+    "Discovery",
+    "Chat",
+    "Decision Inbox",
+    "Attempts",
+  ];
 
   beforeEach(() => {
     vi.stubGlobal(
@@ -64,7 +71,9 @@ describe("navigation rail on a phone", () => {
   });
 
   it("does not shrink the rail labels to their first letter at <=720px", () => {
-    const phoneRules = [...railCss.matchAll(/@media\s*\(max-width:\s*720px\)\s*\{/g)]
+    const phoneRules = [
+      ...railCss.matchAll(/@media\s*\(max-width:\s*720px\)\s*\{/g),
+    ]
       .map((match) => {
         let depth = 1;
         let end = match.index! + match[0].length;

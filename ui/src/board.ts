@@ -26,6 +26,20 @@ export type WorkItem = {
   assignee: string | null;
   position: number;
   retry_count: number;
+  decision?: {
+    kind: string;
+    question: string;
+    options: { value: string; label: string }[];
+    default_applied: string | null;
+    blocking: string;
+    audience: string;
+    answer_state: "open" | "answered";
+    answer: string | null;
+    answered_by: string | null;
+    answered_at: string | null;
+    dedupe_key: string;
+    previous_decision_id: string | null;
+  } | null;
   created_at: string;
   updated_at: string;
 };
@@ -88,7 +102,8 @@ export type WorkItemInput = {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = requireOk(await fetch(path, init));
   const body = (await response.json().catch(() => null)) as
-    (T & { error?: string }) | null;
+    | (T & { error?: string })
+    | null;
   if (!response.ok) {
     const message =
       body && typeof body === "object" && typeof body.error === "string"
