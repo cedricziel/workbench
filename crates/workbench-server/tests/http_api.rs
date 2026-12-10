@@ -1777,13 +1777,10 @@ async fn gate_answer_returns_attempt_and_rejects_invalid_verdicts() {
     let org_id = Uuid::parse_str(&default_org_id(&router).await).unwrap();
     let store = PostgresStore::connect(db.url()).await.unwrap();
     let project = server.factory.get_project(project_id).await.unwrap();
-    let attempt = Attempt::new(&project, "gate answer test");
+    // Inserted mid-run so the live dispatcher never claims and runs it.
+    let mut attempt = Attempt::new(&project, "gate answer test");
+    attempt.stage = workbench_core::Stage::Specifying;
     store.insert_attempt(attempt.clone()).await.unwrap();
-    sqlx::query("UPDATE attempts SET stage='specifying' WHERE id=$1")
-        .bind(attempt.id)
-        .execute(store.pool())
-        .await
-        .unwrap();
     let stage_id = server.factory.board(project_id).await.unwrap().stages[0]
         .stage
         .id;
