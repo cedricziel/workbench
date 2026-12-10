@@ -370,6 +370,37 @@ pub trait Store: Send + Sync {
         &self,
         drafts: &[crate::store::DecisionDraft],
     ) -> Result<Vec<crate::store::FileDecisionResult>>;
+    /// Reads open and newly answered decisions. When `mark_seen` is true, the
+    /// store records the versions returned by this read for this member.
+    async fn decision_inbox(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        mark_seen: bool,
+    ) -> Result<crate::store::DecisionInbox>;
+    async fn answer_decision(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+        answer: &str,
+        resulting_work_item_ids: &[Uuid],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::domain::DecisionAnswerEvent>;
+    async fn answer_decisions(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_ids: &[Uuid],
+        kind: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<crate::domain::DecisionAnswerEvent>>;
+    async fn decision_history(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+    ) -> Result<crate::store::DecisionHistory>;
     /// Pins the current discovery snapshot and inserts the attempt atomically.
     async fn insert_attempt_with_revision(
         &self,

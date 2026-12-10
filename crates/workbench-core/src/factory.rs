@@ -278,6 +278,60 @@ impl Factory {
         self.store.get_org(id, subject).await
     }
 
+    /// Reads an org inbox and optionally records the returned decision versions
+    /// as seen by this subject.
+    pub async fn decision_inbox(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        mark_seen: bool,
+    ) -> Result<crate::store::DecisionInbox> {
+        self.store.decision_inbox(org_id, subject, mark_seen).await
+    }
+
+    pub async fn decision_history(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+    ) -> Result<crate::store::DecisionHistory> {
+        self.store
+            .decision_history(org_id, subject, decision_id)
+            .await
+    }
+
+    pub async fn answer_decision(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+        answer: &str,
+        resulting_work_item_ids: &[Uuid],
+    ) -> Result<crate::domain::DecisionAnswerEvent> {
+        self.store
+            .answer_decision(
+                org_id,
+                subject,
+                decision_id,
+                answer,
+                resulting_work_item_ids,
+                crate::domain::now(),
+            )
+            .await
+    }
+
+    pub async fn answer_decisions(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_ids: &[Uuid],
+        kind: &str,
+    ) -> Result<Vec<crate::domain::DecisionAnswerEvent>> {
+        self.store
+            .answer_decisions(org_id, subject, decision_ids, kind, crate::domain::now())
+            .await
+    }
+
     pub async fn rename_org(&self, id: Uuid, subject: &str, name: &str) -> Result<Option<Org>> {
         self.store.rename_org(id, subject, name).await
     }

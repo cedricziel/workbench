@@ -9,6 +9,8 @@ use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 pub const MAX_BULK_DECISIONS: usize = 50;
+pub const MAX_RESULTING_WORK_ITEMS: usize = 50;
+pub const MAX_DECISION_ANSWER_LENGTH: usize = 4_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionDraft {
@@ -51,6 +53,50 @@ pub struct DecisionHistory {
     pub events: Vec<DecisionAnswerEvent>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionInboxItem {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub project_slug: String,
+    pub project_name: String,
+    pub question: String,
+    pub kind: String,
+    pub blocking: String,
+    pub audience: String,
+    pub options: Vec<Value>,
+    pub default_applied: Option<String>,
+    pub answer_state: String,
+    pub evidence: Vec<Value>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionInboxGroup {
+    pub blocking: String,
+    pub kind: String,
+    pub decisions: Vec<DecisionInboxItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionInbox {
+    pub groups: Vec<DecisionInboxGroup>,
+    pub answered_since_last_look: Vec<AnsweredSinceLastLook>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnsweredSinceLastLook {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub project_slug: String,
+    pub project_name: String,
+    pub question: String,
+    pub kind: String,
+    pub answered_by: String,
+    pub answered_at: DateTime<Utc>,
+}
+
 struct NewAnswerEvent<'a> {
     org_id: Uuid,
     project_id: Uuid,
@@ -58,10 +104,164 @@ struct NewAnswerEvent<'a> {
     subject: &'a str,
     answer: &'a str,
     resulting_work_item_ids: &'a [Uuid],
-    at: DateTime<Utc>,
 }
 
 impl PostgresStore {
+    pub async fn decision_inbox(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        mark_seen: bool,
+    ) -> Result<DecisionInbox> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM orgs o JOIN memberships m ON m.org_id=o.id
+             WHERE o.id=$1 AND o.deleted_at IS NULL AND m.subject=$2)",
+        )
+        .bind(org_id)
+        .bind(subject)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if !member {
+            return Err(Error::OrgNotFound(org_id));
+        }
+        let rows = sqlx::query(
+            "SELECT wi.id, wi.project_id, p.slug AS project_slug, p.name AS project_name,
+                    wi.question, wi.decision_kind, wi.blocking, wi.audience, wi.options,
+                    wi.default_applied, wi.answer_state, wi.created_at, wi.updated_at,
+                    ds.seen_updated_at
+             FROM work_items wi JOIN projects p ON p.id=wi.project_id
+             LEFT JOIN decision_seen ds ON ds.org_id=p.org_id AND ds.subject=$2
+                 AND ds.decision_id=wi.id
+             WHERE p.org_id=$1 AND p.deleted_at IS NULL AND wi.kind='decision'
+               AND wi.answer_state='open'
+             ORDER BY CASE wi.blocking WHEN 'blocks-work' THEN 0
+                       WHEN 'blocks-release' THEN 1 ELSE 2 END,
+                      wi.decision_kind, p.slug, wi.created_at, wi.id",
+        )
+        .bind(org_id)
+        .bind(subject)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let mut items = Vec::with_capacity(rows.len());
+        let mut seen_updates = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: Uuid = row.try_get("id").map_err(db_err)?;
+            let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(db_err)?;
+            let seen_updated_at: Option<DateTime<Utc>> =
+                row.try_get("seen_updated_at").map_err(db_err)?;
+            let evidence_rows = sqlx::query(
+                "SELECT evidence FROM decision_evidence WHERE decision_id=$1 ORDER BY seq",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            items.push(DecisionInboxItem {
+                id,
+                project_id: row.try_get("project_id").map_err(db_err)?,
+                project_slug: row.try_get("project_slug").map_err(db_err)?,
+                project_name: row.try_get("project_name").map_err(db_err)?,
+                question: row.try_get("question").map_err(db_err)?,
+                kind: row.try_get("decision_kind").map_err(db_err)?,
+                blocking: row.try_get("blocking").map_err(db_err)?,
+                audience: row.try_get("audience").map_err(db_err)?,
+                options: row
+                    .try_get::<Json<Vec<Value>>, _>("options")
+                    .map_err(db_err)?
+                    .0,
+                default_applied: row.try_get("default_applied").map_err(db_err)?,
+                answer_state: row.try_get("answer_state").map_err(db_err)?,
+                evidence: evidence_rows
+                    .iter()
+                    .map(|row| {
+                        row.try_get::<Json<Value>, _>("evidence")
+                            .map(|value| value.0)
+                            .map_err(db_err)
+                    })
+                    .collect::<Result<_>>()?,
+                created_at: row.try_get("created_at").map_err(db_err)?,
+                changed: seen_updated_at.is_none_or(|seen| updated_at != seen),
+                updated_at,
+            });
+            seen_updates.push((id, updated_at));
+        }
+
+        let answered_rows = sqlx::query(
+            "SELECT wi.id, wi.project_id, p.slug AS project_slug, p.name AS project_name,
+                    wi.question, wi.decision_kind, wi.answered_by, wi.answered_at,
+                    wi.updated_at
+             FROM work_items wi JOIN projects p ON p.id=wi.project_id
+             JOIN decision_seen ds ON ds.org_id=p.org_id AND ds.subject=$2
+                 AND ds.decision_id=wi.id
+             WHERE p.org_id=$1 AND p.deleted_at IS NULL AND wi.kind='decision'
+               AND wi.answer_state='answered' AND ds.seen_updated_at <> wi.updated_at
+             ORDER BY wi.answered_at, wi.id",
+        )
+        .bind(org_id)
+        .bind(subject)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let mut answered_since_last_look = Vec::with_capacity(answered_rows.len());
+        for row in answered_rows {
+            let id: Uuid = row.try_get("id").map_err(db_err)?;
+            let updated_at: DateTime<Utc> = row.try_get("updated_at").map_err(db_err)?;
+            answered_since_last_look.push(AnsweredSinceLastLook {
+                id,
+                project_id: row.try_get("project_id").map_err(db_err)?,
+                project_slug: row.try_get("project_slug").map_err(db_err)?,
+                project_name: row.try_get("project_name").map_err(db_err)?,
+                question: row.try_get("question").map_err(db_err)?,
+                kind: row.try_get("decision_kind").map_err(db_err)?,
+                answered_by: row.try_get("answered_by").map_err(db_err)?,
+                answered_at: row.try_get("answered_at").map_err(db_err)?,
+            });
+            seen_updates.push((id, updated_at));
+        }
+        if mark_seen {
+            for (decision_id, seen_updated_at) in seen_updates {
+                sqlx::query(
+                    "INSERT INTO decision_seen (org_id, subject, decision_id, seen_updated_at)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (org_id, subject, decision_id)
+                     DO UPDATE SET seen_updated_at=EXCLUDED.seen_updated_at",
+                )
+                .bind(org_id)
+                .bind(subject)
+                .bind(decision_id)
+                .bind(seen_updated_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().await.map_err(db_err)?;
+        let mut groups: Vec<DecisionInboxGroup> = Vec::new();
+        for decision in items {
+            if groups.last().is_none_or(|group| {
+                group.blocking != decision.blocking || group.kind != decision.kind
+            }) {
+                groups.push(DecisionInboxGroup {
+                    blocking: decision.blocking.clone(),
+                    kind: decision.kind.clone(),
+                    decisions: Vec::new(),
+                });
+            }
+            groups
+                .last_mut()
+                .expect("group was inserted")
+                .decisions
+                .push(decision);
+        }
+        Ok(DecisionInbox {
+            groups,
+            answered_since_last_look,
+        })
+    }
+
     pub async fn file_decision(&self, draft: &DecisionDraft) -> Result<FileDecisionResult> {
         self.file_decisions(std::slice::from_ref(draft))
             .await?
@@ -116,15 +316,15 @@ impl PostgresStore {
              (id, project_id, board_stage_id, title, kind, position, decision_kind,
               question, options, default_applied, blocking, audience, answer_state,
               dedupe_key, previous_decision_id, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, 'decision', $12, $5, $4, $6, $7, $8, $9,
+             VALUES ($1, $2, $3, $4, 'decision', $11, $5, $4, $6, $7, $8, $9,
                      'open', $10,
                      (SELECT id FROM work_items
                       WHERE project_id=$2 AND decision_kind=$5 AND dedupe_key=$10
                         AND kind='decision' AND answer_state='answered'
-                      ORDER BY answered_at DESC, seq DESC LIMIT 1), $11, $11)
+                      ORDER BY answered_at DESC, seq DESC LIMIT 1), now(), now())
             ON CONFLICT (project_id, decision_kind, dedupe_key)
                WHERE kind='decision' AND answer_state='open'
-             DO UPDATE SET updated_at=EXCLUDED.updated_at
+             DO UPDATE SET updated_at=now()
              RETURNING id, project_id, question, decision_kind, answer_state, created_at, updated_at,
                        (xmax=0) AS created",
             )
@@ -138,7 +338,6 @@ impl PostgresStore {
             .bind(&draft.blocking)
             .bind(&draft.audience)
             .bind(&draft.dedupe_key)
-            .bind(draft.created_at)
             .bind(position)
             .fetch_optional(&mut *tx)
             .await
@@ -148,13 +347,12 @@ impl PostgresStore {
             let created: bool = row.try_get("created").map_err(db_err)?;
             sqlx::query(
                 "INSERT INTO decision_evidence (project_id, decision_id, attempt_id, evidence, created_at)
-             VALUES ($1, $2, $3, $4, $5)",
+             VALUES ($1, $2, $3, $4, now())",
             )
             .bind(draft.project_id)
             .bind(decision.id)
             .bind(draft.attempt_id)
             .bind(Json(&draft.evidence))
-            .bind(draft.created_at)
             .execute(&mut *tx)
             .await
             .map_err(super::constraint_err)?;
@@ -187,10 +385,12 @@ impl PostgresStore {
         decision_id: Uuid,
         answer: &str,
         resulting_work_item_ids: &[Uuid],
-        at: DateTime<Utc>,
+        _at: DateTime<Utc>,
     ) -> Result<DecisionAnswerEvent> {
-        if answer.trim().is_empty() {
-            return Err(Error::InvalidRequest("answer must not be empty".into()));
+        if answer.trim().is_empty() || answer.len() > MAX_DECISION_ANSWER_LENGTH {
+            return Err(Error::InvalidRequest(format!(
+                "answer must contain between 1 and {MAX_DECISION_ANSWER_LENGTH} bytes"
+            )));
         }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query(
@@ -211,7 +411,8 @@ impl PostgresStore {
         let state: String = row.try_get("answer_state").map_err(db_err)?;
         let audience: String = row.try_get("audience").map_err(db_err)?;
         ensure_answerable(&state, &audience)?;
-        validate_work_item_refs(&mut tx, project_id, resulting_work_item_ids).await?;
+        validate_resulting_work_items(&mut tx, project_id, decision_id, resulting_work_item_ids)
+            .await?;
         let event = append_answer(
             &mut tx,
             NewAnswerEvent {
@@ -221,11 +422,10 @@ impl PostgresStore {
                 subject,
                 answer,
                 resulting_work_item_ids,
-                at,
             },
         )
         .await?;
-        set_answer(&mut tx, decision_id, project_id, subject, answer, at).await?;
+        set_answer(&mut tx, decision_id, project_id, subject, answer).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(event)
     }
@@ -236,12 +436,26 @@ impl PostgresStore {
         subject: &str,
         decision_ids: &[Uuid],
         kind: &str,
-        at: DateTime<Utc>,
+        _at: DateTime<Utc>,
     ) -> Result<Vec<DecisionAnswerEvent>> {
-        if decision_ids.is_empty() || decision_ids.len() > MAX_BULK_DECISIONS {
-            return Err(Error::InvalidRequest(format!(
-                "bulk answer must contain between 1 and {MAX_BULK_DECISIONS} decisions"
-            )));
+        if decision_ids.is_empty() {
+            return Err(Error::InvalidRequest(
+                "bulk answer must contain at least one decision".into(),
+            ));
+        }
+        if decision_ids.len() > MAX_BULK_DECISIONS {
+            return Err(Error::DecisionBulkFailures {
+                failures: decision_ids
+                    .iter()
+                    .map(|id| crate::error::DecisionBulkFailure {
+                        id: *id,
+                        reason: format!(
+                            "bulk answer must contain at most {MAX_BULK_DECISIONS} decisions"
+                        ),
+                    })
+                    .collect(),
+                conflict: false,
+            });
         }
         if !matches!(kind, "wording-drift" | "default-applied") {
             return Err(Error::InvalidRequest(
@@ -256,10 +470,19 @@ impl PostgresStore {
         let mut ids = decision_ids.to_vec();
         ids.sort_unstable();
         ids.dedup();
-        if ids.len() != decision_ids.len() {
-            return Err(Error::InvalidRequest("decision ids must be unique".into()));
-        }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM orgs o JOIN memberships m ON m.org_id=o.id
+             WHERE o.id=$1 AND o.deleted_at IS NULL AND m.subject=$2)",
+        )
+        .bind(org_id)
+        .bind(subject)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if !member {
+            return Err(Error::OrgNotFound(org_id));
+        }
         let rows = sqlx::query(
             "SELECT wi.id, wi.project_id, wi.kind, wi.decision_kind, wi.answer_state, wi.audience
              FROM work_items wi JOIN projects p ON p.id=wi.project_id
@@ -273,42 +496,68 @@ impl PostgresStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
+        let mut seen_ids = std::collections::HashSet::new();
         let mut invalid = Vec::new();
-        for id in &ids {
+        for id in decision_ids {
+            if !seen_ids.insert(*id) {
+                invalid.push(crate::error::DecisionBulkFailure {
+                    id: *id,
+                    reason: "duplicate decision id".into(),
+                });
+                continue;
+            }
             let Some(row) = rows
                 .iter()
                 .find(|row| row.try_get::<Uuid, _>("id").ok() == Some(*id))
             else {
-                invalid.push(format!("{id}: not found"));
+                invalid.push(crate::error::DecisionBulkFailure {
+                    id: *id,
+                    reason: "not found".into(),
+                });
                 continue;
             };
             let item_kind: String = row.try_get("kind").map_err(db_err)?;
             if item_kind != "decision" {
-                invalid.push(format!("{id}: wrong kind"));
+                invalid.push(crate::error::DecisionBulkFailure {
+                    id: *id,
+                    reason: "not a decision".into(),
+                });
                 continue;
             }
             let decision_kind: String = row.try_get("decision_kind").map_err(db_err)?;
             if decision_kind != kind {
-                invalid.push(format!("{id}: wrong kind"));
+                invalid.push(crate::error::DecisionBulkFailure {
+                    id: *id,
+                    reason: "wrong decision kind".into(),
+                });
                 continue;
             }
             let state: String = row.try_get("answer_state").map_err(db_err)?;
             let audience: String = row.try_get("audience").map_err(db_err)?;
             if state == "answered" {
-                invalid.push(format!("{id}: already answered"));
+                invalid.push(crate::error::DecisionBulkFailure {
+                    id: *id,
+                    reason: "already answered".into(),
+                });
             } else if audience != "member" {
-                invalid.push(format!("{id}: not answerable"));
+                invalid.push(crate::error::DecisionBulkFailure {
+                    id: *id,
+                    reason: "not answerable".into(),
+                });
             }
         }
         if !invalid.is_empty() {
-            return Err(Error::Conflict(format!(
-                "bulk answer rejected: {}",
-                invalid.join("; ")
-            )));
+            return Err(Error::DecisionBulkFailures {
+                failures: invalid,
+                conflict: true,
+            });
         }
-        let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            let id: Uuid = row.try_get("id").map_err(db_err)?;
+        let mut events = Vec::with_capacity(decision_ids.len());
+        for id in decision_ids {
+            let row = rows
+                .iter()
+                .find(|row| row.try_get::<Uuid, _>("id").ok() == Some(*id))
+                .ok_or(Error::WorkItemNotFound(*id))?;
             let project_id: Uuid = row.try_get("project_id").map_err(db_err)?;
             events.push(
                 append_answer(
@@ -316,16 +565,15 @@ impl PostgresStore {
                     NewAnswerEvent {
                         org_id,
                         project_id,
-                        decision_id: id,
+                        decision_id: *id,
                         subject,
                         answer,
                         resulting_work_item_ids: &[],
-                        at,
                     },
                 )
                 .await?,
             );
-            set_answer(&mut tx, id, project_id, subject, answer, at).await?;
+            set_answer(&mut tx, *id, project_id, subject, answer).await?;
         }
         tx.commit().await.map_err(db_err)?;
         Ok(events)
@@ -338,10 +586,6 @@ impl PostgresStore {
         decision_id: Uuid,
     ) -> Result<DecisionHistory> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
         let decision_row = sqlx::query(
             "SELECT wi.id, wi.project_id, wi.question, wi.decision_kind, wi.answer_state, wi.created_at, wi.updated_at
              FROM work_items wi JOIN projects p ON p.id=wi.project_id
@@ -482,6 +726,25 @@ async fn validate_work_item_refs(
     Ok(())
 }
 
+async fn validate_resulting_work_items(
+    tx: &mut Transaction<'_, Postgres>,
+    project_id: Uuid,
+    decision_id: Uuid,
+    item_ids: &[Uuid],
+) -> Result<()> {
+    if item_ids.len() > MAX_RESULTING_WORK_ITEMS {
+        return Err(Error::InvalidRequest(format!(
+            "resulting_work_item_ids supports at most {MAX_RESULTING_WORK_ITEMS} ids"
+        )));
+    }
+    if item_ids.contains(&decision_id) {
+        return Err(Error::InvalidRequest(
+            "a decision cannot reference itself as resulting work".into(),
+        ));
+    }
+    validate_work_item_refs(tx, project_id, item_ids).await
+}
+
 async fn append_answer(
     tx: &mut Transaction<'_, Postgres>,
     event: NewAnswerEvent<'_>,
@@ -489,7 +752,7 @@ async fn append_answer(
     let row = sqlx::query(
         "INSERT INTO decision_answer_events
          (id, org_id, project_id, decision_id, subject, answer, resulting_work_item_ids, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now())
          RETURNING id, org_id, project_id, decision_id, subject, answer, resulting_work_item_ids, created_at",
     )
     .bind(Uuid::new_v4())
@@ -499,7 +762,6 @@ async fn append_answer(
     .bind(event.subject)
     .bind(event.answer)
     .bind(event.resulting_work_item_ids)
-    .bind(event.at)
     .fetch_one(&mut **tx)
     .await
     .map_err(super::constraint_err)?;
@@ -512,15 +774,13 @@ async fn set_answer(
     project_id: Uuid,
     subject: &str,
     answer: &str,
-    at: DateTime<Utc>,
 ) -> Result<()> {
     sqlx::query(
         "UPDATE work_items SET answer_state='answered', answer=$1, answered_by=$2,
-         answered_at=$3, updated_at=$3 WHERE id=$4 AND project_id=$5",
+         answered_at=now(), updated_at=now() WHERE id=$3 AND project_id=$4",
     )
     .bind(answer)
     .bind(subject)
-    .bind(at)
     .bind(decision_id)
     .bind(project_id)
     .execute(&mut **tx)
@@ -742,6 +1002,169 @@ mod tests {
         assert_eq!(history.events.len(), 1);
         assert_eq!(history.events[0].subject, fixture.subject);
         assert!(history.events[0].resulting_work_item_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inbox_advances_only_the_readers_cursor_and_hides_foreign_orgs() {
+        let fixture = fixture().await;
+        let filed = fixture
+            .store
+            .file_decision(&draft(&fixture, "scenario:inbox"))
+            .await
+            .unwrap();
+        let (first, concurrent) = tokio::join!(
+            fixture
+                .store
+                .decision_inbox(fixture.org, &fixture.subject, true),
+            fixture
+                .store
+                .decision_inbox(fixture.org, &fixture.subject, true),
+        );
+        let first = first.unwrap();
+        let concurrent = concurrent.unwrap();
+        assert_eq!(first.groups.len(), 1);
+        assert!(first.groups[0].decisions[0].changed || concurrent.groups[0].decisions[0].changed);
+        assert_eq!(first.groups[0].decisions[0].id, filed.decision.id);
+        assert_eq!(first.groups[0].decisions[0].evidence.len(), 1);
+
+        sqlx::query(
+            "UPDATE decision_seen ds SET seen_updated_at=wi.updated_at
+             FROM work_items wi WHERE ds.decision_id=wi.id AND ds.org_id=$1 AND ds.subject=$2",
+        )
+        .bind(fixture.org)
+        .bind(&fixture.subject)
+        .execute(&fixture.store.pool)
+        .await
+        .unwrap();
+        let equal_timestamp = fixture
+            .store
+            .decision_inbox(fixture.org, &fixture.subject, false)
+            .await
+            .unwrap();
+        assert!(!equal_timestamp.groups[0].decisions[0].changed);
+
+        let unread = fixture
+            .store
+            .file_decision(&draft(&fixture, "scenario:unread"))
+            .await
+            .unwrap();
+        let passive_read = fixture
+            .store
+            .decision_inbox(fixture.org, &fixture.subject, false)
+            .await
+            .unwrap();
+        assert!(passive_read
+            .groups
+            .iter()
+            .flat_map(|group| &group.decisions)
+            .any(|item| item.id == unread.decision.id && item.changed));
+        let next_read = fixture
+            .store
+            .decision_inbox(fixture.org, &fixture.subject, false)
+            .await
+            .unwrap();
+        assert!(next_read
+            .groups
+            .iter()
+            .flat_map(|group| &group.decisions)
+            .any(|item| item.id == unread.decision.id && item.changed));
+
+        sqlx::query(
+            "CREATE FUNCTION reject_decision_seen_insert() RETURNS trigger
+             LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test failure'; END $$",
+        )
+        .execute(&fixture.store.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_decision_seen_insert BEFORE INSERT ON decision_seen
+             FOR EACH ROW EXECUTE FUNCTION reject_decision_seen_insert()",
+        )
+        .execute(&fixture.store.pool)
+        .await
+        .unwrap();
+        assert!(fixture
+            .store
+            .decision_inbox(fixture.org, &fixture.subject, true)
+            .await
+            .is_err());
+        sqlx::query("DROP TRIGGER reject_decision_seen_insert ON decision_seen")
+            .execute(&fixture.store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP FUNCTION reject_decision_seen_insert()")
+            .execute(&fixture.store.pool)
+            .await
+            .unwrap();
+        let after_failed_read = fixture
+            .store
+            .decision_inbox(fixture.org, &fixture.subject, false)
+            .await
+            .unwrap();
+        assert!(after_failed_read
+            .groups
+            .iter()
+            .flat_map(|group| &group.decisions)
+            .any(|item| item.id == unread.decision.id && item.changed));
+
+        let second = fixture
+            .store
+            .decision_inbox(fixture.org, &fixture.subject, true)
+            .await
+            .unwrap();
+        assert!(!second.groups[0].decisions[0].changed);
+
+        sqlx::query(
+            "INSERT INTO memberships (org_id, subject, username, role, created_at)
+             VALUES ($1, 'member-2', 'member-2', 'member', now())",
+        )
+        .bind(fixture.org)
+        .execute(&fixture.store.pool)
+        .await
+        .unwrap();
+        let other_reader = fixture
+            .store
+            .decision_inbox(fixture.org, "member-2", true)
+            .await
+            .unwrap();
+        assert!(other_reader.groups[0].decisions[0].changed);
+
+        let error = fixture
+            .store
+            .decision_inbox(fixture.foreign_org, &fixture.subject, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::OrgNotFound(id) if id == fixture.foreign_org));
+
+        fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                filed.decision.id,
+                "Choose A",
+                &[],
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let answered = fixture
+            .store
+            .decision_inbox(fixture.org, &fixture.subject, true)
+            .await
+            .unwrap();
+        assert_eq!(answered.answered_since_last_look.len(), 1);
+        assert_eq!(answered.answered_since_last_look[0].id, filed.decision.id);
+        assert_eq!(
+            answered.answered_since_last_look[0].answered_by,
+            fixture.subject
+        );
+        let answered_again = fixture
+            .store
+            .decision_inbox(fixture.org, &fixture.subject, true)
+            .await
+            .unwrap();
+        assert!(answered_again.answered_since_last_look.is_empty());
     }
 
     #[tokio::test]
@@ -1012,6 +1435,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answers_enforce_text_and_result_reference_limits() {
+        let fixture = fixture().await;
+        let filed = fixture
+            .store
+            .file_decision(&draft(&fixture, "scenario:answer-limits"))
+            .await
+            .unwrap();
+        let duplicate_id = Uuid::new_v4();
+        for (answer, resulting_work_item_ids) in [
+            ("a".repeat(MAX_DECISION_ANSWER_LENGTH + 1), Vec::new()),
+            ("self reference".into(), vec![filed.decision.id]),
+            (
+                "duplicate references".into(),
+                vec![duplicate_id, duplicate_id],
+            ),
+            (
+                "too many references".into(),
+                (0..=MAX_RESULTING_WORK_ITEMS)
+                    .map(|_| Uuid::new_v4())
+                    .collect(),
+            ),
+        ] {
+            let error = fixture
+                .store
+                .answer_decision(
+                    fixture.org,
+                    &fixture.subject,
+                    filed.decision.id,
+                    &answer,
+                    &resulting_work_item_ids,
+                    Utc::now(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidRequest(_)), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_answer_results_follow_request_order() {
+        let fixture = fixture().await;
+        let first = fixture
+            .store
+            .file_decision(&draft(&fixture, "scenario:bulk-order-first"))
+            .await
+            .unwrap();
+        let second = fixture
+            .store
+            .file_decision(&draft(&fixture, "scenario:bulk-order-second"))
+            .await
+            .unwrap();
+        let events = fixture
+            .store
+            .answer_decisions(
+                fixture.org,
+                &fixture.subject,
+                &[second.decision.id, first.decision.id],
+                "wording-drift",
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(events[0].decision_id, second.decision.id);
+        assert_eq!(events[1].decision_id, first.decision.id);
+    }
+
+    #[tokio::test]
     async fn bulk_answer_reports_every_invalid_id_with_a_reason() {
         let fixture = fixture().await;
         let work = fixture
@@ -1070,13 +1560,21 @@ mod tests {
             )
             .await
             .unwrap_err();
-        let Error::Conflict(message) = error else {
-            panic!("expected conflict, got {error:?}");
+        let Error::DecisionBulkFailures {
+            failures,
+            conflict: true,
+        } = error
+        else {
+            panic!("expected structured conflict, got {error:?}");
         };
-        assert!(message.contains(&format!("{}: wrong kind", work.id)));
-        assert!(message.contains(&format!("{inaccessible}: not found")));
-        assert!(message.contains(&format!("{}: not answerable", end_customer.decision.id)));
-        assert!(message.contains(&format!("{}: already answered", answered.decision.id)));
+        let failures = failures
+            .into_iter()
+            .map(|failure| (failure.id, failure.reason))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(failures[&work.id], "not a decision");
+        assert_eq!(failures[&inaccessible], "not found");
+        assert_eq!(failures[&end_customer.decision.id], "not answerable");
+        assert_eq!(failures[&answered.decision.id], "already answered");
     }
 
     #[tokio::test]
@@ -1237,7 +1735,11 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+        assert!(
+            matches!(&error, Error::DecisionBulkFailures { failures, conflict: true }
+                if failures.len() == 1 && failures[0].id == second.decision.id),
+            "{error:?}"
+        );
 
         let states: Vec<String> =
             sqlx::query_scalar("SELECT answer_state FROM work_items WHERE id=ANY($1) ORDER BY id")

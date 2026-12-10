@@ -1275,6 +1275,22 @@ pub const OPERATIONS: &[Operation] = &[
         "approve_discovery_revision", "Approve the current discovery working set.", "POST",
         "/api/projects/{id}/discovery/revisions", None, "DiscoveryRevision", &[200, 201],
     ),
+    http_operation(
+        "get_decision_inbox", "Read open decisions and changes since the caller last saw them.", "GET",
+        "/api/orgs/{org_id}/decision-inbox", None, "DecisionInbox", &[200],
+    ),
+    http_operation(
+        "get_decision_history", "Read an organization's decision and append-only answer history.", "GET",
+        "/api/orgs/{org_id}/decisions/{decision_id}/history", None, "DecisionHistory", &[200],
+    ),
+    http_operation(
+        "answer_decision", "Record a member answer for one open decision.", "POST",
+        "/api/orgs/{org_id}/decisions/{decision_id}/answer", Some("AnswerDecision"), "DecisionAnswerEvent", &[200],
+    ),
+    http_operation(
+        "answer_decisions", "Atomically approve or acknowledge a homogeneous batch of up to 50 decisions.", "POST",
+        "/api/orgs/{org_id}/decision-answers", Some("AnswerDecisions"), "DecisionAnswerEventList", &[200],
+    ),
     with_mcp(http_operation(
         "write_discovery_batch", "Apply an ordered discovery batch atomically.", "POST",
         "/api/projects/{id}/discovery/operations", Some("DiscoveryBatch"), "DiscoveryBatchResult", &[200],
@@ -1368,7 +1384,11 @@ fn operation_object(operation: &Operation) -> Value {
             "description": "Error response.",
             "content": {
                 "application/json": {
-                    "schema": response_schema("Error"),
+                    "schema": response_schema(if operation.id == "answer_decisions" {
+                        "DecisionBulkError"
+                    } else {
+                        "Error"
+                    }),
                 }
             }
         }),
@@ -1536,6 +1556,18 @@ fn component_schemas() -> Value {
                 "error": { "type": "string" }
             }
         },
+        "DecisionInbox": { "type":"object", "required":["groups","answered_since_last_look"], "properties":{"groups":{"type":"array","items":{"$ref":"#/components/schemas/DecisionInboxGroup"}},"answered_since_last_look":{"type":"array","items":{"$ref":"#/components/schemas/AnsweredSinceLastLook"}}} },
+        "DecisionBulkFailure": { "type":"object", "required":["id","reason"], "properties":{"id":{"type":"string","format":"uuid"},"reason":{"type":"string"}} },
+        "DecisionBulkError": { "type":"object", "required":["error"], "properties":{"error":{"type":"string"},"failures":{"type":"array","items":{"$ref":"#/components/schemas/DecisionBulkFailure"}}} },
+        "AnsweredSinceLastLook": { "type":"object", "required":["id","project_id","project_slug","project_name","question","kind","answered_by","answered_at"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"project_slug":{"type":"string"},"project_name":{"type":"string"},"question":{"type":"string"},"kind":{"type":"string"},"answered_by":{"type":"string"},"answered_at":{"type":"string","format":"date-time"}} },
+        "DecisionInboxGroup": { "type":"object", "required":["blocking","kind","decisions"], "properties":{"blocking":{"type":"string","enum":["blocks-work","blocks-release","informational"]},"kind":{"type":"string","enum":["direction","wording-drift","default-applied","spec-mismatch"]},"decisions":{"type":"array","items":{"$ref":"#/components/schemas/DecisionInboxItem"}}} },
+        "DecisionInboxItem": { "type":"object", "required":["id","project_id","project_slug","project_name","question","kind","blocking","audience","options","default_applied","answer_state","evidence","created_at","updated_at","changed"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"project_slug":{"type":"string"},"project_name":{"type":"string"},"question":{"type":"string"},"kind":{"type":"string"},"blocking":{"type":"string"},"audience":{"type":"string"},"options":{"type":"array","items":{"type":"object"}},"default_applied":{"type":["string","null"]},"answer_state":{"type":"string","enum":["open","answered"]},"evidence":{"type":"array","items":{"type":"object"}},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"},"changed":{"type":"boolean"}} },
+        "DecisionStored": { "type":"object", "required":["id","project_id","question","kind","answer_state","created_at","updated_at"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"question":{"type":"string"},"kind":{"type":"string"},"answer_state":{"type":"string"},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}} },
+        "DecisionAnswerEvent": { "type":"object", "required":["id","org_id","project_id","decision_id","subject","answer","resulting_work_item_ids","created_at"], "properties":{"id":{"type":"string","format":"uuid"},"org_id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"decision_id":{"type":"string","format":"uuid"},"subject":{"type":"string"},"answer":{"type":"string"},"resulting_work_item_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"created_at":{"type":"string","format":"date-time"}} },
+        "DecisionAnswerEventList": { "type":"array", "items":{"$ref":"#/components/schemas/DecisionAnswerEvent"} },
+        "DecisionHistory": { "type":"object", "required":["decision","events"], "properties":{"decision":{"$ref":"#/components/schemas/DecisionStored"},"events":{"$ref":"#/components/schemas/DecisionAnswerEventList"}} },
+        "AnswerDecision": { "type":"object", "required":["answer"], "additionalProperties":false, "properties":{"answer":{"type":"string","minLength":1,"maxLength":4000},"resulting_work_item_ids":{"type":"array","maxItems":50,"uniqueItems":true,"items":{"type":"string","format":"uuid"}}} },
+        "AnswerDecisions": { "type":"object", "required":["decision_ids","kind"], "additionalProperties":false, "properties":{"decision_ids":{"type":"array","minItems":1,"maxItems":50,"uniqueItems":true,"items":{"type":"string","format":"uuid"}},"kind":{"type":"string","enum":["wording-drift","default-applied"]}} },
         "Org": { "type": "object", "required": ["id", "slug", "name", "created_by", "created_at", "updated_at", "deleted_at"], "properties": { "id": {"type":"string","format":"uuid"}, "slug":{"type":"string"}, "name":{"type":"string"}, "created_by":{"type":"string"}, "created_at":{"type":"string","format":"date-time"}, "updated_at":{"type":"string","format":"date-time"}, "deleted_at":{"type":["string","null"],"format":"date-time"} } },
         "OrgList": { "type":"array", "items":{"$ref":"#/components/schemas/Org"} },
         "Membership": { "type":"object", "required":["org_id","subject","username","role","created_at"], "properties":{"org_id":{"type":"string","format":"uuid"},"subject":{"type":"string"},"username":{"type":"string"},"role":{"type":"string","enum":["owner","admin","member"]},"created_at":{"type":"string","format":"date-time"}} },
@@ -2518,6 +2550,59 @@ mod tests {
                 assert!(operation.success_statuses.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn decision_http_contract_is_registered_without_publishing_answer_tools() {
+        let expected = [
+            (
+                "get_decision_inbox",
+                "GET",
+                "/api/orgs/{org_id}/decision-inbox",
+            ),
+            (
+                "get_decision_history",
+                "GET",
+                "/api/orgs/{org_id}/decisions/{decision_id}/history",
+            ),
+            (
+                "answer_decision",
+                "POST",
+                "/api/orgs/{org_id}/decisions/{decision_id}/answer",
+            ),
+            (
+                "answer_decisions",
+                "POST",
+                "/api/orgs/{org_id}/decision-answers",
+            ),
+        ];
+        for (id, method, path) in expected {
+            let operation = OPERATIONS
+                .iter()
+                .find(|operation| operation.id == id)
+                .unwrap();
+            assert_eq!(operation.method, Some(method));
+            assert_eq!(operation.path, Some(path));
+            assert!(
+                operation.mcp.is_none(),
+                "{id} is outside this HTTP-only slice"
+            );
+        }
+        let schemas = component_schemas();
+        assert_eq!(
+            schemas["AnswerDecisions"]["properties"]["decision_ids"]["maxItems"],
+            50
+        );
+        let tools = mcp_tools()["tools"].as_array().unwrap().clone();
+        assert!(tools.iter().all(|tool| !matches!(
+            tool["name"].as_str(),
+            Some(
+                "get_decision_inbox"
+                    | "get_decision_history"
+                    | "answer_decision"
+                    | "answer_decisions"
+            )
+        )));
     }
 
     #[test]

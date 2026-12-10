@@ -287,6 +287,7 @@ pub(crate) fn batch_operation_error(index: usize, error: ApiError) -> ApiError {
         ApiError::NotFound(error) => (StatusCode::NOT_FOUND, error),
         ApiError::Forbidden(error) => (StatusCode::FORBIDDEN, error),
         ApiError::Conflict(error) => (StatusCode::CONFLICT, error),
+        ApiError::DecisionBulkFailures { status, .. } => (status, "bulk answer rejected".into()),
         ApiError::PersonaConflict(_) => (StatusCode::CONFLICT, "persona version conflict".into()),
         ApiError::Gone(error) => (StatusCode::GONE, error),
         ApiError::Internal(_) => (

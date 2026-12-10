@@ -126,6 +126,19 @@ pub fn router(state: AppState) -> Router {
             "/api/orgs/{org_id}/projects",
             post(create_project).get(list_projects),
         )
+        .route("/api/orgs/{org_id}/decision-inbox", get(get_decision_inbox))
+        .route(
+            "/api/orgs/{org_id}/decisions/{decision_id}/history",
+            get(get_decision_history),
+        )
+        .route(
+            "/api/orgs/{org_id}/decisions/{decision_id}/answer",
+            post(answer_decision),
+        )
+        .route(
+            "/api/orgs/{org_id}/decision-answers",
+            post(answer_decisions),
+        )
         .route("/api/overview", get(overview))
         .route(
             "/api/projects/{id}",
@@ -1348,6 +1361,92 @@ async fn archive_job(
         .await?;
     Ok(Json(json!({"deleted":true})))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnswerDecisionRequest {
+    answer: String,
+    #[serde(default)]
+    resulting_work_item_ids: Vec<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnswerDecisionsRequest {
+    decision_ids: Vec<Uuid>,
+    kind: String,
+}
+
+async fn get_decision_inbox(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
+) -> Result<Json<workbench_core::store::DecisionInbox>, ApiError> {
+    let org_id = parse_uuid(&org_id, "org")?;
+    Ok(Json(
+        state
+            .factory
+            .decision_inbox(org_id, &actor.subject, true)
+            .await?,
+    ))
+}
+
+async fn get_decision_history(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath((org_id, decision_id)): AxumPath<(String, String)>,
+) -> Result<Json<workbench_core::store::DecisionHistory>, ApiError> {
+    let org_id = parse_uuid(&org_id, "org")?;
+    let decision_id = parse_uuid(&decision_id, "decision")?;
+    Ok(Json(
+        state
+            .factory
+            .decision_history(org_id, &actor.subject, decision_id)
+            .await?,
+    ))
+}
+
+async fn answer_decision(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath((org_id, decision_id)): AxumPath<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<workbench_core::DecisionAnswerEvent>, ApiError> {
+    let org_id = parse_uuid(&org_id, "org")?;
+    let decision_id = parse_uuid(&decision_id, "decision")?;
+    let request: AnswerDecisionRequest = serde_json::from_value(extract_body(body)?)
+        .map_err(|error| ApiError::BadRequest(format!("invalid answer body: {error}")))?;
+    Ok(Json(
+        state
+            .factory
+            .answer_decision(
+                org_id,
+                &actor.subject,
+                decision_id,
+                &request.answer,
+                &request.resulting_work_item_ids,
+            )
+            .await?,
+    ))
+}
+
+async fn answer_decisions(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    AxumPath(org_id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Vec<workbench_core::DecisionAnswerEvent>>, ApiError> {
+    let org_id = parse_uuid(&org_id, "org")?;
+    let request: AnswerDecisionsRequest = serde_json::from_value(extract_body(body)?)
+        .map_err(|error| ApiError::BadRequest(format!("invalid bulk answer body: {error}")))?;
+    Ok(Json(
+        state
+            .factory
+            .answer_decisions(org_id, &actor.subject, &request.decision_ids, &request.kind)
+            .await?,
+    ))
+}
+
 async fn get_discovery(
     State(s): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -2898,6 +2997,10 @@ pub enum ApiError {
     NotFound(String),
     Forbidden(String),
     Conflict(String),
+    DecisionBulkFailures {
+        status: StatusCode,
+        failures: Vec<workbench_core::DecisionBulkFailure>,
+    },
     BatchOperation {
         index: usize,
         status: StatusCode,
@@ -2916,6 +3019,7 @@ impl ApiError {
             | Self::Forbidden(message)
             | Self::Conflict(message)
             | Self::Gone(message) => message,
+            Self::DecisionBulkFailures { .. } => "bulk answer rejected".into(),
             Self::Internal(_) => "internal server error".into(),
             Self::BatchOperation { index, error, .. } => {
                 format!("discovery operation {index} failed: {error}")
@@ -2973,6 +3077,14 @@ impl From<Error> for ApiError {
             Error::InviteTokenNotFound => ApiError::NotFound("invite not found".into()),
             Error::Forbidden(message) => ApiError::Forbidden(message),
             Error::Conflict(message) => ApiError::Conflict(message),
+            Error::DecisionBulkFailures { failures, conflict } => ApiError::DecisionBulkFailures {
+                status: if conflict {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
+                failures,
+            },
             Error::Gone(message) => ApiError::Gone(message),
             Error::InvalidRequest(message) => ApiError::BadRequest(message),
             other => ApiError::Internal(other.to_string()),
@@ -2987,6 +3099,13 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(message) => (StatusCode::NOT_FOUND, message),
             ApiError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
             ApiError::Conflict(message) => (StatusCode::CONFLICT, message),
+            ApiError::DecisionBulkFailures { status, failures } => {
+                return (
+                    status,
+                    Json(json!({"error": "bulk answer rejected", "failures": failures})),
+                )
+                    .into_response();
+            }
             ApiError::BatchOperation {
                 index,
                 status,
@@ -3035,6 +3154,12 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_not_found_errors_map_to_404_and_persona_conflicts_to_409() {
+        assert_eq!(
+            ApiError::from(Error::OrgNotFound(Uuid::nil()))
+                .into_response()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         for error in [
             Error::PersonaNotFound(Uuid::nil()),
             Error::PersonaVersionNotFound {

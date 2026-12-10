@@ -1,4 +1,11 @@
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionBulkFailure {
+    pub id: Uuid,
+    pub reason: String,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -30,6 +37,11 @@ pub enum Error {
     WorkspaceNotFound(Uuid),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("bulk decision request failed")]
+    DecisionBulkFailures {
+        failures: Vec<DecisionBulkFailure>,
+        conflict: bool,
+    },
     #[error("gone: {0}")]
     Gone(String),
     #[error("forbidden: {0}")]

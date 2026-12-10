@@ -72,7 +72,7 @@ pub use domain::{
     DEFAULT_BRANCH, MAX_SLUG_LEN,
 };
 pub use domain::{JobContent, UserStoryContent};
-pub use error::{Error, Result};
+pub use error::{DecisionBulkFailure, Error, Result};
 pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
 pub use ports::{
