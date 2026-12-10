@@ -1164,8 +1164,26 @@ pub struct WorkItem {
     pub assignee: Option<String>,
     pub position: i32,
     pub retry_count: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<WorkItemDecision>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkItemDecision {
+    pub kind: String,
+    pub question: String,
+    pub options: Vec<serde_json::Value>,
+    pub default_applied: Option<String>,
+    pub blocking: String,
+    pub audience: String,
+    pub answer_state: String,
+    pub answer: Option<String>,
+    pub answered_by: Option<String>,
+    pub answered_at: Option<DateTime<Utc>>,
+    pub dedupe_key: String,
+    pub previous_decision_id: Option<WorkItemId>,
 }
 
 /// A board card with its latest linked attempt, if any.

@@ -4,10 +4,10 @@ Each implementation group is a separate reviewable PR, expected to stay below ro
 
 ## 1. Decision storage and schema (PR 1)
 
-- [ ] 1.1 Add decision-specific work-item fields and constraints to the fresh database schema; keep the project and board ownership constraints.
-- [ ] 1.2 Add append-only answer events and per-org/member inbox cursors in the same schema; do not add a migration or dual-read path.
-- [ ] 1.3 Add store-level atomic filing, evidence append, answering, history read, and bulk-answer transactions.
-- [ ] 1.4 Add store tests for restart persistence, cross-project/org constraints, deduplication uniqueness, and bulk rollback.
+- [x] 1.1 Add decision-specific work-item fields and constraints to the fresh database schema; keep the project and board ownership constraints.
+- [x] 1.2 Add append-only answer events and per-org/member inbox cursors in the same schema; do not add a migration or dual-read path.
+- [x] 1.3 Add store-level atomic filing, evidence append, answering, history read, and bulk-answer transactions.
+- [x] 1.4 Add store tests for restart persistence, cross-project/org constraints, deduplication uniqueness, and bulk rollback.
 
 ## 2. Domain and attempt result parsing (PR 2)
 

@@ -1606,6 +1606,7 @@ impl Factory {
                 .filter(|value| !value.is_empty()),
             position: input.position.unwrap_or(i32::MAX),
             retry_count: 0,
+            decision: None,
             created_at: now,
             updated_at: now,
         };
@@ -1717,6 +1718,11 @@ impl Factory {
         item: &WorkItem,
         reset_retry: bool,
     ) -> Result<Option<Attempt>> {
+        if item.decision.is_some() {
+            return Err(Error::Conflict(
+                "decisions cannot start factory work".into(),
+            ));
+        }
         if self.board.active_attempt(item.id).await?.is_some() {
             return Ok(None);
         }
@@ -1759,6 +1765,9 @@ impl Factory {
         let Some(detail) = self.board.work_item(attempt.project_id, item_id).await? else {
             return Ok(());
         };
+        if detail.item.decision.is_some() {
+            return Ok(());
+        }
         let Some(origin_id) = attempt.origin_stage_id else {
             return Ok(());
         };
