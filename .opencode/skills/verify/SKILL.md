@@ -227,6 +227,7 @@ docker exec "$DB" psql -U workbench -d workbench \
 curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -H 'mcp-protocol-version: 2026-07-28' -H 'mcp-method: tools/call' \
+  -H 'mcp-name: get_decision_inbox' \
   -d "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"get_decision_inbox\",\"arguments\":{\"org_id\":\"$ORG_ID\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}" \
   | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; d=json.loads(r["content"][0]["text"]); xs=[x for g in d["groups"] for x in g["decisions"]]; assert next(x for x in xs if x["id"] == sys.argv[1])["changed"]' "$DIRECTION_ID"
 curl -fsS "$INBOX_URL" | python3 -c 'import json,sys; d=json.load(sys.stdin); xs=[x for g in d["groups"] for x in g["decisions"]]; assert next(x for x in xs if x["id"] == sys.argv[1])["changed"]' "$DIRECTION_ID"
