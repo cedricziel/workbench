@@ -4,12 +4,14 @@ use crate::agents::{
 };
 use crate::config::Paths;
 use crate::domain::{
-    allocate_slug, default_board_stages, normalize_labels, ApiToken, Attempt, AttemptId, Board,
-    BoardStage, BoardStageId, CheckKind, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceFile,
-    CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts,
-    CreatedApiToken, CreatedInvite, GenerationRequest, Invite, Membership, NewPullRequest, Org,
-    Project, ProjectId, PublishedWorkspace, RepositoryOrigin, Role, Stage, StagePatch, ThreadId,
-    WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
+    allocate_slug, decision_dedupe_key, default_board_stages, normalize_labels, AgentResult,
+    ApiToken, Attempt, AttemptId, Board, BoardStage, BoardStageId, CheckKind, CodeWorkspace,
+    CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
+    CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts, CreatedApiToken, CreatedInvite,
+    DecisionAudience, DecisionEvidence, DecisionKind, DecisionOption, GenerationRequest, Invite,
+    Membership, NewPullRequest, Org, Project, ProjectId, PublishedWorkspace, RepositoryOrigin,
+    Role, Stage, StagePatch, ThreadId, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
+    WorkItemPatch, AGENT_RESULT_CONTRACT,
 };
 use crate::event::{Event, PublishedEvent};
 use crate::ports::{
@@ -19,6 +21,7 @@ use crate::ports::{
 use crate::public_view::PublicView;
 use crate::runner::{AgentRunner, RunInput};
 use crate::skills::{self, SkillFileContent};
+use crate::store::DecisionDraft;
 use crate::webhook::{Delivery, DeliveryStatus, WebhookEvent, WebhookReceipt};
 use crate::workspaces;
 use crate::{Error, Result};
@@ -78,6 +81,52 @@ fn render_spec_document(intent: &str, remainder: &str) -> String {
     }
     spec.push('\n');
     spec
+}
+
+struct DecisionDraftInput<'a> {
+    kind: DecisionKind,
+    question: &'a str,
+    evidence: &'a [DecisionEvidence],
+    options: &'a [DecisionOption],
+    default_applied: Option<&'a str>,
+    blocking: &'a str,
+    audience: DecisionAudience,
+    scenario_id: Option<&'a str>,
+    discovery_record_id: Option<&'a str>,
+    affected_work_item_ids: &'a [WorkItemId],
+}
+
+fn decision_draft(
+    attempt: &Attempt,
+    project: &Project,
+    stage: &BoardStage,
+    input: DecisionDraftInput<'_>,
+) -> Result<DecisionDraft> {
+    let evidence = serde_json::to_value(input.evidence)
+        .map_err(|error| Error::Agent(format!("invalid evidence: {error}")))?;
+    let options = serde_json::to_value(input.options)
+        .map_err(|error| Error::Agent(format!("invalid options: {error}")))?;
+    Ok(DecisionDraft {
+        id: Uuid::new_v4(),
+        project_id: project.id,
+        board_stage_id: stage.id,
+        question: input.question.into(),
+        kind: input.kind.as_str().into(),
+        evidence,
+        attempt_id: attempt.id,
+        options: options.as_array().cloned().unwrap_or_default(),
+        default_applied: input.default_applied.map(str::to_string),
+        blocking: input.blocking.into(),
+        audience: input.audience.as_str().into(),
+        dedupe_key: decision_dedupe_key(
+            input.kind,
+            input.scenario_id,
+            input.discovery_record_id,
+            input.question,
+        ),
+        affected_work_item_ids: input.affected_work_item_ids.to_vec(),
+        created_at: crate::domain::now(),
+    })
 }
 
 impl Factory {
@@ -1903,6 +1952,66 @@ impl Factory {
         self.store.touch_project(id).await
     }
 
+    async fn file_agent_result(
+        &self,
+        result: &AgentResult,
+        attempt: &Attempt,
+        project: &Project,
+    ) -> Result<()> {
+        result.validate()?;
+        if result.decisions.is_empty() && result.spec_mismatches.is_empty() {
+            return Ok(());
+        }
+        let stage = self
+            .board
+            .list_stages(project.id)
+            .await?
+            .into_iter()
+            .find(|stage| !stage.auto_start)
+            .ok_or_else(|| Error::Store("project has no non-auto-start decision stage".into()))?;
+        let mut drafts = Vec::with_capacity(result.decisions.len() + result.spec_mismatches.len());
+        for entry in &result.decisions {
+            drafts.push(decision_draft(
+                attempt,
+                project,
+                &stage,
+                DecisionDraftInput {
+                    kind: entry.kind,
+                    question: &entry.question,
+                    evidence: &entry.evidence,
+                    options: &entry.options,
+                    default_applied: entry.default_applied.as_deref(),
+                    blocking: entry.blocking.as_str(),
+                    audience: entry.audience,
+                    scenario_id: entry.scenario_id.as_deref(),
+                    discovery_record_id: entry.discovery_record_id.as_deref(),
+                    affected_work_item_ids: &entry.affected_work_item_ids,
+                },
+            )?);
+        }
+        for entry in &result.spec_mismatches {
+            drafts.push(decision_draft(
+                attempt,
+                project,
+                &stage,
+                DecisionDraftInput {
+                    kind: DecisionKind::SpecMismatch,
+                    question: &entry.question,
+                    evidence: &entry.evidence,
+                    options: &[],
+                    default_applied: None,
+                    blocking: entry.blocking.as_str(),
+                    audience: entry.audience,
+                    scenario_id: entry.scenario_id.as_deref(),
+                    discovery_record_id: entry.discovery_record_id.as_deref(),
+                    affected_work_item_ids: &entry.affected_work_item_ids,
+                },
+            )?);
+        }
+        self.store.file_decisions(&drafts).await?;
+        Ok(())
+    }
+
     async fn execute(&self, attempt: &mut Attempt, project: &Project) -> Result<()> {
         let worktree = self.paths.worktrees_dir().join(attempt.id.to_string());
         if worktree.exists() {
@@ -1912,6 +2021,7 @@ impl Factory {
         let request = GenerationRequest {
             prompt: attempt.prompt.clone(),
             name: Some(attempt.name.clone()),
+            result_contract: AGENT_RESULT_CONTRACT.into(),
         };
         async {
             self.transition(
@@ -1963,6 +2073,8 @@ impl Factory {
             )
             .await?;
             let generated = self.agent.generate(&request, &worktree).await?;
+            self.file_agent_result(&generated.result, attempt, project)
+                .await?;
             let summary = attempt.prompt.lines().next().unwrap_or_default().trim();
             self.repository
                 .commit_and_push(project, attempt.id, &worktree, summary)
@@ -2874,6 +2986,71 @@ mod tests {
         assert!(attempt.error.as_deref().unwrap().contains("push"));
         assert_eq!(h.builder.calls(), 0);
         assert!(h.deployer.staged().is_empty());
+    }
+
+    #[tokio::test]
+    async fn attempt_files_valid_agent_decisions_after_receiving_the_contract() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        h.agent.set_result(AgentResult {
+            decisions: vec![crate::domain::AgentDecision {
+                kind: DecisionKind::Direction,
+                question: "Which route should the app use?".into(),
+                evidence: vec![crate::domain::DecisionEvidence {
+                    source: "agent observation".into(),
+                    detail: "The request names two possible routes.".into(),
+                    location: None,
+                }],
+                options: vec![DecisionOption {
+                    value: "map".into(),
+                    label: "Map".into(),
+                }],
+                default_applied: None,
+                blocking: crate::domain::DecisionBlockingLevel("normal".into()),
+                audience: DecisionAudience::Member,
+                scenario_id: Some("route-choice".into()),
+                discovery_record_id: None,
+                affected_work_item_ids: Vec::new(),
+            }],
+            spec_mismatches: vec![crate::domain::SpecMismatch {
+                question: "Does the generated route match the spec?".into(),
+                evidence: vec![crate::domain::DecisionEvidence {
+                    source: "SPEC.md".into(),
+                    detail: "The implementation uses a different route.".into(),
+                    location: Some("Routes".into()),
+                }],
+                blocking: crate::domain::DecisionBlockingLevel("high".into()),
+                audience: DecisionAudience::Member,
+                scenario_id: None,
+                discovery_record_id: Some("route-requirement".into()),
+                affected_work_item_ids: Vec::new(),
+            }],
+        });
+        let attempt = h
+            .factory
+            .submit_attempt(project.id, "build a map app")
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_terminal(h.store.as_ref(), attempt.id).await.stage,
+            Stage::Deployed
+        );
+        assert!(h.agent.result_contracts()[0].contains("`decisions` and `spec_mismatches`"));
+
+        let board = h.store.board(project.id).await.unwrap();
+        let decisions: Vec<_> = board
+            .stages
+            .iter()
+            .flat_map(|stage| &stage.items)
+            .filter_map(|item| item.item.decision.as_ref())
+            .collect();
+        assert_eq!(decisions.len(), 2);
+        assert!(decisions
+            .iter()
+            .any(|decision| decision.kind == "direction"));
+        assert!(decisions
+            .iter()
+            .any(|decision| decision.kind == "spec-mismatch"));
     }
 
     #[tokio::test]

@@ -54,20 +54,22 @@ pub use config::{
 };
 pub use domain::{
     allocate_slug, app_url, attempt_branch, default_board_stages, normalize_labels, slugify, Actor,
-    ApiToken as StoredApiToken, AppKind, Approval, ApprovalStatus, Artifact, Attempt, AttemptId,
-    Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId, ChatApproval, ChatDelta,
-    ChatMessage, ChatPart, ChatRole, ChatStatus, ChatToolCall, ChatToolResult, ChatTranscript,
-    ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceEntry,
-    CodeWorkspaceEntryKind, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
-    CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts, CreatedApiToken, CreatedInvite,
+    AgentDecision, AgentResult, ApiToken as StoredApiToken, AppKind, Approval, ApprovalStatus,
+    Artifact, Attempt, AttemptId, Board, BoardItem, BoardStage, BoardStageColumn, BoardStageId,
+    ChatApproval, ChatDelta, ChatMessage, ChatPart, ChatRole, ChatStatus, ChatToolCall,
+    ChatToolResult, ChatTranscript, ChatTurn, CheckKind, CheckResult, CodeWorkspace,
+    CodeWorkspaceDeletion, CodeWorkspaceEntry, CodeWorkspaceEntryKind, CodeWorkspaceFile,
+    CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts,
+    CreatedApiToken, CreatedInvite, DecisionAnswer, DecisionAnswerEvent, DecisionAnswerState,
+    DecisionAudience, DecisionBlockingLevel, DecisionEvidence, DecisionKind, DecisionOption,
     Deployment, DiscoveryRevision, DiscoveryRevisionId, DiscoveryWorkingSet, GeneratedProject,
     GenerationRequest, Invite, Job, JobId, LogLine, Manifest, Membership, MessageStatus,
     NewPullRequest, NewThreadMessage, Org, Origin, Overview, Persona, PersonaContent, PersonaId,
     PersonaVersion, Priority, Project, ProjectId, ProjectOverview, PublishedWorkspace, PullRequest,
     RepoDiff, RepositoryOrigin, Role, RosterEntry, SnapshotDigest, Stage, StageCount, StagePatch,
     Thread, ThreadDetail, ThreadId, ThreadMessage, ToolDefinition, UserStory, UserStoryId,
-    WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, DEFAULT_BRANCH,
-    MAX_SLUG_LEN,
+    WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, AGENT_RESULT_CONTRACT,
+    DEFAULT_BRANCH, MAX_SLUG_LEN,
 };
 pub use domain::{JobContent, UserStoryContent};
 pub use error::{Error, Result};

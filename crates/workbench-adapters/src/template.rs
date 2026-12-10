@@ -60,6 +60,7 @@ impl Agent for TemplateAgent {
         Ok(GeneratedProject {
             dir: dir.to_path_buf(),
             manifest,
+            result: workbench_core::AgentResult::empty(),
         })
     }
 }
@@ -115,6 +116,7 @@ mod tests {
                 &GenerationRequest {
                     prompt: "<script>alert('x')</script>".into(),
                     name: Some("My App".into()),
+                    result_contract: String::new(),
                 },
                 dir.path(),
             )

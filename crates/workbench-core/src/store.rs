@@ -25,9 +25,8 @@ use uuid::Uuid;
 mod decisions;
 mod discovery;
 mod tenancy;
-pub use decisions::{
-    DecisionAnswerEvent, DecisionDraft, DecisionHistory, FileDecisionResult, StoredDecision,
-};
+pub use crate::domain::DecisionAnswerEvent;
+pub use decisions::{DecisionDraft, DecisionHistory, FileDecisionResult, StoredDecision};
 pub use discovery::DiscoveryBatchOperation;
 
 /// Serializes schema creation across processes starting at the same time.
@@ -35,7 +34,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -185,7 +184,7 @@ END $$;
 
 DROP INDEX IF EXISTS work_items_open_decision_subject;
 CREATE UNIQUE INDEX IF NOT EXISTS work_items_open_decision_subject
-  ON work_items(project_id, decision_kind, dedupe_key)
+  ON work_items(project_id, dedupe_key)
   WHERE kind = 'decision' AND answer_state = 'open';
 
 CREATE TABLE IF NOT EXISTS decision_affected_work_items (
@@ -1270,6 +1269,14 @@ impl Store for PostgresStore {
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()> {
         self.insert_attempt_with_revision(attempt, "system").await?;
         Ok(())
+    }
+
+    async fn file_decision(&self, draft: &DecisionDraft) -> Result<FileDecisionResult> {
+        PostgresStore::file_decision(self, draft).await
+    }
+
+    async fn file_decisions(&self, drafts: &[DecisionDraft]) -> Result<Vec<FileDecisionResult>> {
+        PostgresStore::file_decisions(self, drafts).await
     }
 
     async fn insert_attempt_with_revision(

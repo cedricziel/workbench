@@ -910,6 +910,8 @@ pub struct GenerationRequest {
     pub prompt: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub result_contract: String,
 }
 
 /// Pipeline position of an attempt. `Failed` is terminal; so is `Deployed`.
@@ -982,11 +984,246 @@ pub struct Manifest {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecisionKind {
+    Direction,
+    WordingDrift,
+    DefaultApplied,
+    SpecMismatch,
+}
+
+impl DecisionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direction => "direction",
+            Self::WordingDrift => "wording-drift",
+            Self::DefaultApplied => "default-applied",
+            Self::SpecMismatch => "spec-mismatch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecisionAudience {
+    Member,
+    EndCustomer,
+    Operator,
+}
+
+impl DecisionAudience {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::EndCustomer => "end-customer",
+            Self::Operator => "operator",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionEvidence {
+    pub source: String,
+    pub detail: String,
+    #[serde(default)]
+    pub location: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DecisionBlockingLevel(pub String);
+
+impl DecisionBlockingLevel {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentDecision {
+    pub kind: DecisionKind,
+    pub question: String,
+    pub evidence: Vec<DecisionEvidence>,
+    pub options: Vec<DecisionOption>,
+    #[serde(default)]
+    pub default_applied: Option<String>,
+    pub blocking: DecisionBlockingLevel,
+    pub audience: DecisionAudience,
+    #[serde(default)]
+    pub scenario_id: Option<String>,
+    #[serde(default)]
+    pub discovery_record_id: Option<String>,
+    #[serde(default)]
+    pub affected_work_item_ids: Vec<WorkItemId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecMismatch {
+    pub question: String,
+    pub evidence: Vec<DecisionEvidence>,
+    pub blocking: DecisionBlockingLevel,
+    pub audience: DecisionAudience,
+    #[serde(default)]
+    pub scenario_id: Option<String>,
+    #[serde(default)]
+    pub discovery_record_id: Option<String>,
+    #[serde(default)]
+    pub affected_work_item_ids: Vec<WorkItemId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentResult {
+    pub decisions: Vec<AgentDecision>,
+    pub spec_mismatches: Vec<SpecMismatch>,
+}
+
+impl AgentResult {
+    pub fn empty() -> Self {
+        Self {
+            decisions: Vec::new(),
+            spec_mismatches: Vec::new(),
+        }
+    }
+
+    pub fn from_json(json: &str) -> crate::Result<Self> {
+        let result: Self = serde_json::from_str(json)
+            .map_err(|error| crate::Error::Agent(format!("invalid result payload: {error}")))?;
+        result.validate()?;
+        Ok(result)
+    }
+
+    pub fn validate(&self) -> crate::Result<()> {
+        for decision in &self.decisions {
+            if decision.kind == DecisionKind::SpecMismatch {
+                return Err(crate::Error::Agent(
+                    "spec mismatches must use the spec_mismatches array".into(),
+                ));
+            }
+            validate_agent_entry(
+                &decision.question,
+                &decision.evidence,
+                decision.blocking.as_str(),
+                &decision.options,
+                decision.default_applied.as_deref(),
+                decision.scenario_id.as_deref(),
+                decision.discovery_record_id.as_deref(),
+            )?;
+        }
+        for mismatch in &self.spec_mismatches {
+            validate_agent_entry(
+                &mismatch.question,
+                &mismatch.evidence,
+                mismatch.blocking.as_str(),
+                &[],
+                None,
+                mismatch.scenario_id.as_deref(),
+                mismatch.discovery_record_id.as_deref(),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_agent_entry(
+    question: &str,
+    evidence: &[DecisionEvidence],
+    blocking: &str,
+    options: &[DecisionOption],
+    default_applied: Option<&str>,
+    scenario_id: Option<&str>,
+    discovery_record_id: Option<&str>,
+) -> crate::Result<()> {
+    let valid_evidence = !evidence.is_empty()
+        && evidence
+            .iter()
+            .all(|item| !item.source.trim().is_empty() && !item.detail.trim().is_empty());
+    let valid_options = options
+        .iter()
+        .all(|option| !option.value.trim().is_empty() && !option.label.trim().is_empty());
+    if question.trim().is_empty()
+        || !valid_evidence
+        || blocking.trim().is_empty()
+        || !valid_options
+        || default_applied.is_some_and(|value| !options.iter().any(|option| option.value == value))
+        || scenario_id.is_some_and(|id| id.trim().is_empty())
+        || discovery_record_id.is_some_and(|id| id.trim().is_empty())
+    {
+        return Err(crate::Error::Agent("invalid decision result entry".into()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionAnswerState {
+    Open,
+    Answered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionAnswer {
+    pub answer: String,
+    pub answered_by: String,
+    pub answered_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionAnswerEvent {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub project_id: ProjectId,
+    pub decision_id: WorkItemId,
+    pub subject: String,
+    pub answer: String,
+    pub resulting_work_item_ids: Vec<WorkItemId>,
+    pub created_at: DateTime<Utc>,
+}
+
+pub fn decision_dedupe_key(
+    kind: DecisionKind,
+    scenario_id: Option<&str>,
+    discovery_record_id: Option<&str>,
+    question: &str,
+) -> String {
+    if let Some(id) = scenario_id.map(str::trim).filter(|id| !id.is_empty()) {
+        return format!("scenario:{}", id);
+    }
+    if let Some(id) = discovery_record_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return format!("discovery:{}", id);
+    }
+    let normalized = question
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("question:{}:{normalized}", kind.as_str())
+}
+
+pub const AGENT_RESULT_CONTRACT: &str = r#"Return a JSON object with required `decisions` and `spec_mismatches` arrays, including empty arrays when there are no entries. Each decision has `kind` (`direction`, `wording-drift`, or `default-applied`), `question`, non-empty `evidence` (objects with `source`, `detail`, optional `location`), `options` (objects with `value` and `label`), optional `default_applied`, non-empty `blocking`, and `audience` (`member`, `end-customer`, or `operator`). Each spec mismatch has `question`, non-empty `evidence`, non-empty `blocking`, `audience`, and optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Both entry types may include optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Do not include answer fields or unlisted fields."#;
+
 /// Output of the agent stage: a directory plus the manifest it wrote.
 #[derive(Debug, Clone)]
 pub struct GeneratedProject {
     pub dir: PathBuf,
     pub manifest: Manifest,
+    pub result: AgentResult,
 }
 
 /// Output of the build stage: the immutable tree that gets deployed.
@@ -2337,5 +2574,57 @@ mod tenancy_domain_tests {
             value: "secret-raw-token".into(),
         };
         assert!(!format!("{created:?}").contains("secret-raw-token"));
+    }
+
+    #[test]
+    fn agent_result_requires_both_arrays_and_rejects_answer_fields() {
+        let valid = r#"{"decisions":[],"spec_mismatches":[]}"#;
+        assert_eq!(AgentResult::from_json(valid).unwrap(), AgentResult::empty());
+
+        for invalid in [
+            r#"{"decisions":[]}"#,
+            r#"{"decisions":[{"kind":"direction","question":"Choose","evidence":[],"options":[],"blocking":"normal","audience":"member","answer":"yes"}],"spec_mismatches":[]}"#,
+            r#"{"decisions":[{"kind":"direction","question":"Choose","evidence":[],"options":[],"blocking":"normal","audience":"member"}],"spec_mismatches":[]}"#,
+        ] {
+            assert!(AgentResult::from_json(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn agent_result_parses_both_structured_entry_types() {
+        let payload = r#"{"decisions":[{"kind":"direction","question":"Choose a route","evidence":[{"source":"request","detail":"Two routes are named."}],"options":[{"value":"map","label":"Map"}],"blocking":"normal","audience":"member","scenario_id":"route-choice"}],"spec_mismatches":[{"question":"Does the route match the spec?","evidence":[{"source":"SPEC.md","detail":"The route differs."}],"blocking":"high","audience":"operator","discovery_record_id":"route-requirement"}]}"#;
+        let result = AgentResult::from_json(payload).unwrap();
+        assert_eq!(result.decisions.len(), 1);
+        assert_eq!(result.spec_mismatches.len(), 1);
+    }
+
+    #[test]
+    fn decision_subject_prefers_scenario_then_discovery_then_normalized_question() {
+        assert_eq!(
+            decision_dedupe_key(
+                DecisionKind::Direction,
+                Some(" case-1 "),
+                Some("job-1"),
+                "Q"
+            ),
+            "scenario:case-1"
+        );
+        assert_eq!(
+            decision_dedupe_key(DecisionKind::Direction, None, Some(" job-1 "), "Q"),
+            "discovery:job-1"
+        );
+        assert_eq!(
+            decision_dedupe_key(DecisionKind::Direction, None, None, "  Pick\n A   Route? "),
+            "question:direction:pick a route?"
+        );
+        assert_ne!(
+            decision_dedupe_key(
+                DecisionKind::WordingDrift,
+                None,
+                None,
+                "  Pick\n A   Route?"
+            ),
+            "question:direction:pick a route?"
+        );
     }
 }

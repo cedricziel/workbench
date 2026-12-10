@@ -20,6 +20,7 @@ use uuid::Uuid;
 #[async_trait]
 pub trait Agent: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Generates app files and a structured result that follows the supplied contract.
     async fn generate(&self, request: &GenerationRequest, dir: &Path) -> Result<GeneratedProject>;
 }
 
@@ -359,6 +360,20 @@ pub trait Store: Send + Sync {
     async fn touch_project(&self, id: ProjectId) -> Result<()>;
 
     async fn insert_attempt(&self, attempt: Attempt) -> Result<()>;
+    /// Files one validated agent decision and its attempt evidence atomically.
+    async fn file_decision(
+        &self,
+        _: &crate::store::DecisionDraft,
+    ) -> Result<crate::store::FileDecisionResult> {
+        Err(crate::Error::Store("decision filing unavailable".into()))
+    }
+    /// Files all entries in one transaction after validating their project references.
+    async fn file_decisions(
+        &self,
+        _: &[crate::store::DecisionDraft],
+    ) -> Result<Vec<crate::store::FileDecisionResult>> {
+        Err(crate::Error::Store("decision filing unavailable".into()))
+    }
     /// Pins the current discovery snapshot and inserts the attempt atomically.
     async fn insert_attempt_with_revision(
         &self,
