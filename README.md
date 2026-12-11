@@ -195,6 +195,17 @@ token bootstrap replaces the removed
 `WORKBENCH_AUTH_API_TOKENS` environment variable. Token values are shown only
 when created; create a replacement token if the value is lost.
 
+Worker credentials are managed by an OIDC group. Set
+`WORKBENCH_OPERATOR_GROUP` to the exact group name present in the provider's
+groups claim. If it is unset, no identity is an operator and worker management
+routes return `404`. An operator creates a worker with
+`POST /api/operators/workers`, then issues its token with
+`POST /api/operators/workers/{worker_id}/tokens`. Save the returned `value`
+directly in that worker's secret store; it is returned once.
+`GET /api/operators/workers` lists worker and token metadata, and
+`DELETE /api/operators/workers/{worker_id}/tokens/{token_id}` revokes a token.
+Person API tokens do not grant operator access.
+
 With no auth configured, `/` and the API stay open for local development and
 tests. Health checks use `/api/health`, which is always public. It also reports the build `version`, `commit`, and `built_at`.
 
@@ -338,6 +349,7 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 | `WORKBENCH_AUTH_SCOPES`                   | `openid profile email groups` | Space- or comma-separated scopes.                                                                               |
 | `WORKBENCH_AUTH_SESSION_TTL`              | `28800`                       | Session lifetime in seconds.                                                                                    |
 | `WORKBENCH_AUTH_COOKIE_SECURE`            | `true`                        | Set `false` only for plain-HTTP development; production must keep `Secure`.                                     |
+| `WORKBENCH_OPERATOR_GROUP`                | unset                         | Exact OIDC group allowed to manage worker identities and tokens. Unset disables worker management.             |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`             | unset                         | OTLP/HTTP base URL. Setting it turns telemetry on; `/v1/traces`, `/v1/logs`, `/v1/metrics` are appended.        |
 | `OTEL_EXPORTER_OTLP_PROTOCOL`             | `http/protobuf`               | `http/protobuf` or `http/json`. `grpc` and anything else fail startup.                                          |
 | `OTEL_EXPORTER_OTLP_HEADERS`              | unset                         | `key=value` pairs, comma-separated, percent-decoded, e.g. `authorization=Bearer%20token`.                       |
