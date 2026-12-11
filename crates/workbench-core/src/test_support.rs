@@ -10,7 +10,8 @@
 //! Set `WORKBENCH_TEST_POSTGRES_URL` to a database URL on a running server,
 //! such as `postgres://workbench@127.0.0.1:5432/postgres`, to skip the
 //! container. Tests create their databases on that server, so the role needs
-//! `CREATEDB`.
+//! `CREATEDB`. A server outlives the test processes, so each session drops the
+//! test databases that earlier sessions left behind once they are an hour old.
 
 use sqlx::Connection;
 use std::sync::{Arc, LazyLock, Weak};
@@ -28,6 +29,10 @@ const TAG: &str = "17-alpine";
 const MAX_CONNECTIONS: u32 = 300;
 
 const EXTERNAL_URL: &str = "WORKBENCH_TEST_POSTGRES_URL";
+
+/// Test databases on an external server older than this are leftovers from
+/// finished sessions. The margin keeps a concurrent session's fresh databases.
+const STALE_AFTER_SECS: u64 = 3600;
 
 /// The container every test in this process shares. The strong reference lives
 /// in the `TestDatabase`s, so the last one to drop takes the container with it
@@ -54,6 +59,7 @@ impl Session {
                 .0
                 .to_string();
             wait_until_accepting(&maintenance).await;
+            drop_stale_databases(&maintenance).await;
             return Self {
                 _container: None,
                 base_url,
@@ -105,7 +111,7 @@ impl TestDatabase {
     /// failure to swallow.
     pub async fn start() -> Self {
         let session = shared_session().await;
-        let name = format!("test_{}", Uuid::new_v4().simple());
+        let name = format!("test_{}_{}", unix_now(), Uuid::new_v4().simple());
         // The identifier is generated here, and Postgres has no bind parameter
         // for one. Connect per call rather than keeping a pool: every test runs
         // on its own runtime, and a pool is tied to the runtime that made it.
@@ -140,6 +146,45 @@ async fn shared_session() -> Arc<Session> {
     let session = Arc::new(Session::start().await);
     *slot = Arc::downgrade(&session);
     session
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default()
+}
+
+/// The creation time a test database carries in its name, `test_<secs>_<uuid>`.
+fn created_at(name: &str) -> Option<u64> {
+    let (secs, uuid) = name.strip_prefix("test_")?.split_once('_')?;
+    (uuid.len() == 32).then_some(())?;
+    secs.parse().ok()
+}
+
+/// Drops test databases older than [`STALE_AFTER_SECS`]. Failures are ignored:
+/// another session may be dropping the same database, and a leftover costs
+/// disk, not correctness.
+async fn drop_stale_databases(maintenance: &str) {
+    let Ok(mut admin) = sqlx::PgConnection::connect(maintenance).await else {
+        return;
+    };
+    let names: Vec<String> =
+        sqlx::query_scalar("SELECT datname FROM pg_database WHERE datname LIKE 'test\\_%'")
+            .fetch_all(&mut admin)
+            .await
+            .unwrap_or_default();
+    let cutoff = unix_now().saturating_sub(STALE_AFTER_SECS);
+    for name in names {
+        if created_at(&name).is_some_and(|created| created < cutoff) {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+            )))
+            .execute(&mut admin)
+            .await;
+        }
+    }
+    let _ = admin.close().await;
 }
 
 async fn start_container(
@@ -192,6 +237,18 @@ async fn wait_until_accepting(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_cleanup_reads_only_timestamped_test_names() {
+        let uuid = Uuid::new_v4().simple().to_string();
+        assert_eq!(
+            created_at(&format!("test_1700000000_{uuid}")),
+            Some(1_700_000_000)
+        );
+        assert_eq!(created_at(&format!("test_{uuid}")), None);
+        assert_eq!(created_at("test_1700000000_short"), None);
+        assert_eq!(created_at("workbench"), None);
+    }
 
     /// The point of the fixture: separate rows, one container.
     #[tokio::test]
