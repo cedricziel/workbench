@@ -25,6 +25,7 @@ impl Reconciler for DeterministicReconciler {
                 ImplementationSignal::File { path } => Some(path.as_str()),
                 ImplementationSignal::Semantic { .. } => None,
             })
+            .filter_map(normalize_file_path)
             .collect::<HashSet<_>>();
         let mut checked = HashSet::new();
         let mut conflicts = Vec::new();
@@ -32,9 +33,15 @@ impl Reconciler for DeterministicReconciler {
             let SpecSignal::RequiredFile { path } = signal else {
                 continue;
             };
-            if !is_relative_file(path)
-                || !checked.insert(path.as_str())
-                || files.contains(path.as_str())
+            let Some(path) = normalize_file_path(path) else {
+                continue;
+            };
+            if !checked.insert(path.clone()) || files.contains(path.as_str()) {
+                continue;
+            }
+            if files
+                .iter()
+                .any(|file| file.starts_with(&format!("{path}/")))
             {
                 continue;
             }
@@ -60,11 +67,34 @@ impl Reconciler for DeterministicReconciler {
     }
 }
 
-fn is_relative_file(path: &str) -> bool {
+fn normalize_file_path(path: &str) -> Option<String> {
+    if path.chars().count() > 200 {
+        return None;
+    }
+    let mut path = path;
+    while let Some(stripped) = path.strip_prefix("./") {
+        path = stripped;
+    }
     let path = Path::new(path);
-    !path.as_os_str().is_empty()
-        && !path.is_absolute()
-        && path
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
+    if path.is_absolute() {
+        return None;
+    }
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(component) => components.push(component),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if components.is_empty() {
+        return None;
+    }
+    Some(
+        components
+            .iter()
+            .map(|component| component.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
 }

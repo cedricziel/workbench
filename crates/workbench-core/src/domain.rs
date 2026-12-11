@@ -1870,6 +1870,7 @@ pub struct WorkflowSettings {
 pub struct GateCheckpoint {
     pub resume_stage: Stage,
     pub deployment: Option<Deployment>,
+    pub spec_snapshot: Option<String>,
 }
 
 pub type BoardStageId = Uuid;

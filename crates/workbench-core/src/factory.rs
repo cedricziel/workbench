@@ -191,6 +191,13 @@ pub struct Factory {
 /// at most this much latency; correctness never depends on the notification.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+const RECONCILIATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct AttemptExecution {
+    deployed: bool,
+    specification: Option<String>,
+}
+
 fn render_spec_document(intent: &str, remainder: &str) -> String {
     let remainder = crate::domain::sanitize_spec_remainder(remainder);
     let mut spec = format!("{}\n\n## Requirements", intent.trim_end());
@@ -200,6 +207,70 @@ fn render_spec_document(intent: &str, remainder: &str) -> String {
     }
     spec.push('\n');
     spec
+}
+
+fn normalize_reconciliation_path(path: &str) -> Option<String> {
+    if path.chars().count() > 200 {
+        return None;
+    }
+    let mut path = path;
+    while let Some(stripped) = path.strip_prefix("./") {
+        path = stripped;
+    }
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(component) => components.push(component),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if components.is_empty() {
+        return None;
+    }
+    Some(
+        components
+            .iter()
+            .map(|component| component.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+fn parse_required_file_markers(specification: &str) -> (Vec<String>, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut rejected = Vec::new();
+    let mut in_fence = false;
+    for line in specification.lines() {
+        let line = line.trim_start();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let Some(index) = line.find(char::is_whitespace) else {
+            continue;
+        };
+        if &line[..index] != "workbench:required-file" {
+            continue;
+        }
+        let path = line[index..]
+            .split_once('#')
+            .map_or(&line[index..], |(path, _)| path)
+            .trim();
+        if let Some(path) = normalize_reconciliation_path(path) {
+            paths.push(path);
+        } else {
+            rejected.push(path.to_string());
+        }
+    }
+    (paths, rejected)
 }
 
 fn reconciliation_draft(
@@ -249,7 +320,9 @@ async fn collect_generated_files(
         let file_type = entry.file_type().await?;
         if file_type.is_dir() {
             Box::pin(collect_generated_files(root, &path, files)).await?;
-        } else if file_type.is_file() {
+        } else if file_type.is_file()
+            || (file_type.is_symlink() && tokio::fs::metadata(&path).await?.is_file())
+        {
             let relative = path
                 .strip_prefix(root)
                 .map_err(|error| Error::Store(error.to_string()))?
@@ -464,7 +537,7 @@ impl Factory {
     }
 
     /// Files deterministic conflicts through the project's open-decision dedupe key.
-    pub async fn reconcile_signals(
+    pub(crate) async fn reconcile_signals(
         &self,
         attempt: &Attempt,
         project: &Project,
@@ -494,33 +567,64 @@ impl Factory {
             .into_iter()
             .map(|conflict| reconciliation_draft(attempt, project, &stage, conflict))
             .collect::<Result<Vec<_>>>()?;
-        self.store.file_decisions(&drafts).await
+        Ok(self
+            .store
+            .file_decisions(&drafts)
+            .await?
+            .into_iter()
+            .filter(|result| result.decision.answer_state == "open")
+            .collect())
     }
 
     async fn reconcile_generated_worktree(
         &self,
         attempt: &Attempt,
         project: &Project,
+        specification: &str,
     ) -> Result<()> {
         if self.reconciler.is_none() {
             return Ok(());
         }
         let worktree = self.paths.worktrees_dir().join(attempt.id.to_string());
-        let specification = tokio::fs::read_to_string(worktree.join("SPEC.md")).await?;
-        let mut specification_signals = Vec::new();
-        for line in specification.lines() {
-            let Some(path) = line.trim().strip_prefix("workbench:required-file ") else {
-                continue;
-            };
-            let path = path.trim();
-            if !path.is_empty() {
-                specification_signals.push(SpecSignal::RequiredFile { path: path.into() });
-            }
-        }
+        let (paths, mut rejected) = parse_required_file_markers(specification);
+        let specification_signals = paths
+            .into_iter()
+            .map(|path| SpecSignal::RequiredFile { path })
+            .collect::<Vec<_>>();
         let mut files = Vec::new();
         collect_generated_files(&worktree, &worktree, &mut files).await?;
         files.sort();
         files.dedup();
+        let mut accepted_signals = Vec::with_capacity(specification_signals.len());
+        for signal in specification_signals {
+            let SpecSignal::RequiredFile { path } = &signal else {
+                accepted_signals.push(signal);
+                continue;
+            };
+            let points_to_directory = files
+                .iter()
+                .any(|file| file.starts_with(&format!("{path}/")))
+                || tokio::fs::metadata(worktree.join(path))
+                    .await
+                    .is_ok_and(|metadata| metadata.is_dir());
+            if points_to_directory {
+                rejected.push(path.clone());
+            } else {
+                accepted_signals.push(signal);
+            }
+        }
+        let specification_signals = accepted_signals;
+        for path in rejected {
+            tracing::warn!(attempt = %attempt.id, marker = %path, "rejected required-file marker");
+        }
+        tracing::info!(
+            attempt = %attempt.id,
+            required_file_signals = specification_signals.len(),
+            generated_file_signals = files.len(),
+            signal_types_evaluated = "required-file,generated-file",
+            semantic_signals_supported = false,
+            "evaluated deterministic reconciliation signals"
+        );
         let implementation_signals = files
             .into_iter()
             .map(|path| ImplementationSignal::File { path })
@@ -2440,8 +2544,8 @@ impl Factory {
         let started = Instant::now();
         let result = self.execute(&mut attempt, &project).await;
         let outcome = match &result {
-            Ok(true) => "deployed",
-            Ok(false) => "awaiting-gate",
+            Ok(execution) if execution.deployed => "deployed",
+            Ok(_) => "awaiting-gate",
             Err(_) => "failed",
         };
         self.attempt_duration.record(
@@ -2449,15 +2553,8 @@ impl Factory {
             &[KeyValue::new("workbench.attempt.outcome", outcome)],
         );
         match result {
-            Ok(true) => {
+            Ok(execution) if execution.deployed => {
                 self.touch_project(project.id).await?;
-                if let Err(error) = self.reconcile_generated_worktree(&attempt, &project).await {
-                    tracing::warn!(
-                        attempt = %attempt.id,
-                        error = %error,
-                        "reconciliation failed after successful attempt"
-                    );
-                }
                 if let Err(err) = self.settle_attempt(&attempt).await {
                     tracing::error!(
                         attempt = %attempt.id,
@@ -2465,9 +2562,31 @@ impl Factory {
                         "failed to settle work item after successful attempt"
                     );
                 }
+                if let Some(specification) = execution.specification {
+                    match tokio::time::timeout(
+                        RECONCILIATION_TIMEOUT,
+                        self.reconcile_generated_worktree(&attempt, &project, &specification),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::warn!(
+                            attempt = %attempt.id,
+                            error = %error,
+                            "reconciliation failed after successful attempt"
+                        ),
+                        Err(_) => tracing::warn!(
+                            attempt = %attempt.id,
+                            timeout_seconds = RECONCILIATION_TIMEOUT.as_secs(),
+                            "reconciliation timed out after successful attempt"
+                        ),
+                    }
+                } else {
+                    tracing::warn!(attempt = %attempt.id, "reconciliation skipped without committed specification snapshot");
+                }
                 Ok(())
             }
-            Ok(false) => Ok(()),
+            Ok(_) => Ok(()),
             Err(err) => {
                 tracing::Span::current().record("otel.status_code", "error");
                 attempt.stage = Stage::Failed;
@@ -2645,7 +2764,7 @@ impl Factory {
         errors
     }
 
-    async fn execute(&self, attempt: &mut Attempt, project: &Project) -> Result<bool> {
+    async fn execute(&self, attempt: &mut Attempt, project: &Project) -> Result<AttemptExecution> {
         let worktree = self.paths.worktrees_dir().join(attempt.id.to_string());
         let workflow_settings = self.get_workflow_settings(project.id).await?;
         let request = GenerationRequest {
@@ -2662,9 +2781,14 @@ impl Factory {
                         project,
                         deployment.clone(),
                         checkpoint.resume_stage,
+                        checkpoint.spec_snapshot.clone(),
                         workflow_settings.as_ref(),
                     )
-                    .await;
+                    .await
+                    .map(|deployed| AttemptExecution {
+                        deployed,
+                        specification: checkpoint.spec_snapshot.clone(),
+                    });
             }
         }
 
@@ -2677,6 +2801,9 @@ impl Factory {
                 attempt.id
             )));
         }
+        let mut specification = checkpoint
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.spec_snapshot.clone());
         if !resume_generation {
             if worktree.exists() {
                 tokio::fs::remove_dir_all(&worktree).await?;
@@ -2709,7 +2836,8 @@ impl Factory {
                         error => Error::Spec(error.to_string()),
                     })?;
                 let spec = render_spec_document(&intent, &remainder);
-                tokio::fs::write(worktree.join("SPEC.md"), spec).await?;
+                tokio::fs::write(worktree.join("SPEC.md"), &spec).await?;
+                specification = Some(spec);
                 self.repository
                     .commit_and_push(project, attempt.id, &worktree, "write SPEC.md")
                     .await?;
@@ -2732,13 +2860,20 @@ impl Factory {
                     GateCheckpoint {
                         resume_stage: Stage::Generating,
                         deployment: None,
+                        spec_snapshot: specification.clone(),
                     },
                     workflow_settings.as_ref(),
                 )
                 .await?
             {
-                return Ok(false);
+                return Ok(AttemptExecution {
+                    deployed: false,
+                    specification,
+                });
             }
+        }
+        if specification.is_none() && resume_generation {
+            specification = Some(tokio::fs::read_to_string(worktree.join("SPEC.md")).await?);
         }
 
         let generated = async {
@@ -2801,9 +2936,14 @@ impl Factory {
             project,
             deployment,
             Stage::Deploying,
+            specification.clone(),
             workflow_settings.as_ref(),
         )
         .await
+        .map(|deployed| AttemptExecution {
+            deployed,
+            specification,
+        })
     }
 
     async fn continue_staged_candidate(
@@ -2812,6 +2952,7 @@ impl Factory {
         project: &Project,
         deployment: Deployment,
         previous_gate: Stage,
+        spec_snapshot: Option<String>,
         settings: Option<&crate::domain::WorkflowSettings>,
     ) -> Result<bool> {
         let gates = [
@@ -2842,6 +2983,7 @@ impl Factory {
                     GateCheckpoint {
                         resume_stage: waiting_stage,
                         deployment: Some(deployment.clone()),
+                        spec_snapshot: spec_snapshot.clone(),
                     },
                     settings,
                 )
@@ -3404,6 +3546,7 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert!(!second[0].created);
         assert_eq!(first[0].decision.id, second[0].decision.id);
+        assert_eq!(first[0].decision.updated_at, second[0].decision.updated_at);
         let inbox = h
             .store
             .decision_inbox(project.org_id, "owner", false)
@@ -3411,7 +3554,173 @@ mod tests {
             .unwrap();
         let decision = &inbox.groups[0].decisions[0];
         assert_eq!(decision.kind, "spec-conflict");
-        assert_eq!(decision.evidence.len(), 2);
+        assert_eq!(decision.evidence.len(), 1);
+    }
+
+    #[test]
+    fn required_file_marker_parser_skips_fences_and_normalizes_marker_lines() {
+        let specification = "### Required files\nworkbench:required-file\tx # required\nworkbench:required-file ./pages/privacy.html # note\n```text\nworkbench:required-file hidden.html\n```\nworkbench:required-file ../bad.html\nworkbench:required-file /absolute.html\nworkbench:required-file\t\n";
+
+        let (paths, rejected) = parse_required_file_markers(specification);
+
+        assert_eq!(paths, ["x", "pages/privacy.html"]);
+        assert_eq!(rejected, ["../bad.html", "/absolute.html", ""]);
+    }
+
+    #[tokio::test]
+    async fn a_fixed_required_file_does_not_file_another_conflict() {
+        let h = harness().await;
+        let project = h
+            .create_project(Some("Fixed reconciliation"))
+            .await
+            .unwrap();
+        let mut first_attempt = Attempt::new(&project, "missing file");
+        first_attempt.stage = Stage::Deployed;
+        h.store.insert_attempt(first_attempt.clone()).await.unwrap();
+        let spec = [SpecSignal::RequiredFile {
+            path: "privacy.html".into(),
+        }];
+        let missing = [ImplementationSignal::File {
+            path: "index.html".into(),
+        }];
+        let filed = h
+            .factory
+            .reconcile_signals(&first_attempt, &project, &spec, &missing)
+            .await
+            .unwrap();
+
+        let mut fixed_attempt = Attempt::new(&project, "add required file");
+        fixed_attempt.stage = Stage::Deployed;
+        h.store.insert_attempt(fixed_attempt.clone()).await.unwrap();
+        let fixed = [
+            ImplementationSignal::File {
+                path: "index.html".into(),
+            },
+            ImplementationSignal::File {
+                path: "privacy.html".into(),
+            },
+        ];
+        let result = h
+            .factory
+            .reconcile_signals(&fixed_attempt, &project, &spec, &fixed)
+            .await
+            .unwrap();
+
+        assert!(filed[0].created);
+        assert!(result.is_empty());
+        let inbox = h
+            .store
+            .decision_inbox(project.org_id, "owner", false)
+            .await
+            .unwrap();
+        assert_eq!(inbox.groups[0].decisions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn answering_none_suppresses_a_still_missing_spec_conflict() {
+        let h = harness().await;
+        let project = h
+            .create_project(Some("Accepted reconciliation"))
+            .await
+            .unwrap();
+        let spec = [SpecSignal::RequiredFile {
+            path: "privacy.html".into(),
+        }];
+        let implementation = [ImplementationSignal::File {
+            path: "index.html".into(),
+        }];
+        let mut attempt = Attempt::new(&project, "missing file");
+        attempt.stage = Stage::Deployed;
+        h.store.insert_attempt(attempt.clone()).await.unwrap();
+        let filed = h
+            .factory
+            .reconcile_signals(&attempt, &project, &spec, &implementation)
+            .await
+            .unwrap();
+        h.factory
+            .answer_decision(
+                h.project_org_id,
+                "owner",
+                filed[0].decision.id,
+                "Keep this requirement accepted",
+                Some(crate::domain::DecisionAnswerAction::None),
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let mut later_attempt = Attempt::new(&project, "still missing file");
+        later_attempt.stage = Stage::Deployed;
+        h.store.insert_attempt(later_attempt.clone()).await.unwrap();
+        let result = h
+            .factory
+            .reconcile_signals(&later_attempt, &project, &spec, &implementation)
+            .await
+            .unwrap();
+
+        assert!(result.is_empty());
+        let inbox = h
+            .store
+            .decision_inbox(project.org_id, "owner", false)
+            .await
+            .unwrap();
+        assert!(inbox.groups.iter().all(|group| group.decisions.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn spec_change_allows_a_still_missing_conflict_to_be_filed_again() {
+        let h = harness().await;
+        let project = h
+            .create_project(Some("Refile reconciliation"))
+            .await
+            .unwrap();
+        let spec = [SpecSignal::RequiredFile {
+            path: "privacy.html".into(),
+        }];
+        let implementation = [ImplementationSignal::File {
+            path: "index.html".into(),
+        }];
+        let mut attempt = Attempt::new(&project, "missing file");
+        attempt.stage = Stage::Deployed;
+        h.store.insert_attempt(attempt.clone()).await.unwrap();
+        let filed = h
+            .factory
+            .reconcile_signals(&attempt, &project, &spec, &implementation)
+            .await
+            .unwrap();
+        h.factory
+            .answer_decision(
+                h.project_org_id,
+                "owner",
+                filed[0].decision.id,
+                "Change the requirement",
+                Some(crate::domain::DecisionAnswerAction::SpecChange),
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let mut later_attempt = Attempt::new(&project, "still missing file");
+        later_attempt.stage = Stage::Deployed;
+        h.store.insert_attempt(later_attempt.clone()).await.unwrap();
+        let result = h
+            .factory
+            .reconcile_signals(&later_attempt, &project, &spec, &implementation)
+            .await
+            .unwrap();
+
+        assert_eq!(result.len(), 1);
+        assert!(result[0].created);
+        assert_ne!(result[0].decision.id, filed[0].decision.id);
+        let history = h
+            .factory
+            .decision_history(h.project_org_id, "owner", result[0].decision.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            history.decision.previous_decision_id,
+            Some(filed[0].decision.id)
+        );
     }
 
     #[tokio::test]
@@ -3423,9 +3732,10 @@ mod tests {
             .unwrap();
         h.spec_writer
             .set_output("workbench:required-file privacy.html");
+        h.agent.delete_spec_during_generation();
         let attempt = h
-            .factory
-            .submit_attempt(project.id, "generate the page")
+            .store
+            .insert_attempt_with_revision(Attempt::new(&project, "generate the page"), "system")
             .await
             .unwrap();
 

@@ -394,6 +394,7 @@ struct AgentState {
 pub struct FakeAgent {
     state: Mutex<AgentState>,
     fail: AtomicBool,
+    delete_spec: AtomicBool,
     calls: AtomicUsize,
     active: AtomicUsize,
     max_concurrent: AtomicUsize,
@@ -404,6 +405,7 @@ impl FakeAgent {
         Arc::new(Self {
             state: Mutex::new(AgentState::default()),
             fail: AtomicBool::new(false),
+            delete_spec: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             max_concurrent: AtomicUsize::new(0),
@@ -418,6 +420,10 @@ impl FakeAgent {
 
     pub fn fail(&self) {
         self.fail.store(true, Ordering::SeqCst);
+    }
+
+    pub fn delete_spec_during_generation(&self) {
+        self.delete_spec.store(true, Ordering::SeqCst);
     }
 
     pub fn observe_repository(&self, repository: Arc<FakeRepository>) {
@@ -506,6 +512,9 @@ impl Agent for FakeAgent {
         };
         if let Some(repository) = repository {
             self.state().commits_at_generate.push(repository.commits());
+        }
+        if self.delete_spec.load(Ordering::SeqCst) {
+            tokio::fs::remove_file(dir.join("SPEC.md")).await?;
         }
         if let Some(gate) = gate {
             gate.notified().await;

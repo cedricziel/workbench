@@ -309,7 +309,7 @@ about the work.
   `default-applied` items acknowledged in bulk. A digest shows only what changed
   since the member last looked, so nothing is asked twice.
 - **Propagation.** An answer produces work instead of only text.
-  - A `spec_change` answer on a `spec-mismatch` or `wording-drift` decision
+  - A `spec_change` answer on a `spec-conflict`, `spec-mismatch`, or `wording-drift` decision
     creates a spec-change work item.
   - A `code_fix` answer creates a code-fix work item.
   - An answer without an action creates an internal clarification work item;
@@ -328,12 +328,11 @@ about the work.
   exercises but cannot claim, because the test asserts different behavior. It
   files that scenario as a `spec-conflict` on its own. In the run above, this
   was the largest source of real questions.
-
-The current deterministic check supports one signal pair: a
-`workbench:required-file <relative-path>` marker in `SPEC.md` and the generated
-file inventory. It reports a conflict when the required path is absent.
-Semantic specification and implementation signals remain unsupported without
-an assessor.
+  The current deterministic check supports one signal pair: a
+  `workbench:required-file <relative-path>` marker in the committed `SPEC.md`
+  and the generated file inventory. It reports a conflict when the required
+  file is absent. Semantic specification and implementation signals remain
+  unsupported without an assessor.
 - **Customer data intake.** "The customer sent a file" is a standard job. The
   factory makes a fixture from the file, runs an import against it, and records
   a column-to-field mapping and the gaps ranked by go-live impact. It files each

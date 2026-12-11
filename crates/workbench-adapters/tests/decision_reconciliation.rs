@@ -1,17 +1,20 @@
 use workbench_adapters::DeterministicReconciler;
 use workbench_core::{ImplementationSignal, Reconciler, SpecSignal};
 
+fn required(path: &str) -> SpecSignal {
+    SpecSignal::RequiredFile { path: path.into() }
+}
+
+fn file(path: &str) -> ImplementationSignal {
+    ImplementationSignal::File { path: path.into() }
+}
+
 #[tokio::test]
-async fn required_file_signal_matches_generated_inventory() {
-    let reconciler = DeterministicReconciler;
-    let conflicts = reconciler
+async fn required_file_signal_matches_normalized_and_nested_inventory_paths() {
+    let conflicts = DeterministicReconciler
         .reconcile(
-            &[SpecSignal::RequiredFile {
-                path: "index.html".into(),
-            }],
-            &[ImplementationSignal::File {
-                path: "index.html".into(),
-            }],
+            &[required("./x"), required("pages/privacy.html")],
+            &[file("x"), file("pages/privacy.html")],
         )
         .await
         .unwrap();
@@ -20,16 +23,11 @@ async fn required_file_signal_matches_generated_inventory() {
 }
 
 #[tokio::test]
-async fn missing_required_file_is_reported_as_a_conflict() {
-    let reconciler = DeterministicReconciler;
-    let conflicts = reconciler
+async fn missing_required_file_is_reported_once_for_repeated_markers() {
+    let conflicts = DeterministicReconciler
         .reconcile(
-            &[SpecSignal::RequiredFile {
-                path: "privacy.html".into(),
-            }],
-            &[ImplementationSignal::File {
-                path: "index.html".into(),
-            }],
+            &[required("privacy.html"), required("./privacy.html")],
+            &[file("index.html")],
         )
         .await
         .unwrap();
@@ -40,9 +38,28 @@ async fn missing_required_file_is_reported_as_a_conflict() {
 }
 
 #[tokio::test]
+async fn invalid_paths_and_directory_markers_are_ignored() {
+    let long_path = "a".repeat(201);
+    let conflicts = DeterministicReconciler
+        .reconcile(
+            &[
+                required("../x"),
+                required("/abs"),
+                required(""),
+                required(&long_path),
+                required("assets"),
+            ],
+            &[file("assets/logo.svg")],
+        )
+        .await
+        .unwrap();
+
+    assert!(conflicts.is_empty());
+}
+
+#[tokio::test]
 async fn semantic_signals_are_unsupported_without_an_assessor() {
-    let reconciler = DeterministicReconciler;
-    let conflicts = reconciler
+    let conflicts = DeterministicReconciler
         .reconcile(
             &[SpecSignal::Semantic {
                 id: "signup-validation".into(),
