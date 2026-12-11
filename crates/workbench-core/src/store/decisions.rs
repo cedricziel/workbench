@@ -1350,6 +1350,18 @@ async fn answer_outputs_match(
     event: &DecisionAnswerEvent,
     command: &DecisionAnswerCommand,
 ) -> Result<bool> {
+    if !command.discovery_operations.is_empty() {
+        let expected = serde_json::Value::Array(
+            command
+                .discovery_operations
+                .iter()
+                .map(crate::domain::DiscoveryBatchOperation::normalized_input)
+                .collect(),
+        );
+        if event.normalized_input.get("discovery_operations") != Some(&expected) {
+            return Ok(false);
+        }
+    }
     let board_item_ids = event
         .produced
         .iter()
@@ -1809,6 +1821,38 @@ mod tests {
             affected_work_item_ids: Vec::new(),
             created_at: Utc::now(),
         }
+    }
+
+    async fn assert_foreign_scope_rejected(
+        fixture: &Fixture,
+        dedupe_key: &str,
+        operations: Vec<crate::domain::DiscoveryBatchOperation>,
+    ) {
+        let decision = fixture
+            .store
+            .file_decision(&draft(fixture, dedupe_key))
+            .await
+            .unwrap();
+        let command = crate::domain::DecisionAnswerCommand::discovery("Apply this", operations);
+        let error = fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                decision.decision.id,
+                &command,
+                Utc::now(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidRequest(_)), "{error:?}");
+        let history = fixture
+            .store
+            .decision_history(fixture.org, &fixture.subject, decision.decision.id)
+            .await
+            .unwrap();
+        assert_eq!(history.decision.answer_state, "open");
+        assert!(history.events.is_empty());
     }
 
     #[tokio::test]
@@ -3479,8 +3523,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answer_rejects_story_operation_for_a_foreign_project() {
+        let fixture = fixture().await;
+        assert_foreign_scope_rejected(
+            &fixture,
+            "scenario:foreign-story-scope",
+            vec![crate::domain::DiscoveryBatchOperation::CreateStory {
+                project_id: fixture.foreign_project,
+                content: crate::domain::UserStoryContent {
+                    persona_id: Uuid::new_v4(),
+                    title: "Foreign story".into(),
+                    as_a: "user".into(),
+                    i_want: "a story".into(),
+                    so_that: "scope is checked".into(),
+                    acceptance_criteria: vec![],
+                    priority: crate::domain::Priority::Should,
+                },
+                created_by: "spoofed".into(),
+            }],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn answer_rejects_job_operation_for_a_foreign_project() {
+        let fixture = fixture().await;
+        assert_foreign_scope_rejected(
+            &fixture,
+            "scenario:foreign-job-scope",
+            vec![crate::domain::DiscoveryBatchOperation::CreateJob {
+                project_id: fixture.foreign_project,
+                content: crate::domain::JobContent {
+                    persona_id: None,
+                    situation: "A foreign project needs work".into(),
+                    motivation: "scope is checked".into(),
+                    outcome: "a rejected operation".into(),
+                    workaround: None,
+                },
+                created_by: "spoofed".into(),
+            }],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn answer_rejects_persona_operation_for_a_foreign_org() {
+        let fixture = fixture().await;
+        assert_foreign_scope_rejected(
+            &fixture,
+            "scenario:foreign-persona-scope",
+            vec![crate::domain::DiscoveryBatchOperation::ArchivePersona {
+                org_id: fixture.foreign_org,
+                persona_id: Uuid::new_v4(),
+                archived_by: "spoofed".into(),
+            }],
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn answer_applies_typed_discovery_batch_atomically_and_records_created_ids() {
         let fixture = fixture().await;
+        let seed = fixture
+            .store
+            .create_persona(
+                fixture.org,
+                crate::domain::PersonaContent {
+                    name: "Seed persona".into(),
+                    role: "Supports an approved baseline".into(),
+                    goals: vec![],
+                    pains: vec![],
+                    constraints: vec![],
+                },
+                &fixture.subject,
+                crate::domain::Origin::Human,
+            )
+            .await
+            .unwrap();
+        fixture
+            .store
+            .attach_persona(fixture.project, seed.id, None)
+            .await
+            .unwrap();
+        let (approved_before_answer, created) = fixture
+            .store
+            .approve_discovery_revision(fixture.project, "approver")
+            .await
+            .unwrap();
+        assert!(created);
         let decision = fixture
             .store
             .file_decision(&draft(&fixture, "scenario:answer-discovery"))
@@ -3602,9 +3732,92 @@ mod tests {
             .unwrap();
         assert_eq!(retry.event.id, result.event.id);
         assert_eq!(retry.event.produced, result.event.produced);
-        let approvals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM discovery_revisions WHERE project_id=$1 AND approved_at IS NOT NULL")
-            .bind(fixture.project).fetch_one(&fixture.store.pool).await.unwrap();
-        assert_eq!(approvals, 0);
+        let revisions = fixture
+            .store
+            .list_discovery_revisions(fixture.project)
+            .await
+            .unwrap();
+        assert_eq!(revisions.len(), 1);
+        assert_eq!(revisions[0].id, approved_before_answer.id);
+        assert_eq!(revisions[0].approved_at, approved_before_answer.approved_at);
+    }
+
+    #[tokio::test]
+    async fn same_answer_with_changed_discovery_operations_conflicts_without_writes() {
+        let fixture = fixture().await;
+        let decision = fixture
+            .store
+            .file_decision(&draft(&fixture, "scenario:changed-discovery-retry"))
+            .await
+            .unwrap();
+        let operation = |name: &str| {
+            crate::domain::DiscoveryBatchOperation::CreatePersona(crate::domain::Persona {
+                id: Uuid::new_v4(),
+                org_id: fixture.org,
+                name: name.into(),
+                role: "Role".into(),
+                goals: vec![],
+                pains: vec![],
+                constraints: vec![],
+                version: 1,
+                origin: crate::domain::Origin::Human,
+                created_by: fixture.subject.clone(),
+                updated_by: fixture.subject.clone(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                archived_at: None,
+            })
+        };
+        let first = fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                decision.decision.id,
+                &crate::domain::DecisionAnswerCommand::discovery(
+                    "Same answer",
+                    vec![operation("First persona")],
+                ),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let error = fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                decision.decision.id,
+                &crate::domain::DecisionAnswerCommand::discovery(
+                    "Same answer",
+                    vec![operation("Changed persona")],
+                ),
+                Utc::now(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+        let event_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM decision_answer_events WHERE decision_id=$1")
+                .bind(decision.decision.id)
+                .fetch_one(&fixture.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(event_count, 1);
+        let persona_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM personas WHERE org_id=$1")
+                .bind(fixture.org)
+                .fetch_one(&fixture.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(persona_count, 1);
+        let history = fixture
+            .store
+            .decision_history(fixture.org, &fixture.subject, decision.decision.id)
+            .await
+            .unwrap();
+        assert_eq!(history.events[0].id, first.event.id);
+        assert_eq!(history.decision.answer_state, "answered");
     }
 
     #[tokio::test]

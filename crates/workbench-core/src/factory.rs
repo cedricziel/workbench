@@ -36,6 +36,123 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tracing::Instrument;
 use uuid::Uuid;
 
+fn normalize_decision_discovery_operations(
+    operations: &[crate::domain::DiscoveryBatchOperation],
+    actor: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<crate::domain::DiscoveryBatchOperation> {
+    use crate::domain::DiscoveryBatchOperation as Operation;
+    operations
+        .iter()
+        .map(|operation| match operation {
+            Operation::CreatePersona(persona) => {
+                let mut persona = persona.clone();
+                persona.id = Uuid::new_v4();
+                persona.version = 1;
+                persona.origin = crate::domain::Origin::Human;
+                persona.created_by = actor.to_owned();
+                persona.updated_by = actor.to_owned();
+                persona.created_at = now;
+                persona.updated_at = now;
+                persona.archived_at = None;
+                Operation::CreatePersona(persona)
+            }
+            Operation::UpdatePersona {
+                org_id,
+                persona_id,
+                base_version,
+                content,
+                ..
+            } => Operation::UpdatePersona {
+                org_id: *org_id,
+                persona_id: *persona_id,
+                base_version: *base_version,
+                content: content.clone(),
+                updated_by: actor.to_owned(),
+            },
+            Operation::ArchivePersona {
+                org_id, persona_id, ..
+            } => Operation::ArchivePersona {
+                org_id: *org_id,
+                persona_id: *persona_id,
+                archived_by: actor.to_owned(),
+            },
+            Operation::AttachPersona {
+                project_id,
+                persona_id,
+                version,
+            } => Operation::AttachPersona {
+                project_id: *project_id,
+                persona_id: *persona_id,
+                version: *version,
+            },
+            Operation::DetachPersona {
+                project_id,
+                persona_id,
+            } => Operation::DetachPersona {
+                project_id: *project_id,
+                persona_id: *persona_id,
+            },
+            Operation::CreateStory {
+                project_id,
+                content,
+                ..
+            } => Operation::CreateStory {
+                project_id: *project_id,
+                content: content.clone(),
+                created_by: actor.to_owned(),
+            },
+            Operation::UpdateStory {
+                project_id,
+                story_id,
+                content,
+                ..
+            } => Operation::UpdateStory {
+                project_id: *project_id,
+                story_id: *story_id,
+                content: content.clone(),
+                updated_by: actor.to_owned(),
+            },
+            Operation::ArchiveStory {
+                project_id,
+                story_id,
+                ..
+            } => Operation::ArchiveStory {
+                project_id: *project_id,
+                story_id: *story_id,
+                archived_by: actor.to_owned(),
+            },
+            Operation::CreateJob {
+                project_id,
+                content,
+                ..
+            } => Operation::CreateJob {
+                project_id: *project_id,
+                content: content.clone(),
+                created_by: actor.to_owned(),
+            },
+            Operation::UpdateJob {
+                project_id,
+                job_id,
+                content,
+                ..
+            } => Operation::UpdateJob {
+                project_id: *project_id,
+                job_id: *job_id,
+                content: content.clone(),
+                updated_by: actor.to_owned(),
+            },
+            Operation::ArchiveJob {
+                project_id, job_id, ..
+            } => Operation::ArchiveJob {
+                project_id: *project_id,
+                job_id: *job_id,
+                archived_by: actor.to_owned(),
+            },
+        })
+        .collect()
+}
+
 /// Orchestrates the standard pipeline: checkout + generate -> commit -> build
 /// -> stage deploy -> persist `deployed` -> activate.
 ///
@@ -445,10 +562,22 @@ impl Factory {
         } else {
             work_items.to_vec()
         };
+        let discovery_operations = normalize_decision_discovery_operations(
+            discovery_operations,
+            subject,
+            crate::domain::now(),
+        );
         let normalized_input = if discovery_operations.is_empty() {
             serde_json::json!({"action": action, "work_items": supplied_work_items})
         } else {
-            serde_json::json!({"action": action, "work_items": supplied_work_items, "discovery_operations": discovery_operations})
+            serde_json::json!({
+                "action": action,
+                "work_items": supplied_work_items,
+                "discovery_operations": discovery_operations
+                    .iter()
+                    .map(crate::domain::DiscoveryBatchOperation::normalized_input)
+                    .collect::<Vec<_>>(),
+            })
         };
         let command = crate::domain::DecisionAnswerCommand {
             answer: answer.to_owned(),
@@ -456,7 +585,7 @@ impl Factory {
             normalized_input,
             work_items,
             discovery_references: Vec::new(),
-            discovery_operations: discovery_operations.to_vec(),
+            discovery_operations,
         };
         let result = self
             .store
@@ -3196,6 +3325,39 @@ mod tests {
             .await
             .unwrap();
 
+        let mut retry_persona = match &operations[0] {
+            crate::store::DiscoveryBatchOperation::CreatePersona(persona) => persona.clone(),
+            _ => unreachable!(),
+        };
+        retry_persona.id = Uuid::new_v4();
+        retry_persona.origin = crate::domain::Origin::Assistant;
+        retry_persona.created_by = "another-untrusted-value".into();
+        retry_persona.updated_by = "another-untrusted-value".into();
+        retry_persona.created_at += chrono::Duration::days(1);
+        retry_persona.updated_at += chrono::Duration::days(1);
+        let retry = h
+            .factory
+            .answer_decision_with_discovery_operations(
+                h.project_org_id,
+                "owner",
+                decision.id,
+                "Record the customer persona",
+                Some(crate::domain::DecisionAnswerAction::DiscoveryBatch),
+                &[],
+                &[crate::store::DiscoveryBatchOperation::CreatePersona(
+                    retry_persona,
+                )],
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.event.id, result.event.id);
+        let crate::domain::DecisionProducedReference::DiscoveryEntity {
+            id: produced_persona_id,
+            ..
+        } = &result.event.produced[0]
+        else {
+            panic!("expected persona output")
+        };
         assert_eq!(result.event.subject, "owner");
         assert_eq!(
             result.event.action,
@@ -3205,16 +3367,19 @@ mod tests {
             result.event.produced,
             [crate::domain::DecisionProducedReference::DiscoveryEntity {
                 kind: crate::domain::DiscoveryEntityKind::Persona,
-                id: persona_id,
+                id: *produced_persona_id,
             }]
         );
+        assert_ne!(*produced_persona_id, persona_id);
         let persona = h
             .store
-            .get_persona(h.project_org_id, persona_id)
+            .get_persona(h.project_org_id, *produced_persona_id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(persona.created_by, "owner");
+        assert_eq!(persona.updated_by, "owner");
+        assert_eq!(persona.origin, crate::domain::Origin::Human);
     }
 
     #[tokio::test]
