@@ -33,10 +33,30 @@ pub enum DeploymentEnvironment {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 /// Scope for provider operations; production bindings stay stable across attempts.
-pub struct DeploymentIdentity {
-    pub project_id: crate::ProjectId,
-    pub environment: DeploymentEnvironment,
-    pub attempt_id: crate::AttemptId,
+pub enum DeploymentIdentity {
+    Production {
+        org_id: Uuid,
+        project_id: crate::ProjectId,
+    },
+    Preview {
+        org_id: Uuid,
+        project_id: crate::ProjectId,
+        attempt_id: crate::AttemptId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionedResource {
+    pub service_name: String,
+    pub resource_id: String,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionedServices {
+    pub bindings: Vec<RuntimeEnvironmentVariable>,
+    pub resources: Vec<ProvisionedResource>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -63,7 +83,7 @@ pub trait ServiceProvisioner: Send + Sync {
         &self,
         identity: &DeploymentIdentity,
         services: &[crate::ServiceDeclaration],
-    ) -> Result<Vec<RuntimeEnvironmentVariable>>;
+    ) -> Result<ProvisionedServices>;
 
     async fn deprovision(
         &self,
