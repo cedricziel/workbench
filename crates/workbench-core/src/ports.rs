@@ -12,9 +12,251 @@ use crate::domain::{
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
 use async_trait::async_trait;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+type SandboxResult<T> = std::result::Result<T, SandboxError>;
+
+/// Resource ceilings applied to one disposable sandbox session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxLimits {
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
+    pub disk_bytes: u64,
+    pub process_count: u32,
+    pub wall_clock: Duration,
+    pub archive_bytes: u64,
+    pub archive_files: usize,
+}
+
+impl SandboxLimits {
+    pub fn new(
+        cpu_millis: u64,
+        memory_bytes: u64,
+        disk_bytes: u64,
+        process_count: u32,
+        wall_clock: Duration,
+        archive_bytes: u64,
+        archive_files: usize,
+    ) -> SandboxResult<Self> {
+        for (name, value) in [
+            ("cpu_millis", cpu_millis),
+            ("memory_bytes", memory_bytes),
+            ("disk_bytes", disk_bytes),
+            ("process_count", process_count as u64),
+            ("wall_clock_secs", wall_clock.as_secs()),
+            ("archive_bytes", archive_bytes),
+            ("archive_files", archive_files as u64),
+        ] {
+            if value == 0 {
+                return Err(SandboxError::InvalidConfiguration(format!(
+                    "{name} must be positive"
+                )));
+            }
+        }
+        Ok(Self {
+            cpu_millis,
+            memory_bytes,
+            disk_bytes,
+            process_count,
+            wall_clock,
+            archive_bytes,
+            archive_files,
+        })
+    }
+
+    pub fn validate_tree(&self, files: &[SandboxFile]) -> SandboxResult<()> {
+        for file in files {
+            file.validate()?;
+        }
+        if files.len() > self.archive_files {
+            return Err(SandboxError::LimitExceeded(SandboxLimitKind::ArchiveFiles));
+        }
+        let bytes = files
+            .iter()
+            .try_fold(0_u64, |sum, file| {
+                sum.checked_add(file.contents.len() as u64)
+            })
+            .ok_or(SandboxError::LimitExceeded(SandboxLimitKind::ArchiveBytes))?;
+        if bytes > self.archive_bytes {
+            return Err(SandboxError::LimitExceeded(SandboxLimitKind::ArchiveBytes));
+        }
+        Ok(())
+    }
+}
+
+/// Runtime policy validated before a sandbox adapter is started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxRuntimeConfig {
+    pub runtime_name: String,
+}
+
+impl SandboxRuntimeConfig {
+    pub fn new(
+        runtime_name: impl Into<String>,
+        allow_runc: bool,
+        development_mode: bool,
+    ) -> SandboxResult<Self> {
+        let runtime_name = runtime_name.into();
+        if runtime_name.trim().is_empty() {
+            return Err(SandboxError::InvalidConfiguration(
+                "sandbox runtime name is required".into(),
+            ));
+        }
+        if runtime_name == "runc" && !(allow_runc && development_mode) {
+            return Err(SandboxError::InvalidConfiguration(
+                "runc requires explicit development or test mode".into(),
+            ));
+        }
+        Ok(Self { runtime_name })
+    }
+}
+
+/// A regular file in a transferred tree, addressed by a safe relative path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxFile {
+    pub path: PathBuf,
+    pub contents: Vec<u8>,
+}
+
+impl SandboxFile {
+    pub fn new(path: impl Into<PathBuf>, contents: Vec<u8>) -> SandboxResult<Self> {
+        let file = Self {
+            path: path.into(),
+            contents,
+        };
+        file.validate()?;
+        Ok(file)
+    }
+
+    pub fn validate(&self) -> SandboxResult<()> {
+        if self.path.as_os_str().is_empty()
+            || self.path.is_absolute()
+            || self
+                .path
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            || self.path.to_string_lossy().contains('\\')
+        {
+            return Err(SandboxError::TransferRejected(format!(
+                "unsafe sandbox path: {}",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn symlink(path: impl Into<PathBuf>, _target: impl AsRef<Path>) -> SandboxResult<Self> {
+        Err(SandboxError::TransferRejected(format!(
+            "symlinks are not allowed: {}",
+            path.into().display()
+        )))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxRequest {
+    pub limits: SandboxLimits,
+    pub input: Vec<SandboxFile>,
+    pub environment: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxSession {
+    pub id: Uuid,
+}
+
+/// A fixed executable and argv; shell parsing is never performed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl SandboxCommand {
+    pub fn new<I, S>(program: impl Into<String>, args: I) -> SandboxResult<Self>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let program = program.into();
+        let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
+        if program.is_empty() || program.contains('\0') || args.iter().any(|arg| arg.contains('\0'))
+        {
+            return Err(SandboxError::TransferRejected(
+                "command and argv must be nonempty NUL-free values".into(),
+            ));
+        }
+        Ok(Self { program, args })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxLimitKind {
+    Cpu,
+    Memory,
+    Disk,
+    Processes,
+    WallClock,
+    ArchiveBytes,
+    ArchiveFiles,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SandboxError {
+    #[error("sandbox limit exceeded: {0:?}")]
+    LimitExceeded(SandboxLimitKind),
+    #[error("sandbox execution timed out")]
+    Timeout,
+    #[error("sandbox command exited with status {code}")]
+    NonZeroExit { code: i32 },
+    #[error("sandbox transfer rejected: {0}")]
+    TransferRejected(String),
+    #[error("invalid sandbox configuration: {0}")]
+    InvalidConfiguration(String),
+    #[error("invalid sandbox lifecycle: {0}")]
+    InvalidLifecycle(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxExecutionResult {
+    pub exit_code: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxOutput {
+    pub files: Vec<SandboxFile>,
+    pub result: SandboxExecutionResult,
+}
+
+/// Runs a fixed command in a disposable, bounded environment with no host path mounts.
+#[async_trait]
+pub trait Sandbox: Send + Sync {
+    async fn start(
+        &self,
+        request: SandboxRequest,
+    ) -> std::result::Result<SandboxSession, SandboxError>;
+    async fn transfer(
+        &self,
+        session: &SandboxSession,
+        input: &[SandboxFile],
+        environment: &BTreeMap<String, String>,
+    ) -> std::result::Result<(), SandboxError>;
+    async fn execute(
+        &self,
+        session: &SandboxSession,
+        command: SandboxCommand,
+    ) -> std::result::Result<SandboxExecutionResult, SandboxError>;
+    async fn collect(
+        &self,
+        session: &SandboxSession,
+    ) -> std::result::Result<SandboxOutput, SandboxError>;
+    async fn destroy(&self, session: SandboxSession) -> std::result::Result<(), SandboxError>;
+}
 
 /// Turns a natural-language request into files in a project working tree.
 #[async_trait]

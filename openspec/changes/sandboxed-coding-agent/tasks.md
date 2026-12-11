@@ -4,9 +4,9 @@ Each numbered group is one reviewable PR targeting fewer than 500 changed lines.
 
 ## 1. PR 1 — Sandbox contract and test fake
 
-- [ ] 1.1 Add sandbox request, session, command, resource-limit, and result types plus the `Sandbox` port; verify its contract with focused core tests.
-- [ ] 1.2 Add a fake sandbox adapter that records lifecycle calls and can return bounded output or injected failures; verify tests cover start, transfer, execute, collect, destroy, and cleanup after failure.
-- [ ] 1.3 Add validation for the sandbox runtime and resource settings without wiring Docker; verify invalid limits and runtime configuration fail with named errors.
+- [x] 1.1 Add sandbox request, session, command, resource-limit, and result types plus the `Sandbox` port; verify its contract with focused core tests.
+- [x] 1.2 Add a fake sandbox adapter that records lifecycle calls and can return bounded output or injected failures; verify tests cover start, transfer, execute, collect, destroy, and cleanup after failure.
+- [x] 1.3 Add validation for the sandbox runtime and resource settings without wiring Docker; verify invalid limits and runtime configuration fail with named errors.
 
 ## 2. PR 2 — Usage ledger and reservations
 
