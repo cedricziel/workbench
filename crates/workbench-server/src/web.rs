@@ -1158,7 +1158,7 @@ fn render_customer_sheet(
                     "<textarea name=\"answer\" required maxlength=\"4000\"></textarea>".to_owned()
                 } else {
                     decision.options.iter().map(|option| {
-                        let checked = (decision.default_applied.as_deref() == Some(option.value.as_str())).then_some(" checked").unwrap_or("");
+                        let checked = if decision.default_applied.as_deref() == Some(option.value.as_str()) { " checked" } else { "" };
                         format!("<label><input type=\"radio\" name=\"answer\" value=\"{}\" required{checked}>{}</label>", escape_html(&option.value), escape_html(&option.label))
                     }).collect::<String>()
                 };
