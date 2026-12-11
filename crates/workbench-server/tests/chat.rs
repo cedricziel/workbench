@@ -9,7 +9,6 @@ use tokio::sync::mpsc;
 use axum::http::Method;
 use axum::Router;
 use serde_json::{json, Value};
-use workbench_core::test_support::TestDatabase;
 use workbench_core::{
     api, Actor, ChatDelta, ChatMessage, ChatModel, ChatToolCall, ChatTurn, Error, Origin,
     PersonaContent, Result, ToolDefinition,
@@ -640,12 +639,13 @@ async fn decide(
     approved: bool,
 ) -> (
     workbench_server::Server,
+    tempfile::TempDir,
+    workbench_core::test_support::TestDatabase,
     String,
     Arc<ScriptedModel>,
     Vec<String>,
-    TestDatabase,
 ) {
-    let (server, _dir, db) = common::test_server().await;
+    let (server, dir, db) = common::test_server().await;
     let thread_id = thread(&server, None).await;
     let org_id = local_org_id(&server).await;
     let first = ScriptedModel::new(vec![call_turn(
@@ -677,7 +677,7 @@ async fn decide(
     let response = common::call(&router, Method::POST, "/api/chat", Some(body)).await;
     assert_eq!(response.status(), 200);
     let frames = sse_frames(response).await;
-    (server, thread_id, second, frames, db)
+    (server, dir, db, thread_id, second, frames)
 }
 
 fn resume_body(
@@ -704,13 +704,13 @@ fn resume_body(
 
 #[tokio::test]
 async fn an_allowed_write_executes() {
-    let (server, _thread, _model, _frames, _db) = decide("Decided Shop", true).await;
+    let (server, _dir, _db, _thread, _model, _frames) = decide("Decided Shop", true).await;
     assert_eq!(server.factory.list_projects().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn an_allowed_write_streams_only_the_continuation() {
-    let (server, thread_id, _model, frames, _db) = decide("Streamed Shop", true).await;
+    let (server, _dir, _db, thread_id, _model, frames) = decide("Streamed Shop", true).await;
     let last: Value = serde_json::from_str(&frames[frames.len() - 2]).unwrap();
     let content = last["content"].as_array().unwrap();
     assert_eq!(content.len(), 2, "{content:?}");
@@ -742,7 +742,7 @@ async fn an_allowed_write_streams_only_the_continuation() {
 
 #[tokio::test]
 async fn a_replayed_allow_executes_once() {
-    let (server, thread_id, _model, _frames, _db) = decide("Replayed Shop", true).await;
+    let (server, _dir, _db, thread_id, _model, _frames) = decide("Replayed Shop", true).await;
     let approval = server
         .conversations()
         .get_approval(
@@ -802,7 +802,7 @@ async fn chat_keeps_earlier_assistant_replies() {
 
 #[tokio::test]
 async fn a_denied_write_does_not_execute() {
-    let (server, thread_id, _model, _frames, _db) = decide("Decided Shop", false).await;
+    let (server, _dir, _db, thread_id, _model, _frames) = decide("Decided Shop", false).await;
     assert!(server.factory.list_projects().await.unwrap().is_empty());
     let approval = server
         .conversations()
@@ -843,7 +843,7 @@ async fn an_unknown_approval_never_executes() {
 
 #[tokio::test]
 async fn an_allowed_create_project_scopes_the_thread() {
-    let (server, thread_id, _model, _frames, _db) = decide("Adopted Shop", true).await;
+    let (server, _dir, _db, thread_id, _model, _frames) = decide("Adopted Shop", true).await;
     let detail = server
         .conversations()
         .get_thread_detail(uuid::Uuid::parse_str(&thread_id).unwrap())

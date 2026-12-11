@@ -2134,6 +2134,11 @@ impl Store for PostgresStore {
     }
 
     async fn create_worker(&self, worker: WorkerIdentity) -> Result<()> {
+        if worker.name.trim().is_empty() {
+            return Err(Error::InvalidRequest(
+                "worker name must not be empty".into(),
+            ));
+        }
         sqlx::query(
             "INSERT INTO workers (id, name, created_at, disabled_at) VALUES ($1, $2, $3, $4)",
         )
@@ -2143,8 +2148,30 @@ impl Store for PostgresStore {
         .bind(worker.disabled_at)
         .execute(&self.pool)
         .await
-        .map_err(db_err)?;
+        .map_err(|err| match is_unique_violation(&err) {
+            true => Error::Conflict("worker name already exists".into()),
+            false => db_err(err),
+        })?;
         Ok(())
+    }
+
+    async fn list_workers(&self) -> Result<Vec<crate::domain::WorkerRecord>> {
+        PostgresStore::list_workers(self).await
+    }
+
+    async fn issue_worker_token(
+        &self,
+        worker_id: WorkerId,
+    ) -> Result<Option<crate::domain::CreatedWorkerToken>> {
+        PostgresStore::issue_worker_token(self, worker_id).await
+    }
+
+    async fn revoke_worker_token(&self, worker_id: WorkerId, token_id: Uuid) -> Result<bool> {
+        PostgresStore::revoke_worker_token(self, worker_id, token_id).await
+    }
+
+    async fn authenticate_worker_token(&self, token: &str) -> Result<Option<WorkerIdentity>> {
+        PostgresStore::authenticate_worker_token(self, token).await
     }
 
     async fn lease_next_attempt(
@@ -5618,6 +5645,198 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_lease_rejects_attempt_write_before_recovery() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "worker").await;
+        let project = new_project("lease-expired-write");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "original");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE attempt_leases SET expires_at=$1 WHERE id=$2")
+            .bind(crate::domain::now() - chrono::Duration::seconds(1))
+            .bind(lease.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let mut stale_write = attempt;
+        stale_write.name = "stale write".into();
+        assert!(!store
+            .update_attempt_for_lease(
+                &LeaseClaim {
+                    id: lease.id,
+                    attempt_id: lease.attempt_id,
+                    worker_id: lease.worker_id,
+                    fencing_value: lease.fencing_value,
+                },
+                stale_write,
+            )
+            .await
+            .unwrap());
+        let persisted = store.get_attempt(lease.attempt_id).await.unwrap().unwrap();
+        assert_eq!(persisted.name, project.slug);
+        assert_eq!(persisted.stage, Stage::Specifying);
+    }
+
+    #[tokio::test]
+    async fn lease_queue_obeys_global_concurrency_across_workers() {
+        let (_db, store) = store().await;
+        let workers = [
+            insert_worker(&store, "first").await,
+            insert_worker(&store, "second").await,
+            insert_worker(&store, "third").await,
+        ];
+        let projects = [
+            new_project("lease-cap-one"),
+            new_project("lease-cap-two"),
+            new_project("lease-cap-three"),
+        ];
+        for project in &projects {
+            store.insert_project(project.clone()).await.unwrap();
+            store
+                .insert_attempt(Attempt::new(project, "work"))
+                .await
+                .unwrap();
+        }
+
+        let (_, first_lease) = store
+            .lease_next_attempt(workers[0], 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store
+            .lease_next_attempt(workers[1], 90, 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .release_lease(&LeaseClaim {
+                id: first_lease.id,
+                attempt_id: first_lease.attempt_id,
+                worker_id: first_lease.worker_id,
+                fencing_value: first_lease.fencing_value,
+            })
+            .await
+            .unwrap());
+        let claims = [
+            store.lease_next_attempt(workers[1], 90, 2).await.unwrap(),
+            store.lease_next_attempt(workers[2], 90, 2).await.unwrap(),
+        ];
+        assert!(claims.iter().all(Option::is_some));
+        assert_ne!(
+            claims[0].as_ref().unwrap().1.worker_id,
+            claims[1].as_ref().unwrap().1.worker_id
+        );
+        assert!(store
+            .lease_next_attempt(workers[2], 90, 2)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn gate_wait_reserves_project_and_queued_attempts_keep_fifo() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "worker").await;
+        let gated_project = new_project("lease-gate-reservation");
+        let available_project = new_project("lease-gate-available");
+        store.insert_project(gated_project.clone()).await.unwrap();
+        store
+            .insert_project(available_project.clone())
+            .await
+            .unwrap();
+        let mut gated = Attempt::new(&gated_project, "at gate");
+        gated.stage = Stage::AwaitingPreview;
+        let first = Attempt::new(&gated_project, "first queued");
+        let second = Attempt::new(&gated_project, "second queued");
+        let available = Attempt::new(&available_project, "available");
+        let available_second = Attempt::new(&available_project, "available second");
+        for attempt in [&gated, &first, &second, &available, &available_second] {
+            store.insert_attempt(attempt.clone()).await.unwrap();
+        }
+
+        let (claimed, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, available.id);
+        assert!(store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.get_attempt(first.id).await.unwrap().unwrap().stage,
+            Stage::Queued
+        );
+
+        let mut finished = claimed;
+        finished.stage = Stage::Failed;
+        finished.error = Some("done".into());
+        assert!(store
+            .update_attempt_for_lease(
+                &LeaseClaim {
+                    id: lease.id,
+                    attempt_id: lease.attempt_id,
+                    worker_id: lease.worker_id,
+                    fencing_value: lease.fencing_value,
+                },
+                finished,
+            )
+            .await
+            .unwrap());
+        let (next, next_lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.id, available_second.id);
+        assert_eq!(next_lease.attempt_id, available_second.id);
+        assert!(store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.get_attempt(second.id).await.unwrap().unwrap().stage,
+            Stage::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_attempt_with_non_worker_resume_stage_preserves_project_fifo() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "worker-fifo-resume").await;
+        let project = new_project("lease-fifo-resume-stage");
+        store.insert_project(project.clone()).await.unwrap();
+        let mut earlier = Attempt::new(&project, "earlier deploying checkpoint");
+        earlier.gate_checkpoint = Some(crate::domain::GateCheckpoint {
+            resume_stage: Stage::Deploying,
+            deployment: None,
+            spec_snapshot: None,
+        });
+        let later = Attempt::new(&project, "later queued attempt");
+        store.insert_attempt(earlier.clone()).await.unwrap();
+        store.insert_attempt(later.clone()).await.unwrap();
+
+        assert!(store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.get_attempt(later.id).await.unwrap().unwrap().stage,
+            Stage::Queued
+        );
     }
 
     #[tokio::test]
