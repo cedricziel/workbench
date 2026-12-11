@@ -1665,41 +1665,22 @@ async fn worker_report(
     let claim = worker_claim(&lease_id, &reference, &worker)?;
     let stage = Stage::parse(&report.stage)
         .ok_or_else(|| ApiError::Conflict("worker report has an invalid stage".into()))?;
-    let mut attempt = match state.factory.get_attempt(claim.attempt_id).await {
-        Ok(attempt) => attempt,
-        Err(Error::AttemptNotFound(_)) => {
-            return Err(ApiError::Conflict(
-                "lease is foreign, expired, or stale".into(),
-            ))
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if !attempt.stage.allows_worker_transition(stage) {
-        return Err(ApiError::Conflict(
-            "worker report has an illegal stage transition".into(),
+    if report.error.is_some() && stage != Stage::Failed {
+        return Err(ApiError::BadRequest(
+            "error is only valid for a failed report".into(),
         ));
     }
-    attempt.stage = stage;
-    attempt.logs.push(workbench_core::LogLine {
-        at: workbench_core::domain::now(),
-        message: report.message,
-    });
-    if report.agent_result.is_some() {
-        attempt.agent_result = report.agent_result;
-    }
-    if stage == Stage::Failed {
-        attempt.error = report.error;
-    }
-    attempt.updated_at = workbench_core::domain::now();
-    if !state
+    let attempt = state
         .factory
-        .update_attempt_for_lease(&claim, attempt.clone())
+        .report_for_lease(
+            &claim,
+            stage,
+            report.message,
+            report.agent_result,
+            report.error,
+        )
         .await?
-    {
-        return Err(ApiError::Conflict(
-            "lease is foreign, expired, or stale".into(),
-        ));
-    }
+        .ok_or_else(|| ApiError::Conflict("lease is foreign, expired, stale, or invalid".into()))?;
     Ok(Json(json!({"attempt": attempt})))
 }
 

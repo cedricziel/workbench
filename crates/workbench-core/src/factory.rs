@@ -1788,10 +1788,6 @@ impl Factory {
         self.store.revoke_worker_token(worker_id, token_id).await
     }
 
-    pub fn concurrency(&self) -> usize {
-        self.concurrency
-    }
-
     pub async fn lease_next_attempt(
         &self,
         worker_id: crate::domain::WorkerId,
@@ -1816,6 +1812,19 @@ impl Factory {
         attempt: Attempt,
     ) -> Result<bool> {
         self.store.update_attempt_for_lease(claim, attempt).await
+    }
+
+    pub async fn report_for_lease(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        stage: Stage,
+        log_line: String,
+        agent_result: Option<crate::domain::AgentResult>,
+        error: Option<String>,
+    ) -> Result<Option<Attempt>> {
+        self.store
+            .report_for_lease(claim, stage, log_line, agent_result, error)
+            .await
     }
 
     pub async fn release_lease(&self, claim: &crate::domain::LeaseClaim) -> Result<bool> {

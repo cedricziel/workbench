@@ -1077,6 +1077,18 @@ pub trait Store: Send + Sync {
             "worker lease storage unavailable".into(),
         ))
     }
+    async fn report_for_lease(
+        &self,
+        _claim: &crate::domain::LeaseClaim,
+        _stage: crate::domain::Stage,
+        _log_line: String,
+        _agent_result: Option<crate::domain::AgentResult>,
+        _error: Option<String>,
+    ) -> Result<Option<Attempt>> {
+        Err(crate::Error::Store(
+            "worker lease storage unavailable".into(),
+        ))
+    }
     async fn release_lease(&self, _claim: &crate::domain::LeaseClaim) -> Result<bool> {
         Err(crate::Error::Store(
             "worker lease storage unavailable".into(),

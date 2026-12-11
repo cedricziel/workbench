@@ -57,6 +57,10 @@ the same route returns the latest metadata for that lease and requires
 `attempt_id` and `fencing_value` query parameters. Archive bytes, archive
 validation, and restore are deferred to task group 5.
 
+Metadata-only rows do not count as accepted artifacts. Task group 5 must replace
+them with validated archive storage before the control plane uses an artifact
+for a stage checkpoint or deployment.
+
 ```json
 {
   "attempt_id": "2f0cf0ad-ec83-4d54-8a46-0440a06f5521",
