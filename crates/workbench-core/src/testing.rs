@@ -1,6 +1,7 @@
 //! Deterministic adapters shared by core unit tests. Production code never
 //! sees this module.
 
+use crate::app_spec::{SecretReference, ServiceDeclaration};
 use crate::auth::{
     AuthProvider, AuthorizationStart, CompletedLogin, Identity, PendingLogin, Session, SessionStore,
 };
@@ -11,9 +12,10 @@ use crate::domain::{
     ThreadId, ToolDefinition,
 };
 use crate::ports::{
-    Agent, Builder, ChatModel, Deployer, Repository, Sandbox, SandboxCommand, SandboxError,
-    SandboxExecutionResult, SandboxFile, SandboxLimits, SandboxOutput, SandboxRequest,
-    SandboxResult, SandboxSession, SpecWriter, Store,
+    Agent, Builder, ChatModel, Deployer, DeploymentIdentity, Repository,
+    RuntimeEnvironmentVariable, Sandbox, SandboxCommand, SandboxError, SandboxExecutionResult,
+    SandboxFile, SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult, SandboxSession,
+    SecretStore, ServiceProvisioner, SpecWriter, Store,
 };
 use crate::{Error, Result};
 use async_trait::async_trait;
@@ -24,6 +26,112 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, Barrier, Notify};
 use uuid::Uuid;
+
+pub struct FakeServiceProvisioner {
+    provision_calls: Mutex<Vec<DeploymentIdentity>>,
+    deprovision_calls: Mutex<Vec<DeploymentIdentity>>,
+}
+
+fn fake_calls(calls: &Mutex<Vec<DeploymentIdentity>>) -> Vec<DeploymentIdentity> {
+    calls
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+fn record_fake_call(calls: &Mutex<Vec<DeploymentIdentity>>, identity: &DeploymentIdentity) {
+    calls
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .push(identity.clone());
+}
+
+impl FakeServiceProvisioner {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            provision_calls: Mutex::new(Vec::new()),
+            deprovision_calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn provision_calls(&self) -> Vec<DeploymentIdentity> {
+        fake_calls(&self.provision_calls)
+    }
+
+    pub fn deprovision_calls(&self) -> Vec<DeploymentIdentity> {
+        fake_calls(&self.deprovision_calls)
+    }
+}
+
+#[async_trait]
+impl ServiceProvisioner for FakeServiceProvisioner {
+    async fn provision(
+        &self,
+        identity: &DeploymentIdentity,
+        services: &[ServiceDeclaration],
+    ) -> Result<Vec<RuntimeEnvironmentVariable>> {
+        record_fake_call(&self.provision_calls, identity);
+        Ok(services
+            .iter()
+            .flat_map(|service| {
+                service
+                    .environment_bindings()
+                    .into_iter()
+                    .map(move |binding| RuntimeEnvironmentVariable {
+                        name: binding.name,
+                        value: format!(
+                            "fake://{}/{:?}/{}/{}",
+                            identity.project_id,
+                            identity.environment,
+                            if identity.environment == crate::DeploymentEnvironment::Preview {
+                                identity.attempt_id.to_string()
+                            } else {
+                                "stable".into()
+                            },
+                            service.name
+                        ),
+                    })
+            })
+            .collect())
+    }
+
+    async fn deprovision(
+        &self,
+        identity: &DeploymentIdentity,
+        _services: &[ServiceDeclaration],
+    ) -> Result<()> {
+        record_fake_call(&self.deprovision_calls, identity);
+        Ok(())
+    }
+}
+
+pub struct FakeSecretStore;
+
+impl FakeSecretStore {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self)
+    }
+}
+
+#[async_trait]
+impl SecretStore for FakeSecretStore {
+    async fn resolve_for_deployment(
+        &self,
+        identity: &DeploymentIdentity,
+        secrets: &[SecretReference],
+    ) -> Result<Vec<RuntimeEnvironmentVariable>> {
+        Ok(secrets
+            .iter()
+            .map(|secret| RuntimeEnvironmentVariable {
+                name: secret.name.clone(),
+                value: format!(
+                    "fake-secret:{}:{:?}:{}",
+                    identity.project_id, secret.scope, secret.name
+                ),
+            })
+            .collect())
+    }
+}
 
 struct FakeSandboxState {
     sessions: std::collections::HashMap<Uuid, FakeSandboxSession>,

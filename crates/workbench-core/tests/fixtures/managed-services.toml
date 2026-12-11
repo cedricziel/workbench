@@ -1,0 +1,23 @@
+version = 1
+kind = "web"
+port = 8080
+
+[health_check]
+kind = "http"
+path = "/health"
+
+[[services]]
+name = "database"
+kind = "postgres"
+
+[[services]]
+name = "uploads"
+kind = "object-storage"
+
+[[secrets]]
+name = "PAYMENTS_KEY"
+scope = "org"
+
+[[secrets]]
+name = "MAPS_KEY"
+scope = "project"

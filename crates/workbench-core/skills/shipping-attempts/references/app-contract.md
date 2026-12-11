@@ -27,12 +27,28 @@ does not. Optional `env` entries declare uppercase environment names and their
 
 ```toml
 version = 1
-kind = "static"
+kind = "web"
 port = 8080
 
 [health_check]
 kind = "http"
-path = "/"
+path = "/health"
+
+[[services]]
+name = "database"
+kind = "postgres"
+
+[[services]]
+name = "uploads"
+kind = "object-storage"
+
+[[secrets]]
+name = "PAYMENTS_KEY"
+scope = "org"
+
+[[secrets]]
+name = "MAPS_KEY"
+scope = "project"
 ```
 
 Optional `[resources.requests]` and `[resources.limits]` fields accept
@@ -40,7 +56,18 @@ Optional `[resources.requests]` and `[resources.limits]` fields accept
 1000, 512, 128, and 1024 respectively. Limits must be at least their requests
 and cannot exceed 4000 CPU millicores, 4096 MiB memory, 512 processes, or 4096
 MiB storage. Unknown keys, unsafe paths, and duplicate environment names fail
-the attempt before building.
+the attempt before building. Invalid service declarations and generated
+environment name collisions fail before provisioning.
+
+The factory generates `WORKBENCH_SERVICE_DATABASE_DATABASE_URL` for Postgres.
+Object storage generates `WORKBENCH_SERVICE_UPLOADS_ENDPOINT`,
+`WORKBENCH_SERVICE_UPLOADS_BUCKET`, `WORKBENCH_SERVICE_UPLOADS_ACCESS_KEY_ID`,
+and `WORKBENCH_SERVICE_UPLOADS_SECRET_ACCESS_KEY`. Secret references use their
+declared name as the environment variable. Service names are lowercase and
+unique; secret and environment variable names use uppercase letters, digits,
+and underscores. Duplicate generated names and unsupported kinds fail before
+provisioning. Secret scope is explicit; a missing project secret does not fall
+back to an org secret.
 
 ## What the build checks
 

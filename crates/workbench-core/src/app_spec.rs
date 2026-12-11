@@ -17,6 +17,8 @@ impl Default for AppSpec {
                 path: Some("/".into()),
             },
             env: Vec::new(),
+            services: Vec::new(),
+            secrets: Vec::new(),
             resources: ResourceBounds::default(),
         }
     }
@@ -32,7 +34,65 @@ pub struct AppSpec {
     #[serde(default)]
     pub env: Vec<EnvVar>,
     #[serde(default)]
+    pub services: Vec<ServiceDeclaration>,
+    #[serde(default)]
+    pub secrets: Vec<SecretReference>,
+    #[serde(default)]
     pub resources: ResourceBounds,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceDeclaration {
+    pub name: String,
+    pub kind: ServiceKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceKind {
+    Postgres,
+    ObjectStorage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretReference {
+    pub name: String,
+    pub scope: SecretScope,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretScope {
+    Org,
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentBinding {
+    pub name: String,
+    pub source: EnvironmentBindingSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvironmentBindingSource {
+    Service {
+        name: String,
+        field: ServiceBindingField,
+    },
+    Secret {
+        scope: SecretScope,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceBindingField {
+    DatabaseUrl,
+    Endpoint,
+    Bucket,
+    AccessKeyId,
+    SecretAccessKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,10 +243,36 @@ impl AppSpec {
                     variable.name
                 )));
             }
-            if !names.insert(&variable.name) {
+            if !names.insert(variable.name.clone()) {
                 return Err(invalid(format!(
                     "duplicate environment variable `{}`",
                     variable.name
+                )));
+            }
+        }
+        let mut service_names = std::collections::HashSet::new();
+        for service in &self.services {
+            if !valid_service_name(&service.name) {
+                return Err(invalid(format!("invalid service name `{}`", service.name)));
+            }
+            if !service_names.insert(&service.name) {
+                return Err(invalid(format!(
+                    "duplicate service name `{}`",
+                    service.name
+                )));
+            }
+        }
+        for binding in self.environment_bindings() {
+            if !valid_env_name(&binding.name) {
+                return Err(invalid(format!(
+                    "invalid generated environment variable name `{}`",
+                    binding.name
+                )));
+            }
+            if !names.insert(binding.name.clone()) {
+                return Err(invalid(format!(
+                    "duplicate environment variable `{}`",
+                    binding.name
                 )));
             }
         }
@@ -218,6 +304,49 @@ impl AppSpec {
         )?;
         Ok(())
     }
+
+    pub fn environment_bindings(&self) -> Vec<EnvironmentBinding> {
+        let mut bindings = self
+            .services
+            .iter()
+            .flat_map(ServiceDeclaration::environment_bindings)
+            .collect::<Vec<_>>();
+        bindings.extend(self.secrets.iter().map(|secret| EnvironmentBinding {
+            name: secret.name.clone(),
+            source: EnvironmentBindingSource::Secret {
+                scope: secret.scope,
+            },
+        }));
+        bindings
+    }
+}
+
+impl ServiceDeclaration {
+    pub fn environment_bindings(&self) -> Vec<EnvironmentBinding> {
+        let prefix = format!(
+            "WORKBENCH_SERVICE_{}",
+            self.name.to_ascii_uppercase().replace('-', "_")
+        );
+        let fields: &[(&str, ServiceBindingField)] = match self.kind {
+            ServiceKind::Postgres => &[("DATABASE_URL", ServiceBindingField::DatabaseUrl)],
+            ServiceKind::ObjectStorage => &[
+                ("ENDPOINT", ServiceBindingField::Endpoint),
+                ("BUCKET", ServiceBindingField::Bucket),
+                ("ACCESS_KEY_ID", ServiceBindingField::AccessKeyId),
+                ("SECRET_ACCESS_KEY", ServiceBindingField::SecretAccessKey),
+            ],
+        };
+        fields
+            .iter()
+            .map(|(suffix, field)| EnvironmentBinding {
+                name: format!("{prefix}_{suffix}"),
+                source: EnvironmentBindingSource::Service {
+                    name: self.name.clone(),
+                    field: *field,
+                },
+            })
+            .collect()
+    }
 }
 
 fn validate_resource(name: &str, request: u32, limit: u32, hard_cap: u32) -> crate::Result<()> {
@@ -238,6 +367,12 @@ fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some('A'..='Z' | '_'))
         && chars.all(|ch| matches!(ch, 'A'..='Z' | '0'..='9' | '_'))
+}
+
+fn valid_service_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some('a'..='z'))
+        && chars.all(|ch| matches!(ch, 'a'..='z' | '0'..='9' | '-' | '_'))
 }
 
 fn safe_health_path(path: &str) -> bool {
@@ -274,6 +409,9 @@ fn default_storage_mib() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SecretStore, ServiceProvisioner};
+
+    const MANAGED_SERVICES: &str = include_str!("../tests/fixtures/managed-services.toml");
 
     const VALID: &str = r#"
 version = 1
@@ -316,6 +454,131 @@ required = true
         assert!(AppSpec::parse(&duplicate).is_err());
         let over_cap = format!("{VALID}\n[resources.limits]\ncpu_millis = 4001\n");
         assert!(AppSpec::parse(&over_cap).is_err());
+    }
+
+    #[test]
+    fn parses_managed_service_and_secret_fixtures_into_typed_bindings() {
+        let spec = AppSpec::parse(MANAGED_SERVICES).unwrap();
+        assert_eq!(spec.services.len(), 2);
+        assert_eq!(spec.services[0].kind, ServiceKind::Postgres);
+        assert_eq!(spec.services[1].kind, ServiceKind::ObjectStorage);
+        assert_eq!(spec.secrets[0].scope, SecretScope::Org);
+        assert_eq!(spec.secrets[1].scope, SecretScope::Project);
+        let binding_names = spec
+            .environment_bindings()
+            .into_iter()
+            .map(|binding| binding.name)
+            .collect::<Vec<_>>();
+        assert_eq!(binding_names.len(), 7);
+        assert_eq!(binding_names[0], "WORKBENCH_SERVICE_DATABASE_DATABASE_URL");
+        assert!(binding_names.contains(&"WORKBENCH_SERVICE_UPLOADS_BUCKET".into()));
+        assert!(binding_names.contains(&"PAYMENTS_KEY".into()));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_service_declarations_and_generated_environment_names() {
+        let provisioner = crate::testing::FakeServiceProvisioner::new();
+        let unsupported = MANAGED_SERVICES.replace("postgres", "redis");
+        if let Ok(spec) = AppSpec::parse(&unsupported) {
+            provisioner
+                .provision(
+                    &crate::DeploymentIdentity {
+                        project_id: uuid::Uuid::new_v4(),
+                        environment: crate::DeploymentEnvironment::Production,
+                        attempt_id: uuid::Uuid::new_v4(),
+                    },
+                    &spec.services,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(provisioner.provision_calls().is_empty());
+        let duplicate =
+            format!("{MANAGED_SERVICES}\n[[services]]\nname = \"database\"\nkind = \"postgres\"\n");
+        assert!(AppSpec::parse(&duplicate).is_err());
+        assert!(
+            AppSpec::parse(&MANAGED_SERVICES.replace("scope = \"org\"", "scope = \"global\""))
+                .is_err()
+        );
+        let generated_name_collision = MANAGED_SERVICES.replace(
+            "name = \"PAYMENTS_KEY\"",
+            "name = \"WORKBENCH_SERVICE_DATABASE_DATABASE_URL\"",
+        );
+        assert!(AppSpec::parse(&generated_name_collision).is_err());
+    }
+
+    #[test]
+    fn documented_managed_service_example_matches_the_parser_fixture() {
+        let docs = include_str!(
+            "../../../crates/workbench-core/skills/shipping-attempts/references/app-contract.md"
+        );
+        let example = docs
+            .split("```toml\n")
+            .nth(1)
+            .and_then(|block| block.split("\n```").next())
+            .expect("app contract documents a TOML example");
+        assert_eq!(
+            AppSpec::parse(example).unwrap(),
+            AppSpec::parse(MANAGED_SERVICES).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_ports_reuse_provisioned_bindings_resolve_and_deprovision_by_identity() {
+        let spec = AppSpec::parse(MANAGED_SERVICES).unwrap();
+        let identity = crate::DeploymentIdentity {
+            project_id: uuid::Uuid::new_v4(),
+            environment: crate::DeploymentEnvironment::Production,
+            attempt_id: uuid::Uuid::new_v4(),
+        };
+        let provisioner = crate::testing::FakeServiceProvisioner::new();
+        let first = provisioner
+            .provision(&identity, &spec.services)
+            .await
+            .unwrap();
+        let second = provisioner
+            .provision(&identity, &spec.services)
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        let redeployment = crate::DeploymentIdentity {
+            attempt_id: uuid::Uuid::new_v4(),
+            ..identity.clone()
+        };
+        assert_eq!(
+            first,
+            provisioner
+                .provision(&redeployment, &spec.services)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            provisioner.provision_calls(),
+            [identity.clone(), identity.clone(), redeployment]
+        );
+
+        let secrets = crate::testing::FakeSecretStore::new();
+        let resolved = secrets
+            .resolve_for_deployment(&identity, &spec.secrets)
+            .await
+            .unwrap();
+        assert_eq!(resolved.len(), 2);
+        let debug = format!("{:?}", resolved[0]);
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(&resolved[0].value));
+
+        provisioner
+            .deprovision(&identity, &spec.services)
+            .await
+            .unwrap();
+        provisioner
+            .deprovision(&identity, &spec.services)
+            .await
+            .unwrap();
+        assert_eq!(
+            provisioner.deprovision_calls(),
+            [identity.clone(), identity]
+        );
     }
 
     #[test]
