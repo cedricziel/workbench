@@ -1216,6 +1216,23 @@ impl Store for NoWakeupStore {
     ) -> Result<Option<DiscoveryRevision>> {
         self.inner.get_discovery_revision(project, counter).await
     }
+    async fn record_registry_image(&self, record: crate::store::RegistryImageRecord) -> Result<()> {
+        self.inner.record_registry_image(record).await
+    }
+    async fn registry_cleanup_candidates(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> Result<Vec<(String, crate::OciDigest)>> {
+        self.inner.registry_cleanup_candidates(now, limit).await
+    }
+    async fn forget_registry_image(
+        &self,
+        repository: &str,
+        digest: &crate::OciDigest,
+    ) -> Result<()> {
+        self.inner.forget_registry_image(repository, digest).await
+    }
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool> {
         self.inner.record_model_usage(usage).await
     }
@@ -1590,6 +1607,23 @@ impl Store for InsertFailingStore {
             .await
     }
 
+    async fn record_registry_image(&self, record: crate::store::RegistryImageRecord) -> Result<()> {
+        self.inner.record_registry_image(record).await
+    }
+    async fn registry_cleanup_candidates(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> Result<Vec<(String, crate::OciDigest)>> {
+        self.inner.registry_cleanup_candidates(now, limit).await
+    }
+    async fn forget_registry_image(
+        &self,
+        repository: &str,
+        digest: &crate::OciDigest,
+    ) -> Result<()> {
+        self.inner.forget_registry_image(repository, digest).await
+    }
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool> {
         self.inner.record_model_usage(usage).await
     }

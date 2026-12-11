@@ -1002,8 +1002,9 @@ impl PostgresStore {
                  UNION SELECT repository, digest FROM ranked WHERE position <= 10
                )
                SELECT DISTINCT image.repository, image.digest FROM registry_images image
-               WHERE NOT EXISTS (SELECT 1 FROM protected WHERE protected.repository = image.repository
-                 AND protected.digest = image.digest)
+               WHERE image.created_at <= $1 - INTERVAL '24 hours'
+                 AND NOT EXISTS (SELECT 1 FROM protected WHERE protected.repository = image.repository
+                   AND protected.digest = image.digest)
                ORDER BY image.repository, image.digest LIMIT $2"#,
         )
         .bind(now)
@@ -4128,7 +4129,7 @@ mod tests {
                 repository: "team/app".into(),
                 digest: active.clone(),
                 created_at: now,
-                activated_at: None,
+                activated_at: Some(now),
                 preview_expires_at: None,
                 active: true,
             })
@@ -4149,7 +4150,7 @@ mod tests {
             .unwrap();
 
         let candidates = store.registry_cleanup_candidates(now, 100).await.unwrap();
-        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates.len(), 3);
         assert!(!candidates
             .iter()
             .any(|(_, digest)| digest == &active || digest == &preview));
@@ -4162,6 +4163,35 @@ mod tests {
                 <= 1
         );
         assert!(store.registry_cleanup_candidates(now, 0).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn registry_cleanup_protects_recent_incomplete_pushes() {
+        let (_db, store) = store().await;
+        let project = new_project("registry-grace-period");
+        store.insert_project(project.clone()).await.unwrap();
+        let now = Utc::now();
+        for (id, age) in [
+            (1, chrono::Duration::hours(23)),
+            (2, chrono::Duration::hours(25)),
+        ] {
+            store
+                .record_registry_image(RegistryImageRecord {
+                    project_id: project.id,
+                    repository: "team/app".into(),
+                    digest: crate::OciDigest::parse(format!("sha256:{id:064x}")).unwrap(),
+                    created_at: now - age,
+                    activated_at: None,
+                    preview_expires_at: None,
+                    active: false,
+                })
+                .await
+                .unwrap();
+        }
+
+        let candidates = store.registry_cleanup_candidates(now, 100).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].1.as_str(), format!("sha256:{:064x}", 2));
     }
 
     #[tokio::test]
