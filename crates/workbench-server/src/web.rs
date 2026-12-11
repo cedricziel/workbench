@@ -1505,15 +1505,14 @@ async fn answer_decision(
         if request.action == Some(workbench_core::domain::DecisionAnswerAction::DiscoveryBatch) {
             let project_id = state
                 .factory
-                .decision_history(org_id, &actor.subject, decision_id)
-                .await?
-                .decision
-                .project_id;
+                .decision_project_id(org_id, &actor.subject, decision_id)
+                .await?;
             let operations = crate::discovery::parse_discovery_batch(
                 &state.factory,
                 &actor,
                 project_id,
                 json!({"operations": request.operations}),
+                true,
             )
             .await?;
             state

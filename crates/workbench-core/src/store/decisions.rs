@@ -60,6 +60,7 @@ pub struct OpenGateDecisionResult {
 pub struct DecisionAnswerResult {
     pub event: DecisionAnswerEvent,
     pub project_id: Uuid,
+    pub supersedes: Option<crate::domain::DecisionAnswerSupersedes>,
     pub attempt: Option<crate::domain::Attempt>,
 }
 
@@ -170,9 +171,32 @@ struct NewAnswerEvent<'a> {
     command: &'a DecisionAnswerCommand,
     event_id: Uuid,
     produced: Vec<DecisionProducedReference>,
+    supersedes: Option<crate::domain::DecisionAnswerSupersedes>,
 }
 
 impl PostgresStore {
+    pub async fn decision_project_id(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+    ) -> Result<Uuid> {
+        sqlx::query_scalar(
+            "SELECT wi.project_id FROM work_items wi
+             JOIN projects p ON p.id=wi.project_id
+             JOIN memberships m ON m.org_id=p.org_id AND m.subject=$2
+             WHERE p.org_id=$1 AND wi.id=$3 AND wi.kind='decision'
+               AND p.deleted_at IS NULL",
+        )
+        .bind(org_id)
+        .bind(subject)
+        .bind(decision_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?
+        .ok_or(Error::WorkItemNotFound(decision_id))
+    }
+
     pub async fn decision_inbox(
         &self,
         org_id: Uuid,
@@ -704,7 +728,8 @@ impl PostgresStore {
         }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query(
-            "SELECT wi.project_id, wi.answer_state, wi.audience, wi.decision_kind, m.role,
+            "SELECT wi.project_id, wi.answer_state, wi.audience, wi.decision_kind,
+                    wi.previous_decision_id, m.role,
                     gd.gate, gd.attempt_id
              FROM work_items wi JOIN projects p ON p.id=wi.project_id
              JOIN memberships m ON m.org_id=p.org_id AND m.subject=$2
@@ -723,6 +748,8 @@ impl PostgresStore {
         let state: String = row.try_get("answer_state").map_err(db_err)?;
         let audience: String = row.try_get("audience").map_err(db_err)?;
         let decision_kind: String = row.try_get("decision_kind").map_err(db_err)?;
+        let previous_decision_id: Option<Uuid> =
+            row.try_get("previous_decision_id").map_err(db_err)?;
         let role: String = row.try_get("role").map_err(db_err)?;
         let gate: Option<String> = row.try_get("gate").map_err(db_err)?;
         let gate_attempt_id: Option<Uuid> = row.try_get("attempt_id").map_err(db_err)?;
@@ -767,14 +794,17 @@ impl PostgresStore {
                 .await
                 .map_err(db_err)?;
                 if let Some(existing) = existing {
-                    let event = map_event(&existing)?;
+                    let mut event = map_event(&existing)?;
                     if event.answer == command.answer
                         && event.action == command.action
                         && event.normalized_input == command.normalized_input
                         && answer_outputs_match(&mut tx, &event, command).await?
                     {
+                        event.supersedes =
+                            latest_answer_reference(&mut tx, previous_decision_id).await?;
                         tx.commit().await.map_err(db_err)?;
                         return Ok(DecisionAnswerResult {
+                            supersedes: event.supersedes.clone(),
                             event,
                             project_id,
                             attempt: None,
@@ -831,6 +861,7 @@ impl PostgresStore {
             produced.push(DecisionProducedReference::NoAction);
         }
         validate_action_produced(command.action, &produced)?;
+        let supersedes = latest_answer_reference(&mut tx, previous_decision_id).await?;
         let event = append_answer(
             &mut tx,
             NewAnswerEvent {
@@ -841,6 +872,7 @@ impl PostgresStore {
                 command,
                 event_id,
                 produced,
+                supersedes: supersedes.clone(),
             },
         )
         .await?;
@@ -906,6 +938,7 @@ impl PostgresStore {
         Ok(DecisionAnswerResult {
             event,
             project_id,
+            supersedes,
             attempt: updated_attempt,
         })
     }
@@ -964,7 +997,8 @@ impl PostgresStore {
             return Err(Error::OrgNotFound(org_id));
         }
         let rows = sqlx::query(
-            "SELECT wi.id, wi.project_id, wi.kind, wi.decision_kind, wi.answer_state, wi.audience
+            "SELECT wi.id, wi.project_id, wi.kind, wi.decision_kind, wi.answer_state,
+                    wi.audience, wi.previous_decision_id
              FROM work_items wi JOIN projects p ON p.id=wi.project_id
              JOIN memberships m ON m.org_id=p.org_id AND m.subject=$2
              WHERE p.org_id=$1 AND wi.id=ANY($3) AND p.deleted_at IS NULL
@@ -1039,6 +1073,9 @@ impl PostgresStore {
                 .find(|row| row.try_get::<Uuid, _>("id").ok() == Some(*id))
                 .ok_or(Error::WorkItemNotFound(*id))?;
             let project_id: Uuid = row.try_get("project_id").map_err(db_err)?;
+            let previous_decision_id: Option<Uuid> =
+                row.try_get("previous_decision_id").map_err(db_err)?;
+            let supersedes = latest_answer_reference(&mut tx, previous_decision_id).await?;
             events.push(
                 append_answer(
                     &mut tx,
@@ -1050,6 +1087,7 @@ impl PostgresStore {
                         command: &DecisionAnswerCommand::no_action(answer),
                         event_id: Uuid::new_v4(),
                         produced: vec![DecisionProducedReference::NoAction],
+                        supersedes,
                     },
                 )
                 .await?,
@@ -1188,7 +1226,13 @@ impl PostgresStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
-        let events = rows.iter().map(map_event).collect::<Result<Vec<_>>>()?;
+        let mut events = rows.iter().map(map_event).collect::<Result<Vec<_>>>()?;
+        if let Some(previous_decision_id) = decision.previous_decision_id {
+            let supersedes = latest_answer_reference(&mut tx, Some(previous_decision_id)).await?;
+            if let Some(event) = events.last_mut() {
+                event.supersedes = supersedes;
+            }
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(DecisionHistory { decision, events })
     }
@@ -1630,7 +1674,36 @@ async fn append_answer(
     .fetch_one(&mut **tx)
     .await
     .map_err(super::constraint_err)?;
-    map_event(&row)
+    let supersedes = event.supersedes;
+    let mut answer_event = map_event(&row)?;
+    answer_event.supersedes = supersedes;
+    Ok(answer_event)
+}
+
+async fn latest_answer_reference(
+    tx: &mut Transaction<'_, Postgres>,
+    previous_decision_id: Option<Uuid>,
+) -> Result<Option<crate::domain::DecisionAnswerSupersedes>> {
+    let Some(previous_decision_id) = previous_decision_id else {
+        return Ok(None);
+    };
+    let row = sqlx::query(
+        "SELECT id, org_id, project_id, decision_id, subject, answer,
+                action, normalized_input, produced, created_at
+         FROM decision_answer_events WHERE decision_id=$1 ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(previous_decision_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    row.map(|row| {
+        let event = map_event(&row)?;
+        Ok(crate::domain::DecisionAnswerSupersedes {
+            event_id: event.id,
+            produced: event.produced,
+        })
+    })
+    .transpose()
 }
 
 async fn set_answer(
@@ -1703,6 +1776,7 @@ fn map_event(row: &sqlx::postgres::PgRow) -> Result<DecisionAnswerEvent> {
         action: action.0,
         normalized_input: normalized_input.0,
         produced: produced.0,
+        supersedes: None,
         created_at: row.try_get("created_at").map_err(db_err)?,
     })
 }
