@@ -1143,7 +1143,7 @@ mod customer_csv_tests {
         assert!(inspect_customer_csv(b"").is_err());
         assert!(inspect_customer_csv(&[0xff]).is_err());
         assert!(inspect_customer_csv(b"name,email\n\"unterminated").is_err());
-        assert!(inspect_customer_csv(b"Name,email\nname,other\n").is_err());
+        assert!(inspect_customer_csv(b"Name,name\nAda,other\n").is_err());
         assert!(inspect_customer_csv(&vec![b'a'; 2 * 1024 * 1024 + 1]).is_err());
 
         let too_many_rows = format!("name\n{}", "value\n".repeat(10_001));
