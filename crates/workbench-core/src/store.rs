@@ -29,8 +29,9 @@ mod tenancy;
 mod usage;
 pub use crate::domain::DecisionAnswerEvent;
 pub use customer::{
-    CustomerContact, CustomerDataGapDraft, CustomerIntakeProfile, CustomerIntakeResult,
-    CustomerIntakeSubmission, CustomerSheet, CustomerSheetDecision, CustomerSheetLinkLookup,
+    CustomerContact, CustomerDataGapDraft, CustomerIntakeGap, CustomerIntakeProfile,
+    CustomerIntakeResult, CustomerIntakeSubmission, CustomerSheet, CustomerSheetDecision,
+    CustomerSheetLinkLookup, CustomerSheetLinkStatus,
 };
 pub use decisions::{
     AnsweredSinceLastLook, DecisionAffectedWorkItem, DecisionAnswerResult, DecisionDetail,
@@ -3603,7 +3604,7 @@ mod tests {
             intake_profile_id: None,
             created_at: now,
             expires_at: now + chrono::Duration::days(7),
-            link_status: "unissued".into(),
+            link_status: CustomerSheetLinkStatus::Unissued,
         };
         store.create_customer_sheet(sheet.clone()).await.unwrap();
         assert!(store
@@ -3948,7 +3949,7 @@ mod tests {
             intake_profile_id: Some(profile.id),
             created_at: crate::domain::now(),
             expires_at: crate::domain::now() + chrono::Duration::days(7),
-            link_status: "unissued".into(),
+            link_status: CustomerSheetLinkStatus::Unissued,
         };
         assert!(store
             .create_customer_sheet(foreign_profile_sheet)
@@ -3990,7 +3991,7 @@ mod tests {
             .file_customer_intake(&duplicate, stage_id, &gaps)
             .await
             .unwrap();
-        assert_eq!(first.decision_ids, second.decision_ids);
+        assert_eq!(first.gaps, second.gaps);
         assert_eq!(
             store
                 .get_customer_intake_summary(project.id, first.submission.id)

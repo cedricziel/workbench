@@ -685,7 +685,7 @@ impl Factory {
             intake_profile_id,
             created_at: now,
             expires_at,
-            link_status: "unissued".into(),
+            link_status: crate::store::CustomerSheetLinkStatus::Unissued,
         };
         self.store.create_customer_sheet(sheet.clone()).await?;
         let token = service.issue(sheet.id, expires_at);
@@ -4293,15 +4293,23 @@ mod tests {
             .unwrap();
         assert_eq!(result.submission.header, vec!["name"]);
         assert_eq!(result.submission.row_count, 1);
-        assert_eq!(result.decision_ids.len(), 1);
+        assert_eq!(result.gaps.len(), 1);
         let question: String = sqlx::query_scalar(
             "SELECT question FROM work_items WHERE id=$1 AND kind='decision' AND audience='customer'",
         )
-        .bind(result.decision_ids[0])
+        .bind(result.gaps[0].decision_id)
         .fetch_one(h.store.pool())
         .await
         .unwrap();
         assert!(question.contains("email"));
+        let evidence: serde_json::Value = sqlx::query_scalar(
+            "SELECT evidence FROM work_items WHERE id=$1 AND kind='decision' AND audience='customer'",
+        )
+        .bind(result.gaps[0].decision_id)
+        .fetch_one(h.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(evidence["field"], "email");
     }
 
     #[tokio::test]

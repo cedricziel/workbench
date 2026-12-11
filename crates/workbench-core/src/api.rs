@@ -2631,7 +2631,7 @@ fn component_schemas() -> Value {
         "CustomerSheetLink": { "type":"object", "required":["token"], "properties":{"token":{"type":"string"}} },
         "CustomerIntakeProfile": { "type":"object", "required":["id","project_id","required_fields","updated_at"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"required_fields":{"type":"array","items":{"type":"string"}},"updated_at":{"type":"string","format":"date-time"}} },
         "CustomerIntakeProfileInput": { "type":"object", "required":["required_fields"], "additionalProperties":false, "properties":{"required_fields":{"type":"array","maxItems":100,"items":{"type":"string"}}} },
-        "CustomerIntakeResult": { "type":"object", "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"sheet_id":{"type":["string","null"],"format":"uuid"},"profile_id":{"type":"string","format":"uuid"},"submitted_at":{"type":"string","format":"date-time"},"content_digest":{"type":"string"},"header":{"type":"array","items":{"type":"string"}},"row_count":{"type":"integer"},"decision_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"missing_fields":{"type":"array","items":{"type":"string"}}} },
+        "CustomerIntakeResult": { "type":"object", "required":["gaps"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"sheet_id":{"type":["string","null"],"format":"uuid"},"profile_id":{"type":"string","format":"uuid"},"submitted_at":{"type":"string","format":"date-time"},"content_digest":{"type":"string"},"header":{"type":"array","items":{"type":"string"}},"row_count":{"type":"integer"},"gaps":{"type":"array","items":{"type":"object","required":["field","decision_id"],"properties":{"field":{"type":"string"},"decision_id":{"type":"string","format":"uuid"}}}}} },
         "CustomerIntakeResultList": { "type":"array", "items":response_schema("CustomerIntakeResult") },
         "CustomerAnswer": { "type":"object", "required":["answer"], "additionalProperties":false, "properties":{"answer":{"type":"string","minLength":1,"maxLength":4000}} },
         "CreateProject": {
@@ -2949,8 +2949,7 @@ mod tests {
                     "content_digest",
                     "header",
                     "row_count",
-                    "decision_ids",
-                    "missing_fields",
+                    "gaps",
                 ],
                 _ => unreachable!(),
             };
