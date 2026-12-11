@@ -974,6 +974,18 @@ async fn lock_schema(tx: &mut Transaction<'_, Postgres>) -> std::result::Result<
 
 #[async_trait]
 impl Store for PostgresStore {
+    async fn list_customer_contacts(&self, project: ProjectId) -> Result<Vec<CustomerContact>> {
+        PostgresStore::list_customer_contacts(self, project).await
+    }
+    async fn update_customer_contact(
+        &self,
+        project: ProjectId,
+        id: Uuid,
+        label: Option<String>,
+        language_tag: String,
+    ) -> Result<Option<CustomerContact>> {
+        PostgresStore::update_customer_contact(self, project, id, label, language_tag).await
+    }
     async fn create_customer_contact(&self, contact: CustomerContact) -> Result<()> {
         PostgresStore::create_customer_contact(self, contact).await
     }
@@ -3575,6 +3587,7 @@ mod tests {
                     label: "Yes".into(),
                 }],
                 default_applied: None,
+                answer_state: Some("open".into()),
             }],
             intake_profile_id: None,
             created_at: now,
@@ -3918,6 +3931,7 @@ mod tests {
                 question: "q".into(),
                 options: Vec::new(),
                 default_applied: None,
+                answer_state: Some("open".into()),
             }],
             intake_profile_id: Some(profile.id),
             created_at: crate::domain::now(),

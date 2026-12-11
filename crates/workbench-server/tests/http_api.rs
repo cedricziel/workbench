@@ -1440,7 +1440,47 @@ async fn openapi_describes_every_registered_operation() {
         api::component_schema("OrgListItem").unwrap()["properties"]["role"]["enum"],
         json!(["owner", "admin", "member"])
     );
-
+    assert!(
+        api::component_schema("CustomerSheet").unwrap()["properties"]
+            .get("token")
+            .is_none()
+    );
+    assert!(
+        api::component_schema("CustomerSheetLink").unwrap()["properties"]
+            .get("token")
+            .is_some()
+    );
+    assert!(
+        api::component_schema("CreatedCustomerSheet").unwrap()["properties"]
+            .get("token")
+            .is_some()
+    );
+    assert!(
+        api::component_schema("CustomerAnswer").unwrap()["properties"]
+            .get("action")
+            .is_none()
+    );
+    assert!(
+        document["paths"]["/customer/sheets/{token}"]["get"]["responses"]["200"]["content"]
+            .get("text/html")
+            .is_some()
+    );
+    assert_eq!(
+        document["paths"]["/customer/sheets/{token}/intake"]["post"]["requestBody"]["content"]
+            ["text/csv"]["schema"]["maxLength"],
+        2097152
+    );
+    assert_eq!(
+        document["paths"]["/customer/sheets/{token}"]["get"]["responses"]["429"]["headers"]
+            ["Retry-After"]["required"],
+        true
+    );
+    assert!(
+        document["paths"]["/customer/sheets/{token}/decisions/{decision_id}/answer"]["post"]
+            ["requestBody"]["content"]
+            .get("application/x-www-form-urlencoded")
+            .is_some()
+    );
     for operation in [
         "get_workflow_gates",
         "get_workflow_policy",
@@ -1450,6 +1490,19 @@ async fn openapi_describes_every_registered_operation() {
         "get_decision_history",
         "answer_decision",
         "answer_decisions",
+        "read_customer_sheet",
+        "get_customer_intake",
+        "list_customer_contacts",
+        "create_customer_contact",
+        "update_customer_contact",
+        "create_customer_sheet",
+        "replace_customer_sheet_link",
+        "revoke_customer_sheet_link",
+        "get_customer_intake_profile",
+        "set_customer_intake_profile",
+        "read_public_customer_sheet",
+        "answer_public_customer_decision",
+        "submit_public_customer_intake",
     ] {
         assert!(api::OPERATIONS.iter().any(|entry| entry.id == operation));
     }
@@ -1631,6 +1684,331 @@ async fn openapi_describes_every_registered_operation() {
             operation.id
         );
     }
+}
+
+#[tokio::test]
+async fn customer_http_routes_scope_and_redact_links_and_answers() {
+    let (server, _dir, db) = customer_server().await;
+    let router = server.router();
+    let project_payload = create_project(&router, "Customer HTTP").await;
+    let project_id = Uuid::parse_str(project_payload["id"].as_str().unwrap()).unwrap();
+    let project = server.factory.get_project(project_id).await.unwrap();
+    let stage = server.factory.board(project_id).await.unwrap().stages[0]
+        .stage
+        .id;
+    let attempt = Attempt::new(&project, "customer route contract");
+    let attempt_id = attempt.id;
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    store.insert_attempt(attempt).await.unwrap();
+    let decision_id = Uuid::new_v4();
+    store
+        .file_decision(&workbench_core::store::DecisionDraft {
+            id: decision_id,
+            project_id,
+            board_stage_id: stage,
+            question: "Can we use this? <b>".into(),
+            kind: "customer-question".into(),
+            evidence: json!({"source":"http test"}),
+            attempt_id,
+            options: vec![json!({"value":"yes","label":"Yes"})],
+            default_applied: None,
+            blocking: "informational".into(),
+            audience: "customer".into(),
+            dedupe_key: format!(
+                "question:customer-question:{}{}",
+                Uuid::new_v4().simple(),
+                Uuid::new_v4().simple()
+            ),
+            affected_work_item_ids: Vec::new(),
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+    let uncaptured_decision_id = Uuid::new_v4();
+    store
+        .file_decision(&workbench_core::store::DecisionDraft {
+            id: uncaptured_decision_id,
+            project_id,
+            board_stage_id: stage,
+            question: "This question belongs to another sheet".into(),
+            kind: "customer-question".into(),
+            evidence: json!({"source":"http test"}),
+            attempt_id,
+            options: vec![json!({"value":"yes","label":"Yes"})],
+            default_applied: None,
+            blocking: "informational".into(),
+            audience: "customer".into(),
+            dedupe_key: format!(
+                "question:customer-question:{}{}",
+                Uuid::new_v4().simple(),
+                Uuid::new_v4().simple()
+            ),
+            affected_work_item_ids: Vec::new(),
+            created_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    let profile = json(
+        common::call(
+            &router,
+            Method::PUT,
+            &format!("/api/projects/{project_id}/customer-intake/profile"),
+            Some(json!({"required_fields":["name","email"]})),
+        )
+        .await,
+    )
+    .await;
+    let contact = json(
+        common::call(
+            &router,
+            Method::POST,
+            &format!("/api/projects/{project_id}/customer-contacts"),
+            Some(json!({"label":"Ada","language_tag":"en"})),
+        )
+        .await,
+    )
+    .await;
+    let contact_id = contact["id"].as_str().unwrap();
+    let sheet_response = common::call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/customer-sheets"),
+        Some(json!({"contact_id":contact_id,"decision_ids":[decision_id],"intake_profile_id":profile["id"]})),
+    )
+    .await;
+    assert_eq!(sheet_response.status(), StatusCode::CREATED);
+    let created = json(sheet_response).await;
+    let sheet_id = created["sheet"]["id"].as_str().unwrap();
+    let original_token = created["token"].as_str().unwrap();
+    let invalid = common::call(
+        &router,
+        Method::GET,
+        "/customer/sheets/not-a-valid-link",
+        None,
+    )
+    .await;
+    assert_eq!(invalid.status(), StatusCode::NOT_FOUND);
+
+    let metadata = json(
+        common::call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/customer-sheets/{sheet_id}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert!(metadata.get("token").is_none());
+    assert_eq!(metadata["decisions"][0]["answer_state"], "open");
+    let replacement = json(
+        common::call(
+            &router,
+            Method::POST,
+            &format!("/api/projects/{project_id}/customer-sheets/{sheet_id}/link"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let token = replacement["token"].as_str().unwrap();
+    let uncaptured = common::call(
+        &router,
+        Method::POST,
+        &format!("/customer/sheets/{token}/decisions/{uncaptured_decision_id}/answer"),
+        Some(json!({"answer":"yes"})),
+    )
+    .await;
+    assert_eq!(uncaptured.status(), StatusCode::NOT_FOUND);
+
+    let old = common::call(
+        &router,
+        Method::GET,
+        &format!("/customer/sheets/{original_token}"),
+        None,
+    )
+    .await;
+    assert_eq!(old.status(), StatusCode::NOT_FOUND);
+    let page = common::call(
+        &router,
+        Method::GET,
+        &format!("/customer/sheets/{token}"),
+        None,
+    )
+    .await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers()[header::REFERRER_POLICY], "no-referrer");
+    let html = common::text(page).await;
+    assert!(html.contains("<main lang=\"en\">"));
+    assert!(html.contains("&lt;b&gt;"));
+    assert!(!html.contains("<b>"));
+    assert!(html.contains("name=\"answer\""));
+    assert!(html.contains("value=\"yes\""));
+    assert!(html.contains(&format!(
+        "/customer/sheets/{token}/decisions/{decision_id}/answer"
+    )));
+    let trailing_slash = common::call(
+        &router,
+        Method::GET,
+        &format!("/customer/sheets/{token}/"),
+        None,
+    )
+    .await;
+    assert_eq!(trailing_slash.status(), StatusCode::NOT_FOUND);
+    assert!(trailing_slash.headers().get(header::LOCATION).is_none());
+
+    let answer = common::call_raw(
+        &router,
+        Method::POST,
+        &format!("/customer/sheets/{token}/decisions/{decision_id}/answer"),
+        Some("application/x-www-form-urlencoded"),
+        axum::body::Body::from("answer=yes"),
+    )
+    .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let updated_page = common::text(answer).await;
+    assert!(updated_page.contains("Answer state: answered"));
+    assert!(!updated_page.contains("<form"));
+    let updated = json(
+        common::call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/customer-sheets/{sheet_id}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(updated["decisions"][0]["answer_state"], "answered");
+    let intake = common::call_raw(
+        &router,
+        Method::POST,
+        &format!("/customer/sheets/{token}/intake"),
+        Some("text/csv"),
+        axum::body::Body::from("name\nAda\n"),
+    )
+    .await;
+    assert_eq!(intake.status(), StatusCode::OK);
+    let intake_html = common::text(intake).await;
+    assert!(intake_html.contains("email"));
+    assert!(!intake_html.contains("Ada"));
+    let pool = sqlx::PgPool::connect(db.url()).await.unwrap();
+    let intake_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM customer_intake_summaries WHERE project_id=$1 ORDER BY submitted_at DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let intake_status = json(
+        common::call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/customer-intakes/{intake_id}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(intake_status["header"], json!(["name"]));
+    assert_eq!(intake_status["missing_fields"], json!(["email"]));
+    assert!(!intake_status.to_string().contains("Ada"));
+    pool.close().await;
+    let mut rate_limited = false;
+    for _ in 0..60 {
+        let response = common::call(
+            &router,
+            Method::GET,
+            &format!("/customer/sheets/{token}"),
+            None,
+        )
+        .await;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            rate_limited = true;
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    assert!(rate_limited);
+    let other_sheet = json(common::call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/customer-sheets"),
+        Some(json!({"contact_id":contact_id,"decision_ids":[uncaptured_decision_id],"intake_profile_id":profile["id"]})),
+    ).await).await;
+    let other_token = other_sheet["token"].as_str().unwrap();
+    let oversized = common::call_raw(
+        &router,
+        Method::POST,
+        &format!("/customer/sheets/{other_token}/intake"),
+        Some("text/csv"),
+        axum::body::Body::from(vec![b'a'; 2 * 1024 * 1024 + 1]),
+    )
+    .await;
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn customer_sheet_links_without_a_secret_return_service_unavailable() {
+    let (server, _dir, db) = common::test_server().await;
+    let router = server.router();
+    let project_payload = create_project(&router, "Customer secret config").await;
+    let project_id = Uuid::parse_str(project_payload["id"].as_str().unwrap()).unwrap();
+    let contact = json(
+        common::call(
+            &router,
+            Method::POST,
+            &format!("/api/projects/{project_id}/customer-contacts"),
+            Some(json!({"label":"Ada","language_tag":"en"})),
+        )
+        .await,
+    )
+    .await;
+    let contact_id = Uuid::parse_str(contact["id"].as_str().unwrap()).unwrap();
+    let create = common::call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/customer-sheets"),
+        Some(json!({"contact_id":contact_id,"decision_ids":[]})),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(common::text(create)
+        .await
+        .contains("WORKBENCH_CUSTOMER_LINK_SECRET is unset"));
+
+    let sheet_id = Uuid::new_v4();
+    let pool = sqlx::PgPool::connect(db.url()).await.unwrap();
+    let decisions = json!([{
+        "decision_id": Uuid::new_v4(),
+        "question": "Question",
+        "options": [],
+        "default_applied": null,
+        "answer_state": "open"
+    }]);
+    sqlx::query("INSERT INTO customer_sheets (id,project_id,contact_id,language_tag,decisions,intake_profile_id,created_at,expires_at) VALUES ($1,$2,$3,'en',$4,NULL,now(),now()+interval '7 days')")
+        .bind(sheet_id)
+        .bind(project_id)
+        .bind(contact_id)
+        .bind(sqlx::types::Json(decisions))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let replace = common::call(
+        &router,
+        Method::POST,
+        &format!(
+            "/api/projects/{project_id}/customer-sheets/{}/link",
+            sheet_id
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(replace.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(common::text(replace)
+        .await
+        .contains("WORKBENCH_CUSTOMER_LINK_SECRET is unset"));
 }
 
 #[tokio::test]

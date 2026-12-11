@@ -302,6 +302,7 @@ pub(crate) fn batch_operation_error(index: usize, error: ApiError) -> ApiError {
         ApiError::DecisionBulkFailures { status, .. } => (status, "bulk answer rejected".into()),
         ApiError::PersonaConflict(_) => (StatusCode::CONFLICT, "persona version conflict".into()),
         ApiError::Gone(error) => (StatusCode::GONE, error),
+        ApiError::Unavailable(error) => (StatusCode::SERVICE_UNAVAILABLE, error),
         ApiError::Internal(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal server error".into(),

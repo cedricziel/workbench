@@ -290,6 +290,7 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 | `WORKBENCH_ADDR`                          | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                                    |
 | `WORKBENCH_DATABASE_URL`                  | —                             | Postgres URL holding projects, attempts, threads, work items, deliveries, agents, triggers, and runs. Required. |
 | `WORKBENCH_DATA_DIR`                      | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                                  |
+| `WORKBENCH_CUSTOMER_LINK_SECRET`          | unset                         | HMAC key for customer sheet links; at least 32 bytes. Unset disables customer-link routes. Never logged.       |
 | `WORKBENCH_MAX_PERSONAS_PER_ORG`          | `50`                          | Maximum number of live personas in one org.                                                                     |
 | `WORKBENCH_MAX_STORIES_PER_PROJECT`       | `100`                         | Maximum number of live stories in one project.                                                                  |
 | `WORKBENCH_MAX_JOBS_PER_PROJECT`          | `40`                          | Maximum number of live jobs in one project.                                                                     |

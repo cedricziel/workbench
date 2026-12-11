@@ -364,7 +364,7 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'mcp-protocol-version: 2026-07-28' \
   -H 'mcp-method: tools/list' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
-  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 64, names; print(names)'
+  | python3 -c 'import json,sys; names=sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"]); assert len(names) == 66, names; print(names)'
 
 curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
   -H 'content-type: application/json' \
@@ -425,7 +425,7 @@ the project is provisioned; the attempt must leave it at the same commit and
 push only `attempt/<id>`, which carries the generated files.
 `GET /apps/<org-slug>/<project-slug>/` must serve the generated page. `/` must serve the
 built console shell. `GET /openapi.json` must return an OpenAPI 3.1 document.
-`POST /mcp` must answer `server/discover`, expose the same 64 tools, and read a project resource, and `/api/chat` must stream `[DONE]`
+`POST /mcp` must answer `server/discover`, expose the same 66 tools, and read a project resource, and `/api/chat` must stream `[DONE]`
 with a model configured or return `503` without one.
 
 ## 3. Workflow gates smoke test
@@ -588,7 +588,7 @@ curl -fsS -H 'authorization: Bearer smoke-token' \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -H 'mcp-protocol-version: 2026-07-28' -H 'mcp-method: tools/list' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
-  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 64'
+  | python3 -c 'import json,sys; assert len(json.load(sys.stdin)["result"]["tools"]) == 66'
 curl -fsS -H 'authorization: Bearer smoke-token' "http://127.0.0.1:$PORT/auth/me" \
   | python3 -c 'import json,sys; me=json.load(sys.stdin); assert me["authenticated"] and me["username"] == "ci"'
 
@@ -718,6 +718,7 @@ EXPECTED_TOOLS = [
     "write_workspace_file", "delete_workspace_file", "get_workspace_diff", "run_workspace_check",
     "publish_workspace", "search_personas", "wait_for_attempt", "write_discovery",
     "get_decision_inbox", "get_decision_history", "get_workflow_gates",
+    "read_customer_sheet", "get_customer_intake",
 ]
 assert names == sorted(EXPECTED_TOOLS), names
 
@@ -766,7 +767,7 @@ PY
 
 Expect `initialize` to answer `-32601` naming `2026-07-28` (HTTP `404` with
 `_meta`), discovery to report `2026-07-28`, the Skills extension with directory
-reads, instructions that name `skill://workbench-factory/SKILL.md`, and 64
+reads, instructions that name `skill://workbench-factory/SKILL.md`, and 66
 tools. Expect a project with a repository URL and slug URL, a rename that keeps
 the slug, a health snapshot, a queued attempt that `wait_for_attempt` can
 settle, and a delete that empties the list. `skills/list` must start with
@@ -1029,12 +1030,13 @@ never sent. A `text/plain` body must return `415`.
 
 ## What this covers
 
+- Customer HTTP contracts: contact and profile setup, one-time link replacement, public sheet rendering, scoped answers, CSV gap questions, intake summaries, rate limiting, and the 2 MiB body cap (`customer_http_routes_scope_and_redact_links_and_answers`).
 - Pipeline transitions, per-project ordering, and terminal state (unit tests).
 - Decision propagation answers, recorded outputs, discovery retries, and reconciliation (HTTP and integration tests).
 - Postgres persistence and restart recovery (unit tests).
 - Repository commit/push and deployment pointer behavior (unit tests).
 - Artifact validation and HTML escaping (unit tests).
-- MCP discovery, `initialize` method-not-found, 64-tool inventory, skills list and digests, HTTP transport, submission, waiting,
+- MCP discovery, `initialize` method-not-found, 66-tool inventory, skills list and digests, HTTP transport, submission, waiting,
   rename, delete, health, invalid input (unit tests).
 - Webhook signature verification, normalization, owner scope, idempotent
   delivery storage, trigger dispatch, and delivery reads (unit and integration
