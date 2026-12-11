@@ -8,6 +8,9 @@ const MAX_STORAGE_MIB: u32 = 4_096;
 const MAX_HEALTH_PATH_BYTES: usize = 2_048;
 const MAX_ENV_NAME_BYTES: usize = 128;
 const MAX_ENV_VARS: usize = 64;
+const MAX_SERVICES: usize = 8;
+const MAX_SECRETS: usize = 32;
+const MAX_SERVICE_NAME_BYTES: usize = 32;
 
 impl Default for AppSpec {
     fn default() -> Self {
@@ -136,7 +139,6 @@ pub enum EnvValueType {
     String,
     Integer,
     Boolean,
-    Secret,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,7 +246,19 @@ impl AppSpec {
                 return Err(invalid("TCP health check must not include a path"));
             }
         }
-        if self.env.len() > MAX_ENV_VARS {
+        if self.services.len() > MAX_SERVICES {
+            return Err(invalid(format!("service count exceeds {MAX_SERVICES}")));
+        }
+        if self.secrets.len() > MAX_SECRETS {
+            return Err(invalid(format!("secret count exceeds {MAX_SECRETS}")));
+        }
+        let binding_count = self
+            .services
+            .iter()
+            .map(|service| service.environment_bindings().len())
+            .sum::<usize>()
+            + self.secrets.len();
+        if self.env.len() + binding_count > MAX_ENV_VARS {
             return Err(invalid(format!(
                 "environment variable count exceeds {MAX_ENV_VARS}"
             )));
@@ -280,6 +294,21 @@ impl AppSpec {
                     "duplicate service name `{}`",
                     service.name
                 )));
+            }
+        }
+        let mut secret_names = std::collections::HashSet::new();
+        for secret in &self.secrets {
+            if reserved_env_name(&secret.name) {
+                return Err(invalid(format!(
+                    "secret name `{}` is reserved",
+                    secret.name
+                )));
+            }
+            if !valid_env_name(&secret.name) {
+                return Err(invalid(format!("invalid secret name `{}`", secret.name)));
+            }
+            if !secret_names.insert(&secret.name) {
+                return Err(invalid(format!("duplicate secret name `{}`", secret.name)));
             }
         }
         for binding in self.environment_bindings() {
@@ -396,9 +425,29 @@ fn valid_env_name(name: &str) -> bool {
 }
 
 fn valid_service_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    matches!(chars.next(), Some('a'..='z'))
-        && chars.all(|ch| matches!(ch, 'a'..='z' | '0'..='9' | '-' | '_'))
+    if name.is_empty() || name.len() > MAX_SERVICE_NAME_BYTES {
+        return false;
+    }
+    let mut chars = name.chars().peekable();
+    if !matches!(chars.next(), Some('a'..='z')) {
+        return false;
+    }
+    let mut separator = None;
+    let mut previous_separator = false;
+    for ch in chars {
+        if matches!(ch, '-' | '_') {
+            if previous_separator || separator.is_some_and(|style| style != ch) {
+                return false;
+            }
+            separator = Some(ch);
+            previous_separator = true;
+        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            previous_separator = false;
+        } else {
+            return false;
+        }
+    }
+    !previous_separator
 }
 
 fn reserved_env_name(name: &str) -> bool {
@@ -540,7 +589,7 @@ path = "/health"
 
 [[env]]
 name = "DATABASE_URL"
-type = "secret"
+type = "string"
 required = true
 "#;
 
@@ -550,26 +599,9 @@ required = true
         assert_eq!(spec.version, 1);
         assert_eq!(spec.kind, RuntimeKind::Web);
         assert_eq!(spec.port, 8080);
-        assert_eq!(spec.env[0].value_type, EnvValueType::Secret);
+        assert_eq!(spec.env[0].value_type, EnvValueType::String);
         assert_eq!(spec.resources.requests.cpu_millis, 1_000);
         assert_eq!(spec.resources.limits.storage_mib, 1_024);
-    }
-
-    #[test]
-    fn rejects_unknown_keys_and_unsafe_paths() {
-        assert!(
-            AppSpec::parse(&VALID.replace("port = 8080", "port = 8080\nextra = true")).is_err()
-        );
-        assert!(AppSpec::parse(&VALID.replace("/health", "/../secret")).is_err());
-    }
-
-    #[test]
-    fn rejects_invalid_ports_duplicate_env_names_and_hard_cap_overages() {
-        assert!(AppSpec::parse(&VALID.replace("port = 8080", "port = 0")).is_err());
-        let duplicate = format!("{VALID}\n[[env]]\nname = \"DATABASE_URL\"\ntype = \"string\"\n");
-        assert!(AppSpec::parse(&duplicate).is_err());
-        let over_cap = format!("{VALID}\n[resources.limits]\ncpu_millis = 4001\n");
-        assert!(AppSpec::parse(&over_cap).is_err());
     }
 
     #[test]
@@ -635,7 +667,7 @@ required = true
         );
         let example = docs
             .split("```toml\n")
-            .nth(1)
+            .nth(2)
             .and_then(|block| block.split("\n```").next())
             .expect("app contract documents a TOML example");
         assert_eq!(
@@ -703,6 +735,56 @@ required = true
     }
 
     #[test]
+    fn rejects_reserved_secret_names_and_caps_declarations_and_bindings() {
+        for name in ["PATH", "WORKBENCH_SERVICE_MISSING_DATABASE_URL"] {
+            let source = format!("{VALID}\n[[secrets]]\nname = \"{name}\"\nscope = \"project\"\n");
+            assert!(AppSpec::parse(&source).is_err(), "accepted secret {name}");
+        }
+        let services = (0..=MAX_SERVICES)
+            .map(|index| format!("\n[[services]]\nname = \"s{index}\"\nkind = \"postgres\"\n"))
+            .collect::<String>();
+        assert!(AppSpec::parse(&format!("{VALID}{services}")).is_err());
+        let secrets = (0..=MAX_SECRETS)
+            .map(|index| format!("\n[[secrets]]\nname = \"SECRET_{index}\"\nscope = \"project\"\n"))
+            .collect::<String>();
+        assert!(AppSpec::parse(&format!("{VALID}{secrets}")).is_err());
+        let bindings = (0..MAX_SERVICES)
+            .map(|index| {
+                format!("\n[[services]]\nname = \"service{index}\"\nkind = \"object-storage\"\n")
+            })
+            .collect::<String>();
+        let secrets = (0..MAX_SECRETS - 1)
+            .map(|index| format!("\n[[secrets]]\nname = \"SECRET_{index}\"\nscope = \"project\"\n"))
+            .collect::<String>();
+        let at_binding_cap = format!("{VALID}{bindings}{secrets}");
+        assert!(AppSpec::parse(&at_binding_cap).is_ok());
+        assert!(AppSpec::parse(&format!(
+            "{at_binding_cap}\n[[env]]\nname = \"EXTRA\"\ntype = \"string\"\n"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn service_names_use_one_separator_style_without_trailing_separators() {
+        let valid = ["a-b", "a_b"];
+        for name in valid {
+            let source = format!("{VALID}\n[[services]]\nname = \"{name}\"\nkind = \"postgres\"\n");
+            assert!(AppSpec::parse(&source).is_ok(), "rejected service {name}");
+        }
+        for name in [
+            "a-",
+            "a_",
+            "a--b",
+            "a__b",
+            "a-_b",
+            &format!("a{}", "b".repeat(32)),
+        ] {
+            let source = format!("{VALID}\n[[services]]\nname = \"{name}\"\nkind = \"postgres\"\n");
+            assert!(AppSpec::parse(&source).is_err(), "accepted service {name}");
+        }
+    }
+
+    #[test]
     fn applies_lower_limits_to_omitted_requests() {
         let spec = AppSpec::parse(&format!(
             "{VALID}\n[resources.limits]\ncpu_millis = 500\nmemory_mib = 256\nprocesses = 20\nstorage_mib = 64\n"
@@ -726,7 +808,7 @@ required = true
                 "unknown field `extra`",
             ),
             (
-                VALID.replace("type = \"secret\"", "type = \"secret\"\nextra = true"),
+                VALID.replace("type = \"string\"", "type = \"string\"\nextra = true"),
                 "unknown field `extra`",
             ),
             (
