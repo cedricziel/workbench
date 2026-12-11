@@ -28,9 +28,9 @@ mod tenancy;
 pub use crate::domain::DecisionAnswerEvent;
 pub use decisions::{
     AnsweredSinceLastLook, DecisionAffectedWorkItem, DecisionAnswerResult, DecisionDetail,
-    DecisionDraft, DecisionEvidenceDetail, DecisionHistory, DecisionInbox, DecisionInboxGroup,
-    DecisionInboxItem, FileDecisionResult, OpenGateDecisionResult, StoredDecision,
-    MAX_BULK_DECISIONS, MAX_DECISION_ANSWER_LENGTH, MAX_RESULTING_WORK_ITEMS,
+    DecisionDraft, DecisionEvidenceDetail, DecisionGate, DecisionHistory, DecisionInbox,
+    DecisionInboxGroup, DecisionInboxItem, FileDecisionResult, OpenGateDecisionResult,
+    StoredDecision, MAX_BULK_DECISIONS, MAX_DECISION_ANSWER_LENGTH, MAX_RESULTING_WORK_ITEMS,
 };
 pub use discovery::DiscoveryBatchOperation;
 
@@ -810,7 +810,7 @@ impl Store for PostgresStore {
     ) -> Result<crate::domain::Org> {
         PostgresStore::create_org(self, name, creator_subject, creator_username).await
     }
-    async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::Org>> {
+    async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::OrgWithRole>> {
         PostgresStore::list_orgs(self, subject).await
     }
     async fn get_org(&self, id: Uuid, subject: &str) -> Result<Option<crate::domain::Org>> {

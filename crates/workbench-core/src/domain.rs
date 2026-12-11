@@ -593,6 +593,14 @@ pub struct Org {
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
+/// An org and the caller's stored membership role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgWithRole {
+    #[serde(flatten)]
+    pub org: Org,
+    pub role: Role,
+}
+
 impl Org {
     /// Builds a live org with a new UUID and matching creation and update times.
     pub fn new(

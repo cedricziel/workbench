@@ -67,6 +67,13 @@ pub struct DecisionHistory {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionGate {
+    pub name: crate::domain::WorkflowGate,
+    pub attempt_id: Uuid,
+    pub attempt_stage: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionDetail {
     pub id: Uuid,
     pub project_id: Uuid,
@@ -80,6 +87,7 @@ pub struct DecisionDetail {
     pub default_applied: Option<String>,
     pub blocking: String,
     pub audience: String,
+    pub gate: Option<DecisionGate>,
     pub answer_state: String,
     pub answer: Option<String>,
     pub answered_by: Option<String>,
@@ -114,6 +122,7 @@ pub struct DecisionInboxItem {
     pub kind: String,
     pub blocking: String,
     pub audience: String,
+    pub gate: Option<DecisionGate>,
     pub options: Vec<Value>,
     pub default_applied: Option<String>,
     pub answer_state: String,
@@ -183,8 +192,11 @@ impl PostgresStore {
             "SELECT wi.id, wi.project_id, p.slug AS project_slug, p.name AS project_name,
                     wi.question, wi.decision_kind, wi.blocking, wi.audience, wi.options,
                     wi.default_applied, wi.answer_state, wi.created_at, wi.updated_at,
+                    gd.gate, gd.attempt_id AS gate_attempt_id, a.stage AS gate_attempt_stage,
                     ds.seen_updated_at
              FROM work_items wi JOIN projects p ON p.id=wi.project_id
+             LEFT JOIN attempt_gate_decisions gd ON gd.decision_id=wi.id
+             LEFT JOIN attempts a ON a.id=gd.attempt_id
              LEFT JOIN decision_seen ds ON ds.org_id=p.org_id AND ds.subject=$2
                  AND ds.decision_id=wi.id
              WHERE p.org_id=$1 AND p.deleted_at IS NULL AND wi.kind='decision'
@@ -236,6 +248,7 @@ impl PostgresStore {
                 kind: row.try_get("decision_kind").map_err(db_err)?,
                 blocking: row.try_get("blocking").map_err(db_err)?,
                 audience: row.try_get("audience").map_err(db_err)?,
+                gate: decision_gate_from_row(&row)?,
                 options: row
                     .try_get::<Json<Vec<Value>>, _>("options")
                     .map_err(db_err)?
@@ -921,8 +934,11 @@ impl PostgresStore {
                     wi.title, wi.question, wi.decision_kind, wi.options, wi.default_applied,
                     wi.blocking, wi.audience, wi.answer_state, wi.answer, wi.answered_by,
                     wi.answered_at, wi.dedupe_key, wi.previous_decision_id,
-                    wi.created_at, wi.updated_at
+                    wi.created_at, wi.updated_at,
+                    gd.gate, gd.attempt_id AS gate_attempt_id, a.stage AS gate_attempt_stage
              FROM work_items wi JOIN projects p ON p.id=wi.project_id
+             LEFT JOIN attempt_gate_decisions gd ON gd.decision_id=wi.id
+             LEFT JOIN attempts a ON a.id=gd.attempt_id
              JOIN memberships m ON m.org_id=p.org_id AND m.subject=$2
              WHERE p.org_id=$1 AND wi.id=$3 AND wi.kind='decision' AND p.deleted_at IS NULL",
         )
@@ -990,6 +1006,7 @@ impl PostgresStore {
             default_applied: decision_row.try_get("default_applied").map_err(db_err)?,
             blocking: decision_row.try_get("blocking").map_err(db_err)?,
             audience: decision_row.try_get("audience").map_err(db_err)?,
+            gate: decision_gate_from_row(&decision_row)?,
             answer_state: decision_row.try_get("answer_state").map_err(db_err)?,
             answer: decision_row.try_get("answer").map_err(db_err)?,
             answered_by: decision_row.try_get("answered_by").map_err(db_err)?,
@@ -1014,6 +1031,32 @@ impl PostgresStore {
         let events = rows.iter().map(map_event).collect::<Result<Vec<_>>>()?;
         tx.commit().await.map_err(db_err)?;
         Ok(DecisionHistory { decision, events })
+    }
+}
+
+fn decision_gate_from_row(row: &sqlx::postgres::PgRow) -> Result<Option<DecisionGate>> {
+    let gate: Option<String> = row.try_get("gate").map_err(db_err)?;
+    let attempt_id: Option<Uuid> = row.try_get("gate_attempt_id").map_err(db_err)?;
+    let attempt_stage: Option<String> = row.try_get("gate_attempt_stage").map_err(db_err)?;
+    match (gate, attempt_id) {
+        (None, None) => Ok(None),
+        (Some(name), Some(attempt_id)) => {
+            let name = match name.as_str() {
+                "spec" => crate::domain::WorkflowGate::Spec,
+                "preview" => crate::domain::WorkflowGate::Preview,
+                "operator-review" => crate::domain::WorkflowGate::OperatorReview,
+                "promote" => crate::domain::WorkflowGate::Promote,
+                _ => return Err(Error::Store(format!("unknown workflow gate {name}"))),
+            };
+            Ok(Some(DecisionGate {
+                name,
+                attempt_id,
+                attempt_stage,
+            }))
+        }
+        _ => Err(Error::Store(
+            "incomplete workflow gate decision link".into(),
+        )),
     }
 }
 
@@ -1425,6 +1468,28 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(linked_gate, "spec");
+        let inbox = waiting_store
+            .decision_inbox(fixture.org, &fixture.subject, false)
+            .await
+            .unwrap();
+        let gate = inbox.groups[0].decisions[0].gate.as_ref().unwrap();
+        assert_eq!(gate.name, crate::domain::WorkflowGate::Spec);
+        assert_eq!(gate.attempt_id, fixture.attempt);
+        assert_eq!(gate.attempt_stage.as_deref(), Some("awaiting_spec"));
+        let history = waiting_store
+            .decision_history(fixture.org, &fixture.subject, decision.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            history
+                .decision
+                .gate
+                .as_ref()
+                .unwrap()
+                .attempt_stage
+                .as_deref(),
+            Some("awaiting_spec")
+        );
 
         let invalid = fixture
             .store

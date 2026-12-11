@@ -341,9 +341,10 @@ impl PostgresStore {
         Ok(org)
     }
 
-    pub(super) async fn list_orgs(&self, subject: &str) -> Result<Vec<Org>> {
+    pub(super) async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::OrgWithRole>> {
         let rows = sqlx::query(
-            "SELECT o.id, o.slug, o.name, o.created_by, o.created_at, o.updated_at, o.deleted_at
+            "SELECT o.id, o.slug, o.name, o.created_by, o.created_at, o.updated_at, o.deleted_at,
+                    m.role
              FROM orgs o JOIN memberships m ON m.org_id = o.id
              WHERE m.subject = $1 AND o.deleted_at IS NULL ORDER BY o.created_at DESC, o.id",
         )
@@ -351,7 +352,17 @@ impl PostgresStore {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        rows.iter().map(map_org).collect()
+        rows.iter()
+            .map(|row| {
+                let role: String = row.try_get("role").map_err(db_err)?;
+                let role = Role::parse(&role)
+                    .ok_or_else(|| Error::Store(format!("unknown membership role {role}")))?;
+                Ok(crate::domain::OrgWithRole {
+                    org: map_org(row)?,
+                    role,
+                })
+            })
+            .collect()
     }
 
     pub(super) async fn get_org(&self, id: Uuid, subject: &str) -> Result<Option<Org>> {
@@ -781,7 +792,10 @@ mod tests {
         assert!(duplicate.is_err());
         assert_eq!(
             store.list_orgs("other-sub").await.unwrap(),
-            vec![second.clone()]
+            vec![crate::domain::OrgWithRole {
+                org: second.clone(),
+                role: Role::Owner,
+            }]
         );
         assert!(store.list_orgs("stranger").await.unwrap().is_empty());
         assert!(store.get_org(first.id, "stranger").await.unwrap().is_none());

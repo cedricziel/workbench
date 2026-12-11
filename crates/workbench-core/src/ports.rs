@@ -129,7 +129,7 @@ pub trait Store: Send + Sync {
         creator_username: &str,
     ) -> Result<Org>;
     /// Lists live orgs where the subject has a membership, newest first.
-    async fn list_orgs(&self, subject: &str) -> Result<Vec<Org>>;
+    async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::OrgWithRole>>;
     /// Reads a live org only when the subject is a member.
     async fn get_org(&self, id: Uuid, subject: &str) -> Result<Option<Org>>;
     /// Renames an org for an admin or owner and returns the updated value.

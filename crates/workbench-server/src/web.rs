@@ -689,37 +689,7 @@ async fn list_orgs(
     Extension(actor): Extension<Actor>,
 ) -> Result<Json<Value>, ApiError> {
     let orgs = state.factory.list_orgs(&actor.subject).await?;
-    let orgs = orgs
-        .into_iter()
-        .map(|org| {
-            json!({
-                "id": org.id,
-                "slug": org.slug,
-                "name": org.name,
-                "created_by": org.created_by,
-                "created_at": org.created_at,
-                "updated_at": org.updated_at,
-                "deleted_at": org.deleted_at,
-                "role": org_role(&actor, org.id),
-            })
-        })
-        .collect::<Vec<_>>();
     Ok(Json(json!(orgs)))
-}
-
-fn org_role(actor: &Actor, org_id: Uuid) -> Option<&'static str> {
-    if actor.local {
-        return Some("owner");
-    }
-    actor
-        .memberships
-        .iter()
-        .find(|membership| membership.org_id == org_id)
-        .map(|membership| match membership.role {
-            workbench_core::Role::Member => "member",
-            workbench_core::Role::Admin => "admin",
-            workbench_core::Role::Owner => "owner",
-        })
 }
 
 async fn get_org(
@@ -3306,25 +3276,6 @@ mod tests {
     use include_dir::{DirEntry, File};
     use tokio::sync::broadcast;
     use workbench_core::Event;
-
-    #[test]
-    fn org_role_uses_the_callers_membership_and_local_mode_is_owner() {
-        let org_id = Uuid::new_v4();
-        let actor = Actor::new(
-            "subject",
-            "user",
-            vec![workbench_core::Membership::new(
-                org_id,
-                "subject",
-                "user",
-                workbench_core::Role::Admin,
-            )],
-        );
-
-        assert_eq!(org_role(&actor, org_id), Some("admin"));
-        assert_eq!(org_role(&actor, Uuid::new_v4()), None);
-        assert_eq!(org_role(&Actor::local(), org_id), Some("owner"));
-    }
 
     static FIXTURE: Dir<'static> = Dir::new(
         "",

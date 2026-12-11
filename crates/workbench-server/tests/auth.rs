@@ -232,6 +232,69 @@ async fn unauthenticated_surfaces_are_challenged() {
 }
 
 #[tokio::test]
+async fn org_list_returns_the_callers_stored_role() {
+    let fixture = auth_fixture().await;
+    let org_id = fixture.server.factory.list_orgs("user-1").await.unwrap()[0]
+        .org
+        .id;
+    let store = PostgresStore::connect(fixture._db.url()).await.unwrap();
+    store
+        .create_org(Some("Other org"), "owner-2", "owner")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO memberships (org_id, subject, username, role, created_at)
+         VALUES ($1, 'user-2', 'bob', 'member', now()),
+                ($1, 'user-3', 'carol', 'admin', now())",
+    )
+    .bind(org_id)
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let member_token = fixture.unmember_token.clone();
+    let admin_token = store
+        .create_api_token("user-3", "carol", "admin")
+        .await
+        .unwrap()
+        .value;
+
+    for (token, role) in [
+        (fixture.token.as_str(), "owner"),
+        (member_token.as_str(), "member"),
+        (admin_token.as_str(), "admin"),
+    ] {
+        let response = get(
+            &fixture.router,
+            "/api/orgs",
+            &[("authorization", &format!("Bearer {token}"))],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let orgs = json(response).await;
+        let listed = orgs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|listed| listed["id"] == org_id.to_string())
+            .unwrap();
+        assert_eq!(listed["role"], role);
+    }
+    assert_eq!(
+        workbench_core::api::component_schema("OrgListItem").unwrap()["required"],
+        json!([
+            "id",
+            "slug",
+            "name",
+            "created_by",
+            "created_at",
+            "updated_at",
+            "deleted_at",
+            "role"
+        ])
+    );
+}
+
+#[tokio::test]
 async fn login_creates_a_session_and_reports_the_identity() {
     let fixture = auth_fixture().await;
     let state = login(&fixture, "/api/orgs").await;
@@ -367,7 +430,9 @@ async fn bearer_authenticates_api_mcp_and_me() {
 #[tokio::test]
 async fn http_mcp_rejects_project_creation_without_an_org_membership() {
     let fixture = auth_fixture().await;
-    let org_id = fixture.server.factory.list_orgs("user-1").await.unwrap()[0].id;
+    let org_id = fixture.server.factory.list_orgs("user-1").await.unwrap()[0]
+        .org
+        .id;
     let authorization_value = format!("Bearer {}", fixture.unmember_token);
     let response = post_json(
         &fixture.router,
@@ -441,7 +506,7 @@ async fn deployed_apps_require_a_session() {
     let project = fixture
         .server
         .factory
-        .create_project(org.id, "user-1", Some("Gated App"))
+        .create_project(org.org.id, "user-1", Some("Gated App"))
         .await
         .unwrap();
     let attempt = fixture
