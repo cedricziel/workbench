@@ -39,7 +39,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -328,12 +328,55 @@ CREATE TABLE IF NOT EXISTS decision_answer_events (
   project_id  uuid NOT NULL,
   decision_id uuid NOT NULL,
   subject     text NOT NULL,
-  answer      text NOT NULL CHECK (length(btrim(answer)) > 0),
-  resulting_work_item_ids uuid[] NOT NULL DEFAULT '{}',
+  answer      text NOT NULL,
+  action      jsonb,
+  normalized_input jsonb,
+  produced    jsonb,
   created_at  timestamptz NOT NULL,
   FOREIGN KEY (org_id, project_id) REFERENCES projects(org_id, id),
-  FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id)
+  FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id),
+  CONSTRAINT decision_answer_events_answer_check CHECK (length(btrim(answer)) > 0),
+  CONSTRAINT decision_answer_events_action_check CHECK (
+    action IS NULL OR (jsonb_typeof(action) = 'string'
+      AND action #>> '{}' IN ('spec_change', 'code_fix', 'discovery_batch', 'none'))
+  ),
+  CONSTRAINT decision_answer_events_produced_check CHECK (
+    produced IS NULL OR jsonb_typeof(produced) = 'array'
+  )
 );
+
+ALTER TABLE decision_answer_events
+  ADD COLUMN IF NOT EXISTS action jsonb,
+  ADD COLUMN IF NOT EXISTS normalized_input jsonb,
+  ADD COLUMN IF NOT EXISTS produced jsonb,
+  DROP COLUMN IF EXISTS resulting_work_item_ids;
+
+ALTER TABLE decision_answer_events
+  ALTER COLUMN action DROP DEFAULT,
+  ALTER COLUMN action DROP NOT NULL,
+  ALTER COLUMN normalized_input DROP DEFAULT,
+  ALTER COLUMN normalized_input DROP NOT NULL,
+  ALTER COLUMN produced DROP DEFAULT,
+  ALTER COLUMN produced DROP NOT NULL;
+
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='decision_answer_events_answer_check'
+                 AND conrelid='decision_answer_events'::regclass) THEN
+    ALTER TABLE decision_answer_events ADD CONSTRAINT decision_answer_events_answer_check
+      CHECK (length(btrim(answer)) > 0);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='decision_answer_events_action_check'
+                 AND conrelid='decision_answer_events'::regclass) THEN
+    ALTER TABLE decision_answer_events ADD CONSTRAINT decision_answer_events_action_check
+      CHECK (action IS NULL OR (jsonb_typeof(action) = 'string'
+        AND action #>> '{}' IN ('spec_change', 'code_fix', 'discovery_batch', 'none')));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='decision_answer_events_produced_check'
+                 AND conrelid='decision_answer_events'::regclass) THEN
+    ALTER TABLE decision_answer_events ADD CONSTRAINT decision_answer_events_produced_check
+      CHECK (produced IS NULL OR jsonb_typeof(produced) = 'array');
+  END IF;
+END $$;
 
 DROP TABLE IF EXISTS decision_inbox_cursors;
 
@@ -1676,20 +1719,10 @@ impl Store for PostgresStore {
         org_id: Uuid,
         subject: &str,
         decision_id: Uuid,
-        answer: &str,
-        resulting_work_item_ids: &[Uuid],
+        command: &crate::domain::DecisionAnswerCommand,
         at: DateTime<Utc>,
     ) -> Result<decisions::DecisionAnswerResult> {
-        PostgresStore::answer_decision(
-            self,
-            org_id,
-            subject,
-            decision_id,
-            answer,
-            resulting_work_item_ids,
-            at,
-        )
-        .await
+        PostgresStore::answer_decision(self, org_id, subject, decision_id, command, at).await
     }
 
     async fn answer_decisions(
@@ -4546,6 +4579,64 @@ mod tests {
         .await
         .unwrap();
         assert!(index_count >= 3);
+    }
+
+    #[tokio::test]
+    async fn answer_event_schema_upgrade_drops_defaults_and_legacy_column() {
+        let (db, store) = store().await;
+        sqlx::query(
+            "ALTER TABLE decision_answer_events
+             ADD COLUMN resulting_work_item_ids uuid[] DEFAULT '{}',
+             ALTER COLUMN action SET DEFAULT '\"none\"'::jsonb,
+             ALTER COLUMN normalized_input SET DEFAULT 'null'::jsonb,
+             ALTER COLUMN produced SET DEFAULT '[{\"type\":\"no_action\"}]'::jsonb",
+        )
+        .execute(store.pool())
+        .await
+        .unwrap();
+        sqlx::query("UPDATE workbench_schema SET version=version - 1")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let upgraded = PostgresStore::connect(db.url()).await.unwrap();
+        let columns = sqlx::query(
+            "SELECT column_name, column_default
+             FROM information_schema.columns
+             WHERE table_name='decision_answer_events'
+               AND column_name = ANY($1)",
+        )
+        .bind(vec![
+            "action".to_owned(),
+            "normalized_input".to_owned(),
+            "produced".to_owned(),
+            "resulting_work_item_ids".to_owned(),
+        ])
+        .fetch_all(upgraded.pool())
+        .await
+        .unwrap();
+        assert_eq!(columns.len(), 3);
+        for column in columns {
+            let name: String = column.try_get("column_name").unwrap();
+            let default: Option<String> = column.try_get("column_default").unwrap();
+            assert!(default.is_none(), "{name} retained default {default:?}");
+        }
+        let checks: Vec<String> = sqlx::query_scalar(
+            "SELECT conname FROM pg_constraint
+             WHERE conrelid='decision_answer_events'::regclass AND contype='c'
+             ORDER BY conname",
+        )
+        .fetch_all(upgraded.pool())
+        .await
+        .unwrap();
+        for constraint in [
+            "decision_answer_events_action_check",
+            "decision_answer_events_answer_check",
+            "decision_answer_events_produced_check",
+        ] {
+            assert!(checks.iter().any(|name| name == constraint));
+        }
+        assert_eq!(marker_versions(upgraded.pool()).await, vec![SCHEMA_VERSION]);
     }
 
     #[tokio::test]
