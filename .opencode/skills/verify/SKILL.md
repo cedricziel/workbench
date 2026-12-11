@@ -236,8 +236,8 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
 curl -fsS "$INBOX_URL" | python3 -c 'import json,sys; d=json.load(sys.stdin); xs=[x for g in d["groups"] for x in g["decisions"]]; assert next(x for x in xs if x["id"] == sys.argv[1])["changed"]' "$DIRECTION_ID"
 
 curl -fsS -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decisions/$DIRECTION_ID/answer" \
-  -H 'content-type: application/json' -d '{"answer":"compact"}' \
-  | python3 -c 'import json,sys; assert json.load(sys.stdin)["decision_id"] == sys.argv[1]' "$DIRECTION_ID"
+  -H 'content-type: application/json' -d '{"answer":"compact","action":"none"}' \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["decision_id"] == sys.argv[1] and d["action"] == "none" and d["produced"] == [{"type":"no_action"}], d' "$DIRECTION_ID"
 curl -fsS "$INBOX_URL" \
   | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(x["id"] == sys.argv[1] for x in d["answered_since_last_look"]), d' "$DIRECTION_ID"
 python3 - "$DATA" "$DATABASE_URL" "$MEMBER_TWO" "$ORG_ID" "$DIRECTION_ID" <<'PY'
@@ -278,7 +278,7 @@ process.stdin.close()
 process.wait(timeout=10)
 PY
 curl -fsS "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decisions/$DIRECTION_ID/history" \
-  | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h["decision"]["answer"] == "compact" and len(h["events"]) == 1, h'
+  | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h["decision"]["answer"] == "compact" and len(h["events"]) == 1 and h["events"][0]["produced"] == [{"type":"no_action"}], h'
 curl -fsS -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decision-answers" \
   -H 'content-type: application/json' \
   -d "{\"decision_ids\":[\"$WORDING_ONE_ID\",\"$WORDING_TWO_ID\"],\"kind\":\"wording-drift\"}" \
