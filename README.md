@@ -290,7 +290,7 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 | `WORKBENCH_ADDR`                          | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                                    |
 | `WORKBENCH_DATABASE_URL`                  | —                             | Postgres URL holding projects, attempts, threads, work items, deliveries, agents, triggers, and runs. Required. |
 | `WORKBENCH_DATA_DIR`                      | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                                  |
-| `WORKBENCH_CUSTOMER_LINK_SECRET`          | unset                         | HMAC key for customer sheet links; at least 32 bytes. Unset disables customer-link routes. Never logged.       |
+| `WORKBENCH_CUSTOMER_LINK_SECRET`          | unset                         | HMAC key for customer sheet links; at least 32 bytes. When unset, link issuance and replacement return `503`. The key is never logged or returned. |
 | `WORKBENCH_MAX_PERSONAS_PER_ORG`          | `50`                          | Maximum number of live personas in one org.                                                                     |
 | `WORKBENCH_MAX_STORIES_PER_PROJECT`       | `100`                         | Maximum number of live stories in one project.                                                                  |
 | `WORKBENCH_MAX_JOBS_PER_PROJECT`          | `40`                          | Maximum number of live jobs in one project.                                                                     |
@@ -388,6 +388,21 @@ above except `WORKBENCH_SANDBOX_MODE`. Startup reports missing settings.
 The three `WORKBENCH_MODEL_*` credentials must be set together or not at all. With
 no model configured, the console still loads but `POST /api/chat` returns `503`.
 The model must implement OpenAI-compatible chat completions with tool calls.
+
+Customer sheets require `WORKBENCH_CUSTOMER_LINK_SECRET`. The secret must contain
+at least 32 bytes. When it is unset, the server still starts, but sheet link
+issuance and replacement are disabled. The secret signs scoped links and stays
+server-side. Only create and replacement responses return the raw token. Logs,
+traces, other API responses, and stored link records contain no raw token.
+
+Customer links allow at most 60 requests per link in a rolling hour. CSV intake
+accepts up to 2 MiB, 10,000 data rows, and 128 columns. Header names must contain
+1 to 100 bytes and remain unique after normalization. Intake checks the header
+against the project's required fields and files one `data-gap` decision for
+each missing field. It retains only the CSV digest, header, row count, and gap
+details. It never stores file bytes or data rows. Without a configured
+translation adapter, customer text passes through unchanged and is labeled
+`en`.
 
 The gateway is disabled unless `WORKBENCH_MODEL_GATEWAY_ENABLED=true`. When it
 is enabled, startup requires the provider, model, base URL, upstream key,

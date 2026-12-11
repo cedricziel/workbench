@@ -33,7 +33,7 @@ Implement each numbered group as one reviewable PR with fewer than 500 changed l
 
 ## 5. Verify flow and integration docs (PR 5)
 
-- [ ] 5.1 Document customer link configuration, routes, token redaction, limits, passthrough translation, and CSV retention in the runtime and API docs; verify every documented route and environment name matches OpenAPI and configuration.
-- [ ] 5.2 Extend the verify skill with a customer-loop smoke path covering contact setup, sheet issuance, public read, external answer history, rate limiting, CSV gaps, and MCP reads; verify cleanup uses only throwaway data and services.
-- [ ] 5.3 Run the documented customer-loop integration checks and `openspec validate customer-loop --strict`; verify a clean database, OIDC-protected routes, public sheet access, and exact MCP inventory.
-- [ ] 5.4 Review the full change against `workflow-gates` and `decision-propagation`; verify gate verdicts and typed propagation results retain their existing answer contracts.
+- [x] 5.1 Document customer link configuration, routes, token redaction, limits, passthrough translation, and CSV retention in the runtime and API docs; verify every documented route and environment name matches OpenAPI and configuration.
+- [x] 5.2 Extend the verify skill with a customer-loop smoke path covering contact setup, sheet issuance, public read, external answer history, rate limiting, CSV gaps, and MCP reads; verify cleanup uses only throwaway data and services.
+- [x] 5.3 Run the documented customer-loop integration checks and `openspec validate customer-loop --strict`; verify a clean database, OIDC-protected routes, public sheet access, and exact MCP inventory.
+- [x] 5.4 Review the full change against `workflow-gates` and `decision-propagation`; verify gate verdicts and typed propagation results retain their existing answer contracts.

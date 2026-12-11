@@ -591,6 +591,21 @@ and write every project. That remains on the roadmap.
 | PATCH  | `/api/orgs/:org_id/workflow-policy`                                 | Update policy with a gate key and `{ "enabled": true, "locked": false }`; keys include `operator-review`. |
 | GET    | `/api/projects/:id/workflow-gates`                                  | Read policy, project overrides, locks, and effective values. |
 | PATCH  | `/api/projects/:id/workflow-gates`                                  | Set boolean overrides or clear one with `null`, for example `{ "preview": null }`. |
+| GET    | `/api/projects/{id}/customer-contacts`                              | List project customer contacts.                       |
+| POST   | `/api/projects/{id}/customer-contacts`                              | Create a contact with optional `label` and `language_tag`. |
+| PATCH  | `/api/projects/{id}/customer-contacts/{contact_id}`                  | Update a contact.                                      |
+| GET    | `/api/projects/{id}/customer-sheets`                                | List sheet metadata without link tokens.               |
+| POST   | `/api/projects/{id}/customer-sheets`                                | Issue a sheet link; returns its token once.            |
+| GET    | `/api/projects/{id}/customer-sheets/{sheet_id}`                     | Read sheet metadata without its token.                 |
+| POST   | `/api/projects/{id}/customer-sheets/{sheet_id}/link`                | Replace the link and return the new token once.        |
+| POST   | `/api/projects/{id}/customer-sheets/{sheet_id}/revoke`              | Revoke the active link.                                |
+| GET    | `/api/projects/{id}/customer-intake/profile`                        | Read the project's intake profile.                     |
+| PUT    | `/api/projects/{id}/customer-intake/profile`                        | Set required CSV fields.                               |
+| GET    | `/api/projects/{id}/customer-intakes`                               | List intake summaries.                                 |
+| GET    | `/api/projects/{id}/customer-intakes/{intake_id}`                   | Read one intake summary.                               |
+| GET    | `/customer/sheets/{token}`                                          | Publicly read a captured customer sheet.               |
+| POST   | `/customer/sheets/{token}/decisions/{decision_id}/answer`            | Submit an external customer answer.                    |
+| POST   | `/customer/sheets/{token}/intake`                                   | Submit a CSV intake with `text/csv`.                   |
 | POST   | `/api/workspaces`                                                  | `{ thread_id }` → `201` open workspace.              |
 | DELETE | `/api/workspaces/:id`                                              | Close a workspace and remove its checkout.           |
 | GET    | `/api/workspaces/:id/files?path=`                                  | List files under a relative path.                    |
@@ -623,6 +638,23 @@ request/response pair and no MCP tool equivalent.
 An integration test walks the registry, calls every HTTP route with real ids and
 every MCP tool, and compares the JSON payload keys with the published component
 schemas. Adding an operation without wiring both surfaces fails that test.
+
+Customer link issuance requires `WORKBENCH_CUSTOMER_LINK_SECRET`, a secret of
+at least 32 bytes. When it is unset, the server starts and link issuance and
+replacement return `503`. The API returns raw tokens only on creation or
+replacement. Stored links contain token digests, and HTTP telemetry redacts
+tokens from customer paths. A link allows 60 requests per rolling hour. CSV
+intake accepts 2 MiB, at most 10,000 rows and 128 columns, and headers of 1 to
+100 bytes. Intake retains the digest, header, row count, and filed gaps; it
+discards uploaded bytes. Without a configured translation adapter, customer
+text passes through unchanged and is labeled `en`. MCP reads use
+`read_customer_sheet` and `get_customer_intake`; customer tokens do not
+authorize MCP requests, and MCP has no customer write tools.
+
+Customer contact, sheet, and intake management routes require the normal
+authenticated API credential. In OIDC mode, only `GET /customer/sheets/{token}`,
+`POST /customer/sheets/{token}/decisions/{decision_id}/answer`, and
+`POST /customer/sheets/{token}/intake` accept an unauthenticated customer link.
 
 Serving resolves the slug through the store, reads the project's `current`
 pointer, and only then serves files from that version directory. Absolute
