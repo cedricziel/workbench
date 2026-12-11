@@ -923,7 +923,7 @@ pub struct GenerationRequest {
 }
 
 /// Pipeline position of an attempt. `Failed` is terminal; so is `Deployed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     Queued,
@@ -1295,30 +1295,38 @@ pub enum DiscoveryEntityKind {
     Job,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionWorkItemDraft {
+    pub title: String,
+    pub description: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionAnswerCommand {
     pub answer: String,
     pub action: DecisionAnswerAction,
     pub normalized_input: serde_json::Value,
-    pub produced: Vec<DecisionProducedReference>,
+    pub work_items: Vec<DecisionWorkItemDraft>,
+    pub discovery_references: Vec<DecisionProducedReference>,
 }
 
 impl DecisionAnswerCommand {
-    pub fn from_board_items(answer: impl Into<String>, ids: &[WorkItemId]) -> Self {
-        let produced = if ids.is_empty() {
-            vec![DecisionProducedReference::NoAction]
-        } else {
-            ids.iter()
-                .copied()
-                .map(|id| DecisionProducedReference::BoardItem { id })
-                .collect()
-        };
+    pub fn from_board_items(
+        answer: impl Into<String>,
+        work_items: &[DecisionWorkItemDraft],
+    ) -> Self {
         Self {
             answer: answer.into(),
-            action: DecisionAnswerAction::None,
-            normalized_input: serde_json::Value::Null,
-            produced,
+            action: if work_items.is_empty() {
+                DecisionAnswerAction::None
+            } else {
+                DecisionAnswerAction::CodeFix
+            },
+            normalized_input: serde_json::to_value(work_items).unwrap_or(serde_json::Value::Null),
+            work_items: work_items.to_vec(),
+            discovery_references: Vec::new(),
         }
     }
 

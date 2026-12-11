@@ -26,7 +26,7 @@ The `workflow-gates` change adds `direction` decisions whose answers resume or s
 
 ### 1. Make propagation a typed answer command in `Factory`
 
-Extend the member answer input with an explicit action: `spec_change`, `code_fix`, `discovery_batch`, or `none`. `Factory` validates the action against the decision kind and its project, constructs the output draft, and invokes one store command. A missing or malformed action becomes a `clarification` board work item, not an inferred write. `direction` always uses `none`; the workflow-gates answer path retains its existing `proceed` or `stop` verdict and owns resumption.
+Extend the member answer input with an explicit action: `spec_change`, `code_fix`, `discovery_batch`, or `none`. `Factory` validates the action against the decision kind and its project, constructs the output draft, and invokes one store command. A missing or malformed action becomes a `clarification` board work item, not an inferred write. `direction` always uses `none`, based on the decision kind; the workflow-gates answer path retains its existing `proceed` or `stop` verdict and owns resumption.
 
 This keeps classification deterministic and auditable. A model may suggest a typed action before a member answers, but the member's submitted action is the authority. Rejected alternative: infer action and discovery fields from answer prose. That would make retries and outcomes depend on unstable interpretation and could turn an answer into an unintended product change.
 
@@ -34,9 +34,9 @@ This keeps classification deterministic and auditable. A model may suggest a typ
 
 Replace the ambiguous `resulting_work_item_ids` list with typed `produced` records: board item references, discovery entity references, and an explicit no-action marker. Persist the action, its normalized input, answer event, produced writes, and produced references together. Use a unique propagation key derived from the answer event id and output ordinal. A repeated command returns the event's stored result; it does not replay writes.
 
-The store command must lock the open decision and reject an already answered decision. Since one answer closes once, correction creates a new linked decision. New outputs reference the superseded output ids; the old event and output remain immutable. Rejected alternative: update earlier work items in place. That would erase what the earlier answer produced and make answer history misleading.
+The store command must lock the open decision and reject an already answered decision. Since one answer closes once, correction creates a new linked decision. New outputs reference the superseded output ids; the old event and output remain immutable. Gate answers are not idempotent on retry. Rejected alternative: update earlier work items in place. That would erase what the earlier answer produced and make answer history misleading.
 
-The repository uses a fresh-database schema path and one schema batch with `ADD COLUMN IF NOT EXISTS` and a `SCHEMA_VERSION` bump. Do not add a dual-read path or data migration. Keep the existing append-only event model and record produced references in the event payload or a linked output table in that same schema batch.
+The repository uses one schema batch and the existing `SCHEMA_VERSION` marker. Add columns without defaults, drop the obsolete `resulting_work_item_ids` column, and do not backfill old answer rows. Keep the append-only event model and record produced references in the event payload or a linked output table in that schema batch.
 
 ### 3. Reuse board items and discovery batch operations
 

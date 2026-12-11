@@ -306,10 +306,9 @@ impl Factory {
         subject: &str,
         decision_id: Uuid,
         answer: &str,
-        resulting_work_item_ids: &[Uuid],
+        work_items: &[crate::domain::DecisionWorkItemDraft],
     ) -> Result<crate::store::DecisionAnswerResult> {
-        let command =
-            crate::domain::DecisionAnswerCommand::from_board_items(answer, resulting_work_item_ids);
+        let command = crate::domain::DecisionAnswerCommand::from_board_items(answer, work_items);
         let result = self
             .store
             .answer_decision(org_id, subject, decision_id, &command, crate::domain::now())

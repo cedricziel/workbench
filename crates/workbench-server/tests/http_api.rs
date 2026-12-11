@@ -1462,9 +1462,20 @@ async fn openapi_describes_every_registered_operation() {
         4000
     );
     assert_eq!(
-        api::component_schema("AnswerDecision").unwrap()["properties"]["resulting_work_item_ids"]
-            ["maxItems"],
+        api::component_schema("AnswerDecision").unwrap()["properties"]["work_items"]["maxItems"],
         50
+    );
+    assert_eq!(
+        api::component_schema("DecisionProducedReference").unwrap()["discriminator"]
+            ["propertyName"],
+        "type"
+    );
+    assert_eq!(
+        api::component_schema("DecisionProducedReference").unwrap()["oneOf"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
     );
     assert_eq!(
         document["paths"]["/api/orgs/{org_id}/decision-inbox"]["get"]["responses"]["200"]

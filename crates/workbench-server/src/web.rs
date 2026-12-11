@@ -1376,7 +1376,7 @@ async fn archive_job(
 struct AnswerDecisionRequest {
     answer: String,
     #[serde(default)]
-    resulting_work_item_ids: Vec<Uuid>,
+    work_items: Vec<workbench_core::domain::DecisionWorkItemDraft>,
 }
 
 #[derive(Serialize)]
@@ -1449,7 +1449,7 @@ async fn answer_decision(
             &actor.subject,
             decision_id,
             &request.answer,
-            &request.resulting_work_item_ids,
+            &request.work_items,
         )
         .await?;
     Ok(Json(DecisionAnswerResponse {
