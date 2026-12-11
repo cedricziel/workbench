@@ -5,7 +5,7 @@ Each group is one reviewable PR. Keep each PR below 500 changed lines; split a g
 ## 1. PR 1: App declarations and ports
 
 - [x] 1.1 Add typed Postgres, object-storage, secret-reference, and environment-binding models to the app spec; verify valid and invalid TOML fixtures in core tests.
-- [x] 1.2 Add `ServiceProvisioner` and deployment-specific `SecretStore` ports with project, environment, and attempt identities; verify fake adapters cover idempotent provision, resolve, and deprovision calls.
+- [ ] 1.2 Add `ServiceProvisioner` and deployment-specific `SecretStore` ports with project, environment, and attempt identities; verify fake adapters cover idempotent provision, resolve, and deprovision calls.
 - [x] 1.3 Add validation for unsupported kinds, duplicate names, invalid scopes, and generated environment variable names; verify validation fails before any fake provider call.
 - [x] 1.4 Document the app-spec service and secret declaration examples; verify examples match the parser fixtures.
 
