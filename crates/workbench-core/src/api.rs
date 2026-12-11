@@ -291,6 +291,10 @@ pub const OPERATIONS: &[Operation] = &[
         success_statuses: &[200],
         mcp: None,
     },
+    http_operation("list_workers", "List workers and token metadata.", "GET", "/api/operators/workers", None, "WorkerRecordList", &[200]),
+    http_operation("create_worker", "Create a worker.", "POST", "/api/operators/workers", Some("CreateWorker"), "WorkerIdentity", &[201]),
+    http_operation("issue_worker_token", "Issue a worker token.", "POST", "/api/operators/workers/{worker_id}/tokens", None, "CreatedWorkerToken", &[201]),
+    http_operation("revoke_worker_token", "Revoke a worker token.", "DELETE", "/api/operators/workers/{worker_id}/tokens/{token_id}", None, "Deleted", &[200]),
     Operation {
         id: "create_project",
         summary: "Create a project under an organization.",
@@ -1516,7 +1520,6 @@ pub fn openapi() -> Value {
             .or_insert_with(|| json!({}));
         entry[method.to_ascii_lowercase()] = operation_object(operation);
     }
-
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -1636,7 +1639,7 @@ fn inline_refs(
 }
 
 fn component_schemas() -> Value {
-    json!({
+    let mut schemas = json!({
         "Error": {
             "type": "object",
             "required": ["error"],
@@ -2658,7 +2661,15 @@ fn component_schemas() -> Value {
             },
             "additionalProperties": false
         }
-    })
+    });
+    schemas["WorkerIdentity"] = json!({"type":"object","required":["id","name","created_at","disabled_at"],"properties":{"id":{"type":"string","format":"uuid"},"name":{"type":"string"},"created_at":{"type":"string","format":"date-time"},"disabled_at":{"type":["string","null"],"format":"date-time"}},"additionalProperties":false});
+    schemas["WorkerToken"] = json!({"type":"object","required":["id","worker_id","created_at","revoked_at"],"properties":{"id":{"type":"string","format":"uuid"},"worker_id":{"type":"string","format":"uuid"},"created_at":{"type":"string","format":"date-time"},"revoked_at":{"type":["string","null"],"format":"date-time"}},"additionalProperties":false});
+    schemas["WorkerRecord"] = json!({"type":"object","required":["worker","tokens"],"properties":{"worker":{"$ref":"#/components/schemas/WorkerIdentity"},"tokens":{"type":"array","items":{"$ref":"#/components/schemas/WorkerToken"}}},"additionalProperties":false});
+    schemas["WorkerRecordList"] =
+        json!({"type":"array","items":{"$ref":"#/components/schemas/WorkerRecord"}});
+    schemas["CreateWorker"] = json!({"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}},"additionalProperties":false});
+    schemas["CreatedWorkerToken"] = json!({"type":"object","required":["token","value"],"properties":{"token":{"$ref":"#/components/schemas/WorkerToken"},"value":{"type":"string"}},"additionalProperties":false});
+    schemas
 }
 
 #[cfg(test)]
@@ -2827,7 +2838,16 @@ mod tests {
     fn openapi_lists_every_operation_and_resolves_every_ref() {
         let document = openapi();
         assert_eq!(document["openapi"], "3.1.0");
-
+        assert!(
+            document["components"]["schemas"]["WorkerToken"]["properties"]
+                .get("token_hash")
+                .is_none()
+        );
+        assert_eq!(
+            document["paths"]["/api/operators/workers/{worker_id}/tokens"]["post"]["responses"]
+                ["201"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/CreatedWorkerToken"
+        );
         let schemas = document["components"]["schemas"]
             .as_object()
             .expect("components.schemas object");

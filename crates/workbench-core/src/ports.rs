@@ -1022,6 +1022,34 @@ pub trait Store: Send + Sync {
     async fn create_worker(&self, _: crate::domain::WorkerIdentity) -> Result<()> {
         Err(crate::Error::Store("worker storage unavailable".into()))
     }
+    async fn list_workers(&self) -> Result<Vec<crate::domain::WorkerRecord>> {
+        Err(crate::Error::Store("worker storage unavailable".into()))
+    }
+    async fn issue_worker_token(
+        &self,
+        _worker_id: crate::domain::WorkerId,
+    ) -> Result<Option<crate::domain::CreatedWorkerToken>> {
+        Err(crate::Error::Store(
+            "worker token storage unavailable".into(),
+        ))
+    }
+    async fn revoke_worker_token(
+        &self,
+        _worker_id: crate::domain::WorkerId,
+        _token_id: Uuid,
+    ) -> Result<bool> {
+        Err(crate::Error::Store(
+            "worker token storage unavailable".into(),
+        ))
+    }
+    async fn authenticate_worker_token(
+        &self,
+        _token: &str,
+    ) -> Result<Option<crate::domain::WorkerIdentity>> {
+        Err(crate::Error::Store(
+            "worker token storage unavailable".into(),
+        ))
+    }
     async fn lease_next_attempt(
         &self,
         _worker_id: crate::domain::WorkerId,

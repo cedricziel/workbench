@@ -57,7 +57,7 @@ pub use config::{
     MODEL_GATEWAY_AGENT_URL_ENV, MODEL_GATEWAY_API_KEY_ENV, MODEL_GATEWAY_BASE_URL_ENV,
     MODEL_GATEWAY_ENABLED_ENV, MODEL_GATEWAY_MODEL_ENV, MODEL_GATEWAY_PROVIDER_ENV,
     MODEL_GATEWAY_SIGNING_SECRET_ENV, MODEL_GATEWAY_TIMEOUT_SECS_ENV, MODEL_NAME_ENV,
-    MODEL_TIMEOUT_ENV, RUN_TIMEOUT_ENV, SANDBOX_ALLOWED_DESTINATIONS_ENV,
+    MODEL_TIMEOUT_ENV, OPERATOR_GROUP_ENV, RUN_TIMEOUT_ENV, SANDBOX_ALLOWED_DESTINATIONS_ENV,
     SANDBOX_CREDENTIAL_LIFETIME_SECS, SANDBOX_CREDENTIAL_STARTUP_MARGIN_SECS, SANDBOX_IMAGE_ENV,
     SANDBOX_MODE_ENV, SANDBOX_NETWORK_ENV, SANDBOX_RUNTIME_ENV,
 };
@@ -75,7 +75,7 @@ pub use domain::{
     ChatToolResult, ChatTranscript, ChatTurn, CheckKind, CheckResult, CodeWorkspace,
     CodeWorkspaceDeletion, CodeWorkspaceEntry, CodeWorkspaceEntryKind, CodeWorkspaceFile,
     CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts,
-    CreatedApiToken, CreatedInvite, DecisionAnswer, DecisionAnswerActorContext,
+    CreatedApiToken, CreatedInvite, CreatedWorkerToken, DecisionAnswer, DecisionAnswerActorContext,
     DecisionAnswerEvent, DecisionAnswerState, DecisionAudience, DecisionBlockingLevel,
     DecisionEvidence, DecisionKind, DecisionOption, Deployment, DiscoveryRevision,
     DiscoveryRevisionId, DiscoveryWorkingSet, EffectiveGateSetting, GateCheckpoint, GateSetting,
@@ -87,8 +87,9 @@ pub use domain::{
     ReconciliationConflict, RepoDiff, RepositoryOrigin, Role, RosterEntry, SnapshotDigest,
     SpecSignal, Stage, StageCount, StagePatch, Thread, ThreadDetail, ThreadId, ThreadMessage,
     ToolDefinition, UserStory, UserStoryId, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
-    WorkItemPatch, WorkflowGate, WorkflowPolicy, WorkflowPolicyPatch, WorkflowSettings,
-    AGENT_RESULT_CONTRACT, DEFAULT_BRANCH, MAX_SLUG_LEN,
+    WorkItemPatch, WorkerId, WorkerIdentity, WorkerRecord, WorkerToken, WorkflowGate,
+    WorkflowPolicy, WorkflowPolicyPatch, WorkflowSettings, AGENT_RESULT_CONTRACT, DEFAULT_BRANCH,
+    MAX_SLUG_LEN,
 };
 pub use domain::{JobContent, UserStoryContent};
 pub use error::{DecisionBulkFailure, Error, Result};
