@@ -34,8 +34,9 @@ pub use agents::{
     MAX_SKILLS_PER_AGENT, MAX_SKILL_BODY_LEN, MAX_TRIGGER_PROMPT_LEN, MAX_TURNS, PLACEHOLDERS,
 };
 pub use app_spec::{
-    AppSpec, EnvValueType, EnvVar, HealthCheck, HealthCheckKind, ResourceBounds, ResourceLimits,
-    ResourceRequests, RuntimeKind,
+    AppSpec, EnvValueType, EnvVar, EnvironmentBinding, EnvironmentBindingSource, HealthCheck,
+    HealthCheckKind, ResourceBounds, ResourceLimits, ResourceRequests, RuntimeKind,
+    SecretReference, SecretScope, ServiceBindingField, ServiceDeclaration, ServiceKind,
 };
 pub use auth::{
     cookie_value, hash_session_token, random_session_token, sanitize_return_to, AuthProvider,
@@ -101,10 +102,12 @@ pub use gateway::{
 };
 pub use ports::{
     Agent, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
-    ConversationStore, Deployer, EventStore, ForgeClient, ModelGateway, PullRequests, Reconciler,
-    Repository, Sandbox, SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile,
-    SandboxLimitKind, SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult,
-    SandboxRuntimeConfig, SandboxRuntimeMode, SandboxSession, SpecWriter, Store, Workspace,
+    ConversationStore, Deployer, DeploymentEnvironment, DeploymentIdentity, EventStore,
+    ForgeClient, ModelGateway, PullRequests, Reconciler, Repository, RuntimeEnvironmentVariable,
+    Sandbox, SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimitKind,
+    SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult, SandboxRuntimeConfig,
+    SandboxRuntimeMode, SandboxSession, SecretStore, ServiceProvisioner, SpecWriter, Store,
+    Workspace,
 };
 pub use public_view::PublicView;
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};

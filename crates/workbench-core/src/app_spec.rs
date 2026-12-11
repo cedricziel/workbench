@@ -525,6 +525,7 @@ fn default_storage_mib() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SecretStore, ServiceProvisioner};
 
     const MANAGED_SERVICES: &str = include_str!("../tests/fixtures/managed-services.toml");
 
@@ -590,10 +591,24 @@ required = true
         assert!(binding_names.contains(&"PAYMENTS_KEY".into()));
     }
 
-    #[test]
-    fn rejects_invalid_service_declarations_and_generated_environment_names() {
+    #[tokio::test]
+    async fn rejects_invalid_service_declarations_and_generated_environment_names() {
+        let provisioner = crate::testing::FakeServiceProvisioner::new();
         let unsupported = MANAGED_SERVICES.replace("postgres", "redis");
-        assert!(AppSpec::parse(&unsupported).is_err());
+        if let Ok(spec) = AppSpec::parse(&unsupported) {
+            provisioner
+                .provision(
+                    &crate::DeploymentIdentity {
+                        project_id: uuid::Uuid::new_v4(),
+                        environment: crate::DeploymentEnvironment::Production,
+                        attempt_id: uuid::Uuid::new_v4(),
+                    },
+                    &spec.services,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(provisioner.provision_calls().is_empty());
         let duplicate =
             format!("{MANAGED_SERVICES}\n[[services]]\nname = \"database\"\nkind = \"postgres\"\n");
         assert!(AppSpec::parse(&duplicate).is_err());
@@ -626,6 +641,64 @@ required = true
         assert_eq!(
             AppSpec::parse(example).unwrap(),
             AppSpec::parse(MANAGED_SERVICES).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_ports_reuse_provisioned_bindings_resolve_and_deprovision_by_identity() {
+        let spec = AppSpec::parse(MANAGED_SERVICES).unwrap();
+        let identity = crate::DeploymentIdentity {
+            project_id: uuid::Uuid::new_v4(),
+            environment: crate::DeploymentEnvironment::Production,
+            attempt_id: uuid::Uuid::new_v4(),
+        };
+        let provisioner = crate::testing::FakeServiceProvisioner::new();
+        let first = provisioner
+            .provision(&identity, &spec.services)
+            .await
+            .unwrap();
+        let second = provisioner
+            .provision(&identity, &spec.services)
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        let redeployment = crate::DeploymentIdentity {
+            attempt_id: uuid::Uuid::new_v4(),
+            ..identity.clone()
+        };
+        assert_eq!(
+            first,
+            provisioner
+                .provision(&redeployment, &spec.services)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            provisioner.provision_calls(),
+            [identity.clone(), identity.clone(), redeployment]
+        );
+
+        let secrets = crate::testing::FakeSecretStore::new();
+        let resolved = secrets
+            .resolve_for_deployment(&identity, &spec.secrets)
+            .await
+            .unwrap();
+        assert_eq!(resolved.len(), 2);
+        let debug = format!("{:?}", resolved[0]);
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(&resolved[0].value));
+
+        provisioner
+            .deprovision(&identity, &spec.services)
+            .await
+            .unwrap();
+        provisioner
+            .deprovision(&identity, &spec.services)
+            .await
+            .unwrap();
+        assert_eq!(
+            provisioner.deprovision_calls(),
+            [identity.clone(), identity]
         );
     }
 }
