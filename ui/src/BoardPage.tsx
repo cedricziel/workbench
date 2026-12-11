@@ -265,6 +265,7 @@ export function BoardPage({
 
       {selected ? (
         <CardPanel
+          key={selected}
           projectId={projectId}
           slug={project?.slug ?? projectId}
           itemId={selected}
