@@ -1226,12 +1226,25 @@ impl Store for NoWakeupStore {
     ) -> Result<Vec<(String, crate::OciDigest)>> {
         self.inner.registry_cleanup_candidates(now, limit).await
     }
-    async fn forget_registry_image(
+    async fn claim_registry_image_for_cleanup(
         &self,
+        now: chrono::DateTime<chrono::Utc>,
         repository: &str,
         digest: &crate::OciDigest,
-    ) -> Result<()> {
-        self.inner.forget_registry_image(repository, digest).await
+    ) -> Result<bool> {
+        self.inner
+            .claim_registry_image_for_cleanup(now, repository, digest)
+            .await
+    }
+    async fn forget_registry_image(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        repository: &str,
+        digest: &crate::OciDigest,
+    ) -> Result<bool> {
+        self.inner
+            .forget_registry_image(now, repository, digest)
+            .await
     }
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool> {
         self.inner.record_model_usage(usage).await
@@ -1617,12 +1630,25 @@ impl Store for InsertFailingStore {
     ) -> Result<Vec<(String, crate::OciDigest)>> {
         self.inner.registry_cleanup_candidates(now, limit).await
     }
-    async fn forget_registry_image(
+    async fn claim_registry_image_for_cleanup(
         &self,
+        now: chrono::DateTime<chrono::Utc>,
         repository: &str,
         digest: &crate::OciDigest,
-    ) -> Result<()> {
-        self.inner.forget_registry_image(repository, digest).await
+    ) -> Result<bool> {
+        self.inner
+            .claim_registry_image_for_cleanup(now, repository, digest)
+            .await
+    }
+    async fn forget_registry_image(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        repository: &str,
+        digest: &crate::OciDigest,
+    ) -> Result<bool> {
+        self.inner
+            .forget_registry_image(now, repository, digest)
+            .await
     }
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool> {
         self.inner.record_model_usage(usage).await
