@@ -431,7 +431,7 @@ fn request_span(method: &str, route: Option<&str>, raw_path: &str) -> tracing::S
         otel.kind = "server",
         otel.status_code = tracing::field::Empty,
         http.request.method = %method,
-        http.route = route.as_deref(),
+        http.route = route,
         url.path = %path,
         http.response.status_code = tracing::field::Empty,
     )
