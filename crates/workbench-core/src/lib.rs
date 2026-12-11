@@ -79,8 +79,10 @@ pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
 pub use ports::{
     Agent, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
-    ConversationStore, Deployer, EventStore, ForgeClient, PullRequests, Repository, SpecWriter,
-    Store, Workspace,
+    ConversationStore, Deployer, EventStore, ForgeClient, PullRequests, Repository, Sandbox,
+    SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimitKind,
+    SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult, SandboxRuntimeConfig,
+    SandboxRuntimeMode, SandboxSession, SpecWriter, Store, Workspace,
 };
 pub use public_view::PublicView;
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
