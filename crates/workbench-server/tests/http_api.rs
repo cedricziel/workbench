@@ -2014,7 +2014,7 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
         json!(["name"])
     );
     pool.close().await;
-    for request_number in 4..=60 {
+    for request_number in 4..=59 {
         let response = common::call(
             &router,
             Method::GET,
@@ -2038,7 +2038,7 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     assert_eq!(
         limited.status(),
         StatusCode::TOO_MANY_REQUESTS,
-        "request 61"
+        "request 60"
     );
     let retry_after = limited.headers()[header::RETRY_AFTER]
         .to_str()
