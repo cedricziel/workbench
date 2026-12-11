@@ -327,8 +327,6 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 | `WORKBENCH_SANDBOX_IMAGE`                | unset                         | Digest-pinned opencode image used for sandbox sessions.                                                       |
 | `WORKBENCH_SANDBOX_NETWORK`              | unset                         | Pre-created dedicated Docker network attached to each sandbox.                                                |
 | `WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS`  | unset                         | Comma-separated gateway and Forge hosts allowed by the Docker host's egress policy.                           |
-
-When `WORKBENCH_MODEL_GATEWAY_ENABLED=true` while `WORKBENCH_CODING_AGENT_MODE=template` (the default), the gateway route is configured but the template agent creates no attempt reservations or credentials and makes no gateway calls. Requests cannot pass the gateway's reservation check in template mode. Budget reservations are active only with `WORKBENCH_CODING_AGENT_MODE=sandboxed`.
 | `WORKBENCH_AUTH`                          | `disabled`                    | `disabled` or `oidc`. Any other auth variable requires `oidc`.                                                  |
 | `WORKBENCH_AUTH_ISSUER`                   | —                             | OIDC issuer, e.g. `https://idm.example.com/oauth2/openid/workbench`. Do not append the discovery path.          |
 | `WORKBENCH_AUTH_CLIENT_ID`                | —                             | OIDC client id.                                                                                                 |
@@ -347,6 +345,43 @@ When `WORKBENCH_MODEL_GATEWAY_ENABLED=true` while `WORKBENCH_CODING_AGENT_MODE=t
 | `OTEL_RESOURCE_ATTRIBUTES`                | unset                         | Extra resource attributes as `key=value` pairs. `service.version` is the crate version.                         |
 | `RUST_LOG`                                | `info`                        | Log filter for stderr and exported logs and spans.                                                              |
 
+When `WORKBENCH_MODEL_GATEWAY_ENABLED=true` while
+`WORKBENCH_CODING_AGENT_MODE=template` (the default), the template agent makes
+no gateway calls and receives no gateway credentials. Configured token ceilings
+still reserve tokens at queue admission and apply to attempts in either mode.
+
+### Sandboxed coding agent and gateway settings
+
+The following settings control the sandbox and coding-agent model gateway.
+Unset token ceilings mean unlimited usage. The gateway requires all three
+ceilings when enabled.
+
+| Variable | Default | Required when |
+| --- | --- | --- |
+| `WORKBENCH_MODEL_MAX_TOKENS_PER_ATTEMPT` | unset | Gateway enabled. |
+| `WORKBENCH_MODEL_MAX_TOKENS_PER_PROJECT_MONTH` | unset | Gateway enabled. |
+| `WORKBENCH_MODEL_MAX_TOKENS_PER_ORG_MONTH` | unset | Gateway enabled. |
+| `WORKBENCH_MODEL_GATEWAY_ENABLED` | `false` | Must be `true` for sandboxed generation. |
+| `WORKBENCH_MODEL_GATEWAY_PROVIDER` | unset | Gateway enabled. No provider default exists. |
+| `WORKBENCH_MODEL_GATEWAY_MODEL` | unset | Gateway enabled. No model default exists. |
+| `WORKBENCH_MODEL_GATEWAY_BASE_URL` | unset | Gateway enabled. |
+| `WORKBENCH_MODEL_GATEWAY_API_KEY` | unset | Gateway enabled. |
+| `WORKBENCH_MODEL_GATEWAY_SIGNING_SECRET` | unset | Gateway enabled. Must contain at least 32 bytes. |
+| `WORKBENCH_MODEL_GATEWAY_TIMEOUT_SECS` | `300` | Never. It is optional. |
+| `WORKBENCH_MODEL_GATEWAY_AGENT_URL` | unset | Sandboxed generation enabled. |
+| `WORKBENCH_CODING_AGENT_MODE` | `template` | Never. Set to `sandboxed` to select the Docker agent. |
+| `WORKBENCH_DOCKER_API_URL` | unset | Sandboxed generation enabled. |
+| `WORKBENCH_SANDBOX_RUNTIME` | unset | Sandboxed generation enabled. Use `runsc` in production. |
+| `WORKBENCH_SANDBOX_MODE` | `production` | Never. Only `development` and `test` permit `runc`. |
+| `WORKBENCH_SANDBOX_IMAGE` | unset | Sandboxed generation enabled. Use a digest-pinned image. |
+| `WORKBENCH_SANDBOX_NETWORK` | unset | Sandboxed generation enabled. It must name a pre-created dedicated network. |
+| `WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS` | unset | Sandboxed generation enabled. List gateway and Forge hosts for host egress rules. |
+| `WORKBENCH_DOCKER_INTEGRATION` | unset | Set to `1` when running the opt-in Docker and `runsc` integration test. |
+
+Sandboxed generation also requires the gateway enabled and configured, all three
+token ceilings, `WORKBENCH_MODEL_GATEWAY_AGENT_URL`, and every sandbox setting
+above except `WORKBENCH_SANDBOX_MODE`. Startup reports missing settings.
+
 The three `WORKBENCH_MODEL_*` credentials must be set together or not at all. With
 no model configured, the console still loads but `POST /api/chat` returns `503`.
 The model must implement OpenAI-compatible chat completions with tool calls.
@@ -355,9 +390,12 @@ The gateway is disabled unless `WORKBENCH_MODEL_GATEWAY_ENABLED=true`. When it
 is enabled, startup requires the provider, model, base URL, upstream key,
 signing secret, and all three `WORKBENCH_MODEL_MAX_TOKENS_*` ceilings above;
 all missing settings are listed in one startup error. There is no default
-provider or model. The route accepts a scoped HMAC attempt credential that
-expires within five minutes. It caps request bodies at 1 MiB and rejects
-streaming. Upstream calls time out after 300 seconds by default; set
+provider or model. The route accepts an HMAC attempt credential with a
+660-second maximum lifetime. The sandbox wall-clock limit is 600 seconds, with
+a 60-second margin for credential startup. The gateway rejects the credential
+as soon as its attempt leaves `Generating`, which revokes it before
+expiration. It caps request bodies at 1 MiB and rejects streaming. Upstream
+calls time out after 300 seconds by default; set
 `WORKBENCH_MODEL_GATEWAY_TIMEOUT_SECS` to change that limit. Before dispatch,
 it estimates input tokens as the ceiling of the
 serialized request JSON byte length divided by three, then reserves that
@@ -372,16 +410,22 @@ model, request id, estimated flag, input and output token counts, event time,
 and UTC month.
 `model_reservations` stores each attempt's ceiling, recorded use, remaining
 reservation, overrun, and release time. The UTC month starts at midnight on
-the first calendar day of the attempt's creation time; provider usage is charged
-to that reservation month even when a response arrives in a later month. Unset
-token ceilings are unlimited when the gateway is disabled. Whenever
+the first calendar day of the attempt's creation time. Provider usage is
+charged to that reservation month even when a response arrives in a later
+month. An unset budget ceiling is unlimited.
+Whenever
 `WORKBENCH_MODEL_MAX_TOKENS_PER_ATTEMPT` is set, queue admission reserves that
 amount before it creates the attempt. Set the attempt ceiling when either
 monthly ceiling is set; queue admission reserves that amount against both
 configured monthly ceilings too.
 
-The sandbox adapter reads these settings when sandboxed generation is selected. Configure the
-dedicated Linux Docker host and its network firewall as described in the
+The sandbox adapter reads these settings when sandboxed generation is selected.
+It uses a 600-second wall-clock limit. Attempt credentials last 660 seconds,
+including a 60-second startup margin, and the gateway revokes them when the
+attempt leaves `Generating`. At startup, the adapter removes every Docker
+container on its host labelled `workbench.sandbox=true`. Do not share that
+Docker host between factory instances. Configure the dedicated Linux Docker
+host and its network firewall as described in the
 [sandbox deployment guide](docs/deployment.md#deploying-sandbox-workers).
 Docker network membership alone does not restrict destination hosts.
 

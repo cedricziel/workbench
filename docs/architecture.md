@@ -20,10 +20,10 @@ pipeline.
 
 ## Non-goals (for now)
 
-- Quotas and usage accounting.
+- Customer billing and customer-configurable model budgets.
 - Multi-process workers, resuming interrupted attempts.
 - Migrating the earlier job-based data layout.
-- A real model-backed agent (the current agent is deterministic).
+- Customer-selected providers, models, or credentials.
 - Container image builds and remote deploys **for generated apps** (the traits
   exist; adapters are next). Workbench itself is already containerized and
   continuously deployed to hive.
@@ -253,6 +253,38 @@ Builders and deployers validate the contract (entry exists, path stays inside
 the project) instead of guessing from file names. New runtimes add a `kind`
 (e.g. `server`) with their own builder.
 
+### Sandboxed coding agent and model gateway
+
+`WORKBENCH_CODING_AGENT_MODE` selects `TemplateAgent` by default or
+`OpencodeAgent` when set to `sandboxed`. The opencode adapter uses one disposable
+Docker container for an attempt. It transfers the checkout through bounded
+archives, runs a fixed entrypoint, and returns files for validation. The
+factory still owns checkout, commit, push, build, and deploy.
+
+Sandboxed mode requires a Docker API endpoint, the configured runtime, a
+digest-pinned opencode image, a pre-created dedicated network, and configured
+egress destinations. Production uses `runsc`. Only explicit `development` or
+`test` sandbox mode permits `runc`, and startup logs that gVisor isolation is
+disabled. The sandbox wall-clock limit is 600 seconds. Its attempt credential
+lasts 660 seconds, including a 60-second startup margin. The gateway rejects
+that credential as soon as the attempt leaves `Generating`.
+
+The gateway sends requests to one configured OpenAI-compatible provider and
+model. It has no provider or model default. It reserves token budgets before
+forwarding requests and records usage by organization, project, and attempt.
+Budget periods use UTC calendar months. Each attempt's usage stays attributed
+to the UTC month in which its reservation was created, including responses
+that arrive later. Unset budget ceilings mean unlimited usage. Enabling the
+gateway requires all three ceilings. Upstream requests time out after 300
+seconds by default.
+
+At startup, the Docker adapter removes every container on its configured host
+with the label `workbench.sandbox=true`. Do not share that Docker host between
+factory instances. The adapter attaches containers to the configured network,
+but it does not enforce destination filtering. Apply the gateway and Forge
+allowlist in a host firewall or egress proxy. See the [runtime
+configuration](../README.md#configuration) and [sandbox deployment guide](deployment.md#deploying-sandbox-workers).
+
 ## Ports and adapters
 
 Traits in `workbench-core::ports`:
@@ -339,6 +371,7 @@ Current adapters:
 | `Repository`      | `LocalRepository`                 | Bare repos under `$DATA/repos/`; no credentials or network.                |
 | `Repository`      | `ForgejoRepository`               | Forgejo HTTP API for creation/delete, git CLI for clone/commit/push.       |
 | `Agent`           | `TemplateAgent`                   | Writes a static page from the prompt. Deterministic, no API key.           |
+| `Agent`           | `OpencodeAgent`                   | Runs opencode in a disposable Docker sandbox when sandboxed mode is enabled. |
 | `SpecWriter`      | `ModelSpecWriter`                  | Uses the configured chat model to write requirements after Product intent. |
 | `SpecWriter`      | `TemplateSpecWriter`               | Writes the request as requirements when no model is configured.            |
 | `Reconciler`      | `DeterministicReconciler`          | Compares `workbench:required-file <relative-path>` markers in `SPEC.md` with the generated file inventory; semantic signal pairs are unsupported. |
