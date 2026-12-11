@@ -19,6 +19,21 @@ Each coding-agent run SHALL use a fresh sandbox that is destroyed when the run e
 - **THEN** the sandbox is stopped
 - **AND** the attempt fails with the limit that was reached
 
+### Requirement: Stale sandbox containers are reaped after restart
+At startup, the Docker sandbox adapter SHALL remove running sandbox containers
+owned by its configured factory instance and SHALL remove every exited sandbox
+container regardless of its instance label. Sandbox containers use a bounded
+`sleep` entrypoint, so an exited sandbox has completed its lifetime.
+
+#### Scenario: The current instance has a running leftover
+- **WHEN** startup finds a running sandbox labeled with its factory instance id
+- **THEN** the adapter removes that container
+
+#### Scenario: An exited sandbox belongs to a previous process
+- **WHEN** startup finds an exited sandbox with `workbench.sandbox=true` and
+  any instance label
+- **THEN** the adapter removes that container
+
 ### Requirement: Sandbox traffic follows the egress policy
 A coding-agent sandbox SHALL reach only the factory model gateway and the configured Forge host. It SHALL NOT reach the factory control plane, other projects, arbitrary internet hosts, or the upstream model provider directly.
 

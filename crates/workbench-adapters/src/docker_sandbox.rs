@@ -232,16 +232,23 @@ impl DockerSandbox {
 
     /// Removes containers left behind by a factory crash.
     pub async fn reap_leftovers(&self) {
-        match self.api.list_sandboxes(&self.config.instance_id).await {
-            Ok(containers) => {
-                for id in containers {
-                    if let Err(error) = self.api.remove(&id).await {
-                        warn!(target: "workbench::sandbox", container_id = %id, error = %error, "failed to remove leftover sandbox");
+        for result in [
+            self.api
+                .list_running_sandboxes(&self.config.instance_id)
+                .await,
+            self.api.list_exited_sandboxes().await,
+        ] {
+            match result {
+                Ok(containers) => {
+                    for id in containers {
+                        if let Err(error) = self.api.remove(&id).await {
+                            warn!(target: "workbench::sandbox", container_id = %id, error = %error, "failed to remove leftover sandbox");
+                        }
                     }
                 }
-            }
-            Err(error) => {
-                warn!(target: "workbench::sandbox", error = %error, "failed to list leftover sandboxes")
+                Err(error) => {
+                    warn!(target: "workbench::sandbox", error = %error, "failed to list leftover sandboxes")
+                }
             }
         }
     }
@@ -371,7 +378,8 @@ impl Sandbox for DockerSandbox {
 #[async_trait]
 trait DockerApi: Send + Sync {
     async fn runtimes(&self) -> SandboxResult<Vec<String>>;
-    async fn list_sandboxes(&self, instance_id: &str) -> SandboxResult<Vec<String>>;
+    async fn list_running_sandboxes(&self, instance_id: &str) -> SandboxResult<Vec<String>>;
+    async fn list_exited_sandboxes(&self) -> SandboxResult<Vec<String>>;
     async fn network_is_user_defined(&self, name: &str) -> SandboxResult<bool>;
     async fn create(
         &self,
@@ -421,6 +429,28 @@ impl HttpDockerApi {
     }
 }
 
+impl HttpDockerApi {
+    async fn list_sandboxes(
+        &self,
+        filters: Value,
+        instance_id: Option<&str>,
+    ) -> SandboxResult<Vec<String>> {
+        let filters = url_encode(&filters.to_string());
+        let value = self
+            .request(
+                Method::GET,
+                &format!("/containers/json?all=1&filters={filters}"),
+                None,
+                "",
+            )
+            .await?
+            .json::<Value>()
+            .await
+            .map_err(unavailable)?;
+        Ok(sandbox_container_ids(&value, instance_id))
+    }
+}
+
 #[async_trait]
 impl DockerApi for HttpDockerApi {
     async fn runtimes(&self) -> SandboxResult<Vec<String>> {
@@ -435,23 +465,19 @@ impl DockerApi for HttpDockerApi {
             .map(|runtimes| runtimes.keys().cloned().collect())
             .unwrap_or_default())
     }
-    async fn list_sandboxes(&self, instance_id: &str) -> SandboxResult<Vec<String>> {
-        let filters = url_encode(
-            &json!({"label": ["workbench.sandbox=true", format!("workbench.instance={instance_id}")]})
-                .to_string(),
-        );
-        let value = self
-            .request(
-                Method::GET,
-                &format!("/containers/json?all=1&filters={filters}"),
-                None,
-                "",
-            )
-            .await?
-            .json::<Value>()
-            .await
-            .map_err(unavailable)?;
-        Ok(sandbox_container_ids(&value, instance_id))
+    async fn list_running_sandboxes(&self, instance_id: &str) -> SandboxResult<Vec<String>> {
+        let filters = json!({
+            "label": ["workbench.sandbox=true", format!("workbench.instance={instance_id}")],
+            "status": ["running"]
+        });
+        self.list_sandboxes(filters, Some(instance_id)).await
+    }
+    async fn list_exited_sandboxes(&self) -> SandboxResult<Vec<String>> {
+        let filters = json!({
+            "label": ["workbench.sandbox=true"],
+            "status": ["exited"]
+        });
+        self.list_sandboxes(filters, None).await
     }
     async fn network_is_user_defined(&self, name: &str) -> SandboxResult<bool> {
         let value = self
@@ -658,7 +684,7 @@ fn exec_exit_code(state: &Value) -> SandboxResult<Option<i32>> {
         .ok_or_else(|| SandboxError::Unavailable("Docker exec response omitted ExitCode".into()))
 }
 
-fn sandbox_container_ids(value: &Value, instance_id: &str) -> Vec<String> {
+fn sandbox_container_ids(value: &Value, instance_id: Option<&str>) -> Vec<String> {
     value
         .as_array()
         .into_iter()
@@ -668,10 +694,12 @@ fn sandbox_container_ids(value: &Value, instance_id: &str) -> Vec<String> {
                 .pointer("/Labels/workbench.sandbox")
                 .and_then(Value::as_str)
                 == Some("true")
-                && container
-                    .pointer("/Labels/workbench.instance")
-                    .and_then(Value::as_str)
-                    == Some(instance_id)
+                && instance_id.is_none_or(|instance_id| {
+                    container
+                        .pointer("/Labels/workbench.instance")
+                        .and_then(Value::as_str)
+                        == Some(instance_id)
+                })
         })
         .filter_map(|container| {
             container
@@ -834,8 +862,10 @@ mod tests {
         fail_start: bool,
         fail_remove: bool,
         fail_stop: bool,
-        leftovers: Vec<String>,
+        running_leftovers: Vec<String>,
+        exited_leftovers: Vec<String>,
         reaped_instance: Mutex<Option<String>>,
+        removed: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -843,13 +873,16 @@ mod tests {
         async fn runtimes(&self) -> SandboxResult<Vec<String>> {
             Ok(self.runtimes.clone())
         }
-        async fn list_sandboxes(&self, instance_id: &str) -> SandboxResult<Vec<String>> {
+        async fn list_running_sandboxes(&self, instance_id: &str) -> SandboxResult<Vec<String>> {
             *self.reaped_instance.lock().await = Some(instance_id.to_owned());
             Ok(if instance_id == "test-instance" {
-                self.leftovers.clone()
+                self.running_leftovers.clone()
             } else {
                 Vec::new()
             })
+        }
+        async fn list_exited_sandboxes(&self) -> SandboxResult<Vec<String>> {
+            Ok(self.exited_leftovers.clone())
         }
         async fn network_is_user_defined(&self, _: &str) -> SandboxResult<bool> {
             Ok(true)
@@ -892,8 +925,9 @@ mod tests {
                 Ok(())
             }
         }
-        async fn remove(&self, _: &str) -> SandboxResult<()> {
+        async fn remove(&self, id: &str) -> SandboxResult<()> {
             self.actions.lock().await.push("remove".into());
+            self.removed.lock().await.push(id.to_owned());
             if self.fail_remove {
                 Err(SandboxError::Unavailable("remove failed".into()))
             } else {
@@ -934,9 +968,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_reaps_labeled_leftover_containers() {
+    async fn startup_reaps_running_containers_for_this_instance() {
         let api = Arc::new(FakeDockerApi {
-            leftovers: vec!["stale-container".into()],
+            running_leftovers: vec!["running-container".into()],
             ..FakeDockerApi::default()
         });
         let sandbox = DockerSandbox {
@@ -945,10 +979,28 @@ mod tests {
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
         };
         sandbox.reap_leftovers().await;
-        assert_eq!(api.actions.lock().await.as_slice(), ["remove"]);
+        assert_eq!(api.removed.lock().await.as_slice(), ["running-container"]);
         assert_eq!(
             api.reaped_instance.lock().await.as_deref(),
             Some("test-instance")
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_reaps_exited_containers_from_any_instance() {
+        let api = Arc::new(FakeDockerApi {
+            exited_leftovers: vec!["expired-other-instance".into()],
+            ..FakeDockerApi::default()
+        });
+        let sandbox = DockerSandbox {
+            api: api.clone(),
+            config: config(),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        sandbox.reap_leftovers().await;
+        assert_eq!(
+            api.removed.lock().await.as_slice(),
+            ["expired-other-instance"]
         );
     }
 
@@ -1066,8 +1118,12 @@ mod tests {
             }
         ]);
         assert_eq!(
-            sandbox_container_ids(&containers, "factory-a"),
+            sandbox_container_ids(&containers, Some("factory-a")),
             ["same-instance"]
+        );
+        assert_eq!(
+            sandbox_container_ids(&containers, None),
+            ["same-instance", "other-instance", "unscoped-sandbox"]
         );
     }
 
