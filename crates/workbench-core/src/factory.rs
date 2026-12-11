@@ -4811,10 +4811,17 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(rejected, Error::Conflict(message) if message.contains("MODEL_MAX_TOKENS_PER_ORG_MONTH"))
+            matches!(rejected, Error::Conflict(message) if message.contains("organization monthly limit"))
         );
         assert_eq!(h.store.counts().await.unwrap().attempts, 1);
-        assert_eq!(h.store.list_attempts(project.id).await.unwrap().len(), 1);
+        let attempts = h.store.list_attempts(project.id).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert!(h
+            .store
+            .get_model_reservation(attempts[0].id)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

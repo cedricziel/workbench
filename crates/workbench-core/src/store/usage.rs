@@ -14,9 +14,20 @@ pub struct UsageTotals {
 }
 
 impl PostgresStore {
-    pub async fn record_model_usage(&self, usage: ModelUsage) -> Result<bool> {
+    pub async fn record_model_usage(&self, mut usage: ModelUsage) -> Result<bool> {
         validate_usage(&usage)?;
+        usage.month = model_usage_month(usage.recorded_at);
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if let Some(month) = sqlx::query_scalar::<_, NaiveDate>(
+            "SELECT month FROM model_reservations WHERE attempt_id = $1",
+        )
+        .bind(usage.attempt_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        {
+            usage.month = month;
+        }
         let org_id: Option<Uuid> =
             sqlx::query_scalar("SELECT org_id FROM projects WHERE id = $1 AND deleted_at IS NULL")
                 .bind(usage.project_id)
@@ -51,6 +62,36 @@ impl PostgresStore {
         .await
         .map_err(db_err)?;
         let Some(_) = inserted else {
+            let existing = sqlx::query(
+                "SELECT org_id, project_id, attempt_id, model, input_tokens, output_tokens,
+                        month, recorded_at
+                 FROM model_usage WHERE provider = $1 AND request_id = $2",
+            )
+            .bind(&usage.provider)
+            .bind(&usage.request_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            let same = existing.try_get::<Uuid, _>("org_id").map_err(db_err)? == usage.org_id
+                && existing.try_get::<Uuid, _>("project_id").map_err(db_err)? == usage.project_id
+                && existing.try_get::<Uuid, _>("attempt_id").map_err(db_err)? == usage.attempt_id
+                && existing.try_get::<String, _>("model").map_err(db_err)? == usage.model
+                && existing.try_get::<i64, _>("input_tokens").map_err(db_err)?
+                    == usage.input_tokens
+                && existing
+                    .try_get::<i64, _>("output_tokens")
+                    .map_err(db_err)?
+                    == usage.output_tokens
+                && existing.try_get::<NaiveDate, _>("month").map_err(db_err)? == usage.month
+                && existing
+                    .try_get::<DateTime<Utc>, _>("recorded_at")
+                    .map_err(db_err)?
+                    == usage.recorded_at;
+            if !same {
+                return Err(Error::Conflict(
+                    "provider request id was reused with different usage".into(),
+                ));
+            }
             tx.commit().await.map_err(db_err)?;
             return Ok(false);
         };
@@ -76,7 +117,8 @@ impl PostgresStore {
                    COALESCE((SELECT SUM(input_tokens + output_tokens) FROM model_usage
                              WHERE org_id = $1 AND project_id = $2 AND month = $3), 0)::bigint,
                    COALESCE((SELECT SUM(remaining_tokens) FROM model_reservations
-                             WHERE org_id = $1 AND project_id = $2 AND month = $3), 0)::bigint",
+                             WHERE org_id = $1 AND project_id = $2 AND month = $3
+                               AND remaining_tokens > 0), 0)::bigint",
             )
             .bind(org_id)
             .bind(project_id)
@@ -89,7 +131,7 @@ impl PostgresStore {
                    COALESCE((SELECT SUM(input_tokens + output_tokens) FROM model_usage
                              WHERE org_id = $1 AND month = $2), 0)::bigint,
                    COALESCE((SELECT SUM(remaining_tokens) FROM model_reservations
-                             WHERE org_id = $1 AND month = $2), 0)::bigint",
+                             WHERE org_id = $1 AND month = $2 AND remaining_tokens > 0), 0)::bigint",
             )
             .bind(org_id)
             .bind(month)
@@ -108,7 +150,7 @@ impl PostgresStore {
         attempt_id: Uuid,
     ) -> Result<Option<ModelReservation>> {
         let row = sqlx::query(
-            "SELECT org_id, project_id, attempt_id, month, reserved_tokens, used_tokens,
+            "SELECT org_id, project_id, attempt_id, month, reserved_tokens, used_tokens, overrun_tokens,
                     remaining_tokens, released_at, created_at, updated_at
              FROM model_reservations WHERE attempt_id = $1",
         )
@@ -122,27 +164,20 @@ impl PostgresStore {
     pub async fn reconcile_model_reservation(
         &self,
         attempt_id: Uuid,
-        used_tokens: i64,
         at: DateTime<Utc>,
     ) -> Result<Option<ModelReservation>> {
-        if used_tokens < 0 {
-            return Err(Error::InvalidRequest(
-                "used model tokens must not be negative".into(),
-            ));
-        }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query(
-            "SELECT reserved_tokens FROM model_reservations WHERE attempt_id = $1 FOR UPDATE",
+            "SELECT attempt_id FROM model_reservations WHERE attempt_id = $1 FOR UPDATE",
         )
         .bind(attempt_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        let Some(row) = row else {
+        let Some(_) = row else {
             tx.commit().await.map_err(db_err)?;
             return Ok(None);
         };
-        let reserved: i64 = row.try_get("reserved_tokens").map_err(db_err)?;
         let recorded: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(input_tokens + output_tokens), 0)::bigint
              FROM model_usage WHERE attempt_id = $1",
@@ -151,25 +186,20 @@ impl PostgresStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
-        if used_tokens != recorded || used_tokens > reserved {
-            return Err(Error::Conflict(
-                "reconciled model usage does not match the ledger or exceeds its reservation"
-                    .into(),
-            ));
-        }
         sqlx::query(
             "UPDATE model_reservations
-             SET used_tokens = $1, remaining_tokens = 0, released_at = $2, updated_at = $2
+             SET used_tokens = $1, overrun_tokens = GREATEST($1 - reserved_tokens, 0),
+                 remaining_tokens = 0, released_at = COALESCE(released_at, $2), updated_at = $2
              WHERE attempt_id = $3",
         )
-        .bind(used_tokens)
+        .bind(recorded)
         .bind(at)
         .bind(attempt_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         let result = sqlx::query(
-            "SELECT org_id, project_id, attempt_id, month, reserved_tokens, used_tokens,
+            "SELECT org_id, project_id, attempt_id, month, reserved_tokens, used_tokens, overrun_tokens,
                     remaining_tokens, released_at, created_at, updated_at
              FROM model_reservations WHERE attempt_id = $1",
         )
@@ -215,39 +245,32 @@ pub(super) async fn check_attempt_reservation(
         .await
         .map_err(db_err)?
         .ok_or(Error::ProjectNotFound(project_id))?;
-    sqlx::query("SELECT id FROM orgs WHERE id = $1 FOR UPDATE")
+    sqlx::query("SELECT id FROM orgs WHERE id = $1 FOR NO KEY UPDATE")
         .bind(org_id)
         .fetch_one(&mut **tx)
         .await
         .map_err(db_err)?;
-    sqlx::query("SELECT id FROM projects WHERE id = $1 FOR UPDATE")
-        .bind(project_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(db_err)?;
     let totals = totals_in_transaction(tx, org_id, Some(project_id), month).await?;
-    if !ModelBudgetLimits::can_reserve(
+    if !crate::domain::can_reserve(
         budgets.max_project_month_tokens(),
         totals.usage_tokens,
         totals.reserved_tokens,
         tokens,
     ) {
-        return Err(Error::Conflict(format!(
-            "model token budget exhausted: {}",
-            crate::config::MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV
-        )));
+        return Err(Error::Conflict(
+            "model token budget exhausted for project monthly limit".into(),
+        ));
     }
     let totals = totals_in_transaction(tx, org_id, None, month).await?;
-    if !ModelBudgetLimits::can_reserve(
+    if !crate::domain::can_reserve(
         budgets.max_org_month_tokens(),
         totals.usage_tokens,
         totals.reserved_tokens,
         tokens,
     ) {
-        return Err(Error::Conflict(format!(
-            "model token budget exhausted: {}",
-            crate::config::MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV
-        )));
+        return Err(Error::Conflict(
+            "model token budget exhausted for organization monthly limit".into(),
+        ));
     }
     Ok(Some((org_id, tokens)))
 }
@@ -279,6 +302,27 @@ pub(super) async fn insert_attempt_reservation(
     Ok(())
 }
 
+pub(super) async fn release_attempt_reservations(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    attempt_ids: &[Uuid],
+    at: DateTime<Utc>,
+) -> Result<()> {
+    if attempt_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE model_reservations SET remaining_tokens = 0,
+         released_at = COALESCE(released_at, $1), updated_at = $1
+         WHERE attempt_id = ANY($2) AND remaining_tokens > 0",
+    )
+    .bind(at)
+    .bind(attempt_ids)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
 async fn totals_in_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: Uuid,
@@ -291,7 +335,8 @@ async fn totals_in_transaction(
                COALESCE((SELECT SUM(input_tokens + output_tokens) FROM model_usage
                          WHERE org_id = $1 AND project_id = $2 AND month = $3), 0)::bigint,
                COALESCE((SELECT SUM(remaining_tokens) FROM model_reservations
-                         WHERE org_id = $1 AND project_id = $2 AND month = $3), 0)::bigint",
+                         WHERE org_id = $1 AND project_id = $2 AND month = $3
+                           AND remaining_tokens > 0), 0)::bigint",
         )
         .bind(org_id)
         .bind(project_id)
@@ -304,7 +349,7 @@ async fn totals_in_transaction(
                COALESCE((SELECT SUM(input_tokens + output_tokens) FROM model_usage
                          WHERE org_id = $1 AND month = $2), 0)::bigint,
                COALESCE((SELECT SUM(remaining_tokens) FROM model_reservations
-                         WHERE org_id = $1 AND month = $2), 0)::bigint",
+                         WHERE org_id = $1 AND month = $2 AND remaining_tokens > 0), 0)::bigint",
         )
         .bind(org_id)
         .bind(month)
@@ -323,14 +368,13 @@ async fn update_reservation_usage(
     attempt_id: Uuid,
     at: DateTime<Utc>,
 ) -> Result<()> {
-    let row = sqlx::query(
-        "SELECT reserved_tokens FROM model_reservations WHERE attempt_id = $1 FOR UPDATE",
-    )
-    .bind(attempt_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db_err)?;
-    let Some(row) = row else {
+    let row =
+        sqlx::query("SELECT attempt_id FROM model_reservations WHERE attempt_id = $1 FOR UPDATE")
+            .bind(attempt_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+    let Some(_) = row else {
         return Ok(());
     };
     let used: i64 = sqlx::query_scalar(
@@ -341,18 +385,15 @@ async fn update_reservation_usage(
     .fetch_one(&mut **tx)
     .await
     .map_err(db_err)?;
-    let reserved: i64 = row.try_get("reserved_tokens").map_err(db_err)?;
-    if used > reserved {
-        return Err(Error::Conflict(
-            "model usage exceeds its attempt reservation".into(),
-        ));
-    }
     sqlx::query(
-        "UPDATE model_reservations SET used_tokens = $1, remaining_tokens = $2, updated_at = $3
-         WHERE attempt_id = $4",
+        "UPDATE model_reservations
+         SET used_tokens = $1, overrun_tokens = GREATEST($1 - reserved_tokens, 0),
+             remaining_tokens = CASE WHEN released_at IS NULL
+                 THEN GREATEST(reserved_tokens - $1, 0) ELSE 0 END,
+             updated_at = $2
+         WHERE attempt_id = $3",
     )
     .bind(used)
-    .bind(reserved - used)
     .bind(at)
     .bind(attempt_id)
     .execute(&mut **tx)
@@ -375,11 +416,6 @@ fn validate_usage(usage: &ModelUsage) -> Result<()> {
             "model usage token counts must be non-negative and fit in i64".into(),
         ));
     }
-    if usage.month != model_usage_month(usage.recorded_at) {
-        return Err(Error::InvalidRequest(
-            "model usage month must match its UTC event time".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -391,6 +427,7 @@ fn reservation_from_row(row: &PgRow) -> Result<ModelReservation> {
         month: row.try_get("month").map_err(db_err)?,
         reserved_tokens: row.try_get("reserved_tokens").map_err(db_err)?,
         used_tokens: row.try_get("used_tokens").map_err(db_err)?,
+        overrun_tokens: row.try_get("overrun_tokens").map_err(db_err)?,
         remaining_tokens: row.try_get("remaining_tokens").map_err(db_err)?,
         released_at: row.try_get("released_at").map_err(db_err)?,
         created_at: row.try_get("created_at").map_err(db_err)?,

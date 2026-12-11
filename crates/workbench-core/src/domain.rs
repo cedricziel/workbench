@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 pub type ProjectId = Uuid;
+pub type OrgId = Uuid;
 pub type AttemptId = Uuid;
 pub type PersonaId = Uuid;
 pub type UserStoryId = Uuid;
@@ -1502,6 +1503,7 @@ pub struct ModelReservation {
     pub month: NaiveDate,
     pub reserved_tokens: i64,
     pub used_tokens: i64,
+    pub overrun_tokens: i64,
     pub remaining_tokens: i64,
     pub released_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -1510,6 +1512,16 @@ pub struct ModelReservation {
 
 pub fn model_usage_month(at: DateTime<Utc>) -> NaiveDate {
     NaiveDate::from_ymd_opt(at.year(), at.month(), 1).expect("valid UTC month")
+}
+
+pub fn can_reserve(limit: Option<i64>, used: i64, reserved: i64, request: i64) -> bool {
+    used >= 0
+        && reserved >= 0
+        && request >= 0
+        && used
+            .checked_add(reserved)
+            .and_then(|total| total.checked_add(request))
+            .is_some_and(|total| limit.is_none_or(|limit| total <= limit))
 }
 
 impl Attempt {

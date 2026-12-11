@@ -472,16 +472,6 @@ impl ModelBudgetLimits {
     pub fn max_org_month_tokens(self) -> Option<i64> {
         self.max_org_month_tokens
     }
-
-    pub fn can_reserve(limit: Option<i64>, used: i64, reserved: i64, request: i64) -> bool {
-        used >= 0
-            && reserved >= 0
-            && request >= 0
-            && used
-                .checked_add(reserved)
-                .and_then(|total| total.checked_add(request))
-                .is_some_and(|total| limit.is_none_or(|limit| total <= limit))
-    }
 }
 
 fn optional_positive_i64(
@@ -1307,15 +1297,10 @@ mod tests {
 
     #[test]
     fn model_budget_arithmetic_checks_the_exact_boundary_and_overflow() {
-        assert!(ModelBudgetLimits::can_reserve(Some(100), 30, 20, 50));
-        assert!(!ModelBudgetLimits::can_reserve(Some(100), 30, 20, 51));
-        assert!(!ModelBudgetLimits::can_reserve(
-            Some(i64::MAX),
-            i64::MAX,
-            1,
-            0
-        ));
-        assert!(!ModelBudgetLimits::can_reserve(Some(100), -1, 0, 0));
+        assert!(crate::domain::can_reserve(Some(100), 30, 20, 50));
+        assert!(!crate::domain::can_reserve(Some(100), 30, 20, 51));
+        assert!(!crate::domain::can_reserve(Some(i64::MAX), i64::MAX, 1, 0));
+        assert!(!crate::domain::can_reserve(Some(100), -1, 0, 0));
     }
 
     #[test]
