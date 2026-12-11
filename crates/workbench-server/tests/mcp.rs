@@ -66,7 +66,7 @@ async fn tool_inventory_is_project_first() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 64);
+    assert_eq!(names.len(), 66);
     assert_eq!(
         names,
         [
@@ -134,6 +134,8 @@ async fn tool_inventory_is_project_first() {
             "get_workflow_gates",
             "get_decision_history",
             "write_discovery",
+            "read_customer_sheet",
+            "get_customer_intake",
         ]
     );
 
@@ -180,6 +182,14 @@ async fn tool_inventory_is_project_first() {
     assert_eq!(
         required("get_decision_history"),
         json!(["org_id", "decision_id"])
+    );
+    assert_eq!(
+        required("read_customer_sheet"),
+        json!(["project_id", "sheet_id"])
+    );
+    assert_eq!(
+        required("get_customer_intake"),
+        json!(["project_id", "intake_id"])
     );
     let inbox = tools
         .iter()

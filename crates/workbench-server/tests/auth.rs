@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 use url::Url;
+use uuid::Uuid;
 use workbench_core::testing::{MemorySessionStore, ScriptedAuthProvider};
 use workbench_core::{
     hash_session_token, AuthService, Identity, PostgresStore, Session, SessionAuthenticator,
@@ -679,4 +680,54 @@ async fn protected_resource_metadata_is_not_published() {
     let oidc = get(&fixture.router, uri, &headers).await;
     assert_eq!(oidc.status(), StatusCode::NOT_FOUND);
     assert!(oidc.headers().get(header::LOCATION).is_none());
+}
+
+#[tokio::test]
+async fn oidc_exempts_only_the_three_customer_link_routes() {
+    let fixture = auth_fixture().await;
+    let public = [
+        (
+            Method::GET,
+            "/customer/sheets/invalid",
+            Vec::new(),
+            Body::empty(),
+        ),
+        (
+            Method::POST,
+            "/customer/sheets/invalid/decisions/00000000-0000-0000-0000-000000000001/answer",
+            vec![("content-type", "application/json")],
+            Body::from(r#"{"answer":"yes"}"#),
+        ),
+        (
+            Method::POST,
+            "/customer/sheets/invalid/intake",
+            vec![("content-type", "text/csv")],
+            Body::from("name,email\nA,a@example.test\n"),
+        ),
+    ];
+    for (method, path, headers, body) in public {
+        let response = request(&fixture.router, method, path, &headers, body).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert!(response.headers().get(header::LOCATION).is_none());
+        assert_eq!(
+            response
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-referrer"),
+            "{path} reached the customer route handler"
+        );
+    }
+
+    let project_id = Uuid::new_v4();
+    let private = get(
+        &fixture.router,
+        &format!("/api/projects/{project_id}/customer-contacts"),
+        &[],
+    )
+    .await;
+    assert_eq!(private.status(), StatusCode::UNAUTHORIZED);
+
+    let lookalike = get(&fixture.router, "/customer/sheets/invalid/extra", &[]).await;
+    assert_eq!(lookalike.status(), StatusCode::UNAUTHORIZED);
 }

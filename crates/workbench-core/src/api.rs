@@ -1348,12 +1348,12 @@ pub const OPERATIONS: &[Operation] = &[
     http_operation("create_customer_contact", "Create a project customer contact.", "POST", "/api/projects/{id}/customer-contacts", Some("CustomerContactInput"), "CustomerContact", &[201]),
     http_operation("update_customer_contact", "Update a project customer contact.", "PATCH", "/api/projects/{id}/customer-contacts/{contact_id}", Some("CustomerContactInput"), "CustomerContact", &[200]),
     http_operation("create_customer_sheet", "Create a customer sheet and issue its one-time link.", "POST", "/api/projects/{id}/customer-sheets", Some("CustomerSheetInput"), "CreatedCustomerSheet", &[201]),
-    http_operation("read_customer_sheet", "Read customer sheet metadata without its link token.", "GET", "/api/projects/{id}/customer-sheets/{sheet_id}", None, "CustomerSheet", &[200]),
+    with_mcp(http_operation("read_customer_sheet", "Read customer sheet metadata without its link token.", "GET", "/api/projects/{id}/customer-sheets/{sheet_id}", None, "CustomerSheet", &[200]), McpTool { name:"read_customer_sheet", title:"Read customer sheet", description:"Read customer sheet metadata and captured decisions without exposing its link token.", read_only:true, destructive:false, idempotent:true, input_schema:r#"{"type":"object","properties":{"project_id":{"type":"string","format":"uuid"},"sheet_id":{"type":"string","format":"uuid"}},"required":["project_id","sheet_id"],"additionalProperties":false}"# }),
     http_operation("replace_customer_sheet_link", "Replace a customer sheet link.", "POST", "/api/projects/{id}/customer-sheets/{sheet_id}/link", None, "CustomerSheetLink", &[200]),
     http_operation("revoke_customer_sheet_link", "Revoke a customer sheet link.", "POST", "/api/projects/{id}/customer-sheets/{sheet_id}/revoke", None, "Deleted", &[200]),
     http_operation("get_customer_intake_profile", "Read the project customer intake profile.", "GET", "/api/projects/{id}/customer-intake/profile", None, "CustomerIntakeProfile", &[200]),
     http_operation("set_customer_intake_profile", "Set the project customer intake profile.", "PUT", "/api/projects/{id}/customer-intake/profile", Some("CustomerIntakeProfileInput"), "CustomerIntakeProfile", &[200]),
-    http_operation("get_customer_intake", "Read a customer intake summary.", "GET", "/api/projects/{id}/customer-intakes/{intake_id}", None, "CustomerIntakeResult", &[200]),
+    with_mcp(http_operation("get_customer_intake", "Read a customer intake summary.", "GET", "/api/projects/{id}/customer-intakes/{intake_id}", None, "CustomerIntakeResult", &[200]), McpTool { name:"get_customer_intake", title:"Read customer intake", description:"Read the bounded summary of a customer CSV intake. File bytes and cell values are never returned.", read_only:true, destructive:false, idempotent:true, input_schema:r#"{"type":"object","properties":{"project_id":{"type":"string","format":"uuid"},"intake_id":{"type":"string","format":"uuid"}},"required":["project_id","intake_id"],"additionalProperties":false}"# }),
     http_operation("read_public_customer_sheet", "Read a customer sheet through its link.", "GET", "/customer/sheets/{token}", None, "CustomerSheet", &[200]),
     http_operation("answer_public_customer_decision", "Answer a decision on a customer sheet.", "POST", "/customer/sheets/{token}/decisions/{decision_id}/answer", Some("CustomerAnswer"), "CustomerSheet", &[200]),
     http_operation("submit_public_customer_intake", "Submit CSV intake through a customer link.", "POST", "/customer/sheets/{token}/intake", None, "CustomerIntakeResult", &[200]),
@@ -2863,7 +2863,7 @@ mod tests {
         assert_eq!(tools["ttlMs"], 300_000);
         assert_eq!(tools["cacheScope"], "public");
         let tools = tools["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 64);
+        assert_eq!(tools.len(), 66);
         let declared_names: HashSet<_> = OPERATIONS
             .iter()
             .filter_map(|operation| operation.mcp.as_ref().map(|mcp| mcp.name))
@@ -2891,6 +2891,36 @@ mod tests {
             assert_eq!(tool["annotations"]["openWorldHint"], false);
             assert!(tool["outputSchema"].is_object() || tool["outputSchema"].is_array());
             assert_no_component_refs(&tool["outputSchema"]);
+        }
+    }
+
+    #[test]
+    fn customer_mcp_reads_are_read_only_and_return_only_bounded_records() {
+        let tools = mcp_tools()["tools"].as_array().unwrap().clone();
+        fn has_property(value: &Value, name: &str) -> bool {
+            value
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|properties| properties.contains_key(name))
+                || value
+                    .as_object()
+                    .is_some_and(|fields| fields.values().any(|field| has_property(field, name)))
+                || value
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| has_property(item, name)))
+        }
+        for (name, forbidden) in [
+            ("read_customer_sheet", &["token", "answer"][..]),
+            ("get_customer_intake", &["bytes", "cells", "content"][..]),
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+            for field in forbidden {
+                assert!(
+                    !has_property(&tool["outputSchema"], field),
+                    "{name} output includes {field}"
+                );
+            }
         }
     }
 
