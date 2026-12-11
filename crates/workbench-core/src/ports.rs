@@ -1029,25 +1029,24 @@ pub trait Store: Send + Sync {
     ) -> Result<Attempt>;
     /// Records a provider-reported response once per provider request id.
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool>;
-    async fn record_registry_image(&self, _: crate::store::RegistryImageRecord) -> Result<()> {
-        Err(crate::Error::Store(
-            "registry image storage unavailable".into(),
-        ))
-    }
+    async fn record_registry_image(&self, record: crate::store::RegistryImageRecord) -> Result<()>;
     async fn registry_cleanup_candidates(
         &self,
-        _: chrono::DateTime<chrono::Utc>,
-        _: usize,
-    ) -> Result<Vec<(String, crate::OciDigest)>> {
-        Err(crate::Error::Store(
-            "registry image storage unavailable".into(),
-        ))
-    }
-    async fn forget_registry_image(&self, _: &str, _: &crate::OciDigest) -> Result<()> {
-        Err(crate::Error::Store(
-            "registry image storage unavailable".into(),
-        ))
-    }
+        now: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> Result<Vec<(String, crate::OciDigest)>>;
+    async fn claim_registry_image_for_cleanup(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        repository: &str,
+        digest: &crate::OciDigest,
+    ) -> Result<bool>;
+    async fn forget_registry_image(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        repository: &str,
+        digest: &crate::OciDigest,
+    ) -> Result<bool>;
     async fn reserve_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool>;
     async fn release_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool>;
     async fn model_usage_totals(

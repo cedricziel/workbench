@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use bytes::Bytes;
 use reqwest::{header, Method, Response, StatusCode};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -8,6 +9,10 @@ use url::Url;
 use workbench_core::{Error, ImageReferences, OciDigest, OciImageDescriptor, Registry, Result};
 
 const MAX_RETRIES: usize = 2;
+const OCI_IMAGE_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const OCI_IMAGE_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+const OCI_MANIFEST_ACCEPT: &str =
+    "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json";
 
 #[derive(Clone)]
 /// Forgejo registry endpoint and control-plane credentials.
@@ -70,7 +75,7 @@ impl ForgejoRegistry {
     pub fn new(config: ForgejoRegistryConfig) -> Result<Self> {
         crate::crypto::install_provider();
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|_| Error::Build("registry client configuration failed".into()))?;
         Ok(Self { client, config })
@@ -106,30 +111,45 @@ impl ForgejoRegistry {
         &self,
         method: Method,
         url: Url,
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
         content_type: Option<&str>,
+        accept: Option<&str>,
     ) -> Result<Response> {
         let retry_safe = matches!(
             method,
             Method::GET | Method::HEAD | Method::PUT | Method::DELETE
         );
         for attempt in 0..=MAX_RETRIES {
+            let timeout = std::time::Duration::from_secs(
+                30 + body
+                    .as_ref()
+                    .map_or(0, |bytes| bytes.len() as u64 / (1024 * 1024)),
+            );
             let mut request = self
                 .client
                 .request(method.clone(), url.clone())
-                .basic_auth(&self.config.username, Some(&self.config.token));
+                .basic_auth(&self.config.username, Some(&self.config.token))
+                .timeout(timeout);
             if let Some(bytes) = &body {
                 request = request.body(bytes.clone());
             }
             if let Some(value) = content_type {
                 request = request.header(header::CONTENT_TYPE, value);
             }
+            if let Some(value) = accept {
+                request = request.header(header::ACCEPT, value);
+            }
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(_) if retry_safe && attempt < MAX_RETRIES => continue,
                 Err(_) => return Err(Error::Build("registry request failed".into())),
             };
-            if retry_safe && retryable(response.status()) && attempt < MAX_RETRIES {
+            if (retry_safe || response.status() == StatusCode::TOO_MANY_REQUESTS)
+                && retryable(response.status())
+                && attempt < MAX_RETRIES
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt as u64 + 1)))
+                    .await;
                 continue;
             }
             return Ok(response);
@@ -150,16 +170,12 @@ impl ForgejoRegistry {
         Err(Error::Build(format!("{message} ({})", status.as_u16())))
     }
 
-    async fn upload_blob(
-        &self,
-        repository: &str,
-        digest: &OciDigest,
-        bytes: Vec<u8>,
-    ) -> Result<()> {
+    async fn upload_blob(&self, repository: &str, digest: &OciDigest, bytes: Bytes) -> Result<()> {
         let check = self
             .request(
                 Method::HEAD,
                 self.repository_url(repository, &format!("blobs/{}", digest.as_str()))?,
+                None,
                 None,
                 None,
             )
@@ -175,7 +191,8 @@ impl ForgejoRegistry {
             .request(
                 Method::POST,
                 self.repository_url(repository, "blobs/uploads/")?,
-                Some(Vec::new()),
+                Some(Bytes::new()),
+                None,
                 None,
             )
             .await?;
@@ -199,6 +216,7 @@ impl ForgejoRegistry {
                 upload_url.clone(),
                 Some(bytes.clone()),
                 Some("application/octet-stream"),
+                None,
             )
             .await?;
         Self::ensure_success(&patch, &[StatusCode::ACCEPTED])?;
@@ -223,11 +241,114 @@ impl ForgejoRegistry {
             .request(
                 Method::PUT,
                 upload_url,
-                Some(Vec::new()),
+                Some(Bytes::new()),
                 Some("application/octet-stream"),
+                None,
             )
             .await?;
         Self::ensure_success(&finish, &[StatusCode::CREATED, StatusCode::ACCEPTED])
+    }
+
+    async fn push_manifest(
+        &self,
+        layout: &Path,
+        repository: &str,
+        digest: &OciDigest,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > 8 {
+            return Err(Error::Build("OCI manifest nesting is too deep".into()));
+        }
+        let manifest = tokio::fs::read(Self::blob_path(layout, digest))
+            .await
+            .map_err(|_| Error::Build("OCI manifest is missing from the image layout".into()))?;
+        Self::verify_digest(digest, &manifest)?;
+        let document: Value = serde_json::from_slice(&manifest)
+            .map_err(|_| Error::Build("OCI manifest is invalid".into()))?;
+        if document.get("schemaVersion").and_then(Value::as_u64) != Some(2) {
+            return Err(Error::Build("OCI manifest is invalid".into()));
+        }
+        let media_type = document
+            .get("mediaType")
+            .and_then(Value::as_str)
+            .filter(|value| matches!(*value, OCI_IMAGE_MANIFEST | OCI_IMAGE_INDEX))
+            .ok_or_else(|| Error::Build("OCI manifest media type is invalid".into()))?;
+
+        if media_type == OCI_IMAGE_INDEX {
+            let manifests = document
+                .get("manifests")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::Build("OCI image index is invalid".into()))?;
+            for descriptor in manifests {
+                let child_digest = descriptor
+                    .get("digest")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::Build("OCI image index is invalid".into()))?;
+                let child_digest = OciDigest::parse(child_digest.to_string())
+                    .map_err(|_| Error::Build("OCI image index is invalid".into()))?;
+                let child = tokio::fs::read(Self::blob_path(layout, &child_digest))
+                    .await
+                    .map_err(|_| {
+                        Error::Build("OCI image manifest is missing from the layout".into())
+                    })?;
+                if descriptor.get("size").and_then(Value::as_u64) != Some(child.len() as u64) {
+                    return Err(Error::Build("OCI image manifest size mismatch".into()));
+                }
+                Self::verify_digest(&child_digest, &child)?;
+                Box::pin(self.push_manifest(layout, repository, &child_digest, depth + 1)).await?;
+            }
+        } else {
+            let config = document
+                .get("config")
+                .ok_or_else(|| Error::Build("OCI manifest is invalid".into()))?;
+            let layers = document
+                .get("layers")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::Build("OCI manifest is invalid".into()))?;
+            let mut descriptors = vec![config];
+            descriptors.extend(layers.iter());
+            for descriptor in descriptors {
+                let blob_digest = descriptor
+                    .get("digest")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::Build("OCI manifest is invalid".into()))?;
+                let blob_digest = OciDigest::parse(blob_digest.to_string())
+                    .map_err(|_| Error::Build("OCI manifest is invalid".into()))?;
+                let bytes = tokio::fs::read(Self::blob_path(layout, &blob_digest))
+                    .await
+                    .map_err(|_| {
+                        Error::Build("OCI image blob is missing from the layout".into())
+                    })?;
+                if descriptor.get("size").and_then(Value::as_u64) != Some(bytes.len() as u64) {
+                    return Err(Error::Build("OCI image blob size mismatch".into()));
+                }
+                Self::verify_digest(&blob_digest, &bytes)?;
+                self.upload_blob(repository, &blob_digest, Bytes::from(bytes))
+                    .await?;
+            }
+        }
+
+        let response = self
+            .request(
+                Method::PUT,
+                self.repository_url(repository, &format!("manifests/{}", digest.as_str()))?,
+                Some(Bytes::from(manifest)),
+                Some(media_type),
+                Some(OCI_MANIFEST_ACCEPT),
+            )
+            .await?;
+        Self::ensure_success(&response, &[StatusCode::CREATED, StatusCode::ACCEPTED])?;
+        let returned = response
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| Error::Build("registry did not confirm the image digest".into()))?;
+        if returned != digest.as_str() {
+            return Err(Error::Build(
+                "registry returned a different image digest".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn verify_digest(digest: &OciDigest, bytes: &[u8]) -> Result<()> {
@@ -246,7 +367,10 @@ impl ForgejoRegistry {
 fn retryable(status: StatusCode) -> bool {
     matches!(
         status,
-        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
     ) || status.is_server_error()
 }
 
@@ -257,64 +381,8 @@ impl Registry for ForgejoRegistry {
     }
 
     async fn push(&self, layout: &Path, image: &OciImageDescriptor) -> Result<()> {
-        let manifest_path = Self::blob_path(layout, &image.digest);
-        let manifest = tokio::fs::read(&manifest_path)
+        self.push_manifest(layout, &image.repository, &image.digest, 0)
             .await
-            .map_err(|_| Error::Build("OCI manifest is missing from the image layout".into()))?;
-        Self::verify_digest(&image.digest, &manifest)?;
-        let document: Value = serde_json::from_slice(&manifest)
-            .map_err(|_| Error::Build("OCI manifest is invalid".into()))?;
-        if document.get("schemaVersion").and_then(Value::as_u64) != Some(2) {
-            return Err(Error::Build("OCI manifest is invalid".into()));
-        }
-        let config = document
-            .get("config")
-            .ok_or_else(|| Error::Build("OCI manifest is invalid".into()))?;
-        let layers = document
-            .get("layers")
-            .and_then(Value::as_array)
-            .ok_or_else(|| Error::Build("OCI manifest is invalid".into()))?;
-        let mut descriptors = vec![config];
-        descriptors.extend(layers.iter());
-        for descriptor in descriptors {
-            let digest = descriptor
-                .get("digest")
-                .and_then(Value::as_str)
-                .ok_or_else(|| Error::Build("OCI manifest is invalid".into()))?;
-            let digest = OciDigest::parse(digest.to_string())
-                .map_err(|_| Error::Build("OCI manifest is invalid".into()))?;
-            let bytes = tokio::fs::read(Self::blob_path(layout, &digest))
-                .await
-                .map_err(|_| Error::Build("OCI image blob is missing from the layout".into()))?;
-            if descriptor.get("size").and_then(Value::as_u64) != Some(bytes.len() as u64) {
-                return Err(Error::Build("OCI image blob size mismatch".into()));
-            }
-            Self::verify_digest(&digest, &bytes)?;
-            self.upload_blob(&image.repository, &digest, bytes).await?;
-        }
-        let response = self
-            .request(
-                Method::PUT,
-                self.repository_url(
-                    &image.repository,
-                    &format!("manifests/{}", image.digest.as_str()),
-                )?,
-                Some(manifest),
-                Some("application/vnd.oci.image.manifest.v1+json"),
-            )
-            .await?;
-        Self::ensure_success(&response, &[StatusCode::CREATED, StatusCode::ACCEPTED])?;
-        let returned = response
-            .headers()
-            .get("docker-content-digest")
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| Error::Build("registry did not confirm the image digest".into()))?;
-        if returned != image.digest.as_str() {
-            return Err(Error::Build(
-                "registry returned a different image digest".into(),
-            ));
-        }
-        Ok(())
     }
 
     async fn lookup(&self, repository: &str, digest: &OciDigest) -> Result<bool> {
@@ -324,6 +392,7 @@ impl Registry for ForgejoRegistry {
                 self.repository_url(repository, &format!("manifests/{}", digest.as_str()))?,
                 None,
                 None,
+                Some(OCI_MANIFEST_ACCEPT),
             )
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
@@ -355,6 +424,7 @@ impl Registry for ForgejoRegistry {
                 self.repository_url(repository, &format!("manifests/{}", digest.as_str()))?,
                 None,
                 None,
+                Some(OCI_MANIFEST_ACCEPT),
             )
             .await?;
         if response.status() == StatusCode::NOT_FOUND {
