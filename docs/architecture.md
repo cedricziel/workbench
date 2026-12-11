@@ -278,11 +278,15 @@ that arrive later. Unset budget ceilings mean unlimited usage. Enabling the
 gateway requires all three ceilings. Upstream requests time out after 300
 seconds by default.
 
-At startup, the Docker adapter removes every container on its configured host
-with the label `workbench.sandbox=true`. Do not share that Docker host between
-factory instances. The adapter attaches containers to the configured network,
-but it does not enforce destination filtering. Apply the gateway and Forge
-allowlist in a host firewall or egress proxy. See the [runtime
+At startup, the Docker adapter removes containers on its configured host with
+the label `workbench.sandbox=true` and its own `workbench.instance` id. The
+adapter also labels each new container with that id.
+Factory instances can share a Docker host when each has a unique
+`WORKBENCH_INSTANCE_ID`. The default id is random per process. Configure a
+stable id per factory instance to reap its containers after restart. The
+adapter attaches containers to the configured network, but it does not enforce
+destination filtering. Apply the gateway and Forge allowlist in a host firewall
+or egress proxy. See the [runtime
 configuration](../README.md#configuration) and [sandbox deployment guide](deployment.md#deploying-sandbox-workers).
 
 ## Ports and adapters

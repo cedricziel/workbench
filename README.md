@@ -327,6 +327,7 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 | `WORKBENCH_SANDBOX_IMAGE`                | unset                         | Digest-pinned opencode image used for sandbox sessions.                                                       |
 | `WORKBENCH_SANDBOX_NETWORK`              | unset                         | Pre-created dedicated Docker network attached to each sandbox.                                                |
 | `WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS`  | unset                         | Comma-separated gateway and Forge hosts allowed by the Docker host's egress policy.                           |
+| `WORKBENCH_INSTANCE_ID`                   | random per process            | Optional unique factory instance label used to scope sandbox cleanup. Set a stable unique value to reap that instance's containers after restart. |
 | `WORKBENCH_AUTH`                          | `disabled`                    | `disabled` or `oidc`. Any other auth variable requires `oidc`.                                                  |
 | `WORKBENCH_AUTH_ISSUER`                   | —                             | OIDC issuer, e.g. `https://idm.example.com/oauth2/openid/workbench`. Do not append the discovery path.          |
 | `WORKBENCH_AUTH_CLIENT_ID`                | —                             | OIDC client id.                                                                                                 |
@@ -376,6 +377,7 @@ ceilings when enabled.
 | `WORKBENCH_SANDBOX_IMAGE` | unset | Sandboxed generation enabled. Use a digest-pinned image. |
 | `WORKBENCH_SANDBOX_NETWORK` | unset | Sandboxed generation enabled. It must name a pre-created dedicated network. |
 | `WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS` | unset | Sandboxed generation enabled. List gateway and Forge hosts for host egress rules. |
+| `WORKBENCH_INSTANCE_ID` | random per process | Never. Set a stable unique value per factory instance to reap its containers after restart. |
 | `WORKBENCH_DOCKER_INTEGRATION` | unset | Set to `1` when running the opt-in Docker and `runsc` integration test. |
 
 Sandboxed generation also requires the gateway enabled and configured, all three
@@ -423,9 +425,12 @@ The sandbox adapter reads these settings when sandboxed generation is selected.
 It uses a 600-second wall-clock limit. Attempt credentials last 660 seconds,
 including a 60-second startup margin, and the gateway revokes them when the
 attempt leaves `Generating`. At startup, the adapter removes every Docker
-container on its host labelled `workbench.sandbox=true`. Do not share that
-Docker host between factory instances. Configure the dedicated Linux Docker
-host and its network firewall as described in the
+container on its host labelled `workbench.sandbox=true` and carrying the same
+`workbench.instance` label. The default instance id is random per process, so
+containers left by an earlier process need a configured stable id for cleanup.
+Give every factory instance a different `WORKBENCH_INSTANCE_ID` before sharing
+a Docker host. Configure the dedicated Linux Docker host and its network
+firewall as described in the
 [sandbox deployment guide](docs/deployment.md#deploying-sandbox-workers).
 Docker network membership alone does not restrict destination hosts.
 
