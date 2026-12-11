@@ -744,15 +744,34 @@ impl PostgresStore {
             &command.discovery_references,
         )
         .await?;
+        if (command.action == DecisionAnswerAction::DiscoveryBatch)
+            != !command.discovery_operations.is_empty()
+            || !command.discovery_references.is_empty() && !command.discovery_operations.is_empty()
+        {
+            return Err(Error::InvalidRequest(
+                "discovery_batch answers require typed discovery operations".into(),
+            ));
+        }
+        validate_discovery_operation_scope(&command.discovery_operations, org_id, project_id)?;
         let event_id = Uuid::new_v4();
-        let mut produced = insert_answer_work_items(
-            &mut tx,
-            project_id,
-            decision_id,
-            event_id,
-            &command.work_items,
-        )
-        .await?;
+        let mut produced = if command.action == DecisionAnswerAction::DiscoveryBatch {
+            if !command.work_items.is_empty() {
+                return Err(Error::InvalidRequest(
+                    "discovery_batch cannot create board items".into(),
+                ));
+            }
+            self.apply_discovery_batch_in_tx(&mut tx, &command.discovery_operations, Some(subject))
+                .await?
+        } else {
+            insert_answer_work_items(
+                &mut tx,
+                project_id,
+                decision_id,
+                event_id,
+                &command.work_items,
+            )
+            .await?
+        };
         produced.extend(command.discovery_references.iter().cloned());
         if produced.is_empty() {
             produced.push(DecisionProducedReference::NoAction);
@@ -1346,8 +1365,12 @@ async fn answer_outputs_match(
         .cloned()
         .collect::<Vec<_>>();
     if board_item_ids.len() != command.work_items.len()
-        || discovery_references != command.discovery_references
-        || (command.work_items.is_empty() && command.discovery_references.is_empty())
+        || (!command.discovery_operations.is_empty() && discovery_references.is_empty())
+        || (command.discovery_operations.is_empty()
+            && discovery_references != command.discovery_references)
+        || (command.work_items.is_empty()
+            && command.discovery_references.is_empty()
+            && command.discovery_operations.is_empty())
             != (event.produced == [DecisionProducedReference::NoAction])
     {
         return Ok(false);
@@ -1379,7 +1402,11 @@ async fn answer_outputs_match(
 }
 
 fn validate_answer_command(command: &DecisionAnswerCommand) -> Result<()> {
-    if command.work_items.len() + command.discovery_references.len() > MAX_RESULTING_WORK_ITEMS {
+    if command.work_items.len()
+        + command.discovery_references.len()
+        + command.discovery_operations.len()
+        > MAX_RESULTING_WORK_ITEMS
+    {
         return Err(Error::InvalidRequest(format!(
             "produced references support at most {MAX_RESULTING_WORK_ITEMS} items"
         )));
@@ -1393,10 +1420,55 @@ fn validate_answer_command(command: &DecisionAnswerCommand) -> Result<()> {
             "output work item titles must not be empty".into(),
         ));
     }
-    let has_output = !command.work_items.is_empty() || !command.discovery_references.is_empty();
+    let has_output = !command.work_items.is_empty()
+        || !command.discovery_references.is_empty()
+        || !command.discovery_operations.is_empty();
     if (command.action == DecisionAnswerAction::None) == has_output {
         return Err(Error::InvalidRequest(
             "none action requires no outputs, and other actions require an output".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_discovery_operation_scope(
+    operations: &[crate::store::DiscoveryBatchOperation],
+    org_id: Uuid,
+    project_id: Uuid,
+) -> Result<()> {
+    use crate::store::DiscoveryBatchOperation as Operation;
+    let belongs_to_scope = operations.iter().all(|operation| match operation {
+        Operation::CreatePersona(persona) => persona.org_id == org_id,
+        Operation::UpdatePersona { org_id: target, .. }
+        | Operation::ArchivePersona { org_id: target, .. } => *target == org_id,
+        Operation::AttachPersona {
+            project_id: target, ..
+        }
+        | Operation::DetachPersona {
+            project_id: target, ..
+        }
+        | Operation::CreateStory {
+            project_id: target, ..
+        }
+        | Operation::UpdateStory {
+            project_id: target, ..
+        }
+        | Operation::ArchiveStory {
+            project_id: target, ..
+        }
+        | Operation::CreateJob {
+            project_id: target, ..
+        }
+        | Operation::UpdateJob {
+            project_id: target, ..
+        }
+        | Operation::ArchiveJob {
+            project_id: target, ..
+        } => *target == project_id,
+    });
+    if !belongs_to_scope {
+        return Err(Error::InvalidRequest(
+            "discovery operations must belong to the decision organization and project".into(),
         ));
     }
     Ok(())
@@ -3231,6 +3303,7 @@ mod tests {
                 kind: crate::domain::DiscoveryEntityKind::Job,
                 id: foreign_job,
             }],
+            discovery_operations: Vec::new(),
         };
         let error = fixture
             .store
@@ -3329,6 +3402,7 @@ mod tests {
                 normalized_input: serde_json::Value::Null,
                 work_items: Vec::new(),
                 discovery_references: vec![reference],
+                discovery_operations: Vec::new(),
             };
             let error = fixture
                 .store
@@ -3380,6 +3454,7 @@ mod tests {
                 kind: crate::domain::DiscoveryEntityKind::Persona,
                 id: persona_id,
             }],
+            discovery_operations: Vec::new(),
         };
 
         let error = fixture
@@ -3394,6 +3469,198 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, Error::InvalidRequest(_)), "{error:?}");
+        let history = fixture
+            .store
+            .decision_history(fixture.org, &fixture.subject, decision.decision.id)
+            .await
+            .unwrap();
+        assert_eq!(history.decision.answer_state, "open");
+        assert!(history.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn answer_applies_typed_discovery_batch_atomically_and_records_created_ids() {
+        let fixture = fixture().await;
+        let decision = fixture
+            .store
+            .file_decision(&draft(&fixture, "scenario:answer-discovery"))
+            .await
+            .unwrap();
+        let persona_id = Uuid::new_v4();
+        let operations = vec![
+            crate::store::DiscoveryBatchOperation::CreatePersona(crate::domain::Persona {
+                id: persona_id,
+                org_id: fixture.org,
+                name: "Researcher".into(),
+                role: "Learns quickly".into(),
+                goals: vec![],
+                pains: vec![],
+                constraints: vec![],
+                version: 1,
+                origin: crate::domain::Origin::Human,
+                created_by: "spoofed".into(),
+                updated_by: "spoofed".into(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                archived_at: None,
+            }),
+            crate::store::DiscoveryBatchOperation::AttachPersona {
+                project_id: fixture.project,
+                persona_id,
+                version: None,
+            },
+            crate::store::DiscoveryBatchOperation::CreateStory {
+                project_id: fixture.project,
+                content: crate::domain::UserStoryContent {
+                    persona_id,
+                    title: "Find a plan".into(),
+                    as_a: "researcher".into(),
+                    i_want: "a clear plan".into(),
+                    so_that: "I can act".into(),
+                    acceptance_criteria: vec!["plan is visible".into()],
+                    priority: crate::domain::Priority::Should,
+                },
+                created_by: "spoofed".into(),
+            },
+            crate::store::DiscoveryBatchOperation::CreateJob {
+                project_id: fixture.project,
+                content: crate::domain::JobContent {
+                    persona_id: Some(persona_id),
+                    situation: "planning".into(),
+                    motivation: "make progress".into(),
+                    outcome: "a selected plan".into(),
+                    workaround: None,
+                },
+                created_by: "spoofed".into(),
+            },
+        ];
+        let command = crate::domain::DecisionAnswerCommand::discovery("Product fact", operations);
+        let result = fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                decision.decision.id,
+                &command,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.event.subject, fixture.subject);
+        assert_eq!(result.event.produced.len(), 3);
+        assert_eq!(
+            result.event.produced[0],
+            crate::domain::DecisionProducedReference::DiscoveryEntity {
+                kind: crate::domain::DiscoveryEntityKind::Persona,
+                id: persona_id,
+            }
+        );
+        assert!(matches!(
+            result.event.produced[1],
+            crate::domain::DecisionProducedReference::DiscoveryEntity {
+                kind: crate::domain::DiscoveryEntityKind::Story,
+                ..
+            }
+        ));
+        assert!(matches!(
+            result.event.produced[2],
+            crate::domain::DecisionProducedReference::DiscoveryEntity {
+                kind: crate::domain::DiscoveryEntityKind::Job,
+                ..
+            }
+        ));
+        let persona = fixture
+            .store
+            .get_persona(fixture.org, persona_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persona.created_by, fixture.subject);
+        assert_eq!(persona.updated_by, fixture.subject);
+        assert_eq!(persona.archived_at, None);
+        let actors: Vec<String> = sqlx::query_scalar(
+            "SELECT created_by FROM user_stories WHERE project_id=$1 UNION ALL SELECT created_by FROM jobs WHERE project_id=$1",
+        )
+        .bind(fixture.project)
+        .fetch_all(&fixture.store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            actors,
+            vec![fixture.subject.clone(), fixture.subject.clone()]
+        );
+        let retry = fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                decision.decision.id,
+                &command,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.event.id, result.event.id);
+        assert_eq!(retry.event.produced, result.event.produced);
+        let approvals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM discovery_revisions WHERE project_id=$1 AND approved_at IS NOT NULL")
+            .bind(fixture.project).fetch_one(&fixture.store.pool).await.unwrap();
+        assert_eq!(approvals, 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_answer_discovery_batch_rolls_back_rows_and_answer_event() {
+        let fixture = fixture().await;
+        let decision = fixture
+            .store
+            .file_decision(&draft(&fixture, "scenario:invalid-answer-discovery"))
+            .await
+            .unwrap();
+        let persona_id = Uuid::new_v4();
+        let operations = vec![
+            crate::store::DiscoveryBatchOperation::CreatePersona(crate::domain::Persona {
+                id: persona_id,
+                org_id: fixture.org,
+                name: "Researcher".into(),
+                role: "Role".into(),
+                goals: vec![],
+                pains: vec![],
+                constraints: vec![],
+                version: 1,
+                origin: crate::domain::Origin::Human,
+                created_by: fixture.subject.clone(),
+                updated_by: fixture.subject.clone(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                archived_at: None,
+            }),
+            crate::store::DiscoveryBatchOperation::AttachPersona {
+                project_id: fixture.project,
+                persona_id: Uuid::new_v4(),
+                version: None,
+            },
+        ];
+        let command = crate::domain::DecisionAnswerCommand::discovery("Product fact", operations);
+        let error = fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                decision.decision.id,
+                &command,
+                Utc::now(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::DiscoveryBatchOperation { .. }),
+            "{error:?}"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM personas WHERE id=$1")
+            .bind(persona_id)
+            .fetch_one(&fixture.store.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
         let history = fixture
             .store
             .decision_history(fixture.org, &fixture.subject, decision.decision.id)

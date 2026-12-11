@@ -218,6 +218,13 @@ approves the working set in the console through
 not an MCP tool, so an assistant cannot approve its own changes. Discovery shows
 the current roster, stories, jobs, and approval state.
 
+A decision answer may also carry typed persona, story, or job operations. Those
+operations use the same atomic discovery batch validation and record the
+authenticated answer subject as the actor. Applying them updates the working
+set only; it does not approve a discovery revision. A member must still use
+`POST /api/projects/:id/discovery/revisions` to approve the resulting product
+intent.
+
 Discovery limits are configured at startup. `WORKBENCH_MAX_PERSONAS_PER_ORG`
 defaults to `50`, `WORKBENCH_MAX_STORIES_PER_PROJECT` to `100`, and
 `WORKBENCH_MAX_JOBS_PER_PROJECT` to `40`. Each value must be a positive
