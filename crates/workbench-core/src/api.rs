@@ -2938,6 +2938,7 @@ mod tests {
                     "intake_profile_id",
                     "created_at",
                     "expires_at",
+                    "link_status",
                 ],
                 "get_customer_intake" => vec![
                     "id",
