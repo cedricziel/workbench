@@ -2695,7 +2695,16 @@ mod tests {
                     method,
                     "GET" | "POST" | "PATCH" | "PUT" | "DELETE"
                 ));
-                assert!(path.starts_with("/api/"));
+                if matches!(
+                    operation.id,
+                    "read_public_customer_sheet"
+                        | "answer_public_customer_decision"
+                        | "submit_public_customer_intake"
+                ) {
+                    assert!(path.starts_with("/customer/sheets/"));
+                } else {
+                    assert!(path.starts_with("/api/"));
+                }
                 assert!(!operation.success_statuses.is_empty());
                 assert!(operation
                     .success_statuses
