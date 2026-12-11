@@ -1196,6 +1196,8 @@ pub enum DecisionKind {
     DefaultApplied,
     SpecMismatch,
     SpecConflict,
+    CustomerQuestion,
+    DataGap,
 }
 
 impl DecisionKind {
@@ -1206,6 +1208,8 @@ impl DecisionKind {
             Self::DefaultApplied => "default-applied",
             Self::SpecMismatch => "spec-mismatch",
             Self::SpecConflict => "spec-conflict",
+            Self::CustomerQuestion => "customer-question",
+            Self::DataGap => "data-gap",
         }
     }
 
@@ -1216,6 +1220,8 @@ impl DecisionKind {
             "default-applied" => Self::DefaultApplied,
             "spec-mismatch" => Self::SpecMismatch,
             "spec-conflict" => Self::SpecConflict,
+            "customer-question" => Self::CustomerQuestion,
+            "data-gap" => Self::DataGap,
             _ => return None,
         })
     }
@@ -1225,7 +1231,7 @@ impl DecisionKind {
 #[serde(rename_all = "kebab-case")]
 pub enum DecisionAudience {
     Member,
-    EndCustomer,
+    Customer,
     Operator,
 }
 
@@ -1233,7 +1239,7 @@ impl DecisionAudience {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Member => "member",
-            Self::EndCustomer => "end-customer",
+            Self::Customer => "customer",
             Self::Operator => "operator",
         }
     }
@@ -1460,6 +1466,7 @@ fn validate_agent_entry(entry: AgentEntryValidation<'_>) -> crate::Result<()> {
         DecisionKind::WordingDrift | DecisionKind::SpecMismatch | DecisionKind::SpecConflict => {
             true
         }
+        DecisionKind::CustomerQuestion | DecisionKind::DataGap => false,
     };
     if question.trim().is_empty()
         || question.len() > MAX_DECISION_QUESTION_LENGTH
@@ -1539,6 +1546,15 @@ pub struct DecisionAnswerCommand {
     pub work_items: Vec<DecisionWorkItemDraft>,
     pub discovery_references: Vec<DecisionProducedReference>,
     pub discovery_operations: Vec<DiscoveryBatchOperation>,
+    #[serde(default)]
+    pub actor_context: Option<DecisionAnswerActorContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionAnswerActorContext {
+    pub contact_id: Uuid,
+    pub sheet_id: Uuid,
 }
 
 impl DecisionAnswerCommand {
@@ -1557,6 +1573,7 @@ impl DecisionAnswerCommand {
             work_items: work_items.to_vec(),
             discovery_references: Vec::new(),
             discovery_operations: Vec::new(),
+            actor_context: None,
         }
     }
 
@@ -1583,6 +1600,7 @@ impl DecisionAnswerCommand {
             work_items: Vec::new(),
             discovery_references: Vec::new(),
             discovery_operations,
+            actor_context: None,
         }
     }
 }
@@ -1595,6 +1613,8 @@ pub struct DecisionAnswerEvent {
     pub project_id: ProjectId,
     pub decision_id: WorkItemId,
     pub subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_context: Option<DecisionAnswerActorContext>,
     pub answer: String,
     pub action: DecisionAnswerAction,
     pub normalized_input: serde_json::Value,
@@ -1645,7 +1665,7 @@ pub fn decision_dedupe_key(
     )
 }
 
-pub const AGENT_RESULT_CONTRACT: &str = r#"Return a JSON object with required `decisions` and `spec_mismatches` arrays, including empty arrays when there are no entries. Each decision has `kind` (`direction`, `wording-drift`, or `default-applied`), `question`, non-empty `evidence` (objects with `source`, `detail`, optional `location`), `options` (objects with unique `value` and `label`), optional `default_applied` (required for `default-applied` and selected from `options`), `blocking` (`blocks-work`, `blocks-release`, or `informational`), and `audience` (`member`, `end-customer`, or `operator`). A `direction` decision requires at least one option. Each spec mismatch has `question`, non-empty `evidence`, `blocking` (`blocks-work`, `blocks-release`, or `informational`), `audience`, and optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Both entry types may include optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Do not include answer fields or unlisted fields."#;
+pub const AGENT_RESULT_CONTRACT: &str = r#"Return a JSON object with required `decisions` and `spec_mismatches` arrays, including empty arrays when there are no entries. Each decision has `kind` (`direction`, `wording-drift`, or `default-applied`), `question`, non-empty `evidence` (objects with `source`, `detail`, optional `location`), `options` (objects with unique `value` and `label`), optional `default_applied` (required for `default-applied` and selected from `options`), `blocking` (`blocks-work`, `blocks-release`, or `informational`), and `audience` (`member`, `customer`, or `operator`). A `direction` decision requires at least one option. Each spec mismatch has `question`, non-empty `evidence`, `blocking` (`blocks-work`, `blocks-release`, or `informational`), `audience`, and optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Both entry types may include optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Do not include answer fields or unlisted fields."#;
 
 /// Output of the agent stage: a directory plus the manifest it wrote.
 #[derive(Debug, Clone)]
@@ -3237,6 +3257,11 @@ mod tenancy_domain_tests {
             DecisionKind::parse("spec-conflict"),
             Some(DecisionKind::SpecConflict)
         );
+        assert_eq!(
+            DecisionKind::parse("customer-question"),
+            Some(DecisionKind::CustomerQuestion)
+        );
+        assert_eq!(DecisionKind::parse("data-gap"), Some(DecisionKind::DataGap));
         assert_eq!(DecisionKind::parse("unknown"), None);
     }
 

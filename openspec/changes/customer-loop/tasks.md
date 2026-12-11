@@ -4,11 +4,11 @@ Implement each numbered group as one reviewable PR with fewer than 500 changed l
 
 ## 1. Store and persistence (PR 1)
 
-- [ ] 1.1 Add store tests for project-scoped contacts, immutable sheet snapshots, link expiry and revocation, per-link rate limits, and intake summary retention; verify they fail before implementation.
-- [ ] 1.2 Add fresh-schema records and Store methods for contacts, sheets, signed-link digests, intake profiles, and intake summaries; verify schema initialization and project/org isolation on a fresh database.
-- [ ] 1.3 Add the canonical `customer` audience and `customer-question` and `data-gap` decision kinds; verify invalid audience and kind values fail validation and no `end-customer` alias remains.
-- [ ] 1.4 Extend the answer event actor context for external sheet attribution without changing the `decision-propagation` answer action or produced-reference contract; verify member and customer events share one decision history and repeated answers remain atomic.
-- [ ] 1.5 Add the Store transaction that files missing-field decisions with existing project/kind/subject deduplication; verify repeated intake does not create duplicate open gaps.
+- [x] 1.1 Add store tests for project-scoped contacts, immutable sheet snapshots, link expiry and revocation, per-link rate limits, and intake summary retention; verify they fail before implementation.
+- [x] 1.2 Add fresh-schema records and Store methods for contacts, sheets, signed-link digests, intake profiles, and intake summaries; verify schema initialization and project/org isolation on a fresh database.
+- [x] 1.3 Add the canonical `customer` audience and `customer-question` and `data-gap` decision kinds; verify invalid audience and kind values fail validation and no `end-customer` alias remains.
+- [x] 1.4 Extend the answer event actor context for external sheet attribution without changing the `decision-propagation` answer action or produced-reference contract; verify member and customer events share one decision history and repeated answers remain atomic.
+- [x] 1.5 Add the Store transaction that files missing-field decisions with existing project/kind/subject deduplication; verify repeated intake does not create duplicate open gaps.
 
 ## 2. Factory and deterministic adapters (PR 2)
 

@@ -22,11 +22,16 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod customer;
 mod decisions;
 mod discovery;
 mod tenancy;
 mod usage;
 pub use crate::domain::DecisionAnswerEvent;
+pub use customer::{
+    CustomerContact, CustomerDataGapDraft, CustomerIntakeProfile, CustomerIntakeResult,
+    CustomerIntakeSubmission, CustomerSheet, CustomerSheetDecision, CustomerSheetLinkLookup,
+};
 pub use decisions::{
     AnsweredSinceLastLook, DecisionAffectedWorkItem, DecisionAnswerResult, DecisionDetail,
     DecisionDraft, DecisionEvidenceDetail, DecisionGate, DecisionHistory, DecisionInbox,
@@ -41,7 +46,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 18;
+const SCHEMA_VERSION: i32 = 21;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -152,7 +157,7 @@ CREATE TABLE IF NOT EXISTS work_items (
   options        jsonb,
   default_applied text,
   blocking       text,
-  audience       text CHECK (audience IN ('member', 'end-customer', 'operator')),
+  audience       text CHECK (audience IN ('member', 'customer', 'operator')),
   answer_state   text CHECK (answer_state IN ('open', 'answered')),
   answer         text,
   answered_by    text,
@@ -197,7 +202,10 @@ ALTER TABLE work_items
 ALTER TABLE work_items DROP CONSTRAINT IF EXISTS work_items_decision_kind_check;
 ALTER TABLE work_items ADD CONSTRAINT work_items_decision_kind_check
   CHECK (decision_kind IS NULL OR decision_kind IN
-    ('direction', 'wording-drift', 'default-applied', 'spec-mismatch', 'spec-conflict'));
+    ('direction', 'wording-drift', 'default-applied', 'spec-mismatch', 'spec-conflict', 'customer-question', 'data-gap'));
+ALTER TABLE work_items DROP CONSTRAINT IF EXISTS work_items_audience_check;
+ALTER TABLE work_items ADD CONSTRAINT work_items_audience_check
+  CHECK (audience IS NULL OR audience IN ('member', 'customer', 'operator'));
 
 DO $$ BEGIN
   IF NOT EXISTS (
@@ -222,6 +230,45 @@ CREATE TABLE IF NOT EXISTS decision_affected_work_items (
   PRIMARY KEY (project_id, decision_id, affected_work_item_id),
   FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id) ON DELETE CASCADE,
   FOREIGN KEY (project_id, affected_work_item_id) REFERENCES work_items(project_id, id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS customer_contacts (
+  id uuid PRIMARY KEY, project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  label text, language_tag text NOT NULL CHECK (length(language_tag) BETWEEN 2 AND 63),
+  created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL, UNIQUE (project_id, id)
+);
+CREATE TABLE IF NOT EXISTS customer_intake_profiles (
+  id uuid PRIMARY KEY, project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  required_fields jsonb NOT NULL CHECK (jsonb_typeof(required_fields)='array'),
+  updated_at timestamptz NOT NULL, UNIQUE (project_id, id), UNIQUE (project_id)
+);
+CREATE TABLE IF NOT EXISTS customer_sheets (
+  id uuid PRIMARY KEY, project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  contact_id uuid NOT NULL, language_tag text NOT NULL, decisions jsonb NOT NULL CHECK (jsonb_typeof(decisions)='array'),
+  intake_profile_id uuid, created_at timestamptz NOT NULL, expires_at timestamptz NOT NULL,
+  UNIQUE (project_id, id),
+  FOREIGN KEY (project_id, contact_id) REFERENCES customer_contacts(project_id, id),
+  FOREIGN KEY (project_id, intake_profile_id) REFERENCES customer_intake_profiles(project_id, id)
+);
+CREATE TABLE IF NOT EXISTS customer_sheet_links (
+  digest text PRIMARY KEY, sheet_id uuid NOT NULL REFERENCES customer_sheets(id) ON DELETE CASCADE,
+  expires_at timestamptz NOT NULL, revoked_at timestamptz,
+  request_times timestamptz[] NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS customer_intake_summaries (
+  id uuid PRIMARY KEY, project_id uuid NOT NULL, sheet_id uuid, profile_id uuid NOT NULL,
+  submitted_at timestamptz NOT NULL, content_digest text NOT NULL, header jsonb NOT NULL,
+  row_count integer NOT NULL CHECK (row_count >= 0),
+  UNIQUE (project_id, id),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id, sheet_id) REFERENCES customer_sheets(project_id, id),
+  FOREIGN KEY (project_id, profile_id) REFERENCES customer_intake_profiles(project_id, id)
+);
+CREATE TABLE IF NOT EXISTS customer_intake_gaps (
+  project_id uuid NOT NULL, intake_id uuid NOT NULL, decision_id uuid NOT NULL, field text NOT NULL,
+  PRIMARY KEY (intake_id, decision_id),
+  FOREIGN KEY (project_id, intake_id) REFERENCES customer_intake_summaries(project_id, id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -340,7 +387,7 @@ CREATE TABLE IF NOT EXISTS decision_evidence (
   seq         bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
   project_id  uuid NOT NULL,
   decision_id uuid NOT NULL,
-  attempt_id  uuid NOT NULL,
+  attempt_id  uuid,
   evidence    jsonb NOT NULL,
   created_at  timestamptz NOT NULL,
   FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id) ON DELETE CASCADE,
@@ -395,6 +442,7 @@ CREATE TABLE IF NOT EXISTS decision_answer_events (
   decision_id uuid NOT NULL,
   subject     text NOT NULL,
   answer      text NOT NULL,
+  actor_context jsonb,
   action      jsonb,
   normalized_input jsonb,
   produced    jsonb,
@@ -415,6 +463,7 @@ ALTER TABLE decision_answer_events
   ADD COLUMN IF NOT EXISTS action jsonb,
   ADD COLUMN IF NOT EXISTS normalized_input jsonb,
   ADD COLUMN IF NOT EXISTS produced jsonb,
+  ADD COLUMN IF NOT EXISTS actor_context jsonb,
   DROP COLUMN IF EXISTS resulting_work_item_ids;
 
 ALTER TABLE decision_answer_events
@@ -925,6 +974,83 @@ async fn lock_schema(tx: &mut Transaction<'_, Postgres>) -> std::result::Result<
 
 #[async_trait]
 impl Store for PostgresStore {
+    async fn create_customer_contact(&self, contact: CustomerContact) -> Result<()> {
+        PostgresStore::create_customer_contact(self, contact).await
+    }
+    async fn get_customer_contact(
+        &self,
+        project: ProjectId,
+        id: Uuid,
+    ) -> Result<Option<CustomerContact>> {
+        PostgresStore::get_customer_contact(self, project, id).await
+    }
+    async fn create_customer_sheet(&self, sheet: CustomerSheet) -> Result<()> {
+        PostgresStore::create_customer_sheet(self, sheet).await
+    }
+    async fn get_customer_sheet(
+        &self,
+        project: ProjectId,
+        id: Uuid,
+    ) -> Result<Option<CustomerSheet>> {
+        PostgresStore::get_customer_sheet(self, project, id).await
+    }
+    async fn issue_customer_sheet_link(
+        &self,
+        project: ProjectId,
+        sheet: Uuid,
+        digest: &str,
+        expires: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        PostgresStore::issue_customer_sheet_link(self, project, sheet, digest, expires, now).await
+    }
+    async fn customer_sheet_for_link(
+        &self,
+        digest: &str,
+        now: DateTime<Utc>,
+    ) -> Result<CustomerSheetLinkLookup> {
+        PostgresStore::customer_sheet_for_link(self, digest, now).await
+    }
+    async fn answer_customer_decision(
+        &self,
+        digest: &str,
+        decision_id: Uuid,
+        answer: &str,
+    ) -> Result<decisions::DecisionAnswerResult> {
+        PostgresStore::answer_customer_decision(self, digest, decision_id, answer).await
+    }
+    async fn revoke_customer_sheet_link(
+        &self,
+        project: ProjectId,
+        sheet: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        PostgresStore::revoke_customer_sheet_link(self, project, sheet, now).await
+    }
+    async fn put_customer_intake_profile(&self, profile: CustomerIntakeProfile) -> Result<()> {
+        PostgresStore::put_customer_intake_profile(self, profile).await
+    }
+    async fn get_customer_intake_profile(
+        &self,
+        project: ProjectId,
+    ) -> Result<Option<CustomerIntakeProfile>> {
+        PostgresStore::get_customer_intake_profile(self, project).await
+    }
+    async fn file_customer_intake(
+        &self,
+        intake: &CustomerIntakeSubmission,
+        stage: Uuid,
+        gaps: &[CustomerDataGapDraft],
+    ) -> Result<CustomerIntakeResult> {
+        PostgresStore::file_customer_intake(self, intake, stage, gaps).await
+    }
+    async fn get_customer_intake_summary(
+        &self,
+        project: ProjectId,
+        id: Uuid,
+    ) -> Result<Option<CustomerIntakeResult>> {
+        PostgresStore::get_customer_intake_summary(self, project, id).await
+    }
     async fn create_org(
         &self,
         name: Option<&str>,
@@ -3392,6 +3518,373 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn customer_sheets_keep_project_scope_snapshot_links_and_limits() {
+        let (_db, store) = store().await;
+        let project = new_project("customer-one");
+        let other = new_project("customer-two");
+        store.insert_project(project.clone()).await.unwrap();
+        store.insert_project(other.clone()).await.unwrap();
+        let now = crate::domain::now();
+        let contact = CustomerContact {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            label: Some("Acme".into()),
+            language_tag: "de".into(),
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .create_customer_contact(contact.clone())
+            .await
+            .unwrap();
+        assert!(store
+            .get_customer_contact(other.id, contact.id)
+            .await
+            .unwrap()
+            .is_none());
+
+        let stage_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM board_stages WHERE project_id=$1 ORDER BY position LIMIT 1",
+        )
+        .bind(project.id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        let decision_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO work_items (id,project_id,board_stage_id,title,kind,position,decision_kind,question,options,blocking,audience,answer_state,dedupe_key,created_at,updated_at) VALUES ($1,$2,$3,'Question','decision',0,'customer-question','Source question','[]','informational','customer','open','question',now(),now())")
+            .bind(decision_id)
+            .bind(project.id)
+            .bind(stage_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let sheet = CustomerSheet {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            contact_id: contact.id,
+            language_tag: contact.language_tag.clone(),
+            decisions: vec![CustomerSheetDecision {
+                decision_id,
+                question: "Captured question".into(),
+                options: vec![crate::domain::DecisionOption {
+                    value: "yes".into(),
+                    label: "Yes".into(),
+                }],
+                default_applied: None,
+            }],
+            intake_profile_id: None,
+            created_at: now,
+            expires_at: now + chrono::Duration::days(7),
+        };
+        store.create_customer_sheet(sheet.clone()).await.unwrap();
+        assert!(store
+            .get_customer_sheet(other.id, sheet.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!store
+            .revoke_customer_sheet_link(other.id, sheet.id, now)
+            .await
+            .unwrap());
+        assert!(matches!(
+            store
+                .issue_customer_sheet_link(
+                    other.id,
+                    sheet.id,
+                    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    sheet.expires_at,
+                    now
+                )
+                .await,
+            Err(Error::WorkItemNotFound(_))
+        ));
+        sqlx::query("UPDATE work_items SET question='Changed source' WHERE id=$1")
+            .bind(decision_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        store
+            .issue_customer_sheet_link(project.id, sheet.id, digest, sheet.expires_at, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_customer_sheet(project.id, sheet.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .decisions[0]
+                .question,
+            "Source question"
+        );
+        let answer = store
+            .answer_customer_decision(digest, decision_id, "yes")
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.event.actor_context.as_ref().unwrap().contact_id,
+            contact.id
+        );
+        assert_eq!(
+            answer.event.actor_context.as_ref().unwrap().sheet_id,
+            sheet.id
+        );
+        assert!(matches!(
+            store
+                .answer_customer_decision(digest, decision_id, "again")
+                .await,
+            Err(Error::Conflict(_))
+        ));
+        let event_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM decision_answer_events WHERE decision_id=$1")
+                .bind(decision_id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(event_count, 1);
+        sqlx::query("INSERT INTO memberships (org_id,subject,username,role,created_at) VALUES ($1,'customer-history-member','member','member',$2)")
+            .bind(project.org_id).bind(now).execute(&store.pool).await.unwrap();
+        sqlx::query("UPDATE work_items SET answer_state='open',answer=NULL,answered_by=NULL,answered_at=NULL,audience='member' WHERE id=$1")
+            .bind(decision_id).execute(&store.pool).await.unwrap();
+        store
+            .answer_decision(
+                project.org_id,
+                "customer-history-member",
+                decision_id,
+                &crate::domain::DecisionAnswerCommand::no_action("member answer"),
+                now,
+            )
+            .await
+            .unwrap();
+        let history = store
+            .decision_history(project.org_id, "customer-history-member", decision_id)
+            .await
+            .unwrap();
+        assert_eq!(history.events.len(), 2);
+        assert!(history.events[0].actor_context.is_some());
+        assert!(history.events[1].actor_context.is_none());
+        for _ in 0..60 {
+            assert!(matches!(
+                store.customer_sheet_for_link(digest, now).await.unwrap(),
+                CustomerSheetLinkLookup::Found(_)
+            ));
+        }
+        assert!(matches!(
+            store.customer_sheet_for_link(digest, now).await.unwrap(),
+            CustomerSheetLinkLookup::RateLimited { retry_after: _ }
+        ));
+        assert!(matches!(
+            store
+                .customer_sheet_for_link(digest, sheet.expires_at)
+                .await
+                .unwrap(),
+            CustomerSheetLinkLookup::NotFound
+        ));
+        let revoked_digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        store
+            .issue_customer_sheet_link(project.id, sheet.id, revoked_digest, sheet.expires_at, now)
+            .await
+            .unwrap();
+        store
+            .revoke_customer_sheet_link(project.id, sheet.id, now)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .customer_sheet_for_link(revoked_digest, now + chrono::Duration::seconds(1))
+                .await
+                .unwrap(),
+            CustomerSheetLinkLookup::NotFound
+        ));
+        let soft_deleted_digest =
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        store
+            .issue_customer_sheet_link(
+                project.id,
+                sheet.id,
+                soft_deleted_digest,
+                sheet.expires_at,
+                now,
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE projects SET deleted_at=$2 WHERE id=$1")
+            .bind(project.id)
+            .bind(now)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .customer_sheet_for_link(soft_deleted_digest, now)
+                .await
+                .unwrap(),
+            CustomerSheetLinkLookup::NotFound
+        ));
+        sqlx::query("UPDATE projects SET deleted_at=NULL WHERE id=$1")
+            .bind(project.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE orgs SET deleted_at=$2 WHERE id=$1")
+            .bind(project.org_id)
+            .bind(now)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .customer_sheet_for_link(soft_deleted_digest, now)
+                .await
+                .unwrap(),
+            CustomerSheetLinkLookup::NotFound
+        ));
+    }
+
+    #[tokio::test]
+    async fn customer_intake_retains_summary_and_deduplicates_open_gaps() {
+        let (_db, store) = store().await;
+        let project = new_project("customer-intake");
+        store.insert_project(project.clone()).await.unwrap();
+        let stage_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM board_stages WHERE project_id=$1 ORDER BY position LIMIT 1",
+        )
+        .bind(project.id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        let profile = CustomerIntakeProfile {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            required_fields: vec![" Email ".into(), "name".into()],
+            updated_at: crate::domain::now(),
+        };
+        store
+            .put_customer_intake_profile(profile.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_customer_intake_profile(project.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .required_fields,
+            vec!["email", "name"]
+        );
+        assert!(matches!(
+            store
+                .put_customer_intake_profile(CustomerIntakeProfile {
+                    required_fields: Vec::new(),
+                    ..profile.clone()
+                })
+                .await,
+            Err(Error::InvalidRequest(_))
+        ));
+        let other = new_project("other-profile");
+        store.insert_project(other.clone()).await.unwrap();
+        let other_contact = CustomerContact {
+            id: Uuid::new_v4(),
+            project_id: other.id,
+            label: None,
+            language_tag: "en".into(),
+            created_at: crate::domain::now(),
+            updated_at: crate::domain::now(),
+        };
+        store
+            .create_customer_contact(other_contact.clone())
+            .await
+            .unwrap();
+        let other_stage: Uuid = sqlx::query_scalar(
+            "SELECT id FROM board_stages WHERE project_id=$1 ORDER BY position LIMIT 1",
+        )
+        .bind(other.id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        let other_decision = Uuid::new_v4();
+        sqlx::query("INSERT INTO work_items (id,project_id,board_stage_id,title,kind,position,decision_kind,question,options,blocking,audience,answer_state,dedupe_key,created_at,updated_at) VALUES ($1,$2,$3,'Question','decision',0,'customer-question','Question','[]','informational','customer','open','foreign-question',now(),now())")
+            .bind(other_decision)
+            .bind(other.id)
+            .bind(other_stage)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let foreign_profile_sheet = CustomerSheet {
+            id: Uuid::new_v4(),
+            project_id: other.id,
+            contact_id: other_contact.id,
+            language_tag: "en".into(),
+            decisions: vec![CustomerSheetDecision {
+                decision_id: other_decision,
+                question: "q".into(),
+                options: Vec::new(),
+                default_applied: None,
+            }],
+            intake_profile_id: Some(profile.id),
+            created_at: crate::domain::now(),
+            expires_at: crate::domain::now() + chrono::Duration::days(7),
+        };
+        assert!(store
+            .create_customer_sheet(foreign_profile_sheet)
+            .await
+            .is_err());
+        assert!(store
+            .get_customer_intake_summary(project.id, Uuid::new_v4())
+            .await
+            .unwrap()
+            .is_none());
+        let summary = CustomerIntakeSubmission {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            sheet_id: None,
+            profile_id: profile.id,
+            submitted_at: crate::domain::now(),
+            content_digest: "sha256:digest".into(),
+            header: vec!["email".into()],
+            row_count: 3,
+        };
+        let gaps = [CustomerDataGapDraft {
+            field: "name".into(),
+            question: "Please provide name".into(),
+        }];
+        let first = store
+            .file_customer_intake(&summary, stage_id, &gaps)
+            .await
+            .unwrap();
+        assert!(store
+            .get_customer_intake_summary(other.id, first.submission.id)
+            .await
+            .unwrap()
+            .is_none());
+        let duplicate = CustomerIntakeSubmission {
+            id: Uuid::new_v4(),
+            ..summary.clone()
+        };
+        let second = store
+            .file_customer_intake(&duplicate, stage_id, &gaps)
+            .await
+            .unwrap();
+        assert_eq!(first.decision_ids, second.decision_ids);
+        assert_eq!(
+            store
+                .get_customer_intake_summary(project.id, first.submission.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .submission
+                .content_digest,
+            "sha256:digest"
+        );
+        let file_columns: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_name='customer_intake_summaries' AND column_name IN ('body', 'file_bytes')",
+        ).fetch_one(&store.pool).await.unwrap();
+        assert_eq!(file_columns, 0);
     }
 
     fn new_project(slug: &str) -> Project {

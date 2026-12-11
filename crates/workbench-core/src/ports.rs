@@ -528,6 +528,86 @@ pub trait Repository: Send + Sync {
 /// Persistence boundary for projects and attempts.
 #[async_trait]
 pub trait Store: Send + Sync {
+    async fn create_customer_contact(&self, _: crate::store::CustomerContact) -> Result<()> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn get_customer_contact(
+        &self,
+        _: ProjectId,
+        _: Uuid,
+    ) -> Result<Option<crate::store::CustomerContact>> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn create_customer_sheet(&self, _: crate::store::CustomerSheet) -> Result<()> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn get_customer_sheet(
+        &self,
+        _: ProjectId,
+        _: Uuid,
+    ) -> Result<Option<crate::store::CustomerSheet>> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn issue_customer_sheet_link(
+        &self,
+        _: ProjectId,
+        _: Uuid,
+        _: &str,
+        _: chrono::DateTime<chrono::Utc>,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn customer_sheet_for_link(
+        &self,
+        _: &str,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::store::CustomerSheetLinkLookup> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn answer_customer_decision(
+        &self,
+        _: &str,
+        _: Uuid,
+        _: &str,
+    ) -> Result<crate::store::DecisionAnswerResult> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn revoke_customer_sheet_link(
+        &self,
+        _: ProjectId,
+        _: Uuid,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn put_customer_intake_profile(
+        &self,
+        _: crate::store::CustomerIntakeProfile,
+    ) -> Result<()> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn get_customer_intake_profile(
+        &self,
+        _: ProjectId,
+    ) -> Result<Option<crate::store::CustomerIntakeProfile>> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn file_customer_intake(
+        &self,
+        _: &crate::store::CustomerIntakeSubmission,
+        _: Uuid,
+        _: &[crate::store::CustomerDataGapDraft],
+    ) -> Result<crate::store::CustomerIntakeResult> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn get_customer_intake_summary(
+        &self,
+        _: ProjectId,
+        _: Uuid,
+    ) -> Result<Option<crate::store::CustomerIntakeResult>> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
     /// Creates an org and its first owner membership atomically.
     async fn create_org(
         &self,

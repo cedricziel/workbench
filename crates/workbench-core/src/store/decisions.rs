@@ -105,7 +105,7 @@ pub struct DecisionDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionEvidenceDetail {
-    pub attempt_id: Uuid,
+    pub attempt_id: Option<Uuid>,
     pub evidence: Value,
     pub created_at: DateTime<Utc>,
 }
@@ -262,9 +262,12 @@ impl PostgresStore {
             .map_err(db_err)?;
             let mut source_attempt_ids: Vec<Uuid> = Vec::new();
             for evidence_row in &evidence_rows {
-                let attempt_id = evidence_row.try_get("attempt_id").map_err(db_err)?;
-                if !source_attempt_ids.contains(&attempt_id) {
-                    source_attempt_ids.push(attempt_id);
+                let attempt_id: Option<Uuid> =
+                    evidence_row.try_get("attempt_id").map_err(db_err)?;
+                if let Some(attempt_id) = attempt_id {
+                    if !source_attempt_ids.contains(&attempt_id) {
+                        source_attempt_ids.push(attempt_id);
+                    }
                 }
             }
             items.push(DecisionInboxItem {
@@ -392,153 +395,7 @@ impl PostgresStore {
             return Ok(Vec::new());
         }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let mut results = Vec::with_capacity(drafts.len());
-        for draft in drafts {
-            let project_exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM projects WHERE id=$1 AND deleted_at IS NULL)",
-            )
-            .bind(draft.project_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            if !project_exists {
-                return Err(Error::ProjectNotFound(draft.project_id));
-            }
-            let suppressed = sqlx::query(
-                "SELECT wi.id, wi.project_id, wi.question, wi.decision_kind,
-                        wi.answer_state, wi.created_at, wi.updated_at
-                 FROM work_items wi
-                 WHERE wi.project_id=$1 AND wi.kind='decision'
-                   AND wi.decision_kind='spec-conflict'
-                   AND wi.decision_kind=$2 AND wi.dedupe_key=$3
-                   AND wi.answer_state='answered'
-                   AND EXISTS (
-                     SELECT 1 FROM decision_answer_events event
-                     WHERE event.project_id=wi.project_id AND event.decision_id=wi.id
-                       AND event.action='\"none\"'::jsonb
-                   )
-                 ORDER BY wi.answered_at DESC, wi.seq DESC LIMIT 1",
-            )
-            .bind(draft.project_id)
-            .bind(&draft.kind)
-            .bind(&draft.dedupe_key)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            if let Some(row) = suppressed {
-                results.push(FileDecisionResult {
-                    decision: map_decision(&row)?,
-                    created: false,
-                });
-                continue;
-            }
-            let stage = sqlx::query(
-                "SELECT auto_start FROM board_stages WHERE id=$1 AND project_id=$2 FOR UPDATE",
-            )
-            .bind(draft.board_stage_id)
-            .bind(draft.project_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?
-            .ok_or(Error::BoardStageNotFound(draft.board_stage_id))?;
-            if stage.try_get::<bool, _>("auto_start").map_err(db_err)? {
-                return Err(Error::Conflict(
-                    "decisions cannot be filed into an auto-start stage".into(),
-                ));
-            }
-            validate_work_item_refs(&mut tx, draft.project_id, &draft.affected_work_item_ids)
-                .await?;
-            let mut item_ids = super::lock_item_ids(&mut tx, draft.board_stage_id).await?;
-            let position = item_ids.len() as i32;
-            let row = sqlx::query(
-                "INSERT INTO work_items
-             (id, project_id, board_stage_id, title, kind, position, decision_kind,
-              question, options, default_applied, blocking, audience, answer_state,
-              dedupe_key, previous_decision_id, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, 'decision', $11, $5, $4, $6, $7, $8, $9,
-                     'open', $10,
-                     (SELECT id FROM work_items
-                      WHERE project_id=$2 AND decision_kind=$5 AND dedupe_key=$10
-                        AND kind='decision' AND answer_state='answered'
-                      ORDER BY answered_at DESC, seq DESC LIMIT 1), now(), now())
-            ON CONFLICT (project_id, decision_kind, dedupe_key)
-               WHERE kind='decision' AND answer_state='open'
-             DO UPDATE SET dedupe_key=EXCLUDED.dedupe_key
-             RETURNING id, project_id, question, decision_kind, answer_state, created_at, updated_at,
-                       (xmax=0) AS created",
-            )
-            .bind(draft.id)
-            .bind(draft.project_id)
-            .bind(draft.board_stage_id)
-            .bind(&draft.question)
-            .bind(&draft.kind)
-            .bind(Json(&draft.options))
-            .bind(&draft.default_applied)
-            .bind(&draft.blocking)
-            .bind(&draft.audience)
-            .bind(&draft.dedupe_key)
-            .bind(position)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(super::constraint_err)?
-            .ok_or(Error::ProjectNotFound(draft.project_id))?;
-            let mut decision = map_decision(&row)?;
-            let created: bool = row.try_get("created").map_err(db_err)?;
-            let repeated_evidence: bool = sqlx::query_scalar(
-                "SELECT COALESCE((
-                   SELECT attempt_id=$2 AND evidence=$3
-                   FROM decision_evidence
-                   WHERE decision_id=$1
-                   ORDER BY seq DESC LIMIT 1
-                 ), false)",
-            )
-            .bind(decision.id)
-            .bind(draft.attempt_id)
-            .bind(Json(&draft.evidence))
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_err)?;
-            if !repeated_evidence {
-                sqlx::query(
-                    "INSERT INTO decision_evidence (project_id, decision_id, attempt_id, evidence, created_at)
-                 VALUES ($1, $2, $3, $4, now())",
-                )
-                .bind(draft.project_id)
-                .bind(decision.id)
-                .bind(draft.attempt_id)
-                .bind(Json(&draft.evidence))
-                .execute(&mut *tx)
-                .await
-                .map_err(super::constraint_err)?;
-                let updated_row = sqlx::query(
-                    "UPDATE work_items SET updated_at=now() WHERE id=$1
-                     RETURNING id, project_id, question, decision_kind, answer_state,
-                               created_at, updated_at",
-                )
-                .bind(decision.id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_err)?;
-                decision = map_decision(&updated_row)?;
-            }
-            for affected_id in &draft.affected_work_item_ids {
-                sqlx::query(
-                    "INSERT INTO decision_affected_work_items (project_id, decision_id, affected_work_item_id)
-                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-                )
-                .bind(draft.project_id)
-                .bind(decision.id)
-                .bind(affected_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(super::constraint_err)?;
-            }
-            if created {
-                item_ids.push(decision.id);
-                super::renumber_items(&mut tx, &item_ids).await?;
-            }
-            results.push(FileDecisionResult { decision, created });
-        }
+        let results = file_decisions_in_tx(&mut tx, drafts).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(results)
     }
@@ -720,6 +577,11 @@ impl PostgresStore {
         command: &DecisionAnswerCommand,
         _at: DateTime<Utc>,
     ) -> Result<DecisionAnswerResult> {
+        if command.actor_context.is_some() {
+            return Err(Error::InvalidRequest(
+                "member answers cannot supply customer sheet attribution".into(),
+            ));
+        }
         let answer = command.answer.as_str();
         if answer.trim().is_empty() || answer.len() > MAX_DECISION_ANSWER_LENGTH {
             return Err(Error::InvalidRequest(format!(
@@ -784,7 +646,7 @@ impl PostgresStore {
             if state == "answered" {
                 let existing = sqlx::query(
                     "SELECT id, org_id, project_id, decision_id, subject, answer,
-                            action, normalized_input, produced, created_at
+                            action, normalized_input, produced, actor_context, created_at
                      FROM decision_answer_events WHERE decision_id=$1 AND subject=$2
                      ORDER BY seq LIMIT 1",
                 )
@@ -798,6 +660,7 @@ impl PostgresStore {
                     if event.answer == command.answer
                         && event.action == command.action
                         && event.normalized_input == command.normalized_input
+                        && event.actor_context == command.actor_context
                         && answer_outputs_match(&mut tx, &event, command).await?
                     {
                         event.supersedes =
@@ -940,6 +803,101 @@ impl PostgresStore {
             project_id,
             supersedes,
             attempt: updated_attempt,
+        })
+    }
+
+    pub async fn answer_customer_decision(
+        &self,
+        digest: &str,
+        decision_id: Uuid,
+        answer: &str,
+    ) -> Result<DecisionAnswerResult> {
+        let command = DecisionAnswerCommand {
+            answer: answer.to_owned(),
+            action: DecisionAnswerAction::None,
+            normalized_input: serde_json::Value::Null,
+            work_items: Vec::new(),
+            discovery_references: Vec::new(),
+            discovery_operations: Vec::new(),
+            actor_context: None,
+        };
+        if answer.trim().is_empty() || answer.len() > MAX_DECISION_ANSWER_LENGTH {
+            return Err(Error::InvalidRequest(format!(
+                "answer must contain between 1 and {MAX_DECISION_ANSWER_LENGTH} bytes"
+            )));
+        }
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT s.project_id, s.id AS sheet_id, s.contact_id, p.org_id,
+                    wi.answer_state, wi.audience, wi.previous_decision_id
+             FROM customer_sheet_links l
+             JOIN customer_sheets s ON s.id=l.sheet_id
+             JOIN projects p ON p.id=s.project_id
+             JOIN orgs o ON o.id=p.org_id
+             JOIN work_items wi ON wi.project_id=s.project_id AND wi.id=$2
+             WHERE l.digest=$1 AND l.revoked_at IS NULL AND l.expires_at>now()
+               AND s.expires_at>now() AND p.deleted_at IS NULL AND o.deleted_at IS NULL
+               AND wi.kind='decision'
+               AND EXISTS (SELECT 1 FROM jsonb_array_elements(s.decisions) d
+                           WHERE d->>'decision_id'=$2::text)
+             FOR UPDATE OF l, wi",
+        )
+        .bind(digest)
+        .bind(decision_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or(Error::WorkItemNotFound(decision_id))?;
+        let project_id: Uuid = row.try_get("project_id").map_err(db_err)?;
+        let org_id: Uuid = row.try_get("org_id").map_err(db_err)?;
+        let sheet_id: Uuid = row.try_get("sheet_id").map_err(db_err)?;
+        let contact_id: Uuid = row.try_get("contact_id").map_err(db_err)?;
+        let state: String = row.try_get("answer_state").map_err(db_err)?;
+        let audience: String = row.try_get("audience").map_err(db_err)?;
+        if state != "open" {
+            return Err(Error::Conflict("decision is already answered".into()));
+        }
+        if audience != "customer" {
+            return Err(Error::Forbidden(
+                "customer sheet cannot answer this decision".into(),
+            ));
+        }
+        let previous_decision_id: Option<Uuid> =
+            row.try_get("previous_decision_id").map_err(db_err)?;
+        validate_answer_command(&command)?;
+        let actor_context = crate::domain::DecisionAnswerActorContext {
+            contact_id,
+            sheet_id,
+        };
+        let external_command = DecisionAnswerCommand {
+            actor_context: Some(actor_context),
+            ..command
+        };
+        let event_id = Uuid::new_v4();
+        let produced = vec![DecisionProducedReference::NoAction];
+        let supersedes = latest_answer_reference(&mut tx, previous_decision_id).await?;
+        let subject = format!("customer-sheet:{sheet_id}:{contact_id}");
+        let event = append_answer(
+            &mut tx,
+            NewAnswerEvent {
+                org_id,
+                project_id,
+                decision_id,
+                subject: &subject,
+                command: &external_command,
+                event_id,
+                produced,
+                supersedes: supersedes.clone(),
+            },
+        )
+        .await?;
+        set_answer(&mut tx, decision_id, project_id, &subject, answer).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(DecisionAnswerResult {
+            event,
+            supersedes,
+            project_id,
+            attempt: None,
         })
     }
 
@@ -1156,7 +1114,7 @@ impl PostgresStore {
         .map_err(db_err)?;
         let mut evidence = Vec::new();
         for row in evidence_rows {
-            let attempt_id = row.try_get("attempt_id").map_err(db_err)?;
+            let attempt_id: Option<Uuid> = row.try_get("attempt_id").map_err(db_err)?;
             let created_at = row.try_get("created_at").map_err(db_err)?;
             let entries = match row.try_get::<Json<Value>, _>("evidence").map_err(db_err)?.0 {
                 Value::Array(entries) => entries,
@@ -1218,7 +1176,7 @@ impl PostgresStore {
         };
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, decision_id, subject, answer,
-                    action, normalized_input, produced, created_at
+                    action, normalized_input, produced, actor_context, created_at
              FROM decision_answer_events WHERE org_id=$1 AND decision_id=$2 ORDER BY seq",
         )
         .bind(org_id)
@@ -1264,17 +1222,176 @@ fn decision_gate_from_row(row: &sqlx::postgres::PgRow) -> Result<Option<Decision
     }
 }
 
+pub(super) async fn file_decisions_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    drafts: &[DecisionDraft],
+) -> Result<Vec<FileDecisionResult>> {
+    for draft in drafts {
+        validate_draft(draft)?;
+    }
+    let mut results = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        let project_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id=$1 AND deleted_at IS NULL)",
+        )
+        .bind(draft.project_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        if !project_exists {
+            return Err(Error::ProjectNotFound(draft.project_id));
+        }
+        let suppressed = sqlx::query(
+            "SELECT wi.id, wi.project_id, wi.question, wi.decision_kind,
+                        wi.answer_state, wi.created_at, wi.updated_at
+                 FROM work_items wi
+                 WHERE wi.project_id=$1 AND wi.kind='decision'
+                   AND wi.decision_kind='spec-conflict'
+                   AND wi.decision_kind=$2 AND wi.dedupe_key=$3
+                   AND wi.answer_state='answered'
+                   AND EXISTS (
+                     SELECT 1 FROM decision_answer_events event
+                     WHERE event.project_id=wi.project_id AND event.decision_id=wi.id
+                       AND event.action='\"none\"'::jsonb
+                   )
+                 ORDER BY wi.answered_at DESC, wi.seq DESC LIMIT 1",
+        )
+        .bind(draft.project_id)
+        .bind(&draft.kind)
+        .bind(&draft.dedupe_key)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        if let Some(row) = suppressed {
+            results.push(FileDecisionResult {
+                decision: map_decision(&row)?,
+                created: false,
+            });
+            continue;
+        }
+        let stage = sqlx::query(
+            "SELECT auto_start FROM board_stages WHERE id=$1 AND project_id=$2 FOR UPDATE",
+        )
+        .bind(draft.board_stage_id)
+        .bind(draft.project_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?
+        .ok_or(Error::BoardStageNotFound(draft.board_stage_id))?;
+        if stage.try_get::<bool, _>("auto_start").map_err(db_err)? {
+            return Err(Error::Conflict(
+                "decisions cannot be filed into an auto-start stage".into(),
+            ));
+        }
+        validate_work_item_refs(tx, draft.project_id, &draft.affected_work_item_ids).await?;
+        let mut item_ids = super::lock_item_ids(tx, draft.board_stage_id).await?;
+        let position = item_ids.len() as i32;
+        let row = sqlx::query(
+                "INSERT INTO work_items
+             (id, project_id, board_stage_id, title, kind, position, decision_kind,
+              question, options, default_applied, blocking, audience, answer_state,
+              dedupe_key, previous_decision_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, 'decision', $11, $5, $4, $6, $7, $8, $9,
+                     'open', $10,
+                     (SELECT id FROM work_items
+                      WHERE project_id=$2 AND decision_kind=$5 AND dedupe_key=$10
+                        AND kind='decision' AND answer_state='answered'
+                      ORDER BY answered_at DESC, seq DESC LIMIT 1), now(), now())
+            ON CONFLICT (project_id, decision_kind, dedupe_key)
+               WHERE kind='decision' AND answer_state='open'
+             DO UPDATE SET dedupe_key=EXCLUDED.dedupe_key
+             RETURNING id, project_id, question, decision_kind, answer_state, created_at, updated_at,
+                       (xmax=0) AS created",
+            )
+            .bind(draft.id)
+            .bind(draft.project_id)
+            .bind(draft.board_stage_id)
+            .bind(&draft.question)
+            .bind(&draft.kind)
+            .bind(Json(&draft.options))
+            .bind(&draft.default_applied)
+            .bind(&draft.blocking)
+            .bind(&draft.audience)
+            .bind(&draft.dedupe_key)
+            .bind(position)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(super::constraint_err)?
+            .ok_or(Error::ProjectNotFound(draft.project_id))?;
+        let mut decision = map_decision(&row)?;
+        let created: bool = row.try_get("created").map_err(db_err)?;
+        let repeated_evidence: bool = sqlx::query_scalar(
+            "SELECT COALESCE((
+                   SELECT attempt_id IS NOT DISTINCT FROM $2 AND evidence=$3
+                   FROM decision_evidence
+                   WHERE decision_id=$1
+                   ORDER BY seq DESC LIMIT 1
+                 ), false)",
+        )
+        .bind(decision.id)
+        .bind((!draft.attempt_id.is_nil()).then_some(draft.attempt_id))
+        .bind(Json(&draft.evidence))
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        if !repeated_evidence {
+            sqlx::query(
+                    "INSERT INTO decision_evidence (project_id, decision_id, attempt_id, evidence, created_at)
+                 VALUES ($1, $2, $3, $4, now())",
+                )
+                .bind(draft.project_id)
+                .bind(decision.id)
+                .bind((!draft.attempt_id.is_nil()).then_some(draft.attempt_id))
+                .bind(Json(&draft.evidence))
+                .execute(&mut **tx)
+                .await
+                .map_err(super::constraint_err)?;
+            let updated_row = sqlx::query(
+                "UPDATE work_items SET updated_at=now() WHERE id=$1
+                     RETURNING id, project_id, question, decision_kind, answer_state,
+                               created_at, updated_at",
+            )
+            .bind(decision.id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            decision = map_decision(&updated_row)?;
+        }
+        for affected_id in &draft.affected_work_item_ids {
+            sqlx::query(
+                    "INSERT INTO decision_affected_work_items (project_id, decision_id, affected_work_item_id)
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                )
+                .bind(draft.project_id)
+                .bind(decision.id)
+                .bind(affected_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(super::constraint_err)?;
+        }
+        if created {
+            item_ids.push(decision.id);
+            super::renumber_items(tx, &item_ids).await?;
+        }
+        results.push(FileDecisionResult { decision, created });
+    }
+    Ok(results)
+}
+
 fn validate_draft(draft: &DecisionDraft) -> Result<()> {
     if !matches!(
         draft.kind.as_str(),
-        "direction" | "wording-drift" | "default-applied" | "spec-mismatch" | "spec-conflict"
+        "direction"
+            | "wording-drift"
+            | "default-applied"
+            | "spec-mismatch"
+            | "spec-conflict"
+            | "customer-question"
+            | "data-gap"
     ) {
         return Err(Error::InvalidRequest("unsupported decision kind".into()));
     }
-    if !matches!(
-        draft.audience.as_str(),
-        "member" | "end-customer" | "operator"
-    ) {
+    if !matches!(draft.audience.as_str(), "member" | "customer" | "operator") {
         return Err(Error::InvalidRequest(
             "unsupported decision audience".into(),
         ));
@@ -1657,10 +1774,10 @@ async fn append_answer(
     let row = sqlx::query(
         "INSERT INTO decision_answer_events
          (id, org_id, project_id, decision_id, subject, answer, action,
-          normalized_input, produced, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+          normalized_input, produced, actor_context, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
          RETURNING id, org_id, project_id, decision_id, subject, answer,
-                   action, normalized_input, produced, created_at",
+                   action, normalized_input, produced, actor_context, created_at",
     )
     .bind(event.event_id)
     .bind(event.org_id)
@@ -1671,6 +1788,7 @@ async fn append_answer(
     .bind(Json(event.command.action))
     .bind(Json(event.command.normalized_input.clone()))
     .bind(Json(event.produced))
+    .bind(event.command.actor_context.as_ref().map(Json))
     .fetch_one(&mut **tx)
     .await
     .map_err(super::constraint_err)?;
@@ -1689,7 +1807,7 @@ async fn latest_answer_reference(
     };
     let row = sqlx::query(
         "SELECT id, org_id, project_id, decision_id, subject, answer,
-                action, normalized_input, produced, created_at
+                action, normalized_input, produced, actor_context, created_at
          FROM decision_answer_events WHERE decision_id=$1 ORDER BY seq DESC LIMIT 1",
     )
     .bind(previous_decision_id)
@@ -1766,12 +1884,17 @@ fn map_event(row: &sqlx::postgres::PgRow) -> Result<DecisionAnswerEvent> {
                     .into(),
             )
         })?;
+    let actor_context = row
+        .try_get::<Option<Json<crate::domain::DecisionAnswerActorContext>>, _>("actor_context")
+        .map_err(db_err)?
+        .map(|value| value.0);
     Ok(DecisionAnswerEvent {
         id: row.try_get("id").map_err(db_err)?,
         org_id: row.try_get("org_id").map_err(db_err)?,
         project_id: row.try_get("project_id").map_err(db_err)?,
         decision_id: row.try_get("decision_id").map_err(db_err)?,
         subject: row.try_get("subject").map_err(db_err)?,
+        actor_context,
         answer: row.try_get("answer").map_err(db_err)?,
         action: action.0,
         normalized_input: normalized_input.0,
@@ -2427,6 +2550,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn customer_decision_values_are_canonical_and_validated() {
+        let fixture = fixture().await;
+        let mut customer = draft(&fixture, "scenario:customer-question");
+        customer.kind = "customer-question".into();
+        customer.audience = "customer".into();
+        customer.dedupe_key = crate::domain::decision_dedupe_key(
+            crate::domain::DecisionKind::CustomerQuestion,
+            Some("customer-question"),
+            None,
+            "",
+        );
+        validate_draft(&customer).unwrap();
+        let mut invalid_kind = customer.clone();
+        invalid_kind.kind = "not-a-kind".into();
+        assert!(matches!(
+            validate_draft(&invalid_kind),
+            Err(Error::InvalidRequest(_))
+        ));
+        let mut legacy_audience = customer;
+        legacy_audience.audience = "end-customer".into();
+        assert!(matches!(
+            validate_draft(&legacy_audience),
+            Err(Error::InvalidRequest(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn filing_deduplicates_and_answer_history_survives_reconnect() {
         let fixture = fixture().await;
         let affected = fixture
@@ -2475,6 +2625,24 @@ mod tests {
         assert_eq!(inbox_item.source_attempt_ids, vec![fixture.attempt]);
         assert_eq!(inbox_item.affected_work_item_ids, vec![affected.id]);
 
+        let mut answer = crate::domain::DecisionAnswerCommand::no_action("Label A");
+        answer.actor_context = Some(crate::domain::DecisionAnswerActorContext {
+            contact_id: Uuid::from_u128(42),
+            sheet_id: Uuid::from_u128(43),
+        });
+        assert!(matches!(
+            fixture
+                .store
+                .answer_decision(
+                    fixture.org,
+                    &fixture.subject,
+                    first.decision.id,
+                    &answer,
+                    Utc::now(),
+                )
+                .await,
+            Err(Error::InvalidRequest(_))
+        ));
         fixture
             .store
             .answer_decision(
@@ -2493,12 +2661,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(history.decision.answer_state, "answered");
+        assert!(history.events[0].actor_context.is_none());
         assert_eq!(history.decision.evidence.len(), 1);
         assert!(history
             .decision
             .evidence
             .iter()
-            .all(|evidence| evidence.attempt_id == fixture.attempt));
+            .all(|evidence| evidence.attempt_id == Some(fixture.attempt)));
         assert_eq!(
             history.decision.affected_work_items,
             vec![DecisionAffectedWorkItem {
@@ -2882,8 +3051,8 @@ mod tests {
     #[tokio::test]
     async fn answer_rejects_empty_answers_and_non_member_or_answered_records() {
         let fixture = fixture().await;
-        let mut end_customer = draft(&fixture, "scenario:end-customer");
-        end_customer.audience = "end-customer".into();
+        let mut end_customer = draft(&fixture, "scenario:customer");
+        end_customer.audience = "customer".into();
         let end_customer = fixture.store.file_decision(&end_customer).await.unwrap();
         let mut operator = draft(&fixture, "scenario:operator");
         operator.audience = "operator".into();
@@ -3284,7 +3453,7 @@ mod tests {
             .unwrap();
         let inaccessible = Uuid::new_v4();
         let mut end_customer = draft(&fixture, "scenario:bulk-audience");
-        end_customer.audience = "end-customer".into();
+        end_customer.audience = "customer".into();
         let end_customer = fixture.store.file_decision(&end_customer).await.unwrap();
         let answered = fixture
             .store
@@ -3482,6 +3651,7 @@ mod tests {
                 id: foreign_job,
             }],
             discovery_operations: Vec::new(),
+            actor_context: None,
         };
         let error = fixture
             .store
@@ -3581,6 +3751,7 @@ mod tests {
                 work_items: Vec::new(),
                 discovery_references: vec![reference],
                 discovery_operations: Vec::new(),
+                actor_context: None,
             };
             let error = fixture
                 .store
@@ -3633,6 +3804,7 @@ mod tests {
                 id: persona_id,
             }],
             discovery_operations: Vec::new(),
+            actor_context: None,
         };
 
         let error = fixture
