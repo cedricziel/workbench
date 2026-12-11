@@ -22,8 +22,8 @@ Implement each numbered group as one reviewable PR with fewer than 500 changed l
 
 - [x] 3.1 Add protected HTTP routes for contacts, sheets, link replacement and revocation, intake profiles, and intake results; verify OpenAPI schemas, actor checks, foreign-project `404` behavior, and that link tokens appear only in create or replacement responses.
 - [x] 3.2 Add the public sheet read, answer, and CSV intake routes; verify valid links reach only their captured sheet, invalid links return `404`, rate limits return `429`, and customer answers do not change gate behavior.
-- [x] 3.3 Add authenticated MCP reads for sheet and intake status through the shared operation registry; verify exact tool inventory and that responses contain no link token, answer write, or uploaded file content.
-- [x] 3.4 Add HTTP/MCP contract tests for OIDC mode and customer-link scope; verify only the three customer paths bypass person-session authentication and each uses Factory.
+- [x] 3.3 Add authenticated MCP reads for sheet and intake status through the shared operation registry; verify exact tool inventory, project scoping, and that read responses omit link tokens and uploaded file content.
+- [x] 3.4 Add HTTP/MCP contract tests for OIDC mode and customer-link scope; verify only the three customer paths bypass person-session authentication and MCP rejects customer-link tokens.
 
 ## 4. Console (PR 4)
 

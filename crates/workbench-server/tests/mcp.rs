@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tower::ServiceExt;
 
-use common::test_server;
+use common::{customer_server, test_server};
 use rmcp::ServerHandler;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
@@ -16,6 +16,86 @@ use workbench_core::{api, Attempt, Counts, PostgresStore, Stage, Store};
 use workbench_server::build_info::BuildInfo;
 use workbench_server::mcp::{Toolset, WorkbenchHandler};
 use workbench_server::Server;
+
+async fn customer_read_fixtures(
+    server: &Server,
+    db: &workbench_core::test_support::TestDatabase,
+    owner: &str,
+) -> (Uuid, Uuid, String, Uuid) {
+    let org = server
+        .factory
+        .create_org(Some("Customer Org"), owner, owner)
+        .await
+        .unwrap();
+    let project = server
+        .factory
+        .create_project(org.id, owner, Some("Customer Project"))
+        .await
+        .unwrap();
+    let contact = server
+        .factory
+        .create_customer_contact(project.id, Some("Customer".into()), Some("en"))
+        .await
+        .unwrap();
+    let stage = server
+        .factory
+        .list_stages(project.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|stage| !stage.auto_start)
+        .unwrap();
+    let attempt = Attempt::new(&project, "Customer read fixture");
+    let attempt_id = attempt.id;
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    store.insert_attempt(attempt).await.unwrap();
+    let decision_id = Uuid::new_v4();
+    store
+        .file_decision(&DecisionDraft {
+            id: decision_id,
+            project_id: project.id,
+            board_stage_id: stage.id,
+            question: "Share this detail?".into(),
+            kind: "customer-question".into(),
+            evidence: json!({"summary": "customer-facing fixture"}),
+            attempt_id,
+            options: Vec::new(),
+            default_applied: None,
+            blocking: "informational".into(),
+            audience: "customer".into(),
+            dedupe_key: format!("question:customer-question:{}", "a".repeat(64)),
+            affected_work_item_ids: Vec::new(),
+            created_at: workbench_core::domain::now(),
+        })
+        .await
+        .unwrap();
+    let (sheet, token) = server
+        .factory
+        .create_customer_sheet(project.id, contact.id, &[decision_id], None)
+        .await
+        .unwrap();
+    let profile = server
+        .factory
+        .set_customer_intake_profile(project.id, vec!["email".into()])
+        .await
+        .unwrap();
+    let intake_id = Uuid::new_v4();
+    let intake = workbench_core::store::CustomerIntakeSubmission {
+        id: intake_id,
+        project_id: project.id,
+        sheet_id: Some(sheet.id),
+        profile_id: profile.id,
+        submitted_at: workbench_core::domain::now(),
+        content_digest: "bounded-summary-digest".into(),
+        header: vec!["email".into()],
+        row_count: 1,
+    };
+    store
+        .file_customer_intake(&intake, stage.id, &[])
+        .await
+        .unwrap();
+    (project.id, sheet.id, token.as_str().to_owned(), intake_id)
+}
 
 async fn tool_call(server: &Server, name: &str, arguments: Value) -> Value {
     let mut arguments = arguments;
@@ -341,6 +421,109 @@ async fn decision_reads_hide_foreign_org_data_and_answers_are_not_tools() {
     ] {
         assert_eq!(outsider.call(name, json!({})).await.unwrap_err().0, -32602);
     }
+}
+
+#[tokio::test]
+async fn customer_sheet_mcp_read_is_project_scoped_and_redacts_link_token() {
+    let (server, _dir, db) = customer_server().await;
+    let (project_id, sheet_id, token, _) = customer_read_fixtures(&server, &db, "owner").await;
+    let (foreign_project_id, foreign_sheet_id, _, _) =
+        customer_read_fixtures(&server, &db, "foreign-owner").await;
+    let member = Toolset::with_actor(
+        server.factory.clone(),
+        workbench_core::Actor::new("owner", "owner", Vec::new()),
+    );
+
+    let own = member
+        .call(
+            "read_customer_sheet",
+            json!({"project_id": project_id, "sheet_id": sheet_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(own["isError"], false);
+    let own_text = own.to_string();
+    assert!(!own_text.contains(&token));
+    let sheet = payload(&own);
+    assert_eq!(sheet["id"], sheet_id.to_string());
+
+    let foreign = member
+        .call(
+            "read_customer_sheet",
+            json!({"project_id": foreign_project_id, "sheet_id": foreign_sheet_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(foreign["isError"], true);
+    assert!(foreign["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("project not found"));
+
+    let missing = member
+        .call(
+            "read_customer_sheet",
+            json!({"project_id": project_id, "sheet_id": Uuid::new_v4()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing["isError"], true);
+    assert!(missing["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("customer sheet not found"));
+}
+
+#[tokio::test]
+async fn customer_intake_mcp_read_is_project_scoped() {
+    let (server, _dir, db) = customer_server().await;
+    let (project_id, _, token, intake_id) = customer_read_fixtures(&server, &db, "owner").await;
+    let (foreign_project_id, _, _, foreign_intake_id) =
+        customer_read_fixtures(&server, &db, "foreign-owner").await;
+    let member = Toolset::with_actor(
+        server.factory.clone(),
+        workbench_core::Actor::new("owner", "owner", Vec::new()),
+    );
+
+    let own = member
+        .call(
+            "get_customer_intake",
+            json!({"project_id": project_id, "intake_id": intake_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(own["isError"], false);
+    assert!(!own.to_string().contains(&token));
+    let intake = payload(&own);
+    assert_eq!(intake["id"], intake_id.to_string());
+    assert_eq!(intake["header"], json!(["email"]));
+    assert_eq!(intake["row_count"], 1);
+    assert_eq!(intake["content_digest"], "bounded-summary-digest");
+    let foreign = member
+        .call(
+            "get_customer_intake",
+            json!({"project_id": foreign_project_id, "intake_id": foreign_intake_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(foreign["isError"], true);
+    assert!(foreign["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("project not found"));
+
+    let missing = member
+        .call(
+            "get_customer_intake",
+            json!({"project_id": project_id, "intake_id": Uuid::new_v4()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing["isError"], true);
+    assert!(missing["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("customer intake not found"));
 }
 
 #[tokio::test]

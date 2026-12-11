@@ -12,10 +12,11 @@ use std::time::Duration;
 use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
+use workbench_core::store::DecisionDraft;
 use workbench_core::testing::{MemorySessionStore, ScriptedAuthProvider};
 use workbench_core::{
-    hash_session_token, AuthService, Identity, PostgresStore, Session, SessionAuthenticator,
-    SessionStore, Store, SESSION_COOKIE,
+    hash_session_token, Attempt, AuthService, Identity, PostgresStore, Session,
+    SessionAuthenticator, SessionStore, Store, SESSION_COOKIE,
 };
 use workbench_server::web;
 
@@ -32,7 +33,7 @@ struct AuthFixture {
 }
 
 async fn auth_fixture() -> AuthFixture {
-    let (server, dir, db) = test_server().await;
+    let (server, dir, db) = customer_server().await;
     let provider = ScriptedAuthProvider::new(Identity {
         subject: "user-1".into(),
         username: "alice".into(),
@@ -731,4 +732,91 @@ async fn oidc_exempts_only_the_three_customer_link_routes() {
     let lookalike = get(&fixture.router, "/customer/sheets/invalid/extra", &[]).await;
     assert_eq!(lookalike.status(), StatusCode::NOT_FOUND);
     assert!(lookalike.headers().get(header::LOCATION).is_none());
+}
+
+#[tokio::test]
+async fn customer_sheet_token_cannot_authorize_mcp() {
+    let fixture = auth_fixture().await;
+    let org_id = fixture.server.factory.list_orgs("user-1").await.unwrap()[0]
+        .org
+        .id;
+    let project = fixture
+        .server
+        .factory
+        .create_project(org_id, "user-1", Some("Customer project"))
+        .await
+        .unwrap();
+    let contact = fixture
+        .server
+        .factory
+        .create_customer_contact(project.id, Some("Customer".into()), Some("en"))
+        .await
+        .unwrap();
+    let stage = fixture
+        .server
+        .factory
+        .list_stages(project.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|stage| !stage.auto_start)
+        .unwrap();
+    let attempt = Attempt::new(&project, "Customer token fixture");
+    let attempt_id = attempt.id;
+    let store = PostgresStore::connect(fixture._db.url()).await.unwrap();
+    store.insert_attempt(attempt).await.unwrap();
+    let decision_id = Uuid::new_v4();
+    store
+        .file_decision(&DecisionDraft {
+            id: decision_id,
+            project_id: project.id,
+            board_stage_id: stage.id,
+            question: "Share this detail?".into(),
+            kind: "customer-question".into(),
+            evidence: json!({"summary": "customer-facing fixture"}),
+            attempt_id,
+            options: Vec::new(),
+            default_applied: None,
+            blocking: "informational".into(),
+            audience: "customer".into(),
+            dedupe_key: format!("question:customer-question:{}", "a".repeat(64)),
+            affected_work_item_ids: Vec::new(),
+            created_at: workbench_core::domain::now(),
+        })
+        .await
+        .unwrap();
+    let (_, customer_token) = fixture
+        .server
+        .factory
+        .create_customer_sheet(project.id, contact.id, &[decision_id], None)
+        .await
+        .unwrap();
+    let authorization = format!("Bearer {}", customer_token.as_str());
+    let response = post_json(
+        &fixture.router,
+        "/mcp",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_health",
+                "arguments": {},
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }),
+        &[
+            ("authorization", authorization.as_str()),
+            ("host", "workbench.local"),
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "get_health"),
+            ("Accept", "application/json, text/event-stream"),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

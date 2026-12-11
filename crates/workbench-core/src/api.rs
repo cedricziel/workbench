@@ -2914,30 +2914,43 @@ mod tests {
     #[test]
     fn customer_mcp_reads_are_read_only_and_return_only_bounded_records() {
         let tools = mcp_tools()["tools"].as_array().unwrap().clone();
-        fn has_property(value: &Value, name: &str) -> bool {
-            value
-                .get("properties")
-                .and_then(Value::as_object)
-                .is_some_and(|properties| properties.contains_key(name))
-                || value
-                    .as_object()
-                    .is_some_and(|fields| fields.values().any(|field| has_property(field, name)))
-                || value
-                    .as_array()
-                    .is_some_and(|items| items.iter().any(|item| has_property(item, name)))
-        }
-        for (name, forbidden) in [
-            ("read_customer_sheet", &["token", "answer"][..]),
-            ("get_customer_intake", &["bytes", "cells", "content"][..]),
-        ] {
+        for name in ["read_customer_sheet", "get_customer_intake"] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
-            for field in forbidden {
-                assert!(
-                    !has_property(&tool["outputSchema"], field),
-                    "{name} output includes {field}"
-                );
-            }
+            let mut properties: Vec<_> = tool["outputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            properties.sort_unstable();
+            let mut expected = match name {
+                "read_customer_sheet" => vec![
+                    "id",
+                    "project_id",
+                    "contact_id",
+                    "language_tag",
+                    "decisions",
+                    "intake_profile_id",
+                    "created_at",
+                    "expires_at",
+                ],
+                "get_customer_intake" => vec![
+                    "id",
+                    "project_id",
+                    "sheet_id",
+                    "profile_id",
+                    "submitted_at",
+                    "content_digest",
+                    "header",
+                    "row_count",
+                    "decision_ids",
+                    "missing_fields",
+                ],
+                _ => unreachable!(),
+            };
+            expected.sort_unstable();
+            assert_eq!(properties, expected, "{name} output properties");
         }
     }
 
