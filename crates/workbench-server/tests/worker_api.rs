@@ -1,0 +1,333 @@
+mod common;
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use common::{json, test_server};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use uuid::Uuid;
+use workbench_core::Attempt;
+
+async fn worker_token(state: &workbench_server::web::AppState, name: &str) -> String {
+    let worker = workbench_core::WorkerIdentity {
+        id: Uuid::new_v4(),
+        name: name.into(),
+        created_at: chrono::Utc::now(),
+        disabled_at: None,
+    };
+    state.store.create_worker(worker.clone()).await.unwrap();
+    state
+        .factory
+        .issue_worker_token(worker.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+}
+
+async fn request(
+    router: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+) -> axum::response::Response {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let body = if let Some(value) = body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Body::from(value.to_string())
+    } else {
+        Body::empty()
+    };
+    router
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn queued_attempt(
+    server: &workbench_server::Server,
+    db: &workbench_core::test_support::TestDatabase,
+    name: &str,
+) -> Attempt {
+    let project_json = common::create_project(&server.router(), name).await;
+    let project = server
+        .factory
+        .get_project(Uuid::parse_str(project_json["id"].as_str().unwrap()).unwrap())
+        .await
+        .unwrap();
+    let attempt = Attempt::new(&project, "worker API integration test");
+    let pool = sqlx::PgPool::connect(db.url()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO attempts
+         (id, project_id, name, prompt, stage, logs, discovery_revision, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,'queued',$5::jsonb,$6,$7,$8)",
+    )
+    .bind(attempt.id)
+    .bind(attempt.project_id)
+    .bind(&attempt.name)
+    .bind(&attempt.prompt)
+    .bind(serde_json::to_string(&attempt.logs).unwrap())
+    .bind(attempt.discovery_revision)
+    .bind(attempt.created_at)
+    .bind(attempt.updated_at)
+    .execute(&pool)
+    .await
+    .unwrap();
+    attempt
+}
+
+#[tokio::test]
+async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifact_metadata() {
+    let (server, _dir, db) = test_server().await;
+    let state = server.state();
+    let token = worker_token(&state, "worker-api-flow").await;
+    let attempt = queued_attempt(&server, &db, "worker-api-flow").await;
+    let router = server.router();
+
+    let lease_response = request(
+        &router,
+        Method::POST,
+        "/api/workers/v1/leases",
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(lease_response.status(), StatusCode::OK);
+    let lease_body = json(lease_response).await;
+    let lease = &lease_body["lease"];
+    assert_eq!(lease["attempt_id"], attempt.id.to_string());
+    let lease_id = lease["id"].as_str().unwrap();
+    let reference = json!({
+        "attempt_id": attempt.id,
+        "fencing_value": lease["fencing_value"]
+    });
+
+    let heartbeat = request(
+        &router,
+        Method::POST,
+        &format!("/api/workers/v1/leases/{lease_id}/heartbeat"),
+        &token,
+        Some(reference.clone()),
+    )
+    .await;
+    assert_eq!(heartbeat.status(), StatusCode::OK);
+
+    let report = request(
+        &router,
+        Method::POST,
+        &format!("/api/workers/v1/leases/{lease_id}/reports"),
+        &token,
+        Some(json!({
+            "attempt_id": attempt.id,
+            "fencing_value": lease["fencing_value"],
+            "stage": "generating",
+            "message": "worker started generation"
+        })),
+    )
+    .await;
+    let report_status = report.status();
+    let report_body = json(report).await;
+    assert_eq!(report_status, StatusCode::OK, "{report_body}");
+    assert_eq!(report_body["attempt"]["stage"], "generating");
+
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let put = request(
+        &router,
+        Method::PUT,
+        &format!("/api/workers/v1/leases/{lease_id}/artifacts/source"),
+        &token,
+        Some(json!({
+            "attempt_id": attempt.id,
+            "fencing_value": lease["fencing_value"],
+            "digest": digest,
+            "byte_size": 2048
+        })),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::ACCEPTED);
+    let get = request(
+        &router,
+        Method::GET,
+        &format!(
+            "/api/workers/v1/leases/{lease_id}/artifacts/source?attempt_id={}&fencing_value={}",
+            attempt.id, lease["fencing_value"]
+        ),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(json(get).await["digest"], digest);
+
+    let release = request(
+        &router,
+        Method::DELETE,
+        &format!("/api/workers/v1/leases/{lease_id}"),
+        &token,
+        Some(reference),
+    )
+    .await;
+    assert_eq!(release.status(), StatusCode::OK);
+    assert_eq!(json(release).await["released"], true);
+}
+
+#[tokio::test]
+async fn invalid_worker_reports_return_conflict_without_mutating_attempts() {
+    let (server, _dir, db) = test_server().await;
+    let state = server.state();
+    let token = worker_token(&state, "report-owner").await;
+    let other_token = worker_token(&state, "report-foreign").await;
+    let router = server.router();
+    let pg = sqlx::PgPool::connect(db.url()).await.unwrap();
+
+    let attempt = queued_attempt(&server, &db, "report-invalid-cases").await;
+    let lease_response = request(
+        &router,
+        Method::POST,
+        "/api/workers/v1/leases",
+        &token,
+        None,
+    )
+    .await;
+    let lease_body = json(lease_response).await;
+    let lease_id = lease_body["lease"]["id"].as_str().unwrap();
+    let fencing = lease_body["lease"]["fencing_value"].as_i64().unwrap();
+    assert_eq!(lease_body["lease"]["attempt_id"], attempt.id.to_string());
+    for (mode, report_token, fencing_value, stage) in [
+        ("foreign", &other_token, fencing, "generating"),
+        ("stale", &token, fencing + 1, "generating"),
+        ("transition", &token, fencing, "deployed"),
+    ] {
+        let response = request(
+            &router,
+            Method::POST,
+            &format!("/api/workers/v1/leases/{lease_id}/reports"),
+            report_token,
+            Some(json!({
+                "attempt_id": attempt.id,
+                "fencing_value": fencing_value,
+                "stage": stage,
+                "message": "must not be stored"
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{mode}");
+        let current = state.factory.get_attempt(attempt.id).await.unwrap();
+        assert_eq!(current.stage, workbench_core::Stage::Specifying, "{mode}");
+        assert_eq!(current.logs, attempt.logs, "{mode}");
+        assert!(current.agent_result.is_none(), "{mode}");
+    }
+    sqlx::query("UPDATE attempt_leases SET expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(Uuid::parse_str(lease_id).unwrap())
+        .execute(&pg)
+        .await
+        .unwrap();
+    let expired = request(
+        &router,
+        Method::POST,
+        &format!("/api/workers/v1/leases/{lease_id}/reports"),
+        &token,
+        Some(json!({
+            "attempt_id": attempt.id,
+            "fencing_value": fencing,
+            "stage": "generating",
+            "message": "expired report"
+        })),
+    )
+    .await;
+    assert_eq!(expired.status(), StatusCode::CONFLICT, "expired");
+    let current = state.factory.get_attempt(attempt.id).await.unwrap();
+    assert_eq!(current.stage, workbench_core::Stage::Specifying);
+    assert_eq!(current.logs, attempt.logs);
+    assert!(current.agent_result.is_none());
+}
+
+#[tokio::test]
+async fn worker_token_is_rejected_by_mcp_and_non_failed_error_is_bad_request() {
+    let (server, _dir, db) = test_server().await;
+    let state = server.state();
+    let token = worker_token(&state, "mcp-isolation").await;
+    let router = server.router();
+    let mcp = request(
+        &router,
+        Method::POST,
+        "/mcp",
+        &token,
+        Some(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})),
+    )
+    .await;
+    assert_eq!(mcp.status(), StatusCode::UNAUTHORIZED);
+
+    let attempt = queued_attempt(&server, &db, "report-error-validation").await;
+    let lease_response = request(
+        &router,
+        Method::POST,
+        "/api/workers/v1/leases",
+        &token,
+        None,
+    )
+    .await;
+    let lease = json(lease_response).await["lease"].clone();
+    let response = request(
+        &router,
+        Method::POST,
+        &format!(
+            "/api/workers/v1/leases/{}/reports",
+            lease["id"].as_str().unwrap()
+        ),
+        &token,
+        Some(json!({
+            "attempt_id": attempt.id,
+            "fencing_value": lease["fencing_value"],
+            "stage": "generating",
+            "message": "invalid error field",
+            "error": "only failed reports may include an error"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let current = state.factory.get_attempt(attempt.id).await.unwrap();
+    assert_eq!(current.stage, workbench_core::Stage::Specifying);
+    assert_eq!(current.logs, attempt.logs);
+}
+
+#[test]
+fn worker_api_request_examples_match_openapi_component_fields() {
+    let docs = include_str!("../../../docs/worker-api.md");
+    let examples = docs
+        .split("```json\n")
+        .skip(1)
+        .filter_map(|block| block.split_once("\n```").map(|(json, _)| json));
+    let schemas = ["WorkerLeaseRef", "WorkerReport", "ArtifactMetadataInput"];
+    let parsed = examples
+        .map(|example| serde_json::from_str::<Value>(example).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(parsed.len(), schemas.len());
+    for (schema_name, payload) in schemas.into_iter().zip(parsed) {
+        let schema = workbench_core::api::component_schema(schema_name).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        let payload = payload.as_object().unwrap();
+        for (key, value) in payload {
+            let property = properties
+                .get(key)
+                .unwrap_or_else(|| panic!("unknown {schema_name}.{key}"));
+            let matches_type = match property["type"].as_str().unwrap() {
+                "integer" => value.is_i64() || value.is_u64(),
+                "string" => value.is_string(),
+                kind => panic!("unsupported documented schema type {kind}"),
+            };
+            assert!(matches_type, "{schema_name}.{key} has the wrong type");
+        }
+        for required in schema["required"].as_array().unwrap() {
+            assert!(
+                payload.contains_key(required.as_str().unwrap()),
+                "{schema_name} example omits {required}"
+            );
+        }
+    }
+}
