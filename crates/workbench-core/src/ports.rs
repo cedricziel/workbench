@@ -576,6 +576,9 @@ pub trait Store: Send + Sync {
     ) -> Result<Option<crate::store::CustomerSheet>> {
         Err(crate::Error::Store("customer storage unavailable".into()))
     }
+    async fn list_customer_sheets(&self, _: ProjectId) -> Result<Vec<crate::store::CustomerSheet>> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
     async fn issue_customer_sheet_link(
         &self,
         _: ProjectId,
@@ -634,6 +637,12 @@ pub trait Store: Send + Sync {
         _: ProjectId,
         _: Uuid,
     ) -> Result<Option<crate::store::CustomerIntakeResult>> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn list_customer_intake_summaries(
+        &self,
+        _: ProjectId,
+    ) -> Result<Vec<crate::store::CustomerIntakeResult>> {
         Err(crate::Error::Store("customer storage unavailable".into()))
     }
     /// Creates an org and its first owner membership atomically.

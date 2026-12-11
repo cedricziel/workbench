@@ -163,12 +163,12 @@ pub fn router(state: AppState) -> Router {
             get(list_customer_contacts).post(create_customer_contact),
         )
         .route(
-            "/api/projects/{id}/customer-contacts/{contact_id}",
-            patch(update_customer_contact),
+            "/api/projects/{id}/customer-sheets",
+            get(list_customer_sheets).post(create_customer_sheet),
         )
         .route(
-            "/api/projects/{id}/customer-sheets",
-            post(create_customer_sheet),
+            "/api/projects/{id}/customer-contacts/{contact_id}",
+            patch(update_customer_contact),
         )
         .route(
             "/api/projects/{id}/customer-sheets/{sheet_id}",
@@ -185,6 +185,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/projects/{id}/customer-intake/profile",
             get(get_customer_intake_profile).put(set_customer_intake_profile),
+        )
+        .route(
+            "/api/projects/{id}/customer-intakes",
+            get(list_customer_intakes),
         )
         .route(
             "/api/projects/{id}/customer-intakes/{intake_id}",
@@ -789,6 +793,16 @@ async fn create_customer_contact(
     Ok((StatusCode::CREATED, Json(json!(contact))))
 }
 
+async fn list_customer_sheets(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    Ok(Json(json!(
+        state.factory.list_customer_sheets(project).await?
+    )))
+}
+
 async fn update_customer_contact(
     State(state): State<AppState>,
     AxumPath((id, contact_id)): AxumPath<(String, String)>,
@@ -968,13 +982,23 @@ async fn get_customer_intake(
         .ok_or_else(|| ApiError::NotFound("customer intake not found".into()))
 }
 
+async fn list_customer_intakes(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    Ok(Json(json!(
+        state.factory.list_customer_intakes(project).await?
+    )))
+}
+
 async fn read_public_customer_sheet(
     State(state): State<AppState>,
     AxumPath(token): AxumPath<String>,
 ) -> Response {
     match state.factory.customer_sheet_for_link(&token).await {
         Ok(sheet) => match translated_customer_sheet(&state.factory, sheet).await {
-            Ok((sheet, states)) => public_html(render_customer_sheet(&token, &sheet, &states)),
+            Ok(sheet) => public_html(render_customer_sheet(&token, &sheet)),
             Err(error) => public_customer_error(error),
         },
         Err(error) => public_customer_error(error),
@@ -1043,13 +1067,26 @@ async fn answer_public_customer_decision(
         .answer_customer_decision(&token, decision, &answer)
         .await
     {
-        Ok(_) => match state.factory.customer_sheet_for_link(&token).await {
-            Ok(sheet) => match translated_customer_sheet(&state.factory, sheet).await {
-                Ok((sheet, states)) => public_html(render_customer_sheet(&token, &sheet, &states)),
+        Ok(answer) => {
+            let Some(actor) = answer.event.actor_context else {
+                return public_status(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "answer attribution unavailable",
+                );
+            };
+            match state
+                .factory
+                .read_customer_sheet(answer.project_id, actor.sheet_id)
+                .await
+            {
+                Ok(Some(sheet)) => match translated_customer_sheet(&state.factory, sheet).await {
+                    Ok(sheet) => public_html(render_customer_sheet(&token, &sheet)),
+                    Err(error) => public_customer_error(error),
+                },
+                Ok(None) => public_status(StatusCode::NOT_FOUND, "not found"),
                 Err(error) => public_customer_error(error),
-            },
-            Err(error) => public_customer_error(error),
-        },
+            }
+        }
         Err(error) => public_customer_error(error),
     }
 }
@@ -1086,11 +1123,11 @@ async fn submit_public_customer_intake(
     {
         Ok(result) => {
             let missing = result
-                .missing_fields
+                .gaps
                 .iter()
-                .map(|field| format!("<li>{}</li>", escape_html(field)))
+                .map(|gap| format!("<li>{}</li>", escape_html(&gap.field)))
                 .collect::<String>();
-            public_html(format!("<!doctype html><meta charset=utf-8><title>File received</title><p>File received. {} missing fields recorded.</p><ul>{missing}</ul>", result.decision_ids.len()))
+            public_html(format!("<!doctype html><meta charset=utf-8><title>File received</title><p>File received. {} missing fields recorded.</p><ul>{missing}</ul>", result.gaps.len()))
         }
         Err(error) => public_customer_error(error),
     }
@@ -1098,61 +1135,56 @@ async fn submit_public_customer_intake(
 
 async fn translated_customer_sheet(
     factory: &Factory,
-    mut sheet: workbench_core::store::CustomerSheet,
-) -> Result<(workbench_core::store::CustomerSheet, Vec<Option<String>>), Error> {
+    sheet: workbench_core::store::CustomerSheet,
+) -> Result<workbench_core::store::CustomerSheet, Error> {
     let mut strings = Vec::new();
     for decision in &sheet.decisions {
         strings.push(decision.question.clone());
         strings.extend(decision.options.iter().map(|option| option.label.clone()));
-        if let Some(default) = &decision.default_applied {
-            strings.push(default.clone());
-        }
-        if let Some(state) = &decision.answer_state {
-            strings.push(state.clone());
-        }
     }
     let translation = factory
         .translate_customer_strings(&strings, &sheet.language_tag)
         .await?;
-    let mut translated = translation.strings.into_iter();
-    let mut translated_states = Vec::with_capacity(sheet.decisions.len());
-    for decision in &mut sheet.decisions {
-        decision.question = translated
-            .next()
-            .unwrap_or_else(|| decision.question.clone());
-        for option in &mut decision.options {
-            option.label = translated.next().unwrap_or_else(|| option.label.clone());
-        }
-        if decision.default_applied.is_some() {
-            decision.default_applied = translated
-                .next()
-                .or_else(|| decision.default_applied.clone());
-        }
-        translated_states.push(
-            decision
-                .answer_state
-                .as_ref()
-                .and_then(|_| translated.next()),
-        );
-    }
-    sheet.language_tag = translation.language_tag;
-    Ok((sheet, translated_states))
+    apply_customer_translation(sheet, translation)
 }
 
-fn render_customer_sheet(
-    token: &str,
-    sheet: &workbench_core::store::CustomerSheet,
-    states: &[Option<String>],
-) -> String {
+fn apply_customer_translation(
+    mut sheet: workbench_core::store::CustomerSheet,
+    translation: workbench_core::customer::CustomerTranslation,
+) -> Result<workbench_core::store::CustomerSheet, Error> {
+    let expected = sheet
+        .decisions
+        .iter()
+        .map(|decision| 1 + decision.options.len())
+        .sum::<usize>();
+    if translation.strings.len() != expected {
+        return Err(Error::Store(
+            "customer translator returned an unexpected number of strings".into(),
+        ));
+    }
+    let mut translated = translation.strings.into_iter();
+    for decision in &mut sheet.decisions {
+        decision.question = translated.next().expect("translation count checked");
+        for option in &mut decision.options {
+            option.label = translated.next().expect("translation count checked");
+        }
+    }
+    sheet.language_tag = translation.language_tag;
+    Ok(sheet)
+}
+
+fn render_customer_sheet(token: &str, sheet: &workbench_core::store::CustomerSheet) -> String {
     let questions = sheet
         .decisions
         .iter()
-        .enumerate()
-        .map(|(index, decision)| {
+        .map(|decision| {
             let answer_state = decision.answer_state.as_deref().unwrap_or("open");
-            let state = states.get(index).and_then(Option::as_deref).unwrap_or(answer_state);
-            let state = escape_html(state);
-            let default = decision.default_applied.as_deref().map(|value| format!("<p>Default: {}</p>", escape_html(value))).unwrap_or_default();
+            let state = escape_html(answer_state);
+            let default = decision.default_applied.as_deref().map(|value| {
+                let display = decision.options.iter().find(|option| option.value == value)
+                    .map(|option| option.label.as_str()).unwrap_or(value);
+                format!("<p>Default: {}</p>", escape_html(display))
+            }).unwrap_or_default();
             let form = if answer_state == "open" {
                 let input = if decision.options.is_empty() {
                     "<textarea name=\"answer\" required maxlength=\"4000\"></textarea>".to_owned()
@@ -3902,18 +3934,80 @@ mod tests {
             decisions: vec![workbench_core::store::CustomerSheetDecision {
                 decision_id: Uuid::nil(),
                 question: "<script>alert(1)</script>".into(),
-                options: vec![],
-                default_applied: None,
+                options: vec![workbench_core::domain::DecisionOption {
+                    value: "yes\" onfocus=\"alert(1)".into(),
+                    label: "<img src=x onerror=alert(1)>".into(),
+                }],
+                default_applied: Some("yes\" onfocus=\"alert(1)".into()),
                 answer_state: Some("open".into()),
             }],
             intake_profile_id: None,
             created_at: workbench_core::domain::now(),
             expires_at: workbench_core::domain::now(),
+            link_status: workbench_core::store::CustomerSheetLinkStatus::Active,
         };
-        let html = render_customer_sheet("token", &sheet, &[]);
+        let html = render_customer_sheet("token", &sheet);
         assert!(html.contains("/customer/sheets/token/decisions/"));
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;"));
+        assert!(!html.contains("<img"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(html.contains("value=\"yes&quot; onfocus=&quot;alert(1)\""));
+        assert!(!html.contains("value=\"yes\" onfocus"));
+        assert!(html.contains("checked"));
+        assert!(html.contains("Default: &lt;img src=x onerror=alert(1)&gt;"));
+    }
+
+    #[test]
+    fn customer_translation_preserves_raw_defaults_and_rejects_count_mismatch() {
+        let sheet = workbench_core::store::CustomerSheet {
+            id: Uuid::nil(),
+            project_id: Uuid::nil(),
+            contact_id: Uuid::nil(),
+            language_tag: "en".into(),
+            decisions: vec![workbench_core::store::CustomerSheetDecision {
+                decision_id: Uuid::nil(),
+                question: "Choose?".into(),
+                options: vec![workbench_core::domain::DecisionOption {
+                    value: "yes".into(),
+                    label: "Yes".into(),
+                }],
+                default_applied: Some("yes".into()),
+                answer_state: Some("open".into()),
+            }],
+            intake_profile_id: None,
+            created_at: workbench_core::domain::now(),
+            expires_at: workbench_core::domain::now(),
+            link_status: workbench_core::store::CustomerSheetLinkStatus::Active,
+        };
+        let translated = apply_customer_translation(
+            sheet.clone(),
+            workbench_core::customer::CustomerTranslation {
+                language_tag: "de".into(),
+                strings: vec!["Wähle?".into(), "Ja".into()],
+                passthrough: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            translated.decisions[0].default_applied.as_deref(),
+            Some("yes")
+        );
+        let html = render_customer_sheet("token", &translated);
+        assert!(html.contains(
+            "<input type=\"radio\" name=\"answer\" value=\"yes\" required checked>Ja</label>"
+        ));
+        assert!(html.contains("Default: Ja"));
+
+        assert!(apply_customer_translation(
+            sheet,
+            workbench_core::customer::CustomerTranslation {
+                language_tag: "de".into(),
+                strings: vec!["Wähle?".into()],
+                passthrough: false,
+            },
+        )
+        .is_err());
     }
 
     static FIXTURE: Dir<'static> = Dir::new(

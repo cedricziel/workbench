@@ -37,6 +37,16 @@ pub struct CustomerSheet {
     pub intake_profile_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    pub link_status: CustomerSheetLinkStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CustomerSheetLinkStatus {
+    Active,
+    Revoked,
+    Expired,
+    Unissued,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,8 +73,13 @@ pub struct CustomerIntakeSubmission {
 pub struct CustomerIntakeResult {
     #[serde(flatten)]
     pub submission: CustomerIntakeSubmission,
-    pub decision_ids: Vec<Uuid>,
-    pub missing_fields: Vec<String>,
+    pub gaps: Vec<CustomerIntakeGap>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomerIntakeGap {
+    pub field: String,
+    pub decision_id: Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,7 +219,7 @@ impl PostgresStore {
         project: ProjectId,
         id: Uuid,
     ) -> Result<Option<CustomerSheet>> {
-        let row = sqlx::query("SELECT * FROM customer_sheets WHERE project_id=$1 AND id=$2")
+        let row = sqlx::query("SELECT s.*, CASE WHEN s.expires_at <= now() OR l.expires_at <= now() THEN 'expired' WHEN l.sheet_id IS NULL THEN 'unissued' WHEN l.revoked_at IS NOT NULL THEN 'revoked' ELSE 'active' END AS link_status FROM customer_sheets s LEFT JOIN LATERAL (SELECT sheet_id, revoked_at, expires_at FROM customer_sheet_links WHERE sheet_id=s.id ORDER BY created_at DESC LIMIT 1) l ON TRUE WHERE s.project_id=$1 AND s.id=$2")
             .bind(project)
             .bind(id)
             .fetch_optional(&self.pool)
@@ -218,6 +233,22 @@ impl PostgresStore {
             }
             None => Ok(None),
         }
+    }
+
+    pub async fn list_customer_sheets(&self, project: ProjectId) -> Result<Vec<CustomerSheet>> {
+        let rows = sqlx::query("SELECT s.*, CASE WHEN s.expires_at <= now() OR l.expires_at <= now() THEN 'expired' WHEN l.sheet_id IS NULL THEN 'unissued' WHEN l.revoked_at IS NOT NULL THEN 'revoked' ELSE 'active' END AS link_status FROM customer_sheets s LEFT JOIN LATERAL (SELECT sheet_id, revoked_at, expires_at FROM customer_sheet_links WHERE sheet_id=s.id ORDER BY created_at DESC LIMIT 1) l ON TRUE WHERE s.project_id=$1 ORDER BY s.created_at DESC, s.id")
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let mut sheets = rows
+            .into_iter()
+            .map(map_sheet)
+            .collect::<Result<Vec<_>>>()?;
+        for sheet in &mut sheets {
+            self.populate_sheet_answer_states(sheet).await?;
+        }
+        Ok(sheets)
     }
 
     async fn populate_sheet_answer_states(&self, sheet: &mut CustomerSheet) -> Result<()> {
@@ -285,7 +316,7 @@ impl PostgresStore {
         match id {
             Some(id) => {
                 let sheet =
-                    sqlx::query("SELECT * FROM customer_sheets WHERE id=$1 AND expires_at>$2")
+                    sqlx::query("SELECT *, 'active' AS link_status FROM customer_sheets WHERE id=$1 AND expires_at>$2")
                         .bind(id)
                         .bind(now)
                         .fetch_optional(&self.pool)
@@ -379,7 +410,7 @@ impl PostgresStore {
                 board_stage_id: stage,
                 question: gap.question.clone(),
                 kind: "data-gap".into(),
-                evidence: serde_json::json!({"intake_id": intake.id, "content_digest": intake.content_digest, "header": intake.header, "row_count": intake.row_count}),
+                evidence: serde_json::json!({"intake_id": intake.id, "content_digest": intake.content_digest, "header": intake.header, "row_count": intake.row_count, "field": field}),
                 attempt_id: Uuid::nil(),
                 options: Vec::new(),
                 default_applied: None,
@@ -391,22 +422,22 @@ impl PostgresStore {
             }
         }).collect::<Vec<_>>();
         let filed = super::decisions::file_decisions_in_tx(&mut tx, &drafts).await?;
-        let mut decision_ids = Vec::new();
+        let mut intake_gaps = Vec::new();
         for (gap, result) in gaps.iter().zip(filed) {
             let field = gap.field.trim().to_ascii_lowercase();
             let id = result.decision.id;
             sqlx::query("INSERT INTO customer_intake_gaps (project_id,intake_id,decision_id,field) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING")
                 .bind(intake.project_id).bind(intake.id).bind(id).bind(&field)
                 .execute(&mut *tx).await.map_err(db_err)?;
-            if !decision_ids.contains(&id) {
-                decision_ids.push(id);
-            }
+            intake_gaps.push(CustomerIntakeGap {
+                field: field.clone(),
+                decision_id: id,
+            });
         }
         tx.commit().await.map_err(db_err)?;
         Ok(CustomerIntakeResult {
             submission: intake.clone(),
-            decision_ids,
-            missing_fields: gaps.iter().map(|gap| gap.field.clone()).collect(),
+            gaps: intake_gaps,
         })
     }
 
@@ -436,15 +467,35 @@ impl PostgresStore {
                 .0,
             row_count: r.try_get("row_count").map_err(db_err)?,
         };
-        let decision_ids = sqlx::query_scalar("SELECT DISTINCT decision_id FROM customer_intake_gaps WHERE project_id=$1 AND intake_id=$2 ORDER BY decision_id")
-            .bind(project).bind(id).fetch_all(&self.pool).await.map_err(db_err)?;
-        let missing_fields = sqlx::query_scalar("SELECT field FROM customer_intake_gaps WHERE project_id=$1 AND intake_id=$2 ORDER BY field")
-            .bind(project).bind(id).fetch_all(&self.pool).await.map_err(db_err)?;
-        Ok(Some(CustomerIntakeResult {
-            submission,
-            decision_ids,
-            missing_fields,
-        }))
+        let gaps = sqlx::query("SELECT field, decision_id FROM customer_intake_gaps WHERE project_id=$1 AND intake_id=$2 ORDER BY field")
+            .bind(project).bind(id).fetch_all(&self.pool).await.map_err(db_err)?
+            .into_iter()
+            .map(|row| Ok(CustomerIntakeGap {
+                field: row.try_get("field").map_err(db_err)?,
+                decision_id: row.try_get("decision_id").map_err(db_err)?,
+            }))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(CustomerIntakeResult { submission, gaps }))
+    }
+
+    pub async fn list_customer_intake_summaries(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<CustomerIntakeResult>> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM customer_intake_summaries WHERE project_id=$1 ORDER BY submitted_at DESC, id",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut results = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(result) = self.get_customer_intake_summary(project, id).await? {
+                results.push(result);
+            }
+        }
+        Ok(results)
     }
 }
 
@@ -460,6 +511,7 @@ fn map_contact(r: sqlx::postgres::PgRow) -> Result<CustomerContact> {
 }
 
 fn map_sheet(r: sqlx::postgres::PgRow) -> Result<CustomerSheet> {
+    let link_status: String = r.try_get("link_status").map_err(db_err)?;
     Ok(CustomerSheet {
         id: r.try_get("id").map_err(db_err)?,
         project_id: r.try_get("project_id").map_err(db_err)?,
@@ -472,6 +524,13 @@ fn map_sheet(r: sqlx::postgres::PgRow) -> Result<CustomerSheet> {
         intake_profile_id: r.try_get("intake_profile_id").map_err(db_err)?,
         created_at: r.try_get("created_at").map_err(db_err)?,
         expires_at: r.try_get("expires_at").map_err(db_err)?,
+        link_status: match link_status.as_str() {
+            "active" => CustomerSheetLinkStatus::Active,
+            "revoked" => CustomerSheetLinkStatus::Revoked,
+            "expired" => CustomerSheetLinkStatus::Expired,
+            "unissued" => CustomerSheetLinkStatus::Unissued,
+            _ => return Err(Error::Store("invalid customer sheet link status".into())),
+        },
     })
 }
 
