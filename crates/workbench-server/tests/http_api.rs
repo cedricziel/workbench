@@ -1902,6 +1902,37 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     assert!(html.contains(&format!(
         "/customer/sheets/{token}/decisions/{decision_id}/answer"
     )));
+
+    let empty_sheet = json(
+        common::call(
+            &router,
+            Method::POST,
+            &format!("/api/projects/{project_id}/customer-sheets"),
+            Some(json!({"contact_id":contact_id,"decision_ids":[uncaptured_decision_id]})),
+        )
+        .await,
+    )
+    .await;
+    let empty_sheet_id = Uuid::parse_str(empty_sheet["sheet"]["id"].as_str().unwrap()).unwrap();
+    let empty_pool = sqlx::PgPool::connect(db.url()).await.unwrap();
+    sqlx::query("UPDATE customer_sheets SET decisions='[]'::jsonb WHERE id=$1")
+        .bind(empty_sheet_id)
+        .execute(&empty_pool)
+        .await
+        .unwrap();
+    empty_pool.close().await;
+    let empty_token = empty_sheet["token"].as_str().unwrap();
+    let empty_page = common::call(
+        &router,
+        Method::GET,
+        &format!("/customer/sheets/{empty_token}"),
+        None,
+    )
+    .await;
+    assert_eq!(empty_page.status(), StatusCode::OK);
+    let empty_html = common::text(empty_page).await;
+    assert!(empty_html.contains("<main lang=\"en\">"));
+    assert!(!empty_html.contains("<form"));
     let (oidc_server, _oidc_dir, _oidc_db) = customer_oidc_server().await;
     let trailing_slash = common::call(
         &oidc_server.router(),
@@ -1983,7 +2014,8 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     )
     .await;
     assert_eq!(intake_status["header"], json!(["name"]));
-    assert_eq!(intake_status["missing_fields"], json!(["email"]));
+    assert_eq!(intake_status["gaps"][0]["field"], "email");
+    let gap_id = intake_status["gaps"][0]["decision_id"].as_str().unwrap();
     assert!(!intake_status.to_string().contains("Ada"));
     let intakes = json(
         common::call(
@@ -1996,8 +2028,8 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     )
     .await;
     assert_eq!(intakes.as_array().unwrap().len(), 1);
-    assert_eq!(intakes[0]["missing_fields"], json!(["email"]));
-    let gap_id = intakes[0]["decision_ids"][0].as_str().unwrap();
+    assert_eq!(intakes[0]["gaps"][0]["field"], "email");
+    assert_eq!(intakes[0]["gaps"][0]["decision_id"], gap_id);
     let gap_history = json(
         common::call(
             &router,
@@ -2013,8 +2045,12 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
         gap_history["decision"]["evidence"][0]["evidence"]["header"],
         json!(["name"])
     );
+    assert_eq!(
+        gap_history["decision"]["evidence"][0]["evidence"]["field"],
+        "email"
+    );
     pool.close().await;
-    for request_number in 4..=59 {
+    for request_number in 5..=60 {
         let response = common::call(
             &router,
             Method::GET,
@@ -2038,7 +2074,7 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     assert_eq!(
         limited.status(),
         StatusCode::TOO_MANY_REQUESTS,
-        "request 60"
+        "request 61"
     );
     let retry_after = limited.headers()[header::RETRY_AFTER]
         .to_str()
@@ -2062,6 +2098,100 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     )
     .await;
     assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let revoked = json(
+        common::call(
+            &router,
+            Method::POST,
+            &format!("/api/projects/{project_id}/customer-sheets"),
+            Some(json!({"contact_id":contact_id,"decision_ids":[uncaptured_decision_id]})),
+        )
+        .await,
+    )
+    .await;
+    let revoked_sheet_id = revoked["sheet"]["id"].as_str().unwrap();
+    let revoked_token = revoked["token"].as_str().unwrap();
+    let revoke_response = common::call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/customer-sheets/{revoked_sheet_id}/revoke"),
+        None,
+    )
+    .await;
+    assert_eq!(revoke_response.status(), StatusCode::OK);
+    let revoked_metadata = json(
+        common::call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/customer-sheets/{revoked_sheet_id}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(revoked_metadata["link_status"], "revoked");
+    let revoked_page = common::call(
+        &router,
+        Method::GET,
+        &format!("/customer/sheets/{revoked_token}"),
+        None,
+    )
+    .await;
+    assert_eq!(revoked_page.status(), StatusCode::NOT_FOUND);
+
+    let expired = json(
+        common::call(
+            &router,
+            Method::POST,
+            &format!("/api/projects/{project_id}/customer-sheets"),
+            Some(json!({"contact_id":contact_id,"decision_ids":[uncaptured_decision_id]})),
+        )
+        .await,
+    )
+    .await;
+    let expired_sheet_id = expired["sheet"]["id"].as_str().unwrap();
+    let expired_token = expired["token"].as_str().unwrap();
+    let pool = sqlx::PgPool::connect(db.url()).await.unwrap();
+    sqlx::query("UPDATE customer_sheets SET expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(Uuid::parse_str(expired_sheet_id).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE customer_sheet_links SET expires_at=now()-interval '1 second' WHERE sheet_id=$1",
+    )
+    .bind(Uuid::parse_str(expired_sheet_id).unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let expired_revocation = common::call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/customer-sheets/{expired_sheet_id}/revoke"),
+        None,
+    )
+    .await;
+    assert_eq!(expired_revocation.status(), StatusCode::OK);
+    let expired_metadata = json(
+        common::call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/customer-sheets/{expired_sheet_id}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(expired_metadata["link_status"], "expired");
+    let expired_page = common::call(
+        &router,
+        Method::GET,
+        &format!("/customer/sheets/{expired_token}"),
+        None,
+    )
+    .await;
+    assert_eq!(expired_page.status(), StatusCode::NOT_FOUND);
+    pool.close().await;
 }
 
 #[tokio::test]

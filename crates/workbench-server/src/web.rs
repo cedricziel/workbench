@@ -1123,11 +1123,11 @@ async fn submit_public_customer_intake(
     {
         Ok(result) => {
             let missing = result
-                .missing_fields
+                .gaps
                 .iter()
-                .map(|field| format!("<li>{}</li>", escape_html(field)))
+                .map(|gap| format!("<li>{}</li>", escape_html(&gap.field)))
                 .collect::<String>();
-            public_html(format!("<!doctype html><meta charset=utf-8><title>File received</title><p>File received. {} missing fields recorded.</p><ul>{missing}</ul>", result.decision_ids.len()))
+            public_html(format!("<!doctype html><meta charset=utf-8><title>File received</title><p>File received. {} missing fields recorded.</p><ul>{missing}</ul>", result.gaps.len()))
         }
         Err(error) => public_customer_error(error),
     }
@@ -1158,7 +1158,7 @@ fn apply_customer_translation(
         .map(|decision| 1 + decision.options.len())
         .sum::<usize>();
     if translation.strings.len() != expected {
-        return Err(Error::InvalidRequest(
+        return Err(Error::Store(
             "customer translator returned an unexpected number of strings".into(),
         ));
     }
@@ -3944,7 +3944,7 @@ mod tests {
             intake_profile_id: None,
             created_at: workbench_core::domain::now(),
             expires_at: workbench_core::domain::now(),
-            link_status: "active".into(),
+            link_status: workbench_core::store::CustomerSheetLinkStatus::Active,
         };
         let html = render_customer_sheet("token", &sheet);
         assert!(html.contains("/customer/sheets/token/decisions/"));
@@ -3978,7 +3978,7 @@ mod tests {
             intake_profile_id: None,
             created_at: workbench_core::domain::now(),
             expires_at: workbench_core::domain::now(),
-            link_status: "active".into(),
+            link_status: workbench_core::store::CustomerSheetLinkStatus::Active,
         };
         let translated = apply_customer_translation(
             sheet.clone(),
