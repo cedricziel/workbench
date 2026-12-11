@@ -25,17 +25,17 @@ Each numbered group is one reviewable PR targeting fewer than 500 changed lines.
 ## 4. PR 4 — Docker and gVisor sandbox adapter
 
 - [x] 4.1 Add the Docker adapter using the configured Docker API endpoint and runtime name, fixed opencode image entrypoint, archive transfer, bounded resources, and disposable container lifecycle; verify adapter unit tests with a fake Docker API.
-- [ ] 4.2 Enforce gateway and Forge egress through the dedicated sandbox network and host policy contract; verify the opt-in integration test allows those destinations and denies an unlisted host.
+- [ ] 4.2 Enforce gateway and Forge egress through the dedicated sandbox network and host policy contract; verify the opt-in integration test allows those destinations and denies an unlisted host. Completion awaits an opt-in run on a real Linux Docker host with `runsc` and host egress enforcement.
 - [x] 4.3 Add the opt-in Docker integration test for `runsc`, resource limits, file transfer, timeout, and cleanup; verify ordinary CI skips it when Docker and gVisor are unavailable.
 - [x] 4.4 Document the dedicated Linux host, Docker API endpoint, configured `runsc` name, required egress policy, and explicit loud `runc` dev/test fallback; verify the deployment guide has no hive requirement.
 
 ## 5. PR 5 — opencode agent and attempt integration
 
-- [ ] 5.1 Implement the opencode `Agent` adapter over `Sandbox`, with fixed argv, prompt as data, scoped gateway credentials, and output validation; verify fake-sandbox tests cover success, invalid manifest, timeout, nonzero exit, and partial-output rejection. Completion awaits the opt-in Docker run against the pinned image; CLI gateway request behavior is not yet verified.
+- [ ] 5.1 Implement the opencode `Agent` adapter over `Sandbox`, with fixed argv, prompt as data, scoped gateway credentials, and output validation; verify fake-sandbox tests cover success, invalid manifest, timeout, nonzero exit, and partial-output rejection. Completion awaits an opt-in run on a real Linux Docker host with `runsc` and host egress enforcement. CLI gateway request behavior is not yet verified.
 - [x] 5.2 Wire sandboxed agent selection into startup and the attempt pipeline while preserving template mode for the walking skeleton; verify factory tests prove checkout and push stay factory-owned and that the builder only receives validated output.
 - [x] 5.3 Add attempt spans and gateway usage telemetry without prompt, source, request-body, or credential attributes; verify telemetry tests assert allowed fields and reject sensitive values.
 - [x] 5.4 Update architecture, runtime configuration, and coding-agent skill documentation; verify links and documented defaults match the implementation.
-- [ ] 5.5 Run the full Rust checks and the repository verify skill with sandboxed generation disabled, then run the fake sandbox and fake upstream suites; verify Docker integration remains opt-in and does not gate CI.
+- [x] 5.5 Run the full Rust checks and the repository verify skill with sandboxed generation disabled, then run the fake sandbox and fake upstream suites; verify Docker integration remains opt-in and does not gate CI.
 
 ## Workflow follow-up
 
