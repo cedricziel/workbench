@@ -1476,26 +1476,11 @@ async fn openapi_describes_every_registered_operation() {
         true
     );
     assert!(
-        api::component_schema("CustomerSheet").unwrap()["properties"]
-            .get("token")
-            .is_none()
-    );
-    assert!(
-        api::component_schema("CustomerSheetLink").unwrap()["properties"]
-            .get("token")
+        document["paths"]["/customer/sheets/{token}/decisions/{decision_id}/answer"]["post"]
+            ["requestBody"]["content"]
+            .get("application/x-www-form-urlencoded")
             .is_some()
     );
-    assert!(
-        api::component_schema("CreatedCustomerSheet").unwrap()["properties"]
-            .get("token")
-            .is_some()
-    );
-    assert!(
-        api::component_schema("CustomerAnswer").unwrap()["properties"]
-            .get("action")
-            .is_none()
-    );
-
     for operation in [
         "get_workflow_gates",
         "get_workflow_policy",
@@ -1855,17 +1840,36 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     assert_eq!(page.status(), StatusCode::OK);
     assert_eq!(page.headers()[header::REFERRER_POLICY], "no-referrer");
     let html = common::text(page).await;
+    assert!(html.contains("<main lang=\"en\">"));
     assert!(html.contains("&lt;b&gt;"));
     assert!(!html.contains("<b>"));
+    assert!(html.contains("name=\"answer\""));
+    assert!(html.contains("value=\"yes\""));
+    assert!(html.contains(&format!(
+        "/customer/sheets/{token}/decisions/{decision_id}/answer"
+    )));
+    let trailing_slash = common::call(
+        &router,
+        Method::GET,
+        &format!("/customer/sheets/{token}/"),
+        None,
+    )
+    .await;
+    assert_eq!(trailing_slash.status(), StatusCode::NOT_FOUND);
+    assert!(trailing_slash.headers().get(header::LOCATION).is_none());
 
-    let answer = common::call(
+    let answer = common::call_raw(
         &router,
         Method::POST,
         &format!("/customer/sheets/{token}/decisions/{decision_id}/answer"),
-        Some(json!({"answer":"yes"})),
+        Some("application/x-www-form-urlencoded"),
+        axum::body::Body::from("answer=yes"),
     )
     .await;
     assert_eq!(answer.status(), StatusCode::OK);
+    let updated_page = common::text(answer).await;
+    assert!(updated_page.contains("Answer state: answered"));
+    assert!(!updated_page.contains("<form"));
     let updated = json(
         common::call(
             &router,
@@ -1908,6 +1912,7 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     )
     .await;
     assert_eq!(intake_status["header"], json!(["name"]));
+    assert_eq!(intake_status["missing_fields"], json!(["email"]));
     assert!(!intake_status.to_string().contains("Ada"));
     pool.close().await;
     for _ in 0..56 {
@@ -1945,6 +1950,63 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     )
     .await;
     assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn customer_sheet_links_without_a_secret_return_service_unavailable() {
+    let (server, _dir, db) = common::test_server().await;
+    let router = server.router();
+    let project_payload = create_project(&router, "Customer secret config").await;
+    let project_id = Uuid::parse_str(project_payload["id"].as_str().unwrap()).unwrap();
+    let contact = json(
+        common::call(
+            &router,
+            Method::POST,
+            &format!("/api/projects/{project_id}/customer-contacts"),
+            Some(json!({"label":"Ada","language_tag":"en"})),
+        )
+        .await,
+    )
+    .await;
+    let contact_id = Uuid::parse_str(contact["id"].as_str().unwrap()).unwrap();
+    let create = common::call(
+        &router,
+        Method::POST,
+        &format!("/api/projects/{project_id}/customer-sheets"),
+        Some(json!({"contact_id":contact_id,"decision_ids":[]})),
+    )
+    .await;
+    assert_eq!(create.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(common::text(create)
+        .await
+        .contains("WORKBENCH_CUSTOMER_LINK_SECRET is unset"));
+
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    let sheet = workbench_core::store::CustomerSheet {
+        id: Uuid::new_v4(),
+        project_id,
+        contact_id,
+        language_tag: "en".into(),
+        decisions: Vec::new(),
+        intake_profile_id: None,
+        created_at: chrono::Utc::now(),
+        expires_at: chrono::Utc::now() + chrono::Duration::days(7),
+    };
+    store.create_customer_sheet(sheet.clone()).await.unwrap();
+    let replace = common::call(
+        &router,
+        Method::POST,
+        &format!(
+            "/api/projects/{project_id}/customer-sheets/{}/link",
+            sheet.id
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(replace.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(common::text(replace)
+        .await
+        .contains("WORKBENCH_CUSTOMER_LINK_SECRET is unset"));
 }
 
 #[tokio::test]

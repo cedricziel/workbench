@@ -4117,6 +4117,7 @@ mod tests {
         assert!(translated.passthrough);
         let project = h.create_project(Some("Customer sheet")).await.unwrap();
         let decision = create_open_decision(&h, &project, "customer-question").await;
+        let gate_decision = create_open_decision(&h, &project, "direction").await;
         sqlx::query("UPDATE work_items SET audience='customer' WHERE id=$1")
             .bind(decision.id)
             .execute(h.store.pool())
@@ -4179,6 +4180,13 @@ mod tests {
             .answer_customer_decision(replacement.as_str(), decision.id, "<customer>")
             .await
             .unwrap();
+        let gate_state: String =
+            sqlx::query_scalar("SELECT answer_state FROM work_items WHERE id=$1")
+                .bind(gate_decision.id)
+                .fetch_one(h.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(gate_state, "open");
         assert_eq!(answer.event.answer, "<customer>");
         assert_eq!(
             answer.event.action,

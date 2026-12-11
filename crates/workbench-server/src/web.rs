@@ -781,7 +781,7 @@ async fn create_customer_contact(
     let object = body_object(extract_body(body)?)?;
     reject_unknown(&object, &["label", "language_tag"])?;
     let label = optional_text(&object, "label")?;
-    let language = optional_string(&object, "language_tag")?;
+    let language = optional_text(&object, "language_tag")?;
     let contact = state
         .factory
         .create_customer_contact(project, label, language.as_deref())
@@ -808,7 +808,7 @@ async fn update_customer_contact(
     } else {
         existing.label
     };
-    let language = optional_string(&object, "language_tag")?.unwrap_or(existing.language_tag);
+    let language = optional_text(&object, "language_tag")?.unwrap_or(existing.language_tag);
     Ok(Json(json!(
         state
             .factory
@@ -842,10 +842,19 @@ async fn create_customer_sheet(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let profile = optional_uuid(&object, "intake_profile_id")?;
-    let (sheet, token) = state
-        .factory
-        .create_customer_sheet(project, contact, &decisions, profile)
-        .await?;
+    let (sheet, token) =
+        match state
+            .factory
+            .create_customer_sheet(project, contact, &decisions, profile)
+            .await
+        {
+            Ok(result) => result,
+            Err(Error::Config(_)) => return Err(ApiError::Unavailable(
+                "customer sheet links are disabled because WORKBENCH_CUSTOMER_LINK_SECRET is unset"
+                    .into(),
+            )),
+            Err(error) => return Err(ApiError::from(error)),
+        };
     Ok((
         StatusCode::CREATED,
         Json(json!({"sheet":sheet,"token":token.as_str()})),
@@ -872,10 +881,19 @@ async fn replace_customer_sheet_link(
 ) -> Result<Json<Value>, ApiError> {
     let project = parse_uuid(&id, "project")?;
     let sheet = parse_uuid(&sheet_id, "customer sheet")?;
-    let token = state
-        .factory
-        .replace_customer_sheet_link(project, sheet)
-        .await?;
+    let token =
+        match state
+            .factory
+            .replace_customer_sheet_link(project, sheet)
+            .await
+        {
+            Ok(token) => token,
+            Err(Error::Config(_)) => return Err(ApiError::Unavailable(
+                "customer sheet links are disabled because WORKBENCH_CUSTOMER_LINK_SECRET is unset"
+                    .into(),
+            )),
+            Err(error) => return Err(ApiError::from(error)),
+        };
     Ok(Json(json!({"token":token.as_str()})))
 }
 
@@ -955,7 +973,10 @@ async fn read_public_customer_sheet(
     AxumPath(token): AxumPath<String>,
 ) -> Response {
     match state.factory.customer_sheet_for_link(&token).await {
-        Ok(sheet) => public_html(render_customer_sheet(&sheet)),
+        Ok(sheet) => match translated_customer_sheet(&state.factory, sheet).await {
+            Ok((sheet, states)) => public_html(render_customer_sheet(&token, &sheet, &states)),
+            Err(error) => public_customer_error(error),
+        },
         Err(error) => public_customer_error(error),
     }
 }
@@ -963,28 +984,72 @@ async fn read_public_customer_sheet(
 async fn answer_public_customer_decision(
     State(state): State<AppState>,
     AxumPath((token, decision_id)): AxumPath<(String, String)>,
-    body: Result<Json<Value>, JsonRejection>,
+    request: axum::extract::Request,
 ) -> Response {
     let decision = match parse_uuid(&decision_id, "decision") {
         Ok(id) => id,
         Err(error) => return public_api_error(error),
     };
-    let value = match extract_body(body) {
-        Ok(value) => value,
-        Err(error) => return public_api_error(error),
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bytes = match to_bytes(request.into_body(), 16 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return public_api_error(ApiError::BadRequest("answer body is too large".into())),
     };
-    let object = match body_object(value) {
-        Ok(object) => object,
-        Err(error) => return public_api_error(error),
+    let answer = if content_type.starts_with("application/x-www-form-urlencoded") {
+        let fields = url::form_urlencoded::parse(&bytes)
+            .into_owned()
+            .collect::<Vec<_>>();
+        if fields.iter().any(|(key, _)| key != "answer")
+            || fields.iter().filter(|(key, _)| key == "answer").count() != 1
+        {
+            return public_api_error(ApiError::BadRequest("expected one `answer` field".into()));
+        }
+        fields
+            .into_iter()
+            .find(|(key, _)| key == "answer")
+            .map(|(_, value)| value)
+            .unwrap_or_default()
+    } else if content_type.starts_with("application/json") {
+        let value: Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(_) => return public_api_error(ApiError::BadRequest("invalid JSON body".into())),
+        };
+        let object = match body_object(value) {
+            Ok(object) => object,
+            Err(error) => return public_api_error(error),
+        };
+        if let Err(error) = reject_unknown(&object, &["answer"]) {
+            return public_api_error(error);
+        }
+        match object.get("answer").and_then(Value::as_str) {
+            Some(answer) => answer.to_owned(),
+            None => {
+                return public_api_error(ApiError::BadRequest("`answer` must be a string".into()))
+            }
+        }
+    } else {
+        return public_status(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected JSON or a URL-encoded answer",
+        );
     };
-    if let Err(error) = reject_unknown(&object, &["answer"]) {
-        return public_api_error(error);
-    }
-    let Some(answer) = object.get("answer").and_then(Value::as_str) else {
-        return public_api_error(ApiError::BadRequest("`answer` must be a string".into()));
-    };
-    match state.factory.answer_customer_decision(&token, decision, answer).await {
-        Ok(_) => public_html("<!doctype html><meta charset=utf-8><title>Answer received</title><p>Thank you. Your answer was received.</p>".into()),
+    match state
+        .factory
+        .answer_customer_decision(&token, decision, &answer)
+        .await
+    {
+        Ok(_) => match state.factory.customer_sheet_for_link(&token).await {
+            Ok(sheet) => match translated_customer_sheet(&state.factory, sheet).await {
+                Ok((sheet, states)) => public_html(render_customer_sheet(&token, &sheet, &states)),
+                Err(error) => public_customer_error(error),
+            },
+            Err(error) => public_customer_error(error),
+        },
         Err(error) => public_customer_error(error),
     }
 }
@@ -1020,24 +1085,9 @@ async fn submit_public_customer_intake(
         .await
     {
         Ok(result) => {
-            let profile = match state
-                .factory
-                .customer_intake_profile(result.submission.project_id)
-                .await
-            {
-                Ok(Some(profile)) if profile.id == result.submission.profile_id => profile,
-                Ok(_) => return public_status(StatusCode::NOT_FOUND, "not found"),
-                Err(error) => return public_customer_error(error),
-            };
-            let headers = result
-                .submission
-                .header
+            let missing = result
+                .missing_fields
                 .iter()
-                .collect::<std::collections::HashSet<_>>();
-            let missing = profile
-                .required_fields
-                .iter()
-                .filter(|field| !headers.contains(field))
                 .map(|field| format!("<li>{}</li>", escape_html(field)))
                 .collect::<String>();
             public_html(format!("<!doctype html><meta charset=utf-8><title>File received</title><p>File received. {} missing fields recorded.</p><ul>{missing}</ul>", result.decision_ids.len()))
@@ -1046,11 +1096,76 @@ async fn submit_public_customer_intake(
     }
 }
 
-fn render_customer_sheet(sheet: &workbench_core::store::CustomerSheet) -> String {
+async fn translated_customer_sheet(
+    factory: &Factory,
+    mut sheet: workbench_core::store::CustomerSheet,
+) -> Result<(workbench_core::store::CustomerSheet, Vec<Option<String>>), Error> {
+    let mut strings = Vec::new();
+    for decision in &sheet.decisions {
+        strings.push(decision.question.clone());
+        strings.extend(decision.options.iter().map(|option| option.label.clone()));
+        if let Some(default) = &decision.default_applied {
+            strings.push(default.clone());
+        }
+        if let Some(state) = &decision.answer_state {
+            strings.push(state.clone());
+        }
+    }
+    let translation = factory
+        .translate_customer_strings(&strings, &sheet.language_tag)
+        .await?;
+    let mut translated = translation.strings.into_iter();
+    let mut translated_states = Vec::with_capacity(sheet.decisions.len());
+    for decision in &mut sheet.decisions {
+        decision.question = translated
+            .next()
+            .unwrap_or_else(|| decision.question.clone());
+        for option in &mut decision.options {
+            option.label = translated.next().unwrap_or_else(|| option.label.clone());
+        }
+        if decision.default_applied.is_some() {
+            decision.default_applied = translated
+                .next()
+                .or_else(|| decision.default_applied.clone());
+        }
+        translated_states.push(
+            decision
+                .answer_state
+                .as_ref()
+                .and_then(|_| translated.next()),
+        );
+    }
+    sheet.language_tag = translation.language_tag;
+    Ok((sheet, translated_states))
+}
+
+fn render_customer_sheet(
+    token: &str,
+    sheet: &workbench_core::store::CustomerSheet,
+    states: &[Option<String>],
+) -> String {
     let questions = sheet
         .decisions
         .iter()
-        .map(|decision| format!("<li>{}</li>", escape_html(&decision.question)))
+        .enumerate()
+        .map(|(index, decision)| {
+            let answer_state = decision.answer_state.as_deref().unwrap_or("open");
+            let state = states.get(index).and_then(Option::as_deref).unwrap_or(answer_state);
+            let state = escape_html(state);
+            let default = decision.default_applied.as_deref().map(|value| format!("<p>Default: {}</p>", escape_html(value))).unwrap_or_default();
+            let form = if answer_state == "open" {
+                let input = if decision.options.is_empty() {
+                    "<textarea name=\"answer\" required maxlength=\"4000\"></textarea>".to_owned()
+                } else {
+                    decision.options.iter().map(|option| {
+                        let checked = (decision.default_applied.as_deref() == Some(option.value.as_str())).then_some(" checked").unwrap_or("");
+                        format!("<label><input type=\"radio\" name=\"answer\" value=\"{}\" required{checked}>{}</label>", escape_html(&option.value), escape_html(&option.label))
+                    }).collect::<String>()
+                };
+                format!("<form method=\"post\" action=\"/customer/sheets/{}/decisions/{}/answer\">{input}<button type=\"submit\">Submit answer</button></form>", escape_html(token), decision.decision_id)
+            } else { String::new() };
+            format!("<li><h2>{}</h2><p>Answer state: {state}</p>{default}{form}</li>", escape_html(&decision.question))
+        })
         .collect::<String>();
     format!("<!doctype html><meta charset=utf-8><title>Questions</title><main lang=\"{}\"><h1>Questions</h1><ol>{questions}</ol></main>", escape_html(&sheet.language_tag))
 }
@@ -1097,7 +1212,10 @@ fn public_customer_error(error: workbench_core::Error) -> Response {
         )
             .into_response();
     }
-    if matches!(error, workbench_core::Error::Config(_)) {
+    if matches!(
+        error,
+        workbench_core::Error::Config(_) | workbench_core::Error::WorkItemNotFound(_)
+    ) {
         return public_status(StatusCode::NOT_FOUND, "not found");
     }
     public_api_error(ApiError::from(error))
@@ -3339,13 +3457,6 @@ fn optional_text(
     }
 }
 
-fn optional_string(
-    object: &serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<Option<String>, ApiError> {
-    optional_text(object, key)
-}
-
 fn optional_uuid(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -3636,6 +3747,7 @@ pub enum ApiError {
     PersonaConflict(Box<Persona>),
     Gone(String),
     Internal(String),
+    Unavailable(String),
 }
 
 impl ApiError {
@@ -3645,7 +3757,8 @@ impl ApiError {
             | Self::NotFound(message)
             | Self::Forbidden(message)
             | Self::Conflict(message)
-            | Self::Gone(message) => message,
+            | Self::Gone(message)
+            | Self::Unavailable(message) => message,
             Self::DecisionBulkFailures { .. } => "bulk answer rejected".into(),
             Self::Internal(_) => "internal server error".into(),
             Self::BatchOperation { index, error, .. } => {
@@ -3755,6 +3868,7 @@ impl IntoResponse for ApiError {
                     .into_response();
             }
             ApiError::Gone(message) => (StatusCode::GONE, message),
+            ApiError::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             ApiError::Internal(message) => {
                 tracing::error!(error = %message, "request failed");
                 (
@@ -3796,7 +3910,8 @@ mod tests {
             created_at: workbench_core::domain::now(),
             expires_at: workbench_core::domain::now(),
         };
-        let html = render_customer_sheet(&sheet);
+        let html = render_customer_sheet("token", &sheet, &[]);
+        assert!(html.contains("/customer/sheets/token/decisions/"));
         assert!(!html.contains("<script>"));
         assert!(html.contains("&lt;script&gt;"));
     }
