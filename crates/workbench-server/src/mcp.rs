@@ -549,6 +549,60 @@ impl Toolset {
                     Err(err) => Ok(tool_error(err.to_string())),
                 }
             }
+            "read_customer_sheet" => {
+                if let Err(err) = only_keys(object, &["project_id", "sheet_id"]) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let sheet_id = match uuid_arg(object, "sheet_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                if let Err(err) = self
+                    .factory
+                    .get_project_for_subject(project_id, &self.actor.subject)
+                    .await
+                {
+                    return Ok(tool_error(err.to_string()));
+                }
+                match self.factory.read_customer_sheet(project_id, sheet_id).await {
+                    Ok(Some(sheet)) => Ok(tool_result(json!(sheet), false)),
+                    Ok(None) => Ok(tool_error("customer sheet not found")),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
+            "get_customer_intake" => {
+                if let Err(err) = only_keys(object, &["project_id", "intake_id"]) {
+                    return Ok(err);
+                }
+                let project_id = match uuid_arg(object, "project_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                let intake_id = match uuid_arg(object, "intake_id") {
+                    Ok(id) => id,
+                    Err(err) => return Ok(err),
+                };
+                if let Err(err) = self
+                    .factory
+                    .get_project_for_subject(project_id, &self.actor.subject)
+                    .await
+                {
+                    return Ok(tool_error(err.to_string()));
+                }
+                match self
+                    .factory
+                    .customer_intake_status(project_id, intake_id)
+                    .await
+                {
+                    Ok(Some(intake)) => Ok(tool_result(json!(intake), false)),
+                    Ok(None) => Ok(tool_error("customer intake not found")),
+                    Err(err) => Ok(tool_error(err.to_string())),
+                }
+            }
             "write_discovery" => {
                 if let Err(err) = only_keys(object, &["project_id", "operations"]) {
                     return Ok(err);
