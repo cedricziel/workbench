@@ -3622,6 +3622,99 @@ mod tests {
                 .question,
             "Source question"
         );
+        let unrelated_decision = Uuid::new_v4();
+        sqlx::query("INSERT INTO work_items (id,project_id,board_stage_id,title,kind,position,decision_kind,question,options,blocking,audience,answer_state,dedupe_key,created_at,updated_at) VALUES ($1,$2,$3,'Unlisted','decision',1,'customer-question','Unlisted','[]','informational','customer','open','unlisted',now(),now())")
+            .bind(unrelated_decision).bind(project.id).bind(stage_id)
+            .execute(&store.pool).await.unwrap();
+        assert!(matches!(
+            store
+                .answer_customer_decision(digest, unrelated_decision, "no")
+                .await,
+            Err(Error::WorkItemNotFound(_))
+        ));
+        sqlx::query("UPDATE work_items SET audience='member' WHERE id=$1")
+            .bind(decision_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .answer_customer_decision(digest, decision_id, "no")
+                .await,
+            Err(Error::Forbidden(_))
+        ));
+        sqlx::query("UPDATE work_items SET audience='customer' WHERE id=$1")
+            .bind(decision_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE customer_sheet_links SET expires_at=$2 WHERE digest=$1")
+            .bind(digest)
+            .bind(now - chrono::Duration::seconds(1))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .answer_customer_decision(digest, decision_id, "no")
+                .await,
+            Err(Error::WorkItemNotFound(_))
+        ));
+        sqlx::query("UPDATE customer_sheet_links SET expires_at=$2 WHERE digest=$1")
+            .bind(digest)
+            .bind(sheet.expires_at)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store
+            .revoke_customer_sheet_link(project.id, sheet.id, now)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .answer_customer_decision(digest, decision_id, "no")
+                .await,
+            Err(Error::WorkItemNotFound(_))
+        ));
+        let digest = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        store
+            .issue_customer_sheet_link(project.id, sheet.id, digest, sheet.expires_at, now)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE projects SET deleted_at=$2 WHERE id=$1")
+            .bind(project.id)
+            .bind(now)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .answer_customer_decision(digest, decision_id, "no")
+                .await,
+            Err(Error::WorkItemNotFound(_))
+        ));
+        sqlx::query("UPDATE projects SET deleted_at=NULL WHERE id=$1")
+            .bind(project.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE orgs SET deleted_at=$2 WHERE id=$1")
+            .bind(project.org_id)
+            .bind(now)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .answer_customer_decision(digest, decision_id, "no")
+                .await,
+            Err(Error::WorkItemNotFound(_))
+        ));
+        sqlx::query("UPDATE orgs SET deleted_at=NULL WHERE id=$1")
+            .bind(project.org_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
         let answer = store
             .answer_customer_decision(digest, decision_id, "yes")
             .await
@@ -3676,7 +3769,7 @@ mod tests {
         }
         assert!(matches!(
             store.customer_sheet_for_link(digest, now).await.unwrap(),
-            CustomerSheetLinkLookup::RateLimited { retry_after: _ }
+            CustomerSheetLinkLookup::RateLimited { retry_after } if (1..=3600).contains(&retry_after)
         ));
         assert!(matches!(
             store
