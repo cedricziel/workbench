@@ -1243,16 +1243,16 @@ impl Stage {
     }
 
     pub fn allows_worker_transition(self, next: Self) -> bool {
-        next == self
-            || matches!(
-                (self, next),
-                (Stage::Specifying, Stage::Generating)
-                    | (Stage::Generating, Stage::Building)
-                    | (
-                        Stage::Specifying | Stage::Generating | Stage::Building,
-                        Stage::Failed
-                    )
-            )
+        matches!(
+            (self, next),
+            (
+                Stage::Specifying,
+                Stage::Specifying | Stage::Generating | Stage::Failed
+            ) | (
+                Stage::Generating,
+                Stage::Generating | Stage::Building | Stage::Failed
+            ) | (Stage::Building, Stage::Building | Stage::Failed)
+        )
     }
 }
 
@@ -3118,6 +3118,8 @@ mod tests {
         assert!(Stage::Building.allows_worker_transition(Stage::Failed));
         assert!(!Stage::Specifying.allows_worker_transition(Stage::Building));
         assert!(!Stage::Building.allows_worker_transition(Stage::Deployed));
+        assert!(!Stage::Failed.allows_worker_transition(Stage::Failed));
+        assert!(!Stage::Deployed.allows_worker_transition(Stage::Deployed));
     }
 
     #[test]
