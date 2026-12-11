@@ -58,6 +58,8 @@ pub const MODEL_GATEWAY_BASE_URL_ENV: &str = "WORKBENCH_MODEL_GATEWAY_BASE_URL";
 pub const MODEL_GATEWAY_API_KEY_ENV: &str = "WORKBENCH_MODEL_GATEWAY_API_KEY";
 pub const MODEL_GATEWAY_SIGNING_SECRET_ENV: &str = "WORKBENCH_MODEL_GATEWAY_SIGNING_SECRET";
 pub const MODEL_GATEWAY_TIMEOUT_SECS_ENV: &str = "WORKBENCH_MODEL_GATEWAY_TIMEOUT_SECS";
+pub const CODING_AGENT_MODE_ENV: &str = "WORKBENCH_CODING_AGENT_MODE";
+pub const MODEL_GATEWAY_AGENT_URL_ENV: &str = "WORKBENCH_MODEL_GATEWAY_AGENT_URL";
 pub const DEFAULT_MODEL_GATEWAY_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_MAX_PERSONAS_PER_ORG: usize = 50;
 pub const DEFAULT_MAX_STORIES_PER_PROJECT: usize = 100;
@@ -421,6 +423,8 @@ pub struct Config {
     model_budgets: ModelBudgetLimits,
     model_gateway: Option<ModelGatewayConfig>,
     model_gateway_timeout: Duration,
+    sandboxed_agent: bool,
+    model_gateway_agent_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -971,6 +975,49 @@ impl Config {
             optional_positive_i64(&non_empty, MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV)?,
             optional_positive_i64(&non_empty, MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV)?,
         )?;
+        let sandboxed_agent = match non_empty(CODING_AGENT_MODE_ENV).as_deref() {
+            None | Some("template") => false,
+            Some("sandboxed") => true,
+            Some(_) => {
+                return Err(Error::Config(format!(
+                    "{CODING_AGENT_MODE_ENV} must be template or sandboxed"
+                )))
+            }
+        };
+        let model_gateway_agent_url = if sandboxed_agent {
+            if !matches!(
+                non_empty(MODEL_GATEWAY_ENABLED_ENV).as_deref(),
+                Some("true")
+            ) {
+                return Err(Error::Config(format!(
+                    "{CODING_AGENT_MODE_ENV}=sandboxed requires {MODEL_GATEWAY_ENABLED_ENV}=true"
+                )));
+            }
+            let mut missing = [
+                MODEL_GATEWAY_AGENT_URL_ENV,
+                "WORKBENCH_DOCKER_API_URL",
+                "WORKBENCH_SANDBOX_RUNTIME",
+                "WORKBENCH_SANDBOX_IMAGE",
+                "WORKBENCH_SANDBOX_NETWORK",
+                "WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS",
+            ]
+            .into_iter()
+            .filter(|key| non_empty(key).is_none())
+            .collect::<Vec<_>>();
+            missing.sort_unstable();
+            if !missing.is_empty() {
+                return Err(Error::Config(format!(
+                    "{CODING_AGENT_MODE_ENV}=sandboxed requires these settings: {}",
+                    missing.join(", ")
+                )));
+            }
+            Some(http_url(
+                &non_empty(MODEL_GATEWAY_AGENT_URL_ENV).expect("validated above"),
+                MODEL_GATEWAY_AGENT_URL_ENV,
+            )?)
+        } else {
+            None
+        };
         let model_gateway = match non_empty(MODEL_GATEWAY_ENABLED_ENV).as_deref() {
             None | Some("false") => None,
             Some("true") => {
@@ -1030,6 +1077,8 @@ impl Config {
                 model_budgets,
                 model_gateway,
                 model_gateway_timeout,
+                sandboxed_agent,
+                model_gateway_agent_url,
             });
         };
         let public_host = non_empty(FORGEJO_PUBLIC_HOST_ENV)
@@ -1065,6 +1114,8 @@ impl Config {
             model_budgets,
             model_gateway,
             model_gateway_timeout,
+            sandboxed_agent,
+            model_gateway_agent_url,
         })
     }
 
@@ -1085,6 +1136,8 @@ impl Config {
             model_budgets: ModelBudgetLimits::default(),
             model_gateway: None,
             model_gateway_timeout: Duration::from_secs(DEFAULT_MODEL_GATEWAY_TIMEOUT_SECS),
+            sandboxed_agent: false,
+            model_gateway_agent_url: None,
         }
     }
 
@@ -1148,6 +1201,14 @@ impl Config {
 
     pub fn model_gateway_timeout(&self) -> Duration {
         self.model_gateway_timeout
+    }
+
+    pub fn sandboxed_agent(&self) -> bool {
+        self.sandboxed_agent
+    }
+
+    pub fn model_gateway_agent_url(&self) -> Option<&str> {
+        self.model_gateway_agent_url.as_deref()
     }
 
     pub fn with_model_gateway(
@@ -1484,6 +1545,67 @@ mod tests {
             let error = config_with(&values).unwrap_err();
             assert!(error.to_string().contains(missing), "{missing}: {error}");
         }
+    }
+
+    #[test]
+    fn sandboxed_agent_is_opt_in_and_requires_gateway_and_sandbox_settings() {
+        let template = config_with(&[(MODEL_MAX_TOKENS_PER_ATTEMPT_ENV, "100")]).unwrap();
+        assert!(!template.sandboxed_agent());
+        assert_eq!(template.model_budgets().max_attempt_tokens(), Some(100));
+
+        let missing_gateway = config_with(&[(CODING_AGENT_MODE_ENV, "sandboxed")]).unwrap_err();
+        assert!(missing_gateway
+            .to_string()
+            .contains(MODEL_GATEWAY_ENABLED_ENV));
+
+        let with_gateway = [
+            (CODING_AGENT_MODE_ENV, "sandboxed"),
+            (MODEL_GATEWAY_ENABLED_ENV, "true"),
+            (MODEL_MAX_TOKENS_PER_ATTEMPT_ENV, "100"),
+            (MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV, "1000"),
+            (MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV, "2000"),
+            (MODEL_GATEWAY_PROVIDER_ENV, "provider"),
+            (MODEL_GATEWAY_MODEL_ENV, "model"),
+            (MODEL_GATEWAY_BASE_URL_ENV, "https://models.example/v1"),
+            (MODEL_GATEWAY_API_KEY_ENV, "upstream-key"),
+            (
+                MODEL_GATEWAY_SIGNING_SECRET_ENV,
+                "01234567890123456789012345678901",
+            ),
+        ];
+        let missing_sandbox = config_with(&with_gateway).unwrap_err();
+        assert!(missing_sandbox
+            .to_string()
+            .contains("WORKBENCH_DOCKER_API_URL"));
+
+        let mut complete = with_gateway.to_vec();
+        complete.extend([
+            (
+                MODEL_GATEWAY_AGENT_URL_ENV,
+                "http://workbench:8787/model-gateway/v1",
+            ),
+            ("WORKBENCH_DOCKER_API_URL", "https://docker.example"),
+            ("WORKBENCH_SANDBOX_RUNTIME", "runsc"),
+            (
+                "WORKBENCH_SANDBOX_IMAGE",
+                "opencode@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            ("WORKBENCH_SANDBOX_NETWORK", "coding-agent"),
+            ("WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS", "workbench,forge"),
+        ]);
+        let sandboxed = config_with(&complete).unwrap();
+        assert!(sandboxed.sandboxed_agent());
+        assert_eq!(
+            sandboxed.model_gateway_agent_url(),
+            Some("http://workbench:8787/model-gateway/v1")
+        );
+        assert_eq!(sandboxed.model_budgets().max_attempt_tokens(), Some(100));
+    }
+
+    #[test]
+    fn coding_agent_mode_rejects_unknown_values() {
+        let error = config_with(&[(CODING_AGENT_MODE_ENV, "auto")]).unwrap_err();
+        assert!(error.to_string().contains(CODING_AGENT_MODE_ENV));
     }
 
     #[test]

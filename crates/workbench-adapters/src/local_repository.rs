@@ -458,6 +458,11 @@ mod tests {
                     result_contract: String::new(),
                 },
                 &worktree,
+                workbench_core::AttemptScope {
+                    attempt_id: uuid::Uuid::nil(),
+                    project_id: uuid::Uuid::nil(),
+                    org_id: uuid::Uuid::nil(),
+                },
             )
             .await
             .unwrap();

@@ -9,6 +9,7 @@ use crate::domain::{
     Role, RosterEntry, SpecSignal, Thread, ThreadDetail, ThreadId, ToolDefinition, UserStory,
     UserStoryContent, UserStoryId, WorkItem, WorkItemDetail, WorkItemId,
 };
+use crate::gateway::AttemptScope;
 use crate::gateway::VerifiedScope;
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
@@ -402,7 +403,12 @@ pub trait Sandbox: Send + Sync {
 pub trait Agent: Send + Sync {
     fn name(&self) -> &'static str;
     /// Generates app files and a structured result that follows the supplied contract.
-    async fn generate(&self, request: &GenerationRequest, dir: &Path) -> Result<GeneratedProject>;
+    async fn generate(
+        &self,
+        request: &GenerationRequest,
+        dir: &Path,
+        scope: AttemptScope,
+    ) -> Result<GeneratedProject>;
 }
 
 /// Writes the requirements that follow the deterministic product-intent block

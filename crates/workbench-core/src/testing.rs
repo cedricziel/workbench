@@ -29,6 +29,10 @@ struct FakeSandboxState {
     sessions: std::collections::HashMap<Uuid, FakeSandboxSession>,
     next_session: u128,
     lifecycle: Vec<(&'static str, Uuid)>,
+    request: Option<SandboxRequest>,
+    command: Option<SandboxCommand>,
+    execute_error: Option<SandboxError>,
+    transferred_files: Vec<SandboxFile>,
     output: Vec<SandboxFile>,
     failures: VecDeque<SandboxError>,
 }
@@ -52,6 +56,10 @@ impl Default for FakeSandboxState {
             sessions: std::collections::HashMap::new(),
             next_session: 1,
             lifecycle: Vec::new(),
+            request: None,
+            command: None,
+            execute_error: None,
+            transferred_files: Vec::new(),
             output: Vec::new(),
             failures: VecDeque::new(),
         }
@@ -89,6 +97,26 @@ impl FakeSandbox {
         self.state().lifecycle.clone()
     }
 
+    /// Returns the request passed to the most recently started session.
+    pub fn start_request(&self) -> Option<SandboxRequest> {
+        self.state().request.clone()
+    }
+
+    /// Returns the fixed command passed to the most recently executed session.
+    pub fn command(&self) -> Option<SandboxCommand> {
+        self.state().command.clone()
+    }
+
+    /// Returns files transferred into the most recently started session.
+    pub fn transferred_files(&self) -> Vec<SandboxFile> {
+        self.state().transferred_files.clone()
+    }
+
+    /// Makes the next execution fail with the supplied sandbox error.
+    pub fn fail_execute(&self, error: SandboxError) {
+        self.state().execute_error = Some(error);
+    }
+
     fn injected_failure(state: &mut FakeSandboxState) -> Option<SandboxError> {
         state.failures.pop_front()
     }
@@ -98,6 +126,7 @@ impl FakeSandbox {
 impl Sandbox for FakeSandbox {
     async fn start(&self, request: SandboxRequest) -> SandboxResult<SandboxSession> {
         let mut state = self.state();
+        state.request = Some(request.clone());
         let session = SandboxSession {
             id: Uuid::from_u128(state.next_session),
         };
@@ -122,6 +151,7 @@ impl Sandbox for FakeSandbox {
         if let Some(error) = Self::injected_failure(&mut state) {
             return Err(error);
         }
+        state.transferred_files = files.to_vec();
         let session_state = state
             .sessions
             .get_mut(&session.id)
@@ -139,11 +169,15 @@ impl Sandbox for FakeSandbox {
     async fn execute(
         &self,
         session: &SandboxSession,
-        _command: SandboxCommand,
+        command: SandboxCommand,
     ) -> SandboxResult<SandboxExecutionResult> {
         let mut state = self.state();
         state.lifecycle.push(("execute", session.id));
         if let Some(error) = Self::injected_failure(&mut state) {
+            return Err(error);
+        }
+        state.command = Some(command);
+        if let Some(error) = state.execute_error.take() {
             return Err(error);
         }
         let session_state = state
@@ -385,6 +419,7 @@ struct AgentState {
     result: crate::domain::AgentResult,
     specs_seen: Vec<Option<String>>,
     commits_at_generate: Vec<usize>,
+    scopes: Vec<crate::AttemptScope>,
     repository: Option<Arc<FakeRepository>>,
     gate: Option<Arc<Notify>>,
     barrier: Option<Arc<Barrier>>,
@@ -395,6 +430,7 @@ pub struct FakeAgent {
     state: Mutex<AgentState>,
     fail: AtomicBool,
     delete_spec: AtomicBool,
+    omit_manifest: AtomicBool,
     calls: AtomicUsize,
     active: AtomicUsize,
     max_concurrent: AtomicUsize,
@@ -406,6 +442,7 @@ impl FakeAgent {
             state: Mutex::new(AgentState::default()),
             fail: AtomicBool::new(false),
             delete_spec: AtomicBool::new(false),
+            omit_manifest: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             max_concurrent: AtomicUsize::new(0),
@@ -465,6 +502,14 @@ impl FakeAgent {
         self.state().commits_at_generate.clone()
     }
 
+    pub fn scopes(&self) -> Vec<crate::AttemptScope> {
+        self.state().scopes.clone()
+    }
+
+    pub fn omit_manifest(&self) {
+        self.omit_manifest.store(true, Ordering::SeqCst);
+    }
+
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
@@ -490,7 +535,12 @@ impl Agent for FakeAgent {
         "fake"
     }
 
-    async fn generate(&self, request: &GenerationRequest, dir: &Path) -> Result<GeneratedProject> {
+    async fn generate(
+        &self,
+        request: &GenerationRequest,
+        dir: &Path,
+        scope: crate::AttemptScope,
+    ) -> Result<GeneratedProject> {
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_concurrent.fetch_max(active, Ordering::SeqCst);
 
@@ -500,6 +550,7 @@ impl Agent for FakeAgent {
             state.prompts.push(request.prompt.clone());
             state.result_contracts.push(request.result_contract.clone());
             state.specs_seen.push(spec);
+            state.scopes.push(scope);
             self.calls.fetch_add(1, Ordering::SeqCst);
             let repository = state.repository.clone();
             (
@@ -533,15 +584,23 @@ impl Agent for FakeAgent {
 
         tokio::fs::create_dir_all(dir).await?;
         tokio::fs::write(dir.join("index.html"), &request.prompt).await?;
+        let manifest = Manifest {
+            name: request.name.clone().unwrap_or_else(|| "fake".into()),
+            kind: AppKind::Static,
+            entry: "index.html".into(),
+            description: Some(request.prompt.clone()),
+        };
+        if !self.omit_manifest.load(Ordering::SeqCst) {
+            tokio::fs::write(
+                dir.join("app.json"),
+                serde_json::to_vec(&manifest).map_err(|error| Error::Agent(error.to_string()))?,
+            )
+            .await?;
+        }
         Ok(GeneratedProject {
             dir: dir.to_path_buf(),
             result,
-            manifest: Manifest {
-                name: request.name.clone().unwrap_or_else(|| "fake".into()),
-                kind: AppKind::Static,
-                entry: "index.html".into(),
-                description: Some(request.prompt.clone()),
-            },
+            manifest,
         })
     }
 }

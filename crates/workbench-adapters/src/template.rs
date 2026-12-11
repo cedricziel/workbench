@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use std::path::Path;
 use workbench_core::{
-    slugify, Agent, AppKind, GeneratedProject, GenerationRequest, Manifest, Result,
+    slugify, Agent, AppKind, AttemptScope, GeneratedProject, GenerationRequest, Manifest, Result,
 };
 
 /// Deterministic placeholder for a real LLM agent. It produces a static page
@@ -16,7 +16,12 @@ impl Agent for TemplateAgent {
         "template"
     }
 
-    async fn generate(&self, request: &GenerationRequest, dir: &Path) -> Result<GeneratedProject> {
+    async fn generate(
+        &self,
+        request: &GenerationRequest,
+        dir: &Path,
+        _: AttemptScope,
+    ) -> Result<GeneratedProject> {
         let name = request
             .name
             .as_deref()
@@ -119,6 +124,11 @@ mod tests {
                     result_contract: String::new(),
                 },
                 dir.path(),
+                AttemptScope {
+                    attempt_id: uuid::Uuid::nil(),
+                    project_id: uuid::Uuid::nil(),
+                    org_id: uuid::Uuid::nil(),
+                },
             )
             .await
             .unwrap();

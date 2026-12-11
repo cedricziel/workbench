@@ -12,17 +12,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use workbench_adapters::{
-    write_askpass_script, CargoChecker, DeterministicReconciler, ForgejoClient,
-    ForgejoPullRequests, ForgejoRepository, ForgejoWebhook, GitWorkspace, GithubClient,
-    GithubWebhook, LocalDeployer, LocalRepository, ModelSpecWriter, OidcProvider, OpenAiChatModel,
-    OpenAiCompatibleGateway, StaticBuilder, TemplateAgent, TemplateSpecWriter,
-    DEFAULT_CHECK_TIMEOUT,
+    write_askpass_script, CargoChecker, DeterministicReconciler, DockerSandbox,
+    DockerSandboxConfig, ForgejoClient, ForgejoPullRequests, ForgejoRepository, ForgejoWebhook,
+    GitWorkspace, GithubClient, GithubWebhook, LocalDeployer, LocalRepository, ModelSpecWriter,
+    OidcProvider, OpenAiChatModel, OpenAiCompatibleGateway, OpencodeAgent, StaticBuilder,
+    TemplateAgent, TemplateSpecWriter, DEFAULT_CHECK_TIMEOUT,
 };
 use workbench_core::{
     Actor, AgentRunner, AuthService, BoardStore, ChatModel, Config, ConversationStore, EventStore,
     Factory, Forge, ForgeClient, HmacAttemptCredentialVerifier, ModelGateway, PostgresStore,
-    PublicView, PullRequests, Repository, SessionAuthenticator, SessionStore, SpecWriter, Store,
-    WebhookProvider,
+    PublicView, PullRequests, Repository, Sandbox, SandboxLimits, SessionAuthenticator,
+    SessionStore, SpecWriter, Store, WebhookProvider,
 };
 
 /// Composition root: everything the surfaces need, built once at startup.
@@ -69,11 +69,16 @@ impl Server {
             .context("failed to create the workbench data directories")?;
         config.check_git()?;
 
+        let store_budgets = if config.sandboxed_agent() || config.model_gateway().is_some() {
+            config.model_budgets()
+        } else {
+            workbench_core::ModelBudgetLimits::default()
+        };
         let store = Arc::new(
             PostgresStore::connect_with_limits(
                 config.database_url(),
                 config.discovery_limits(),
-                config.model_budgets(),
+                store_budgets,
             )
             .await
             .context("failed to open the workbench database")?,
@@ -135,7 +140,45 @@ impl Server {
                 None => None,
             },
         };
-        let agent = Arc::new(TemplateAgent);
+        let agent: Arc<dyn workbench_core::Agent> = if config.sandboxed_agent() {
+            let sandbox_config = DockerSandboxConfig::from_env()
+                .context("sandboxed coding agent requires valid Docker sandbox settings")?;
+            let sandbox = Arc::new(
+                DockerSandbox::new(sandbox_config)
+                    .context("failed to configure the Docker sandbox")?,
+            );
+            sandbox
+                .check_runtime()
+                .await
+                .context("configured sandbox runtime is unavailable")?;
+            let gateway = config
+                .model_gateway()
+                .context("sandboxed coding agent requires a model gateway")?;
+            let verifier = model_gateway_verifier
+                .clone()
+                .context("sandboxed coding agent requires the gateway signing verifier")?;
+            let limits = SandboxLimits::new(
+                2_000,
+                4 * 1024 * 1024 * 1024,
+                10 * 1024 * 1024 * 1024,
+                256,
+                std::time::Duration::from_secs(600),
+                50 * 1024 * 1024,
+                10_000,
+            )
+            .context("invalid coding-agent sandbox resource limits")?;
+            Arc::new(OpencodeAgent::new(
+                sandbox as Arc<dyn Sandbox>,
+                verifier,
+                config
+                    .model_gateway_agent_url()
+                    .expect("validated in config"),
+                gateway.model(),
+                limits,
+            )?)
+        } else {
+            Arc::new(TemplateAgent)
+        };
         let builder = Arc::new(StaticBuilder::new(paths.builds_dir()));
         let deployments_dir = paths.deployments_dir();
         let deployer = Arc::new(LocalDeployer::new(deployments_dir.clone()));
