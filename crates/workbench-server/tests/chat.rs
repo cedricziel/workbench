@@ -167,7 +167,7 @@ async fn thread(server: &Server, project: Option<uuid::Uuid>) -> String {
 
 async fn local_org_id(server: &Server) -> uuid::Uuid {
     match server.factory.list_orgs("local").await.unwrap().first() {
-        Some(org) => org.id,
+        Some(org) => org.org.id,
         None => {
             server
                 .factory

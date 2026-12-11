@@ -25,16 +25,21 @@ import {
   type Priority,
   type WorkItemDetail,
 } from "./board";
-import { AttemptList } from "./AttemptViews";
+import { AttemptList, stageLabel } from "./AttemptViews";
 import { useLiveProjects } from "./live";
 import { useShell } from "./shell";
+import { GateDecisionControls } from "./GateDecisionControls";
+import { gateForAttemptStage } from "./workflowGates";
 
 const PRIORITIES: Priority[] = ["low", "normal", "high", "urgent"];
 
 function isActive(attempt: Attempt | null | undefined): boolean {
   return Boolean(
     attempt &&
-      ["queued", "generating", "building", "deploying"].includes(attempt.stage),
+      (["queued", "generating", "building", "deploying"].includes(
+        attempt.stage,
+      ) ||
+        attempt.stage.startsWith("awaiting_")),
   );
 }
 
@@ -56,10 +61,12 @@ export function BoardPage({
   focusItemId,
   onFocused,
   onOpenDecision,
+  role,
 }: {
   focusItemId?: string | null;
   onFocused?: () => void;
   onOpenDecision?: (decisionId: string) => void;
+  role?: string;
 } = {}) {
   const { projectId, projects, selectProject } = useShell();
   const { subscribe } = useLiveProjects();
@@ -71,12 +78,24 @@ export function BoardPage({
   const [assigneeFilter, setAssigneeFilter] = useState("");
 
   const project = projects.find((item) => item.id === projectId);
+  const gateAttemptsByDecisionId = useMemo(() => {
+    const attempts = new Map<string, Attempt>();
+    for (const item of board?.stages.flatMap((stage) => stage.items) ?? []) {
+      const attempt = item.latest_attempt;
+      if (attempt?.gate_decision_id) attempts.set(attempt.gate_decision_id, attempt);
+    }
+    return attempts;
+  }, [board]);
   const openItem = useCallback(
     (item: BoardItem) => {
-      if (item.decision && onOpenDecision) onOpenDecision(item.id);
+      if (
+        item.decision &&
+        !gateAttemptsByDecisionId.has(item.id) &&
+        onOpenDecision
+      ) onOpenDecision(item.id);
       else setSelected(item.id);
     },
-    [onOpenDecision],
+    [gateAttemptsByDecisionId, onOpenDecision],
   );
 
   const load = useCallback(async () => {
@@ -234,6 +253,8 @@ export function BoardPage({
               index={index}
               onChanged={() => void load()}
               onOpen={openItem}
+              onOpenDecision={onOpenDecision}
+              gateAttemptsByDecisionId={gateAttemptsByDecisionId}
             />
           ))}
           <div className="board-add-stage">
@@ -244,9 +265,13 @@ export function BoardPage({
 
       {selected ? (
         <CardPanel
+          key={selected}
           projectId={projectId}
           slug={project?.slug ?? projectId}
           itemId={selected}
+          gateAttempt={gateAttemptsByDecisionId.get(selected)}
+          orgId={project?.org_id ?? ""}
+          role={role}
           stages={filtered?.stages ?? board?.stages ?? []}
           subscribe={subscribe}
           onClose={() => setSelected(null)}
@@ -266,6 +291,8 @@ function StageColumn({
   index,
   onChanged,
   onOpen,
+  onOpenDecision,
+  gateAttemptsByDecisionId,
 }: {
   projectId: string;
   stage: BoardStageColumn;
@@ -274,6 +301,8 @@ function StageColumn({
   index: number;
   onChanged: () => void;
   onOpen: (item: BoardItem) => void;
+  onOpenDecision?: (decisionId: string) => void;
+  gateAttemptsByDecisionId: ReadonlyMap<string, Attempt>;
 }) {
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
@@ -363,7 +392,9 @@ function StageColumn({
           <Card
             key={item.id}
             item={item}
+            gateAttempt={gateAttemptsByDecisionId.get(item.id)}
             onOpen={() => onOpen(item)}
+            onOpenDecision={onOpenDecision}
             onDrop={(event) => void drop(event, position)}
           />
         ))}
@@ -386,15 +417,21 @@ function StageColumn({
 
 function Card({
   item,
+  gateAttempt,
   onOpen,
+  onOpenDecision,
   onDrop,
 }: {
   item: BoardItem;
+  gateAttempt?: Attempt;
   onOpen: () => void;
+  onOpenDecision?: (decisionId: string) => void;
   onDrop: (event: DragEvent) => void;
 }) {
   const attempt = item.latest_attempt;
   const active = isActive(attempt);
+  const running = active && !attempt?.stage.startsWith("awaiting_");
+  const gate = gateForAttemptStage(gateAttempt?.stage ?? attempt?.stage ?? "");
   return (
     <article
       className={`card ${item.decision ? "decision-card" : (attempt?.stage ?? "idle")}`}
@@ -426,11 +463,28 @@ function Card({
         )}
         {attempt ? (
           <span className={`stage-badge ${attempt.stage}`}>
-            {active ? <span className="spinner" aria-hidden="true" /> : null}
-            {attempt.stage}
+            {running ? <span className="spinner" aria-hidden="true" /> : null}
+            {stageLabel(attempt.stage)}
           </span>
         ) : null}
       </div>
+      {gate && item.decision ? (
+        <p className="muted">
+          {gate} gate · Attempt {gateAttempt?.id ?? "unknown"} · Audience {item.decision.audience}
+        </p>
+      ) : null}
+      {attempt?.gate_decision_id ? (
+        <button
+          type="button"
+          className="ghost"
+          onClick={(event) => {
+            event.stopPropagation();
+            onOpenDecision?.(attempt.gate_decision_id!);
+          }}
+        >
+          Open gate decision
+        </button>
+      ) : null}
       <p className="card-title">{item.title}</p>
       {item.labels.length > 0 ? (
         <div className="chips">
@@ -618,6 +672,9 @@ function NewStage({
 
 function CardPanel({
   projectId,
+  gateAttempt: linkedGateAttempt,
+  orgId,
+  role,
   slug,
   itemId,
   stages,
@@ -627,6 +684,9 @@ function CardPanel({
   onOpenDecision,
 }: {
   projectId: string;
+  gateAttempt?: Attempt;
+  orgId: string;
+  role?: string;
   slug: string;
   itemId: string;
   stages: BoardStageColumn[];
@@ -684,6 +744,8 @@ function CardPanel({
   );
 
   const active = detail?.attempts.some((attempt) => isActive(attempt)) ?? false;
+  const gateAttempt = linkedGateAttempt;
+  const gate = gateForAttemptStage(gateAttempt?.stage ?? "");
   const movableStages = detail?.decision
     ? stages.filter((stage) => !stage.auto_start)
     : stages;
@@ -870,6 +932,22 @@ function CardPanel({
                     {detail.decision.kind} · {detail.decision.blocking}
                   </h4>
                   <p>{detail.decision.question}</p>
+                  {gate && gateAttempt ? (
+                    <GateDecisionControls
+                      orgId={orgId}
+                      decisionId={itemId}
+                      gate={gate}
+                      attemptId={gateAttempt.id}
+                      attemptStage={gateAttempt.stage}
+                      audience={detail.decision.audience}
+                      role={role}
+                      disabled={detail.decision.answer_state !== "open"}
+                      onAnswered={async () => {
+                        await load();
+                        onChanged();
+                      }}
+                    />
+                  ) : null}
                   <p>
                     Audience: {detail.decision.audience} · Answer:{" "}
                     {detail.decision.answer_state}

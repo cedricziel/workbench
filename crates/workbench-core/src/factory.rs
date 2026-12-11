@@ -270,7 +270,7 @@ impl Factory {
         self.store.create_org(name, subject, username).await
     }
 
-    pub async fn list_orgs(&self, subject: &str) -> Result<Vec<Org>> {
+    pub async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::OrgWithRole>> {
         self.store.list_orgs(subject).await
     }
 

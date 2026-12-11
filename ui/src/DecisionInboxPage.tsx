@@ -4,11 +4,13 @@ import {
   answerDecisions,
   getDecisionHistory,
   getDecisionInbox,
+  type AnswerEvent,
   type BulkFailure,
   type DecisionHistory,
   type DecisionInboxItem,
 } from "./decisions";
 import { useShell } from "./shell";
+import { GateDecisionControls } from "./GateDecisionControls";
 
 type Inbox = Awaited<ReturnType<typeof getDecisionInbox>>;
 const blockingOrder = ["blocks-work", "blocks-release", "informational"];
@@ -30,14 +32,16 @@ function showEvidence(value: unknown): string {
 
 export function DecisionInboxPage({
   orgId,
+  role,
   decisionId,
   onSelectDecision,
   onOpenBoard,
 }: {
   orgId: string;
+  role?: string;
   decisionId: string | null;
   onSelectDecision: (id: string | null) => void;
-  onOpenBoard: (item: DecisionInboxItem) => void;
+  onOpenBoard: (item: Pick<DecisionInboxItem, "id" | "project_id" | "project_slug">) => void;
 }) {
   const { projects } = useShell();
   const [inbox, setInbox] = useState<Inbox | null>(null);
@@ -426,6 +430,14 @@ export function DecisionInboxPage({
                             onClick={() => onSelectDecision(item.id)}
                           >
                             <strong>{item.question}</strong>
+                            {item.gate ? (
+                              <small>
+                                {item.gate.name} gate · Attempt {item.gate.attempt_id} · {item.gate.attempt_stage ?? "state unavailable"}
+                              </small>
+                            ) : null}
+                            {item.gate && !item.gate.attempt_stage ? (
+                              <small>This gate decision has no source attempt.</small>
+                            ) : null}
                             <span>
                               {item.project_name} · {item.audience} ·{" "}
                               {item.answer_state}
@@ -483,12 +495,18 @@ export function DecisionInboxPage({
           {history ? (
             <DecisionDetail
               history={history}
+              orgId={orgId}
+              role={role}
               answer={answer}
               customAnswer={customAnswer}
               setAnswer={setAnswer}
               setCustomAnswer={setCustomAnswer}
               busy={busy}
               onSubmit={submitAnswer}
+              onGateAnswered={() => {
+                setDetailRetry((current) => current + 1);
+                void load();
+              }}
               onBack={() => {
                 setDetailError(null);
                 onSelectDecision(null);
@@ -512,28 +530,37 @@ export function DecisionInboxPage({
 
 function DecisionDetail({
   history,
+  orgId,
+  role,
   answer,
   customAnswer,
   setAnswer,
   setCustomAnswer,
   busy,
   onSubmit,
+  onGateAnswered,
   onBack,
   onOpenBoard,
   projects,
 }: {
   history: DecisionHistory;
+  orgId: string;
+  role?: string;
   answer: string;
   customAnswer: boolean;
   setAnswer: (value: string) => void;
   setCustomAnswer: (value: boolean) => void;
   busy: boolean;
   onSubmit: (event: React.FormEvent) => void;
+  onGateAnswered: () => void;
   onBack: () => void;
   onOpenBoard: () => void;
   projects: { id: string }[];
 }) {
   const decision = history.decision;
+  const gate = decision.gate?.name ?? null;
+  const attemptId = decision.gate?.attempt_id;
+  const attemptStage = decision.gate?.attempt_stage;
   return (
     <article className="decision-detail">
       <button type="button" className="ghost" onClick={onBack}>
@@ -636,7 +663,23 @@ function DecisionDetail({
       ) : (
         <p className="muted">No answers recorded.</p>
       )}
-      {decision.answer_state === "open" && decision.audience === "member" ? (
+      {gate && attemptId && attemptStage ? (
+        <GateDecisionControls
+          orgId={orgId}
+          decisionId={decision.id}
+          gate={gate}
+          attemptId={attemptId}
+          attemptStage={attemptStage}
+          audience={decision.audience}
+          role={role}
+          disabled={decision.answer_state !== "open"}
+          onAnswered={onGateAnswered}
+        />
+      ) : null}
+      {gate && !attemptStage ? (
+        <p className="muted">This gate decision has no source attempt.</p>
+      ) : null}
+      {gate ? null : decision.answer_state === "open" && decision.audience === "member" ? (
         <form className="decision-answer" onSubmit={onSubmit}>
           <h3>Answer this decision</h3>
           {decision.options.length ? (
@@ -685,7 +728,7 @@ function DecisionDetail({
             {busy ? "Saving…" : "Submit answer"}
           </button>
         </form>
-      ) : decision.answer_state === "open" ? (
+      ) : !gate && decision.answer_state === "open" ? (
         <p className="muted">Not answerable by members.</p>
       ) : null}
     </article>

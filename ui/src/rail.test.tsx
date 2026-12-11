@@ -40,6 +40,7 @@ describe("navigation rail on a phone", () => {
     "Discovery",
     "Chat",
     "Decision Inbox",
+    "Organization workflow",
     "Attempts",
   ];
 

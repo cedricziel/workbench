@@ -13,7 +13,12 @@ export type Project = {
   deleted_at: string | null;
 };
 
-export type Org = { id: string; slug: string; name: string };
+export type Org = {
+  id: string;
+  slug: string;
+  name: string;
+  role: "owner" | "admin" | "member";
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;

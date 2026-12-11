@@ -25,7 +25,7 @@ async fn tool_call(server: &Server, name: &str, arguments: Value) -> Value {
             && arguments.get("org_id").is_none())
     {
         let org_id = match server.factory.list_orgs("local").await.unwrap().first() {
-            Some(org) => org.id,
+            Some(org) => org.org.id,
             None => {
                 server
                     .factory
@@ -206,6 +206,21 @@ async fn tool_inventory_is_project_first() {
         .call("approve_discovery", json!({ "project_id": Uuid::new_v4() }))
         .await;
     assert_eq!(approval.unwrap_err().0, -32602);
+}
+
+#[tokio::test]
+async fn list_orgs_returns_membership_role() {
+    let (server, _dir, _db) = test_server().await;
+    let created = tool_call(&server, "create_org", json!({"name":"Role Org"})).await;
+    assert_eq!(created["isError"], false);
+    let listed = payload(&tool_call(&server, "list_orgs", json!({})).await);
+    let org = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|org| org["name"] == "Role Org")
+        .unwrap();
+    assert_eq!(org["role"], "owner");
 }
 
 #[tokio::test]

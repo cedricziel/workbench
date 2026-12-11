@@ -688,7 +688,8 @@ async fn list_orgs(
     State(state): State<AppState>,
     Extension(actor): Extension<Actor>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!(state.factory.list_orgs(&actor.subject).await?)))
+    let orgs = state.factory.list_orgs(&actor.subject).await?;
+    Ok(Json(json!(orgs)))
 }
 
 async fn get_org(

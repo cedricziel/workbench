@@ -1,4 +1,4 @@
-import { requireOk } from "./auth";
+import { request, type RequestFailure } from "./api";
 import type { Attempt } from "./attempts";
 
 export type DecisionOption = { value: string; label: string };
@@ -6,6 +6,11 @@ export type DecisionEvidence = {
   attempt_id: string;
   evidence: unknown;
   created_at: string;
+};
+export type DecisionGate = {
+  name: "spec" | "preview" | "operator-review" | "promote";
+  attempt_id: string;
+  attempt_stage: string | null;
 };
 export type DecisionInboxItem = {
   id: string;
@@ -16,6 +21,7 @@ export type DecisionInboxItem = {
   kind: string;
   blocking: string;
   audience: string;
+  gate: DecisionGate | null;
   options: DecisionOption[];
   default_applied: string | null;
   answer_state: "open" | "answered";
@@ -27,7 +33,7 @@ export type DecisionInboxItem = {
   changed: boolean;
 };
 export type DecisionHistory = {
-  decision: Omit<DecisionInboxItem, "evidence"> & {
+  decision: Omit<DecisionInboxItem, "evidence" | "changed" | "source_attempt_ids"> & {
     title: string;
     evidence: DecisionEvidence[];
     answer: string | null;
@@ -52,23 +58,7 @@ export type AnswerEvent = {
   created_at: string;
   attempt: Attempt | null;
 };
-export type BulkFailure = { id: string; reason: string };
-
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = requireOk(await fetch(path, init));
-  const body = (await response.json().catch(() => null)) as
-    | (T & { error?: string; failures?: BulkFailure[] })
-    | null;
-  if (!response.ok) {
-    const error = new Error(
-      body?.error ?? `request failed (${response.status})`,
-    ) as Error & { status: number; failures: BulkFailure[] };
-    error.status = response.status;
-    error.failures = body?.failures ?? [];
-    throw error;
-  }
-  return body as T;
-}
+export type BulkFailure = RequestFailure;
 
 const json = (body: unknown): RequestInit => ({
   method: "POST",

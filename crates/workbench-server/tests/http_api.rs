@@ -134,6 +134,24 @@ async fn ui_serves_the_shell_and_rejects_unknown_assets() {
 }
 
 #[tokio::test]
+async fn local_org_list_uses_the_stored_membership_role() {
+    let (server, _dir, db) = common::test_server().await;
+    let router = server.router();
+    let org_id = Uuid::parse_str(&default_org_id(&router).await).unwrap();
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    sqlx::query("UPDATE memberships SET role='member' WHERE org_id=$1 AND subject='local'")
+        .bind(org_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let (_, orgs) = api_json(&router, Method::GET, "/api/orgs", None).await;
+    assert_eq!(orgs[0]["id"], org_id.to_string());
+    assert_eq!(orgs[0]["role"], "member");
+    assert_schema_keys_match_payload("OrgListItem", &orgs[0]);
+}
+
+#[tokio::test]
 async fn discovery_http_routes_cover_library_roster_stories_jobs_and_revisions() {
     let (server, _dir, _db) = common::test_server().await;
     let router = server.router();
@@ -1413,6 +1431,14 @@ async fn openapi_describes_every_registered_operation() {
     let document = json(response).await;
     assert!(document["openapi"].as_str().unwrap().starts_with("3.1"));
     assert_eq!(document["info"]["title"], "Workbench API");
+    assert_eq!(
+        api::component_schema("OrgList").unwrap()["items"]["$ref"],
+        "#/components/schemas/OrgListItem"
+    );
+    assert_eq!(
+        api::component_schema("OrgListItem").unwrap()["properties"]["role"]["enum"],
+        json!(["owner", "admin", "member"])
+    );
 
     for operation in [
         "get_workflow_gates",
@@ -1458,6 +1484,11 @@ async fn openapi_describes_every_registered_operation() {
         api::component_schema("DecisionInboxItem").unwrap()["properties"]
             .get("source_attempt_ids")
             .is_some()
+    );
+    assert_eq!(
+        api::component_schema("DecisionInboxItem").unwrap()["properties"]["gate"]["anyOf"][0]
+            ["$ref"],
+        "#/components/schemas/DecisionGate"
     );
     assert!(
         api::component_schema("DecisionInboxItem").unwrap()["properties"]
@@ -1818,6 +1849,28 @@ async fn gate_answer_returns_attempt_and_rejects_invalid_verdicts() {
         .unwrap()
         .decision;
 
+    let (_, inbox) = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/orgs/{org_id}/decision-inbox"),
+        None,
+    )
+    .await;
+    let inbox_item = &inbox["groups"][0]["decisions"][0];
+    assert_eq!(inbox_item["gate"]["name"], "spec");
+    assert_eq!(inbox_item["gate"]["attempt_id"], attempt.id.to_string());
+    assert_eq!(inbox_item["gate"]["attempt_stage"], "awaiting_spec");
+    assert_schema_keys_match_payload("DecisionInboxItem", inbox_item);
+    let (_, history) = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/orgs/{org_id}/decisions/{}/history", decision.id),
+        None,
+    )
+    .await;
+    assert_eq!(history["decision"]["gate"], inbox_item["gate"]);
+    assert_schema_keys_match_payload("DecisionDetail", &history["decision"]);
+
     let invalid = call(
         &router,
         Method::POST,
@@ -1842,6 +1895,19 @@ async fn gate_answer_returns_attempt_and_rejects_invalid_verdicts() {
     )
     .await;
     assert_eq!(answered["answer"], "proceed");
+    let (_, answered_history) = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/orgs/{org_id}/decisions/{}/history", decision.id),
+        None,
+    )
+    .await;
+    // The live dispatcher keeps moving the attempt after `proceed`, so only
+    // assert that the history no longer reports the gate wait.
+    let history_stage = answered_history["decision"]["gate"]["attempt_stage"]
+        .as_str()
+        .expect("gate history carries the attempt stage");
+    assert_ne!(history_stage, "awaiting_spec");
     assert_schema_keys_match_payload("DecisionAnswerResult", &answered);
     assert_eq!(answered["attempt"]["id"], attempt.id.to_string());
     assert_eq!(answered["attempt"]["stage"], "queued");

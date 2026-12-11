@@ -546,7 +546,7 @@ impl Store for NoWakeupStore {
     ) -> Result<crate::domain::Org> {
         self.inner.create_org(name, subject, username).await
     }
-    async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::Org>> {
+    async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::OrgWithRole>> {
         self.inner.list_orgs(subject).await
     }
     async fn get_org(&self, id: uuid::Uuid, subject: &str) -> Result<Option<crate::domain::Org>> {
@@ -885,7 +885,7 @@ impl Store for InsertFailingStore {
     ) -> Result<crate::domain::Org> {
         self.inner.create_org(name, subject, username).await
     }
-    async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::Org>> {
+    async fn list_orgs(&self, subject: &str) -> Result<Vec<crate::domain::OrgWithRole>> {
         self.inner.list_orgs(subject).await
     }
     async fn get_org(&self, id: uuid::Uuid, subject: &str) -> Result<Option<crate::domain::Org>> {

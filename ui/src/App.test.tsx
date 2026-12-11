@@ -5,8 +5,8 @@ import App from "./App";
 import { LiveProvider } from "./live";
 
 const orgs = [
-  { id: "org-1", slug: "one", name: "One" },
-  { id: "org-2", slug: "two", name: "Two" },
+  { id: "org-1", slug: "one", name: "One", role: "owner" },
+  { id: "org-2", slug: "two", name: "Two", role: "member" },
 ];
 const project = {
   id: "project-1",
@@ -29,6 +29,16 @@ function renderConsole(orgCount: number) {
         return new Response(JSON.stringify(orgs.slice(0, orgCount)));
       if (url === "/api/orgs/org-1/projects")
         return new Response(JSON.stringify([project]));
+      if (url.endsWith("/workflow-policy")) {
+        const orgId = url.includes("org-2") ? "org-2" : "org-1";
+        return new Response(JSON.stringify({
+          org_id: orgId,
+          spec: { enabled: false, locked: false },
+          preview: { enabled: false, locked: false },
+          "operator-review": { enabled: false, locked: false },
+          promote: { enabled: false, locked: false },
+        }));
+      }
       if (url.startsWith("/api/orgs/") && url.endsWith("/projects"))
         return new Response("[]");
       if (url === "/api/overview")
@@ -93,6 +103,21 @@ describe("organization switcher", () => {
     expect(
       screen.getByRole("heading", { name: "Decision Inbox" }),
     ).toBeInTheDocument();
+  });
+
+  it("keeps org workflow settings open when switching organizations", async () => {
+    localStorage.clear();
+    renderConsole(2);
+    fireEvent.click(await screen.findByRole("button", { name: "Organization workflow" }));
+    expect(await screen.findByText("Organization workflow gates")).toBeInTheDocument();
+    fireEvent.change(screen.getByRole("combobox", { name: "Organization" }), {
+      target: { value: "org-2" },
+    });
+    await waitFor(() => expect(window.location.pathname).toBe("/org-workflow"));
+    expect(screen.getByText("Organization workflow gates")).toBeInTheDocument();
+    expect(vi.mocked(globalThis.fetch).mock.calls.filter(([url]) =>
+      String(url) === "/api/orgs/org-2/projects",
+    )).toHaveLength(1);
   });
 });
 
