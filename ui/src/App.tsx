@@ -5,6 +5,7 @@ import { BoardPage } from "./BoardPage";
 import { ChatPage } from "./ChatPage";
 import { DiscoveryPage } from "./DiscoveryPage";
 import { DecisionInboxPage } from "./DecisionInboxPage";
+import { CustomersPage } from "./CustomersPage";
 import {
   OrgWorkflowSettingsPage,
   ProjectWorkflowSettingsPage,
@@ -35,7 +36,8 @@ type Destination =
   | "decision-inbox"
   | "attempts"
   | "org-workflow"
-  | "project-workflow";
+  | "project-workflow"
+  | "customers";
 
 function projectPath(slug: string, destination: Destination): string {
   return `/projects/${slug}/${destination === "project-workflow" ? "workflow" : destination}`;
@@ -80,7 +82,7 @@ function readLocation(): {
       decisionId: new URLSearchParams(window.location.search).get("decision"),
     };
   const match = window.location.pathname.match(
-    /^\/projects\/([^/]+)(?:\/(board|discovery|chat|workflow)|\/(attempts)(?:\/([^/]+))?)?\/?$/,
+    /^\/projects\/([^/]+)(?:\/(board|discovery|chat|workflow|customers)|\/(attempts)(?:\/([^/]+))?)?\/?$/,
   );
   if (!match)
     return {
@@ -98,6 +100,8 @@ function readLocation(): {
           ? "discovery"
         : match[2] === "workflow"
           ? "project-workflow"
+          : match[2] === "customers"
+          ? "customers"
           : "board",
     slug: decodeURIComponent(match[1]),
     attemptId: match[4] ? decodeURIComponent(match[4]) : null,
@@ -550,6 +554,16 @@ export default function App() {
             {projectId ? (
               <button
                 type="button"
+                className={destination === "customers" ? "active" : ""}
+                aria-current={destination === "customers" ? "page" : undefined}
+                onClick={() => navigate("customers")}
+              >
+                Customers
+              </button>
+            ) : null}
+            {projectId ? (
+              <button
+                type="button"
                 className={destination === "project-workflow" ? "active" : ""}
                 aria-current={destination === "project-workflow" ? "page" : undefined}
                 onClick={() => navigate("project-workflow")}
@@ -645,6 +659,8 @@ export default function App() {
               />
             ) : destination === "project-workflow" ? (
               <ProjectWorkflowSettingsPage projectId={projectId} />
+            ) : destination === "customers" ? (
+              <CustomersPage onOpenDecision={openDecision} />
             ) : (
               <ChatPage onDiscoveryChanged={refreshDiscoveryAfterChatWrite} />
             )}

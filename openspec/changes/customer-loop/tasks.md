@@ -27,9 +27,9 @@ Implement each numbered group as one reviewable PR with fewer than 500 changed l
 
 ## 4. Console (PR 4)
 
-- [ ] 4.1 Add project controls for customer contacts and language, customer sheet creation, one-time link display, revocation, and sheet status; verify a reopened sheet never reveals its token.
-- [ ] 4.2 Add intake profile and status views plus customer `data-gap` board detail; verify missing fields, intake evidence, and external answer attribution are readable to org members.
-- [ ] 4.3 Render all customer-supplied values as text and add console flow tests for empty, valid, expired, revoked, answered, and rate-limited sheets; verify no customer string runs as HTML.
+- [x] 4.1 Add project controls for customer contacts and language, customer sheet creation, one-time link display, revocation, and sheet status; verify a reopened sheet never reveals its token.
+- [x] 4.2 Add intake profile and status views plus customer `data-gap` board detail; verify missing fields, intake evidence, and external answer attribution are readable to org members.
+- [x] 4.3 Render all customer-supplied values as text and add console flow tests for empty, valid, expired, revoked, answered, and rate-limited sheets; verify no customer string runs as HTML.
 
 ## 5. Verify flow and integration docs (PR 5)
 

@@ -49,6 +49,55 @@ function history(answerState: "open" | "answered", stage: string | null) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("decision inbox gates", () => {
+  it("shows customer data-gap evidence and external sheet attribution", async () => {
+    const customerHistory = {
+      decision: {
+        ...history("answered", null).decision,
+        title: "Please provide the missing field: email",
+        question: "Please provide the missing field: email",
+        kind: "data-gap",
+        audience: "customer",
+        evidence: [{
+          attempt_id: null,
+          evidence: { intake_id: "intake-1", content_digest: "sha256:test", header: ["name"], row_count: 2 },
+          created_at: "2026-01-02T00:00:00Z",
+        }],
+      },
+      events: [{
+        id: "event-1",
+        subject: "customer-sheet:sheet-1:contact-1",
+        actor_context: { contact_id: "contact-1", sheet_id: "sheet-1" },
+        answer: "customer answer",
+        resulting_work_item_ids: [],
+        created_at: "2026-01-03T00:00:00Z",
+      }],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/history")) return new Response(JSON.stringify(customerHistory));
+      if (url.endsWith("/customer-contacts")) return new Response(JSON.stringify([
+        { id: "contact-1", project_id: "project-1", label: "Acme", language_tag: "en" },
+      ]));
+      return new Response(JSON.stringify({ groups: [], answered_since_last_look: [] }));
+    }));
+    render(
+      <ShellContext.Provider value={{ projectId: "project-1", projects: [], selectProject: vi.fn() }}>
+        <DecisionInboxPage
+          orgId="org-inbox-customer"
+          role="member"
+          decisionId="decision-1"
+          onSelectDecision={vi.fn()}
+          onOpenBoard={vi.fn()}
+        />
+      </ShellContext.Provider>,
+    );
+
+    expect(await screen.findByText("email", { exact: true })).toBeInTheDocument();
+    expect(screen.getByText(/\"header\": \[/)).toBeInTheDocument();
+    expect(await screen.findByText(/External customer contact: Acme · sheet sheet-1/)).toBeInTheDocument();
+    expect(screen.queryByText("customer-sheet:sheet-1:contact-1")).not.toBeInTheDocument();
+  });
+
   it("explains when a gate link has no source attempt state", async () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);

@@ -11,6 +11,7 @@ import {
 } from "./decisions";
 import { useShell } from "./shell";
 import { GateDecisionControls } from "./GateDecisionControls";
+import { listCustomerContacts, type CustomerContact } from "./customers";
 
 type Inbox = Awaited<ReturnType<typeof getDecisionInbox>>;
 const blockingOrder = ["blocks-work", "blocks-release", "informational"];
@@ -30,6 +31,10 @@ function showEvidence(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
+function missingField(question: string): string {
+  return question.split(":").at(-1)?.trim() || question;
+}
+
 export function DecisionInboxPage({
   orgId,
   role,
@@ -46,6 +51,7 @@ export function DecisionInboxPage({
   const { projects } = useShell();
   const [inbox, setInbox] = useState<Inbox | null>(null);
   const [history, setHistory] = useState<DecisionHistory | null>(null);
+  const [customerContacts, setCustomerContacts] = useState<CustomerContact[]>([]);
   const [loading, setLoading] = useState(false);
   const [inboxError, setInboxError] = useState<string | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -117,6 +123,17 @@ export function DecisionInboxPage({
           if (active) {
             setHistory(value);
             setDetailError(null);
+            if (value.events.some((event) => event.actor_context)) {
+              void listCustomerContacts(value.decision.project_id)
+                .then((contacts) => {
+                  if (active) setCustomerContacts(contacts);
+                })
+                .catch(() => {
+                  if (active) setCustomerContacts([]);
+                });
+            } else {
+              setCustomerContacts([]);
+            }
           }
         })
         .catch((failure: unknown) => {
@@ -495,6 +512,7 @@ export function DecisionInboxPage({
           {history ? (
             <DecisionDetail
               history={history}
+              customerContacts={customerContacts}
               orgId={orgId}
               role={role}
               answer={answer}
@@ -530,6 +548,7 @@ export function DecisionInboxPage({
 
 function DecisionDetail({
   history,
+  customerContacts,
   orgId,
   role,
   answer,
@@ -544,6 +563,7 @@ function DecisionDetail({
   projects,
 }: {
   history: DecisionHistory;
+  customerContacts: CustomerContact[];
   orgId: string;
   role?: string;
   answer: string;
@@ -609,12 +629,13 @@ function DecisionDetail({
         <p className="muted">No listed options.</p>
       )}
       <h3>Evidence and source attempts</h3>
+      {decision.kind === "data-gap" ? <p><strong>Missing required field:</strong> {missingField(decision.question)}</p> : null}
       {decision.evidence.map((entry, index) => (
         <section
           className="decision-evidence"
           key={`${entry.attempt_id}-${index}`}
         >
-          <a
+          {entry.attempt_id ? <a
             href={`/projects/${decision.project_slug}/attempts/${entry.attempt_id}`}
             onClick={(event) => {
               if (
@@ -633,7 +654,7 @@ function DecisionDetail({
             }}
           >
             Attempt {entry.attempt_id}
-          </a>
+          </a> : <strong>Intake evidence</strong>}
           <time>{new Date(entry.created_at).toLocaleString()}</time>
           <pre>{showEvidence(entry.evidence)}</pre>
         </section>
@@ -655,7 +676,9 @@ function DecisionDetail({
         <ol>
           {history.events.map((event) => (
             <li key={event.id}>
-              <strong>{event.answer}</strong> · {event.subject} ·{" "}
+              <strong>{event.answer}</strong> · {event.actor_context
+                ? `External customer contact: ${customerContacts.find((contact) => contact.id === event.actor_context?.contact_id)?.label?.trim() || "Unlabeled contact"} · sheet ${event.actor_context.sheet_id}`
+                : event.subject} ·{" "}
               {new Date(event.created_at).toLocaleString()}
             </li>
           ))}

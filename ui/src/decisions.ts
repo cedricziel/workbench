@@ -3,7 +3,7 @@ import type { Attempt } from "./attempts";
 
 export type DecisionOption = { value: string; label: string };
 export type DecisionEvidence = {
-  attempt_id: string;
+  attempt_id: string | null;
   evidence: unknown;
   created_at: string;
 };
@@ -45,6 +45,7 @@ export type DecisionHistory = {
   events: {
     id: string;
     subject: string;
+    actor_context?: { contact_id: string; sheet_id: string } | null;
     answer: string;
     resulting_work_item_ids: string[];
     created_at: string;
@@ -55,6 +56,7 @@ export type AnswerEvent = {
   decision_id: string;
   answer: string;
   subject: string;
+  actor_context?: { contact_id: string; sheet_id: string } | null;
   created_at: string;
   attempt: Attempt | null;
 };
