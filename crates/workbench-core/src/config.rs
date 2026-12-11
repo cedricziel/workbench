@@ -61,6 +61,16 @@ pub const MODEL_GATEWAY_TIMEOUT_SECS_ENV: &str = "WORKBENCH_MODEL_GATEWAY_TIMEOU
 pub const CODING_AGENT_MODE_ENV: &str = "WORKBENCH_CODING_AGENT_MODE";
 pub const MODEL_GATEWAY_AGENT_URL_ENV: &str = "WORKBENCH_MODEL_GATEWAY_AGENT_URL";
 pub const DEFAULT_MODEL_GATEWAY_TIMEOUT_SECS: u64 = 300;
+pub const DOCKER_API_URL_ENV: &str = "WORKBENCH_DOCKER_API_URL";
+pub const SANDBOX_RUNTIME_ENV: &str = "WORKBENCH_SANDBOX_RUNTIME";
+pub const SANDBOX_IMAGE_ENV: &str = "WORKBENCH_SANDBOX_IMAGE";
+pub const SANDBOX_NETWORK_ENV: &str = "WORKBENCH_SANDBOX_NETWORK";
+pub const SANDBOX_ALLOWED_DESTINATIONS_ENV: &str = "WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS";
+pub const SANDBOX_MODE_ENV: &str = "WORKBENCH_SANDBOX_MODE";
+pub const DEFAULT_SANDBOX_WALL_CLOCK_SECS: u64 = 600;
+pub const SANDBOX_CREDENTIAL_STARTUP_MARGIN_SECS: u64 = 60;
+pub const SANDBOX_CREDENTIAL_LIFETIME_SECS: u64 =
+    DEFAULT_SANDBOX_WALL_CLOCK_SECS + SANDBOX_CREDENTIAL_STARTUP_MARGIN_SECS;
 pub const DEFAULT_MAX_PERSONAS_PER_ORG: usize = 50;
 pub const DEFAULT_MAX_STORIES_PER_PROJECT: usize = 100;
 pub const DEFAULT_MAX_JOBS_PER_PROJECT: usize = 40;
@@ -985,21 +995,22 @@ impl Config {
             }
         };
         let model_gateway_agent_url = if sandboxed_agent {
-            if !matches!(
-                non_empty(MODEL_GATEWAY_ENABLED_ENV).as_deref(),
-                Some("true")
-            ) {
-                return Err(Error::Config(format!(
-                    "{CODING_AGENT_MODE_ENV}=sandboxed requires {MODEL_GATEWAY_ENABLED_ENV}=true"
-                )));
-            }
             let mut missing = [
+                MODEL_GATEWAY_ENABLED_ENV,
+                MODEL_GATEWAY_PROVIDER_ENV,
+                MODEL_GATEWAY_MODEL_ENV,
+                MODEL_GATEWAY_BASE_URL_ENV,
+                MODEL_GATEWAY_API_KEY_ENV,
+                MODEL_GATEWAY_SIGNING_SECRET_ENV,
+                MODEL_MAX_TOKENS_PER_ATTEMPT_ENV,
+                MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV,
+                MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV,
                 MODEL_GATEWAY_AGENT_URL_ENV,
-                "WORKBENCH_DOCKER_API_URL",
-                "WORKBENCH_SANDBOX_RUNTIME",
-                "WORKBENCH_SANDBOX_IMAGE",
-                "WORKBENCH_SANDBOX_NETWORK",
-                "WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS",
+                DOCKER_API_URL_ENV,
+                SANDBOX_RUNTIME_ENV,
+                SANDBOX_IMAGE_ENV,
+                SANDBOX_NETWORK_ENV,
+                SANDBOX_ALLOWED_DESTINATIONS_ENV,
             ]
             .into_iter()
             .filter(|key| non_empty(key).is_none())
@@ -1009,6 +1020,11 @@ impl Config {
                 return Err(Error::Config(format!(
                     "{CODING_AGENT_MODE_ENV}=sandboxed requires these settings: {}",
                     missing.join(", ")
+                )));
+            }
+            if non_empty(MODEL_GATEWAY_ENABLED_ENV).as_deref() != Some("true") {
+                return Err(Error::Config(format!(
+                    "{MODEL_GATEWAY_ENABLED_ENV} must be true when {CODING_AGENT_MODE_ENV}=sandboxed"
                 )));
             }
             Some(http_url(
@@ -1554,9 +1570,25 @@ mod tests {
         assert_eq!(template.model_budgets().max_attempt_tokens(), Some(100));
 
         let missing_gateway = config_with(&[(CODING_AGENT_MODE_ENV, "sandboxed")]).unwrap_err();
-        assert!(missing_gateway
-            .to_string()
-            .contains(MODEL_GATEWAY_ENABLED_ENV));
+        let missing_gateway_text = missing_gateway.to_string();
+        for required in [
+            MODEL_GATEWAY_ENABLED_ENV,
+            MODEL_GATEWAY_PROVIDER_ENV,
+            MODEL_GATEWAY_MODEL_ENV,
+            MODEL_GATEWAY_BASE_URL_ENV,
+            MODEL_GATEWAY_API_KEY_ENV,
+            MODEL_GATEWAY_SIGNING_SECRET_ENV,
+            MODEL_MAX_TOKENS_PER_ATTEMPT_ENV,
+            MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV,
+            MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV,
+            MODEL_GATEWAY_AGENT_URL_ENV,
+            DOCKER_API_URL_ENV,
+        ] {
+            assert!(
+                missing_gateway_text.contains(required),
+                "{required}: {missing_gateway_text}"
+            );
+        }
 
         let with_gateway = [
             (CODING_AGENT_MODE_ENV, "sandboxed"),
@@ -1574,9 +1606,19 @@ mod tests {
             ),
         ];
         let missing_sandbox = config_with(&with_gateway).unwrap_err();
-        assert!(missing_sandbox
-            .to_string()
-            .contains("WORKBENCH_DOCKER_API_URL"));
+        let missing_text = missing_sandbox.to_string();
+        for required in [
+            DOCKER_API_URL_ENV,
+            SANDBOX_RUNTIME_ENV,
+            SANDBOX_IMAGE_ENV,
+            SANDBOX_NETWORK_ENV,
+            SANDBOX_ALLOWED_DESTINATIONS_ENV,
+        ] {
+            assert!(
+                missing_text.contains(required),
+                "{required}: {missing_text}"
+            );
+        }
 
         let mut complete = with_gateway.to_vec();
         complete.extend([
@@ -1600,6 +1642,14 @@ mod tests {
             Some("http://workbench:8787/model-gateway/v1")
         );
         assert_eq!(sandboxed.model_budgets().max_attempt_tokens(), Some(100));
+    }
+
+    #[test]
+    fn sandbox_credential_lifetime_covers_wall_clock_and_startup_margin() {
+        assert_eq!(
+            SANDBOX_CREDENTIAL_LIFETIME_SECS,
+            DEFAULT_SANDBOX_WALL_CLOCK_SECS + SANDBOX_CREDENTIAL_STARTUP_MARGIN_SECS
+        );
     }
 
     #[test]

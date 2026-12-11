@@ -10,7 +10,6 @@ async-trait.workspace = true
 chrono.workspace = true
 base64.workspace = true
 futures-util.workspace = true
-hex = "0.4"
 openidconnect.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

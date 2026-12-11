@@ -4,6 +4,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::fmt;
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +42,9 @@ impl AttemptCredentialClaims {
 }
 
 pub trait AttemptCredentialVerifier: Send + Sync {
-    /// Issues a token when the claim expires within 300 seconds after `now`.
+    /// Maximum token age accepted by this verifier.
+    fn max_lifetime(&self) -> Duration;
+    /// Issues a token when the claim expires within the configured maximum lifetime.
     fn issue(&self, claims: AttemptCredentialClaims, now: i64) -> Result<String>;
     /// Verifies the token MAC and rejects expired or overlong claims.
     fn verify(&self, token: &str, now: i64) -> Result<AttemptCredentialClaims>;
@@ -60,17 +63,26 @@ impl VerifiedScope {
 #[derive(Clone)]
 pub struct HmacAttemptCredentialVerifier {
     secret: Vec<u8>,
+    max_lifetime: Duration,
 }
 
 impl HmacAttemptCredentialVerifier {
     pub fn new(secret: impl Into<Vec<u8>>) -> Result<Self> {
+        Self::with_max_lifetime(secret, Duration::from_secs(300))
+    }
+
+    /// Builds a verifier that rejects credentials older than `max_lifetime`.
+    pub fn with_max_lifetime(secret: impl Into<Vec<u8>>, max_lifetime: Duration) -> Result<Self> {
         let secret = secret.into();
-        if secret.len() < 32 {
+        if secret.len() < 32 || max_lifetime.is_zero() {
             return Err(Error::Config(
-                "model gateway signing secret must contain at least 32 bytes".into(),
+                "model gateway signing secret must contain at least 32 bytes and credential lifetime must be positive".into(),
             ));
         }
-        Ok(Self { secret })
+        Ok(Self {
+            secret,
+            max_lifetime,
+        })
     }
 
     /// Verifies a token and checks its attempt is generating under the claimed project and org.
@@ -112,8 +124,13 @@ impl fmt::Debug for HmacAttemptCredentialVerifier {
 }
 
 impl AttemptCredentialVerifier for HmacAttemptCredentialVerifier {
+    fn max_lifetime(&self) -> Duration {
+        self.max_lifetime
+    }
+
     fn issue(&self, claims: AttemptCredentialClaims, now: i64) -> Result<String> {
-        if claims.exp <= now || claims.exp > now.saturating_add(300) {
+        let max_exp = now.saturating_add(self.max_lifetime.as_secs().min(i64::MAX as u64) as i64);
+        if claims.exp <= now || claims.exp > max_exp {
             return Err(invalid_credential());
         }
         let payload = serde_json::to_vec(&claims)
@@ -149,7 +166,8 @@ impl AttemptCredentialVerifier for HmacAttemptCredentialVerifier {
                 .map_err(|_| invalid_credential())?,
         )
         .map_err(|_| invalid_credential())?;
-        if claims.exp <= now || claims.exp > now.saturating_add(300) {
+        let max_exp = now.saturating_add(self.max_lifetime.as_secs().min(i64::MAX as u64) as i64);
+        if claims.exp <= now || claims.exp > max_exp {
             return Err(invalid_credential());
         }
         Ok(claims)
@@ -218,6 +236,31 @@ mod tests {
             .is_err());
         assert!(verifier
             .issue(AttemptCredentialClaims::new(scope, NOW + 301), NOW)
+            .is_err());
+    }
+
+    #[test]
+    fn configured_lifetime_accepts_the_sandbox_limit_and_startup_margin() {
+        let verifier = HmacAttemptCredentialVerifier::with_max_lifetime(
+            vec![7; 32],
+            Duration::from_secs(crate::SANDBOX_CREDENTIAL_LIFETIME_SECS),
+        )
+        .unwrap();
+        let claims = AttemptCredentialClaims::new(
+            AttemptScope {
+                attempt_id: Uuid::nil(),
+                project_id: Uuid::from_u128(1),
+                org_id: Uuid::from_u128(2),
+            },
+            NOW + crate::SANDBOX_CREDENTIAL_LIFETIME_SECS as i64,
+        );
+        let token = verifier.issue(claims, NOW).unwrap();
+        assert_eq!(verifier.verify(&token, NOW).unwrap(), claims);
+        assert!(verifier
+            .issue(
+                AttemptCredentialClaims::new(claims.scope(), claims.exp + 1),
+                NOW
+            )
             .is_err());
     }
 }

@@ -69,11 +69,7 @@ impl Server {
             .context("failed to create the workbench data directories")?;
         config.check_git()?;
 
-        let store_budgets = if config.sandboxed_agent() || config.model_gateway().is_some() {
-            config.model_budgets()
-        } else {
-            workbench_core::ModelBudgetLimits::default()
-        };
+        let store_budgets = store_budget_limits(&config);
         let store = Arc::new(
             PostgresStore::connect_with_limits(
                 config.database_url(),
@@ -98,8 +94,11 @@ impl Server {
                     config.model_gateway_timeout(),
                     Arc::clone(&store),
                 )?) as Arc<dyn ModelGateway>),
-                Some(Arc::new(HmacAttemptCredentialVerifier::new(
+                Some(Arc::new(HmacAttemptCredentialVerifier::with_max_lifetime(
                     gateway.signing_secret().as_bytes().to_vec(),
+                    std::time::Duration::from_secs(
+                        workbench_core::SANDBOX_CREDENTIAL_LIFETIME_SECS,
+                    ),
                 )?)),
             ),
             None => (None, None),
@@ -147,6 +146,7 @@ impl Server {
                 DockerSandbox::new(sandbox_config)
                     .context("failed to configure the Docker sandbox")?,
             );
+            sandbox.reap_leftovers().await;
             sandbox
                 .check_runtime()
                 .await
@@ -162,7 +162,7 @@ impl Server {
                 4 * 1024 * 1024 * 1024,
                 10 * 1024 * 1024 * 1024,
                 256,
-                std::time::Duration::from_secs(600),
+                std::time::Duration::from_secs(workbench_core::DEFAULT_SANDBOX_WALL_CLOCK_SECS),
                 50 * 1024 * 1024,
                 10_000,
             )
@@ -173,6 +173,7 @@ impl Server {
                 config
                     .model_gateway_agent_url()
                     .expect("validated in config"),
+                gateway.provider(),
                 gateway.model(),
                 limits,
             )?)
@@ -325,5 +326,54 @@ impl Server {
 
     pub fn router(&self) -> axum::Router {
         web::router(self.state())
+    }
+}
+
+fn store_budget_limits(config: &Config) -> workbench_core::ModelBudgetLimits {
+    if config.sandboxed_agent() {
+        config.model_budgets()
+    } else {
+        workbench_core::ModelBudgetLimits::default()
+    }
+}
+
+#[cfg(test)]
+mod wiring_tests {
+    use super::*;
+
+    #[test]
+    fn gateway_in_template_mode_does_not_enable_sandbox_budget_reservations() {
+        let values = [
+            (workbench_core::DATABASE_URL_ENV, "postgres://example/db"),
+            (workbench_core::MODEL_GATEWAY_ENABLED_ENV, "true"),
+            (workbench_core::MODEL_MAX_TOKENS_PER_ATTEMPT_ENV, "100"),
+            (
+                workbench_core::MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV,
+                "1000",
+            ),
+            (workbench_core::MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV, "2000"),
+            (workbench_core::MODEL_GATEWAY_PROVIDER_ENV, "provider"),
+            (workbench_core::MODEL_GATEWAY_MODEL_ENV, "model"),
+            (
+                workbench_core::MODEL_GATEWAY_BASE_URL_ENV,
+                "https://models.example/v1",
+            ),
+            (workbench_core::MODEL_GATEWAY_API_KEY_ENV, "upstream-key"),
+            (
+                workbench_core::MODEL_GATEWAY_SIGNING_SECRET_ENV,
+                "01234567890123456789012345678901",
+            ),
+        ];
+        let config = Config::from_lookup(|key| {
+            values
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned())
+        })
+        .unwrap();
+        assert!(config.model_gateway().is_some());
+        assert!(!config.sandboxed_agent());
+        assert_eq!(config.model_budgets().max_attempt_tokens(), Some(100));
+        assert_eq!(store_budget_limits(&config).max_attempt_tokens(), None);
     }
 }

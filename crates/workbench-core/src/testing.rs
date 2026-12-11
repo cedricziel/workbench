@@ -32,6 +32,8 @@ struct FakeSandboxState {
     request: Option<SandboxRequest>,
     command: Option<SandboxCommand>,
     execute_error: Option<SandboxError>,
+    execute_exit_code: i32,
+    collect_error: Option<SandboxError>,
     transferred_files: Vec<SandboxFile>,
     output: Vec<SandboxFile>,
     failures: VecDeque<SandboxError>,
@@ -59,6 +61,8 @@ impl Default for FakeSandboxState {
             request: None,
             command: None,
             execute_error: None,
+            execute_exit_code: 0,
+            collect_error: None,
             transferred_files: Vec::new(),
             output: Vec::new(),
             failures: VecDeque::new(),
@@ -115,6 +119,14 @@ impl FakeSandbox {
     /// Makes the next execution fail with the supplied sandbox error.
     pub fn fail_execute(&self, error: SandboxError) {
         self.state().execute_error = Some(error);
+    }
+
+    pub fn set_execute_exit_code(&self, exit_code: i32) {
+        self.state().execute_exit_code = exit_code;
+    }
+
+    pub fn fail_collect(&self, error: SandboxError) {
+        self.state().collect_error = Some(error);
     }
 
     fn injected_failure(state: &mut FakeSandboxState) -> Option<SandboxError> {
@@ -180,6 +192,7 @@ impl Sandbox for FakeSandbox {
         if let Some(error) = state.execute_error.take() {
             return Err(error);
         }
+        let exit_code = state.execute_exit_code;
         let session_state = state
             .sessions
             .get_mut(&session.id)
@@ -190,12 +203,15 @@ impl Sandbox for FakeSandbox {
             ));
         }
         session_state.phase = FakeSandboxPhase::Executed;
-        Ok(SandboxExecutionResult { exit_code: 0 })
+        Ok(SandboxExecutionResult { exit_code })
     }
 
     async fn collect(&self, session: &SandboxSession) -> SandboxResult<SandboxOutput> {
         let mut state = self.state();
         state.lifecycle.push(("collect", session.id));
+        if let Some(error) = state.collect_error.take() {
+            return Err(error);
+        }
         if let Some(error) = Self::injected_failure(&mut state) {
             return Err(error);
         }

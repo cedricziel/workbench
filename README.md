@@ -320,12 +320,15 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 | `WORKBENCH_MODEL_GATEWAY_API_KEY`           | —                             | Upstream credential; held by the gateway and never returned or logged.                                        |
 | `WORKBENCH_MODEL_GATEWAY_SIGNING_SECRET`    | —                             | HMAC key for attempt credentials; at least 32 bytes, held by the factory and never returned or logged.       |
 | `WORKBENCH_MODEL_GATEWAY_TIMEOUT_SECS`     | `300`                         | Maximum duration of one upstream gateway request, in seconds.                                                 |
+| `WORKBENCH_CODING_AGENT_MODE`             | `template`                    | `template` or `sandboxed`; sandboxed mode requires gateway, Docker, runtime, image, network, and egress settings. |
 | `WORKBENCH_DOCKER_API_URL`               | unset                         | Docker API endpoint for coding-agent sandboxes. Required when sandboxed generation is enabled.                |
 | `WORKBENCH_SANDBOX_RUNTIME`              | unset                         | Docker runtime name, normally `runsc`. Production requires `runsc`.                                           |
 | `WORKBENCH_SANDBOX_MODE`                 | `production`                  | `production`, `development`, or `test`. Only development and test modes permit `runc`.                        |
 | `WORKBENCH_SANDBOX_IMAGE`                | unset                         | Digest-pinned opencode image used for sandbox sessions.                                                       |
 | `WORKBENCH_SANDBOX_NETWORK`              | unset                         | Pre-created dedicated Docker network attached to each sandbox.                                                |
 | `WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS`  | unset                         | Comma-separated gateway and Forge hosts allowed by the Docker host's egress policy.                           |
+
+When `WORKBENCH_MODEL_GATEWAY_ENABLED=true` while `WORKBENCH_CODING_AGENT_MODE=template` (the default), the gateway route is configured but the template agent creates no attempt reservations or credentials and makes no gateway calls. Requests cannot pass the gateway's reservation check in template mode. Budget reservations are active only with `WORKBENCH_CODING_AGENT_MODE=sandboxed`.
 | `WORKBENCH_AUTH`                          | `disabled`                    | `disabled` or `oidc`. Any other auth variable requires `oidc`.                                                  |
 | `WORKBENCH_AUTH_ISSUER`                   | —                             | OIDC issuer, e.g. `https://idm.example.com/oauth2/openid/workbench`. Do not append the discovery path.          |
 | `WORKBENCH_AUTH_CLIENT_ID`                | —                             | OIDC client id.                                                                                                 |

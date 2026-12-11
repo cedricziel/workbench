@@ -44,8 +44,9 @@ Install gVisor and register its runtime with Docker. Set
 `WORKBENCH_SANDBOX_RUNTIME=runsc`. Use a digest-pinned opencode image in
 `WORKBENCH_SANDBOX_IMAGE`. Pre-pull that exact digest-pinned image on the Docker
 host; the adapter does not pull images. Containers run as `1000:1000`. Archive
-files are assigned to that uid and gid with mode `0644`; the current sandbox
-file port does not carry executable mode bits. Execs still use the fixed
+files are assigned to that uid and gid with their source mode. Unchanged files
+keep their original mode after generation; changed and new files use `0644`.
+Execs still use the fixed
 `/usr/local/bin/opencode` entrypoint. No host paths or Docker socket are mounted.
 
 Create a dedicated Docker network and set its name in

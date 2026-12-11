@@ -1,20 +1,21 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 use workbench_core::{
     Agent, AgentResult, AppKind, AttemptCredentialClaims, AttemptCredentialVerifier, AttemptScope,
-    Error, GeneratedProject, GenerationRequest, HmacAttemptCredentialVerifier, Manifest, Sandbox,
-    SandboxCommand, SandboxError, SandboxFile, SandboxLimits, SandboxRequest,
+    Error, GeneratedProject, GenerationRequest, Manifest, Sandbox, SandboxCommand, SandboxError,
+    SandboxFile, SandboxLimits, SandboxRequest,
 };
 
 const PROMPT_PATH: &str = ".workbench/prompt.txt";
 const OUTPUT_INDEX_PATH: &str = ".workbench-output.json";
+const OPENCODE_CONFIG_PATH: &str = ".opencode/opencode.json";
 
 #[derive(Clone)]
 /// Runs opencode in a disposable sandbox and validates its complete output tree.
@@ -22,16 +23,19 @@ pub struct OpencodeAgent {
     sandbox: Arc<dyn Sandbox>,
     verifier: Arc<dyn AttemptCredentialVerifier>,
     gateway_url: String,
+    provider: String,
     model: String,
     limits: SandboxLimits,
+    credential_lifetime: Duration,
 }
 
 impl OpencodeAgent {
     /// Creates an agent that routes model requests through the configured gateway.
     pub fn new(
         sandbox: Arc<dyn Sandbox>,
-        verifier: Arc<HmacAttemptCredentialVerifier>,
+        verifier: Arc<dyn AttemptCredentialVerifier>,
         gateway_url: impl Into<String>,
+        provider: impl Into<String>,
         model: impl Into<String>,
         limits: SandboxLimits,
     ) -> workbench_core::Result<Self> {
@@ -43,16 +47,31 @@ impl OpencodeAgent {
                 "model gateway URL must be an HTTP URL".into(),
             ));
         }
+        let provider = provider.into();
+        if provider.trim().is_empty() {
+            return Err(Error::Config("model gateway provider must be set".into()));
+        }
         let model = model.into();
         if model.trim().is_empty() {
             return Err(Error::Config("model gateway model must be set".into()));
+        }
+        let required_lifetime = limits.wall_clock().saturating_add(Duration::from_secs(
+            workbench_core::SANDBOX_CREDENTIAL_STARTUP_MARGIN_SECS,
+        ));
+        if verifier.max_lifetime() != required_lifetime {
+            return Err(Error::Config(format!(
+                "model gateway credential lifetime must equal {} seconds for the sandbox wall-clock limit and startup margin",
+                required_lifetime.as_secs()
+            )));
         }
         Ok(Self {
             sandbox,
             verifier,
             gateway_url,
+            provider,
             model,
             limits,
+            credential_lifetime: required_lifetime,
         })
     }
 
@@ -64,13 +83,15 @@ impl OpencodeAgent {
     ) -> workbench_core::Result<GeneratedProject> {
         let now = Utc::now().timestamp();
         let token = self.verifier.issue(
-            AttemptCredentialClaims::new(scope, now.saturating_add(300)),
+            AttemptCredentialClaims::new(
+                scope,
+                now.saturating_add(self.credential_lifetime.as_secs() as i64),
+            ),
             now,
         )?;
         let mut environment = BTreeMap::new();
+        environment.insert("OPENAI_API_KEY".into(), token.clone());
         environment.insert("OPENAI_BASE_URL".into(), self.gateway_url.clone());
-        environment.insert("OPENAI_API_KEY".into(), token);
-        environment.insert("OPENCODE_MODEL".into(), self.model.clone());
         let sandbox_request =
             SandboxRequest::new(self.limits.clone(), environment).map_err(sandbox_error)?;
         let session = self
@@ -78,10 +99,12 @@ impl OpencodeAgent {
             .start(sandbox_request)
             .await
             .map_err(sandbox_error)?;
+        let mut session = SandboxSessionGuard::new(Arc::clone(&self.sandbox), session);
+        let sandbox_session = session.session().clone();
         let outcome = async {
             let mut files = read_project_tree(dir, &self.limits)?;
             let prompt = format!(
-                "{}\n\nProject name: {}\n\n{}\n\nWhen done, write a complete snapshot of the project and `.workbench-output.json`. The index must be JSON with `version: 1`, `files` (every regular project file except this index and `.workbench/prompt.txt`, each with `path` and lowercase SHA-256 `sha256`), and `agent_result` containing required `decisions` and `spec_mismatches` arrays.",
+                "{}\n\nProject name: {}\n\n{}\n\nWhen done, write a complete snapshot of the project and `.workbench-output.json`. The index must be JSON with `version: 1` and `agent_result` containing required `decisions` and `spec_mismatches` arrays.",
                 request.prompt,
                 request.name.as_deref().unwrap_or("app"),
                 if request.result_contract.is_empty() {
@@ -91,35 +114,63 @@ impl OpencodeAgent {
                 }
             );
             files.push(SandboxFile::new(PROMPT_PATH, prompt.into_bytes()).map_err(sandbox_error)?);
+            let opencode_config = serde_json::json!({
+                "$schema": "https://opencode.ai/config.json",
+                "model": format!("{}/{}", self.provider, self.model),
+                "provider": {
+                    (self.provider.as_str()): {
+                        "npm": "@ai-sdk/openai-compatible",
+                        "name": self.provider,
+                        "models": {(self.model.as_str()): {"name": self.model}},
+                        "options": {
+                            "baseURL": self.gateway_url.clone(),
+                            "apiKey": "{env:OPENAI_API_KEY}"
+                        }
+                    }
+                }
+            });
+            files.push(
+                SandboxFile::new(OPENCODE_CONFIG_PATH, serde_json::to_vec(&opencode_config).unwrap())
+                    .map_err(sandbox_error)?,
+            );
             self.limits.validate_tree(&files).map_err(sandbox_error)?;
-            self.sandbox.transfer(&session, &files).await.map_err(sandbox_error)?;
+            self.sandbox.transfer(&sandbox_session, &files).await.map_err(sandbox_error)?;
+            let selected_model = format!("{}/{}", self.provider, self.model);
             let command = SandboxCommand::new(
                 "opencode",
                 [
                     "run",
-                    "--format",
-                    "json",
+                    "--model",
+                    selected_model.as_str(),
                     "--file",
                     PROMPT_PATH,
                     "Implement the requirements in .workbench/prompt.txt and write the complete output index described there.",
                 ],
             )
             .map_err(sandbox_error)?;
-            let execution = self.sandbox.execute(&session, command).await.map_err(sandbox_error)?;
+            let execution = self.sandbox.execute(&sandbox_session, command).await.map_err(sandbox_error)?;
             if execution.exit_code != 0 {
                 return Err(Error::Agent(format!("opencode exited with code {}", execution.exit_code)));
             }
-            let output = self.sandbox.collect(&session).await.map_err(sandbox_error)?;
+            let output = self.sandbox.collect(&sandbox_session).await.map_err(sandbox_error)?;
+            if contains_credential(&output.files, &token) {
+                return Err(Error::Agent("sandbox output contains the gateway credential".into()));
+            }
             install_output(dir, output.files, &self.limits)
         }
         .await;
-        let cleanup = self.sandbox.destroy(session).await.map_err(sandbox_error);
-        match (outcome, cleanup) {
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
-            (Ok(project), Ok(())) => Ok(project),
-        }
+        let cleanup = session.destroy().await;
+        outcome.and_then(|project| cleanup.map(|()| project))
     }
+}
+
+fn contains_credential(files: &[SandboxFile], credential: &str) -> bool {
+    !credential.is_empty()
+        && files.iter().any(|file| {
+            file.contents()
+                .windows(credential.len())
+                .any(|bytes| bytes == credential.as_bytes())
+        })
 }
 
 #[async_trait]
@@ -140,6 +191,50 @@ impl Agent for OpencodeAgent {
 
 fn sandbox_error(error: SandboxError) -> Error {
     Error::Agent(format!("sandbox operation failed: {error}"))
+}
+
+struct SandboxSessionGuard {
+    sandbox: Arc<dyn Sandbox>,
+    session: Option<workbench_core::SandboxSession>,
+}
+
+impl SandboxSessionGuard {
+    fn new(sandbox: Arc<dyn Sandbox>, session: workbench_core::SandboxSession) -> Self {
+        Self {
+            sandbox,
+            session: Some(session),
+        }
+    }
+
+    fn session(&self) -> &workbench_core::SandboxSession {
+        self.session.as_ref().expect("session guard is active")
+    }
+
+    async fn destroy(&mut self) -> workbench_core::Result<()> {
+        let Some(session) = self.session.take() else {
+            return Ok(());
+        };
+        self.sandbox.destroy(session).await.map_err(|error| {
+            tracing::error!(target: "workbench::sandbox", error = %error, "failed to destroy sandbox session");
+            sandbox_error(error)
+        })
+    }
+}
+
+impl Drop for SandboxSessionGuard {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let sandbox = Arc::clone(&self.sandbox);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Err(error) = sandbox.destroy(session).await {
+                    tracing::error!(target: "workbench::sandbox", error = %error, "failed to destroy cancelled sandbox session");
+                }
+            });
+        }
+    }
 }
 
 fn read_project_tree(
@@ -168,7 +263,7 @@ fn read_project_tree(
             if relative
                 .components()
                 .next()
-                .is_some_and(|part| part.as_os_str() == ".git")
+                .is_some_and(|part| part.as_os_str() == ".git" || part.as_os_str() == ".opencode")
             {
                 continue;
             }
@@ -194,7 +289,9 @@ fn read_project_tree(
                     ));
                 }
                 files.push(
-                    SandboxFile::new(relative, std::fs::read(&path)?).map_err(sandbox_error)?,
+                    SandboxFile::new(relative, std::fs::read(&path)?)
+                        .map_err(sandbox_error)?
+                        .with_mode(file_mode(&metadata)),
                 );
             }
         }
@@ -206,19 +303,22 @@ fn read_project_tree(
     Ok(files)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OutputIndex {
-    version: u8,
-    files: Vec<OutputFile>,
-    agent_result: AgentResult,
+#[cfg(unix)]
+fn file_mode(metadata: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o777
+}
+
+#[cfg(not(unix))]
+fn file_mode(_: &std::fs::Metadata) -> u32 {
+    0o644
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OutputFile {
-    path: PathBuf,
-    sha256: String,
+struct OutputIndex {
+    version: u8,
+    agent_result: AgentResult,
 }
 
 #[derive(Deserialize)]
@@ -239,7 +339,6 @@ fn install_output(
     limits.validate_tree(&files).map_err(sandbox_error)?;
     let mut by_path = BTreeMap::new();
     for file in files {
-        file.validate().map_err(sandbox_error)?;
         let path = file.path().to_path_buf();
         if by_path.insert(path.clone(), file).is_some() {
             return Err(Error::Agent(format!(
@@ -258,35 +357,12 @@ fn install_output(
             "unsupported sandbox output index version".into(),
         ));
     }
-    let mut declared = BTreeSet::new();
-    for item in &index.files {
-        SandboxFile::new(&item.path, Vec::new()).map_err(sandbox_error)?;
-        if item.path == Path::new(OUTPUT_INDEX_PATH)
-            || item.path == Path::new(PROMPT_PATH)
-            || !declared.insert(item.path.clone())
-        {
-            return Err(Error::Agent(format!(
-                "invalid sandbox output path {}",
-                item.path.display()
-            )));
-        }
-    }
     by_path.remove(Path::new(PROMPT_PATH));
-    let actual = by_path.keys().cloned().collect::<BTreeSet<_>>();
-    if actual != declared {
-        return Err(Error::Agent(
-            "sandbox output is partial or contains undeclared files".into(),
-        ));
-    }
-    for entry in &index.files {
-        let file = by_path.get(&entry.path).expect("output index set checked");
-        if hex_digest(file.contents()) != entry.sha256 {
-            return Err(Error::Agent(format!(
-                "sandbox output digest mismatch for {}",
-                entry.path.display()
-            )));
-        }
-    }
+    by_path.retain(|path, _| {
+        path.components()
+            .next()
+            .is_none_or(|part| part.as_os_str() != ".opencode")
+    });
     let manifest_file = by_path
         .get(Path::new("app.json"))
         .ok_or_else(|| Error::Agent("sandbox output is missing app.json".into()))?;
@@ -310,6 +386,15 @@ fn install_output(
         description: strict.description,
     };
 
+    let original_files = read_project_tree(dir, limits)?
+        .into_iter()
+        .map(|file| {
+            (
+                file.path().to_path_buf(),
+                (file.contents().to_vec(), file.mode()),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     for existing in std::fs::read_dir(dir)? {
         let existing = existing?;
         let path = existing.path();
@@ -327,7 +412,13 @@ fn install_output(
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(destination, file.contents())?;
+        std::fs::write(&destination, file.contents())?;
+        let mode = original_files
+            .get(relative)
+            .filter(|(contents, _)| contents.as_slice() == file.contents())
+            .map(|(_, mode)| *mode)
+            .unwrap_or(0o644);
+        set_file_mode(&destination, mode)?;
     }
     Ok(GeneratedProject {
         dir: dir.to_path_buf(),
@@ -350,8 +441,15 @@ fn safe_relative_path(value: &str) -> Option<PathBuf> {
     }
 }
 
-fn hex_digest(contents: &[u8]) -> String {
-    hex::encode(Sha256::digest(contents))
+#[cfg(unix)]
+fn set_file_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_file_mode(_: &Path, _: u32) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -365,11 +463,26 @@ mod tests {
     };
 
     fn limits() -> SandboxLimits {
-        SandboxLimits::new(1_000, 1024, 1024, 10, Duration::from_secs(30), 1024, 20).unwrap()
+        SandboxLimits::new(
+            1_000,
+            1024,
+            1024,
+            10,
+            Duration::from_secs(workbench_core::DEFAULT_SANDBOX_WALL_CLOCK_SECS),
+            1024,
+            20,
+        )
+        .unwrap()
     }
 
     fn verifier() -> Arc<HmacAttemptCredentialVerifier> {
-        Arc::new(HmacAttemptCredentialVerifier::new(vec![7; 32]).unwrap())
+        Arc::new(
+            HmacAttemptCredentialVerifier::with_max_lifetime(
+                vec![7; 32],
+                Duration::from_secs(workbench_core::SANDBOX_CREDENTIAL_LIFETIME_SECS),
+            )
+            .unwrap(),
+        )
     }
 
     fn scope() -> AttemptScope {
@@ -390,14 +503,13 @@ mod tests {
         let project_files = vec![
             ("app.json", manifest.to_vec()),
             ("index.html", b"<!doctype html><title>ok</title>".to_vec()),
+            (
+                "extra.txt",
+                b"unlisted files belong to the collected snapshot".to_vec(),
+            ),
         ];
-        let files = project_files
-            .iter()
-            .map(|(path, bytes)| serde_json::json!({"path": path, "sha256": hex_digest(bytes)}))
-            .collect::<Vec<_>>();
         let index = serde_json::json!({
             "version": 1,
-            "files": files,
             "agent_result": {"decisions": [], "spec_mismatches": []}
         });
         project_files
@@ -413,16 +525,12 @@ mod tests {
             .collect()
     }
 
-    fn hex_digest(bytes: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(bytes))
-    }
-
     fn agent(sandbox: Arc<FakeSandbox>) -> OpencodeAgent {
         OpencodeAgent::new(
             sandbox,
             verifier(),
             "http://workbench:8787/model-gateway/v1",
+            "provider",
             "openai/test-model",
             limits(),
         )
@@ -462,17 +570,24 @@ mod tests {
                 .unwrap(),
             b"<!doctype html><title>ok</title>"
         );
+        assert_eq!(
+            std::fs::read(root.path().join("extra.txt")).unwrap(),
+            b"unlisted files belong to the collected snapshot"
+        );
         let command = sandbox.command().unwrap();
         assert_eq!(command.program(), "opencode");
         assert_eq!(command.args(), [
             "run",
-            "--format",
-            "json",
+            "--model",
+            "provider/openai/test-model",
             "--file",
             PROMPT_PATH,
             "Implement the requirements in .workbench/prompt.txt and write the complete output index described there.",
         ]);
         let files = sandbox.transferred_files();
+        assert!(files
+            .iter()
+            .any(|file| file.path() == Path::new(OPENCODE_CONFIG_PATH)));
         assert!(files
             .iter()
             .any(|file| file.path() == Path::new(".workbench/prompt.txt")));
@@ -488,6 +603,14 @@ mod tests {
             "http://workbench:8787/model-gateway/v1"
         );
         let token = env.get("OPENAI_API_KEY").unwrap();
+        assert!(!command
+            .args()
+            .iter()
+            .any(|argument| argument.contains(token)));
+        assert!(files.iter().all(|file| !file
+            .contents()
+            .windows(token.len())
+            .any(|bytes| bytes == token.as_bytes())));
         let claims = verifier()
             .verify(token, chrono::Utc::now().timestamp())
             .unwrap();
@@ -547,6 +670,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nonzero_execution_result_is_rejected() {
+        let sandbox = sandbox_with_files(output_files());
+        sandbox.set_execute_exit_code(9);
+        let root = tempfile::tempdir().unwrap();
+        let error = agent(Arc::clone(&sandbox))
+            .generate(&request(), root.path(), scope())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("exited with code 9"));
+        assert!(sandbox
+            .lifecycle()
+            .iter()
+            .any(|(call, _)| *call == "destroy"));
+    }
+
+    #[tokio::test]
     async fn partial_output_is_rejected_without_writing_files() {
         let mut files = output_files();
         files.retain(|file| file.path() != Path::new("index.html"));
@@ -561,5 +700,135 @@ mod tests {
             .lifecycle()
             .iter()
             .any(|(call, _)| *call == "destroy"));
+    }
+
+    #[tokio::test]
+    async fn collect_failure_destroys_the_session() {
+        let sandbox = sandbox_with_files(output_files());
+        sandbox.fail_collect(SandboxError::Unavailable("collect failed".into()));
+        let root = tempfile::tempdir().unwrap();
+        assert!(agent(Arc::clone(&sandbox))
+            .generate(&request(), root.path(), scope())
+            .await
+            .is_err());
+        assert!(sandbox
+            .lifecycle()
+            .iter()
+            .any(|(call, _)| *call == "destroy"));
+    }
+
+    #[tokio::test]
+    async fn dropping_session_guard_schedules_destroy() {
+        let sandbox = FakeSandbox::new();
+        let request = SandboxRequest::new(limits(), BTreeMap::new()).unwrap();
+        let session = sandbox.start(request).await.unwrap();
+        drop(SandboxSessionGuard::new(sandbox.clone(), session));
+        tokio::task::yield_now().await;
+        assert!(sandbox
+            .lifecycle()
+            .iter()
+            .any(|(call, _)| *call == "destroy"));
+    }
+
+    #[test]
+    fn credential_lifetime_must_cover_sandbox_deadline_and_margin() {
+        let short = Arc::new(HmacAttemptCredentialVerifier::new(vec![7; 32]).unwrap());
+        let result = OpencodeAgent::new(
+            FakeSandbox::new(),
+            short,
+            "http://workbench:8787/model-gateway/v1",
+            "provider",
+            "model",
+            limits(),
+        );
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("credential lifetime"));
+    }
+
+    #[test]
+    fn output_with_gateway_credential_is_rejected() {
+        let files = vec![SandboxFile::new("leak.txt", b"prefix secret suffix".to_vec()).unwrap()];
+        assert!(contains_credential(&files, "secret"));
+        assert!(!contains_credential(&files, "another-secret"));
+    }
+
+    #[test]
+    fn sandbox_paths_reject_git_traversal_and_reserved_files() {
+        for path in [".git/config", "../outside"] {
+            let result = SandboxFile::new(path, Vec::new());
+            assert!(result.is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn repository_reserved_paths_are_rejected_by_name() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(OUTPUT_INDEX_PATH), b"reserved").unwrap();
+        let error = read_project_tree(root.path(), &limits())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(OUTPUT_INDEX_PATH));
+    }
+
+    #[test]
+    fn repository_archive_limit_is_enforced() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("large.txt"), b"more than one byte").unwrap();
+        let small = SandboxLimits::new(1, 1, 1, 1, Duration::from_secs(1), 1, 1).unwrap();
+        assert!(read_project_tree(root.path(), &small)
+            .unwrap_err()
+            .to_string()
+            .contains("byte limit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_symlink_is_rejected_with_its_path() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        symlink("outside", root.path().join("linked.txt")).unwrap();
+        let error = read_project_tree(root.path(), &limits())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("symlink"));
+        assert!(error.contains("linked.txt"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unchanged_files_keep_mode_and_new_files_default_to_0644() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let unchanged = b"<!doctype html><title>ok</title>";
+        std::fs::write(root.path().join("index.html"), unchanged).unwrap();
+        std::fs::set_permissions(
+            root.path().join("index.html"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let files = output_files();
+        agent(sandbox_with_files(files))
+            .generate(&request(), root.path(), scope())
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(root.path().join("index.html"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(root.path().join("extra.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
     }
 }
