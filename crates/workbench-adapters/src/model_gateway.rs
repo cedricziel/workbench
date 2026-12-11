@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::Value;
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use workbench_core::{
     domain::ModelUsage, AttemptScope, Error, ModelGateway, Result, Store, VerifiedScope,
 };
@@ -116,9 +117,7 @@ impl OpenAiCompatibleGateway {
             workbench.usage.input_tokens = tracing::field::Empty,
             workbench.usage.output_tokens = tracing::field::Empty,
             workbench.outcome = tracing::field::Empty,
-            workbench.duration = tracing::field::Empty,
         );
-        let started = Instant::now();
         let result = self
             .complete_scoped_inner(scope, max_tokens, request)
             .instrument(span.clone())
@@ -127,7 +126,10 @@ impl OpenAiCompatibleGateway {
             "workbench.outcome",
             if result.is_ok() { "success" } else { "failed" },
         );
-        span.record("workbench.duration", started.elapsed().as_secs_f64());
+        if result.is_err() {
+            span.record("otel.status_code", "error");
+            span.set_status(opentelemetry::trace::Status::error(""));
+        }
         if let Ok(response) = &result {
             if let Some(tokens) = response
                 .pointer("/usage/prompt_tokens")
@@ -452,7 +454,7 @@ async fn read_bounded_json(response: reqwest::Response, limit: usize) -> Result<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::{
         extract::State,
@@ -468,13 +470,13 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
     use workbench_core::{AttemptScope, ModelUsage};
 
-    struct SpanTelemetry {
-        exporter: InMemorySpanExporter,
-        provider: SdkTracerProvider,
+    pub(crate) struct SpanTelemetry {
+        pub(crate) exporter: InMemorySpanExporter,
+        pub(crate) provider: SdkTracerProvider,
         _subscriber: tracing::subscriber::DefaultGuard,
     }
 
-    fn span_telemetry() -> SpanTelemetry {
+    pub(crate) fn span_telemetry() -> SpanTelemetry {
         static GLOBAL: std::sync::Once = std::sync::Once::new();
         GLOBAL.call_once(|| {
             let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
@@ -492,7 +494,7 @@ mod tests {
         }
     }
 
-    fn assert_safe_attributes(span: &opentelemetry_sdk::trace::SpanData) {
+    pub(crate) fn assert_safe_attributes(span: &opentelemetry_sdk::trace::SpanData) {
         const ALLOWED: &[&str] = &[
             "code.file.path",
             "code.line.number",
@@ -507,11 +509,12 @@ mod tests {
             "workbench.org.id",
             "workbench.model.provider",
             "workbench.model.name",
+            "workbench.exit_code",
             "workbench.upstream.status_code",
             "workbench.usage.input_tokens",
             "workbench.usage.output_tokens",
             "workbench.outcome",
-            "workbench.duration",
+            "otel.status_code",
         ];
         let values = span
             .attributes
@@ -524,18 +527,67 @@ mod tests {
                 );
                 attribute.value.to_string()
             })
+            .chain(std::iter::once(span.name.to_string()))
             .collect::<Vec<_>>();
         for value in values {
             for sensitive in [
                 "private prompt marker",
+                "gateway token marker",
                 "generated source marker",
                 "top-secret-provider-key",
                 "response body marker",
+                "upstream body marker",
             ] {
                 assert!(
                     !value.contains(sensitive),
                     "sensitive telemetry value: {value}"
                 );
+            }
+        }
+    }
+
+    pub(crate) fn assert_safe_events(span: &opentelemetry_sdk::trace::SpanData) {
+        const ALLOWED: &[&str] = &[
+            "code.file.path",
+            "code.line.number",
+            "code.module.name",
+            "thread.id",
+            "thread.name",
+            "target",
+            "level",
+            "busy_ns",
+            "idle_ns",
+            "message",
+            "provider",
+            "status",
+            "is_timeout",
+            "is_connect",
+        ];
+        for event in span.events.iter() {
+            assert!(!event.name.is_empty(), "span event has no name");
+            let values = event
+                .attributes
+                .iter()
+                .map(|attribute| {
+                    let key = attribute.key.as_str();
+                    assert!(ALLOWED.contains(&key), "unexpected event attribute: {key}");
+                    attribute.value.to_string()
+                })
+                .chain(std::iter::once(event.name.to_string()));
+            for value in values {
+                for sensitive in [
+                    "private prompt marker",
+                    "gateway token marker",
+                    "generated source marker",
+                    "top-secret-provider-key",
+                    "response body marker",
+                    "upstream body marker",
+                ] {
+                    assert!(
+                        !value.contains(sensitive),
+                        "sensitive telemetry event value: {value}"
+                    );
+                }
             }
         }
     }
@@ -737,15 +789,60 @@ mod tests {
             .find(|span| span.name == "model_gateway.request")
             .expect("gateway request span");
         assert_safe_attributes(span);
+        assert_safe_events(span);
         assert!(span.attributes.iter().any(|kv| {
             kv.key.as_str() == "workbench.usage.input_tokens" && kv.value.to_string() == "8"
         }));
         assert!(span.attributes.iter().any(|kv| {
             kv.key.as_str() == "workbench.usage.output_tokens" && kv.value.to_string() == "10"
         }));
-        assert!(spans
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn upstream_4xx_body_is_absent_from_spans_and_events() {
+        let telemetry = span_telemetry();
+        let body_marker = "upstream body marker";
+        let (gateway, _, _) = gateway(
+            serde_json::json!({"error": body_marker}),
+            StatusCode::BAD_REQUEST,
+            true,
+        )
+        .await;
+        let error = gateway
+            .complete_scoped(
+                scope(),
+                40,
+                serde_json::json!({
+                    "model":"caller-model",
+                    "max_tokens":40,
+                    "messages":[{"role":"user", "content":"private prompt marker"}]
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "chat failed: model request failed");
+
+        telemetry.provider.force_flush().unwrap();
+        let spans = telemetry.exporter.get_finished_spans().unwrap();
+        let span = spans
             .iter()
-            .any(|finished| finished.name == "model_gateway.request"));
+            .find(|span| span.name == "model_gateway.request")
+            .expect("gateway request span");
+        assert_safe_attributes(span);
+        assert_safe_events(span);
+        assert!(format!("{:?}", span.status).contains("Error"));
+        assert!(span.events.iter().any(|event| {
+            event
+                .name
+                .contains("model gateway upstream rejected request")
+        }));
+        assert!(span.events.iter().all(|event| {
+            !event.name.contains(body_marker)
+                && event
+                    .attributes
+                    .iter()
+                    .all(|attribute| !attribute.value.to_string().contains(body_marker))
+        }));
     }
 
     #[tokio::test]
