@@ -814,6 +814,49 @@ pub trait Store: Send + Sync {
         attempt: Attempt,
         created_by: &str,
     ) -> Result<Attempt>;
+    /// Records a provider-reported response once per provider request id.
+    async fn record_model_usage(&self, _: crate::domain::ModelUsage) -> Result<bool> {
+        Err(crate::Error::Store(
+            "model usage storage unavailable".into(),
+        ))
+    }
+    async fn model_usage_totals(
+        &self,
+        _: Uuid,
+        _: Option<Uuid>,
+        _: chrono::NaiveDate,
+    ) -> Result<crate::store::UsageTotals> {
+        Err(crate::Error::Store(
+            "model usage storage unavailable".into(),
+        ))
+    }
+    async fn get_model_reservation(
+        &self,
+        _: AttemptId,
+    ) -> Result<Option<crate::domain::ModelReservation>> {
+        Err(crate::Error::Store(
+            "model reservation storage unavailable".into(),
+        ))
+    }
+    async fn reconcile_model_reservation(
+        &self,
+        _: AttemptId,
+        _: i64,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::domain::ModelReservation>> {
+        Err(crate::Error::Store(
+            "model reservation storage unavailable".into(),
+        ))
+    }
+    async fn release_model_reservation(
+        &self,
+        _: AttemptId,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        Err(crate::Error::Store(
+            "model reservation storage unavailable".into(),
+        ))
+    }
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>>;
     async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>>;
     async fn update_attempt(&self, attempt: Attempt) -> Result<()>;

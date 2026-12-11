@@ -47,6 +47,10 @@ pub const DEFAULT_RUN_TIMEOUT_SECS: u64 = 600;
 pub const MAX_PERSONAS_PER_ORG_ENV: &str = "WORKBENCH_MAX_PERSONAS_PER_ORG";
 pub const MAX_STORIES_PER_PROJECT_ENV: &str = "WORKBENCH_MAX_STORIES_PER_PROJECT";
 pub const MAX_JOBS_PER_PROJECT_ENV: &str = "WORKBENCH_MAX_JOBS_PER_PROJECT";
+pub const MODEL_MAX_TOKENS_PER_ATTEMPT_ENV: &str = "WORKBENCH_MODEL_MAX_TOKENS_PER_ATTEMPT";
+pub const MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV: &str =
+    "WORKBENCH_MODEL_MAX_TOKENS_PER_PROJECT_MONTH";
+pub const MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV: &str = "WORKBENCH_MODEL_MAX_TOKENS_PER_ORG_MONTH";
 pub const DEFAULT_MAX_PERSONAS_PER_ORG: usize = 50;
 pub const DEFAULT_MAX_STORIES_PER_PROJECT: usize = 100;
 pub const DEFAULT_MAX_JOBS_PER_PROJECT: usize = 40;
@@ -406,6 +410,7 @@ pub struct Config {
     factory_repository: Option<String>,
     run_timeout: Duration,
     discovery_limits: DiscoveryLimits,
+    model_budgets: ModelBudgetLimits,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,6 +418,89 @@ pub struct DiscoveryLimits {
     max_personas_per_org: usize,
     max_stories_per_project: usize,
     max_jobs_per_project: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModelBudgetLimits {
+    max_attempt_tokens: Option<i64>,
+    max_project_month_tokens: Option<i64>,
+    max_org_month_tokens: Option<i64>,
+}
+
+impl ModelBudgetLimits {
+    pub fn new(
+        max_attempt_tokens: Option<i64>,
+        max_project_month_tokens: Option<i64>,
+        max_org_month_tokens: Option<i64>,
+    ) -> Result<Self> {
+        for (variable, value) in [
+            (MODEL_MAX_TOKENS_PER_ATTEMPT_ENV, max_attempt_tokens),
+            (
+                MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV,
+                max_project_month_tokens,
+            ),
+            (MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV, max_org_month_tokens),
+        ] {
+            if value.is_some_and(|tokens| tokens <= 0) {
+                return Err(Error::Config(format!(
+                    "{variable} must be greater than zero"
+                )));
+            }
+        }
+        if (max_project_month_tokens.is_some() || max_org_month_tokens.is_some())
+            && max_attempt_tokens.is_none()
+        {
+            return Err(Error::Config(format!(
+                "{MODEL_MAX_TOKENS_PER_ATTEMPT_ENV} must be set when a monthly model budget is set"
+            )));
+        }
+        Ok(Self {
+            max_attempt_tokens,
+            max_project_month_tokens,
+            max_org_month_tokens,
+        })
+    }
+
+    pub fn max_attempt_tokens(self) -> Option<i64> {
+        self.max_attempt_tokens
+    }
+
+    pub fn max_project_month_tokens(self) -> Option<i64> {
+        self.max_project_month_tokens
+    }
+
+    pub fn max_org_month_tokens(self) -> Option<i64> {
+        self.max_org_month_tokens
+    }
+
+    pub fn can_reserve(limit: Option<i64>, used: i64, reserved: i64, request: i64) -> bool {
+        used >= 0
+            && reserved >= 0
+            && request >= 0
+            && used
+                .checked_add(reserved)
+                .and_then(|total| total.checked_add(request))
+                .is_some_and(|total| limit.is_none_or(|limit| total <= limit))
+    }
+}
+
+fn optional_positive_i64(
+    non_empty: &impl Fn(&str) -> Option<String>,
+    variable: &str,
+) -> Result<Option<i64>> {
+    non_empty(variable)
+        .map(|value| {
+            let tokens = value.parse::<i64>().map_err(|_| {
+                Error::Config(format!("{variable} must be a whole number of tokens"))
+            })?;
+            if tokens <= 0 {
+                return Err(Error::Config(format!(
+                    "{variable} must be greater than zero"
+                )));
+            }
+            Ok(tokens)
+        })
+        .transpose()
 }
 
 impl DiscoveryLimits {
@@ -793,6 +881,11 @@ impl Config {
                 DEFAULT_MAX_JOBS_PER_PROJECT,
             )?,
         );
+        let model_budgets = ModelBudgetLimits::new(
+            optional_positive_i64(&non_empty, MODEL_MAX_TOKENS_PER_ATTEMPT_ENV)?,
+            optional_positive_i64(&non_empty, MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV)?,
+            optional_positive_i64(&non_empty, MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV)?,
+        )?;
         let database_url = non_empty(DATABASE_URL_ENV).ok_or_else(|| {
             Error::Config(format!(
                 "{DATABASE_URL_ENV} must be set, for example \
@@ -812,6 +905,7 @@ impl Config {
                 factory_repository,
                 run_timeout,
                 discovery_limits,
+                model_budgets,
             });
         };
         let public_host = non_empty(FORGEJO_PUBLIC_HOST_ENV)
@@ -844,6 +938,7 @@ impl Config {
             factory_repository,
             run_timeout,
             discovery_limits,
+            model_budgets,
         })
     }
 
@@ -861,6 +956,7 @@ impl Config {
             factory_repository: None,
             run_timeout: Duration::from_secs(DEFAULT_RUN_TIMEOUT_SECS),
             discovery_limits: DiscoveryLimits::default(),
+            model_budgets: ModelBudgetLimits::default(),
         }
     }
 
@@ -912,6 +1008,10 @@ impl Config {
 
     pub fn discovery_limits(&self) -> DiscoveryLimits {
         self.discovery_limits
+    }
+
+    pub fn model_budgets(&self) -> ModelBudgetLimits {
+        self.model_budgets
     }
 
     pub fn paths(&self) -> Paths {
@@ -1178,6 +1278,44 @@ mod tests {
                 assert!(err.to_string().contains(variable), "{err}");
             }
         }
+    }
+
+    #[test]
+    fn model_budgets_are_unlimited_by_default_and_parse_all_ceilings() {
+        let defaults = config_with(&[]).unwrap().model_budgets();
+        assert_eq!(defaults.max_attempt_tokens(), None);
+        assert_eq!(defaults.max_project_month_tokens(), None);
+        assert_eq!(defaults.max_org_month_tokens(), None);
+
+        let configured = config_with(&[
+            (MODEL_MAX_TOKENS_PER_ATTEMPT_ENV, "1000"),
+            (MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV, "5000"),
+            (MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV, "10000"),
+        ])
+        .unwrap()
+        .model_budgets();
+        assert_eq!(configured.max_attempt_tokens(), Some(1000));
+        assert_eq!(configured.max_project_month_tokens(), Some(5000));
+        assert_eq!(configured.max_org_month_tokens(), Some(10000));
+    }
+
+    #[test]
+    fn monthly_model_budgets_require_an_attempt_ceiling() {
+        let err = config_with(&[(MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV, "10000")]).unwrap_err();
+        assert!(err.to_string().contains(MODEL_MAX_TOKENS_PER_ATTEMPT_ENV));
+    }
+
+    #[test]
+    fn model_budget_arithmetic_checks_the_exact_boundary_and_overflow() {
+        assert!(ModelBudgetLimits::can_reserve(Some(100), 30, 20, 50));
+        assert!(!ModelBudgetLimits::can_reserve(Some(100), 30, 20, 51));
+        assert!(!ModelBudgetLimits::can_reserve(
+            Some(i64::MAX),
+            i64::MAX,
+            1,
+            0
+        ));
+        assert!(!ModelBudgetLimits::can_reserve(Some(100), -1, 0, 0));
     }
 
     #[test]
