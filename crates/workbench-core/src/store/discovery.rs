@@ -1470,8 +1470,9 @@ async fn detach_persona(
     project_id: ProjectId,
     persona_id: PersonaId,
 ) -> Result<()> {
+    // Lock before checking references; NO KEY UPDATE permits FK key-share locks.
     let live_project =
-        sqlx::query("SELECT id FROM projects WHERE id=$1 AND deleted_at IS NULL FOR UPDATE")
+        sqlx::query("SELECT id FROM projects WHERE id=$1 AND deleted_at IS NULL FOR NO KEY UPDATE")
             .bind(project_id)
             .fetch_optional(&mut **tx)
             .await
