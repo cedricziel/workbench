@@ -46,7 +46,7 @@ pub(crate) async fn apply_discovery_batch(
     project: Uuid,
     value: Value,
 ) -> Result<Value, ApiError> {
-    let operations = parse_discovery_batch(factory, actor, project, value).await?;
+    let operations = parse_discovery_batch(factory, actor, project, value, false).await?;
     factory.apply_discovery_batch(&operations).await?;
     let (view, digest) = discovery_view(factory, project).await?;
     Ok(json!({ "applied": operations.len(), "digest": digest, "working_set": view }))
@@ -57,6 +57,7 @@ pub(crate) async fn parse_discovery_batch(
     actor: &Actor,
     project: Uuid,
     value: Value,
+    assign_persona_ids: bool,
 ) -> Result<Vec<workbench_core::store::DiscoveryBatchOperation>, ApiError> {
     let object = body_object(value)?;
     reject_unknown(&object, &["operations"])?;
@@ -99,8 +100,9 @@ pub(crate) async fn parse_discovery_batch(
                         constraints: Vec<String>,
                     }
                     let v: Input = decode_body(Value::Object(args))?;
+                    let id = if assign_persona_ids { None } else { v.id };
                     let persona = Persona {
-                        id: v.id.unwrap_or_else(Uuid::new_v4),
+                        id: id.unwrap_or_else(Uuid::new_v4),
                         org_id: project_record.org_id,
                         name: v.name,
                         role: v.role,
