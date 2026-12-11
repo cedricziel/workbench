@@ -145,6 +145,35 @@ pub async fn require_auth(
     mut request: Request,
     next: Next,
 ) -> Response {
+    let path = request.uri().path();
+    let worker_route = is_worker_route(path);
+    let credentials = credentials(request.headers());
+    let bearer = credentials.authorization.as_deref().and_then(bearer_value);
+
+    if worker_route {
+        let Some(token) = bearer.filter(|token| token.starts_with("wbw_")) else {
+            return unauthorized();
+        };
+        return match state.store.authenticate_worker_token(token).await {
+            Ok(Some(worker)) => {
+                request.extensions_mut().insert(worker);
+                next.run(request).await
+            }
+            Ok(None) => unauthorized(),
+            Err(err) => {
+                tracing::error!(error = %err, "worker authentication backend failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({ "error": "authentication is temporarily unavailable" })),
+                )
+                    .into_response()
+            }
+        };
+    }
+    if bearer.is_some_and(is_worker_token) {
+        return unauthorized();
+    }
+
     let Some(auth) = state.auth.as_ref() else {
         request.extensions_mut().insert(Actor::local());
         return next.run(request).await;
@@ -161,8 +190,6 @@ pub async fn require_auth(
         return next.run(request).await;
     }
 
-    let credentials = credentials(request.headers());
-    let bearer = credentials.authorization.as_deref().and_then(bearer_value);
     let resolved = if let Some(token) = bearer {
         state
             .store
@@ -209,6 +236,14 @@ pub async fn require_auth(
     }
 }
 
+fn is_worker_route(path: &str) -> bool {
+    path.starts_with("/api/workers/v1/")
+}
+
+fn is_worker_token(token: &str) -> bool {
+    token.starts_with("wbw_")
+}
+
 #[cfg(test)]
 mod customer_path_tests {
     use super::*;
@@ -221,6 +256,16 @@ mod customer_path_tests {
         assert!(!is_public("/customer/sheets/token/extra"));
         assert!(!is_customer_link_path("/customer/sheets/token/"));
         assert!(is_non_public_customer_path("/customer/sheets/token/"));
+    }
+
+    #[test]
+    fn worker_routes_are_an_isolated_authentication_namespace() {
+        assert!(is_worker_route("/api/workers/v1/leases"));
+        assert!(is_worker_route("/api/workers/v1/leases/123/reports"));
+        assert!(!is_worker_route("/api/workers/v1"));
+        assert!(!is_worker_route("/api/operators/workers"));
+        assert!(is_worker_token("wbw_issued-token"));
+        assert!(!is_worker_token("wbp_person-token"));
     }
 }
 

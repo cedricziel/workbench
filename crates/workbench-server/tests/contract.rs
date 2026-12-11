@@ -265,15 +265,31 @@ async fn operator_worker_routes_require_an_oidc_operator_session() {
     state.operator_group = Some("workbench-operators".into());
     let router = web::router(state);
 
-    let person = authenticated_call(
-        &router,
-        Method::POST,
-        "/api/operators/workers",
-        Some(json!({"name":"person-worker"})),
-        &person_token,
-    )
-    .await;
-    assert_eq!(person.status(), StatusCode::NOT_FOUND);
+    for (method, path, body) in [
+        (Method::GET, "/api/operators/workers".to_string(), None),
+        (
+            Method::POST,
+            "/api/operators/workers".to_string(),
+            Some(json!({"name":"person-worker"})),
+        ),
+        (
+            Method::POST,
+            format!("/api/operators/workers/{}/tokens", uuid::Uuid::new_v4()),
+            None,
+        ),
+        (
+            Method::DELETE,
+            format!(
+                "/api/operators/workers/{}/tokens/{}",
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4()
+            ),
+            None,
+        ),
+    ] {
+        let response = authenticated_call(&router, method, &path, body, &person_token).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
 
     let create = Request::builder()
         .method(Method::POST)
