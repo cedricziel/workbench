@@ -578,9 +578,10 @@ Releases are tags; see [docs/releasing.md](docs/releasing.md).
 Behavioral smoke test (server, HTTP pipeline, deployed page, MCP handshake) is
 described in `.opencode/skills/verify/SKILL.md`.
 
-Workbench has no database migration path: an older database is abandoned, and
-`WORKBENCH_DATA_DIR` keeps only the file artifacts. Tests share one Postgres
-container per test binary, so `cargo test` needs Docker. To use a running
-server instead, set `WORKBENCH_TEST_POSTGRES_URL` to a database URL on it, for
-example `postgres://workbench@127.0.0.1:5432/postgres`; the role needs
+Workbench has no database migration path: startup refuses stale or unversioned
+application schemas with the found and expected versions; drop and recreate
+the database to upgrade. `WORKBENCH_DATA_DIR` keeps only file artifacts. Tests
+share one Postgres container per test binary, so `cargo test` needs Docker. To
+use a running server instead, set `WORKBENCH_TEST_POSTGRES_URL` to a database
+URL, for example `postgres://workbench@127.0.0.1:5432/postgres`; the role needs
 `CREATEDB`.
