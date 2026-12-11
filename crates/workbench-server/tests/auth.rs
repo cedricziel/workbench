@@ -647,6 +647,67 @@ async fn expired_sessions_are_rejected() {
 }
 
 #[tokio::test]
+async fn worker_tokens_authenticate_only_worker_routes() {
+    let fixture = auth_fixture().await;
+    let state = fixture.server.state();
+    let worker = workbench_core::WorkerIdentity {
+        id: Uuid::new_v4(),
+        name: format!("worker-{}", Uuid::new_v4()),
+        created_at: Utc::now(),
+        disabled_at: None,
+    };
+    state.store.create_worker(worker.clone()).await.unwrap();
+    let issued = state
+        .factory
+        .issue_worker_token(worker.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let worker_header = format!("Bearer {}", issued.value);
+
+    let lease = request(
+        &fixture.router,
+        Method::POST,
+        "/api/workers/v1/leases",
+        &[("authorization", &worker_header)],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(lease.status(), StatusCode::OK);
+
+    let person_on_worker = request(
+        &fixture.router,
+        Method::POST,
+        "/api/workers/v1/leases",
+        &[("authorization", &format!("Bearer {}", fixture.token))],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(person_on_worker.status(), StatusCode::UNAUTHORIZED);
+
+    let state_value = login(&fixture, "/").await;
+    let session_response = callback(&fixture, &state_value, "good-code").await;
+    let session_cookie = cookie(&session_response);
+    let session_on_worker = request(
+        &fixture.router,
+        Method::POST,
+        "/api/workers/v1/leases",
+        &[("cookie", &session_cookie)],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(session_on_worker.status(), StatusCode::UNAUTHORIZED);
+
+    let worker_on_person = get(
+        &fixture.router,
+        "/api/orgs",
+        &[("authorization", &worker_header)],
+    )
+    .await;
+    assert_eq!(worker_on_person.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn disabled_auth_keeps_the_surfaces_open() {
     let (server, _dir, _db) = test_server().await;
     let router = server.router();
