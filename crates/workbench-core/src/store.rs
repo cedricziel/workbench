@@ -3620,7 +3620,7 @@ mod tests {
                 .unwrap()
                 .decisions[0]
                 .question,
-            "Captured question"
+            "Source question"
         );
         let answer = store
             .answer_customer_decision(digest, decision_id, "yes")
