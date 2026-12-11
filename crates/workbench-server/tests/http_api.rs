@@ -1541,6 +1541,17 @@ async fn openapi_describes_every_registered_operation() {
             .get("anyOf")
             .is_some()
     );
+    assert_eq!(
+        api::component_schema("DecisionAnswerEvent").unwrap()["properties"]["produced"]["items"]
+            ["$ref"],
+        "#/components/schemas/DecisionProducedReference"
+    );
+    assert!(
+        api::component_schema("DecisionAnswerResult").unwrap()["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("clarification"))
+    );
     assert!(
         api::component_schema("WorkflowPolicy").unwrap()["properties"]
             .get("operator-review")
@@ -1564,6 +1575,10 @@ async fn openapi_describes_every_registered_operation() {
         document["paths"]["/api/orgs/{org_id}/decisions/{decision_id}/answer"]["post"]
             ["requestBody"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/AnswerDecision"
+    );
+    assert_eq!(
+        api::component_schema("AnswerDecision").unwrap()["properties"]["action"]["enum"],
+        json!(["spec_change", "code_fix", "none", null])
     );
     assert_eq!(
         document["paths"]["/api/orgs/{org_id}/decision-answers"]["post"]["requestBody"]["content"]
@@ -2129,10 +2144,37 @@ async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
     );
     assert_eq!(decision["affected_work_items"][0]["title"], "Regular work");
     assert_eq!(decision["answer_state"], "answered");
-    assert_eq!(
-        history["events"][0]["produced"],
-        json!([{ "type": "no_action" }])
+    assert_eq!(answer["action"], "clarification");
+    assert_eq!(answer["produced"], history["events"][0]["produced"]);
+    assert_eq!(answer["produced"][0]["type"], "board_item");
+    let output_id = Uuid::parse_str(answer["produced"][0]["id"].as_str().unwrap()).unwrap();
+    let board = server.factory.board(project_id).await.unwrap();
+    let output = board
+        .stages
+        .iter()
+        .find_map(|column| column.items.iter().find(|item| item.item.id == output_id))
+        .unwrap();
+    assert!(output.item.title.starts_with("Clarify:"));
+    assert!(output
+        .item
+        .description
+        .contains(&format!("Source decision: {decision_id}")));
+    assert!(output
+        .item
+        .description
+        .contains(&format!("Answer event: {}", answer["id"].as_str().unwrap())));
+    assert!(
+        !board
+            .stages
+            .iter()
+            .find(|column| column.items.iter().any(|item| item.item.id == output_id))
+            .unwrap()
+            .stage
+            .auto_start
     );
+    assert!(output.latest_attempt.is_none());
+    assert_schema_keys_match_payload("DecisionAnswerResult", &answer);
+    assert_schema_keys_match_payload("DecisionAnswerEvent", &history["events"][0]);
     let answered = json(call(&router, Method::GET, &inbox_path, None).await).await;
     assert_eq!(
         answered["answered_since_last_look"][0]["id"],
@@ -2199,6 +2241,56 @@ async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
             StatusCode::NOT_FOUND
         );
     }
+}
+
+#[tokio::test]
+async fn decision_answer_http_accepts_none_and_rejects_submitted_clarification() {
+    let (server, _dir, db) = test_server().await;
+    let router = server.router();
+    let org_id = Uuid::parse_str(&default_org_id(&router).await).unwrap();
+    let project = create_project(&router, "Decision answer actions").await;
+    let project_id = Uuid::parse_str(project["id"].as_str().unwrap()).unwrap();
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    let no_action_id =
+        add_decision(&server, &store, project_id, "wording-drift", "http-none").await;
+
+    let none = call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/decisions/{no_action_id}/answer"),
+        Some(json!({"answer":"No change needed", "action":"none"})),
+    )
+    .await;
+    assert_eq!(none.status(), StatusCode::OK);
+    let none = json(none).await;
+    assert_eq!(none["action"], "none");
+    assert_eq!(none["produced"], json!([{"type":"no_action"}]));
+
+    let clarification_id = add_decision(
+        &server,
+        &store,
+        project_id,
+        "wording-drift",
+        "http-clarification",
+    )
+    .await;
+    let rejected = call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/decisions/{clarification_id}/answer"),
+        Some(json!({"answer":"Clarify this", "action":"clarification"})),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let (_, history) = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/orgs/{org_id}/decisions/{clarification_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history["decision"]["answer_state"], "open");
+    assert!(history["events"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]

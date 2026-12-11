@@ -151,6 +151,12 @@ link to an earlier answered decision. Evidence is stored separately with the
 source attempt. Answer events are append-only. The inbox groups open decisions
 by blocking level and kind.
 
+Answers that request a spec change or code fix create ordinary work items in
+the first non-auto-start stage. The item description records the source
+decision and answer event. Answers without an action create clarification work
+items, except for `direction` decisions, which record no propagation output
+and remain owned by workflow gates. Answering never starts an attempt.
+
 `AgentResult` contains required `decisions[]` and `spec_mismatches[]` arrays.
 The strict parser rejects unknown and answer fields. The factory validates all
 entries and work-item references before it files any of them. Invalid entries

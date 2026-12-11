@@ -24,11 +24,11 @@ The system SHALL classify an eligible answer into a declared propagation action 
 
 ### Requirement: Classify answer outcomes deterministically
 
-The system SHALL map explicit answer action data to a spec-change work item, a code-fix work item, or a discovery batch. When an answer lacks enough structured data for an action, the system SHALL create a clarification work item and SHALL NOT infer product facts from free text.
+The system SHALL map eligible explicit answer actions to spec-change or code-fix work items. Explicit `none` SHALL record no action for every decision kind. A missing action SHALL record clarification and create internal clarification work without inferring facts from free text.
 
 #### Scenario: Answer requests a spec correction
 
-- **WHEN** a member answers a `spec-conflict`, `spec-mismatch`, or `wording-drift` decision with the spec-change action
+- **WHEN** a member answers a `spec-mismatch` or `wording-drift` decision with the spec-change action
 - **THEN** propagation creates one linked work item that requests a spec delta
 
 #### Scenario: Answer requests a code correction
@@ -36,17 +36,35 @@ The system SHALL map explicit answer action data to a spec-change work item, a c
 - **WHEN** a member answers an eligible decision with the code-fix action
 - **THEN** propagation creates one code-fix work item linked to the decision
 
-#### Scenario: Answer supplies a product fact
+#### Scenario: Member omits an action
 
-- **WHEN** a member answers an eligible decision with typed persona, story, or job operations
-- **THEN** propagation applies those operations as one discovery batch
-- **AND** the result records the affected discovery record identifiers
-
-#### Scenario: Free-text answer lacks an action
-
-- **WHEN** an answer has no valid structured propagation action
+- **WHEN** a member omits the action, including for a `default-applied` decision
 - **THEN** propagation creates a clarification work item containing the decision and answer references
 - **AND** the system does not apply the free text as a discovery write
+
+#### Scenario: Member explicitly chooses no action
+
+- **WHEN** a member answers any decision kind with the `none` action
+- **THEN** the answer records a no-action outcome
+- **AND** propagation creates no work item
+
+#### Scenario: Member submits an internal clarification action
+
+- **WHEN** a member submits `clarification` as the answer action
+- **THEN** the system rejects the request as invalid
+- **AND** it does not write an answer event
+
+#### Scenario: Group 2 member submits an unsupported discovery batch
+
+- **WHEN** a member submits `discovery_batch` in group 2
+- **THEN** the system rejects the request as invalid
+- **AND** it does not write an answer event
+
+#### Scenario: Group 3 answer supplies a product fact
+
+- **WHEN** a member answers an eligible decision with typed persona, story, or job operations after group 3 is implemented
+- **THEN** propagation applies those operations as one discovery batch
+- **AND** the result records the affected discovery record identifiers
 
 ### Requirement: Supersede propagation without rewriting history
 

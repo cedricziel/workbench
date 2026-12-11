@@ -987,6 +987,27 @@ impl PostgresStore {
         Ok(events)
     }
 
+    pub async fn decision_kind(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+    ) -> Result<String> {
+        sqlx::query_scalar(
+            "SELECT wi.decision_kind FROM work_items wi
+             JOIN projects p ON p.id=wi.project_id
+             JOIN memberships m ON m.org_id=p.org_id AND m.subject=$2
+             WHERE p.org_id=$1 AND wi.id=$3 AND wi.kind='decision' AND p.deleted_at IS NULL",
+        )
+        .bind(org_id)
+        .bind(subject)
+        .bind(decision_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?
+        .ok_or(Error::WorkItemNotFound(decision_id))
+    }
+
     pub async fn decision_history(
         &self,
         org_id: Uuid,
