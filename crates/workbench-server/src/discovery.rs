@@ -46,6 +46,18 @@ pub(crate) async fn apply_discovery_batch(
     project: Uuid,
     value: Value,
 ) -> Result<Value, ApiError> {
+    let operations = parse_discovery_batch(factory, actor, project, value).await?;
+    factory.apply_discovery_batch(&operations).await?;
+    let (view, digest) = discovery_view(factory, project).await?;
+    Ok(json!({ "applied": operations.len(), "digest": digest, "working_set": view }))
+}
+
+pub(crate) async fn parse_discovery_batch(
+    factory: &Factory,
+    actor: &Actor,
+    project: Uuid,
+    value: Value,
+) -> Result<Vec<workbench_core::store::DiscoveryBatchOperation>, ApiError> {
     let object = body_object(value)?;
     reject_unknown(&object, &["operations"])?;
     let items = object
@@ -276,9 +288,7 @@ pub(crate) async fn apply_discovery_batch(
         })();
         operations.push(parsed.map_err(|error| batch_operation_error(index, error))?);
     }
-    factory.apply_discovery_batch(&operations).await?;
-    let (view, digest) = discovery_view(factory, project).await?;
-    Ok(json!({ "applied": operations.len(), "digest": digest, "working_set": view }))
+    Ok(operations)
 }
 
 pub(crate) fn batch_operation_error(index: usize, error: ApiError) -> ApiError {

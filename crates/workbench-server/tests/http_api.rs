@@ -1462,8 +1462,22 @@ async fn openapi_describes_every_registered_operation() {
         4000
     );
     assert_eq!(
+        api::component_schema("AnswerDecision").unwrap()["properties"]["action"]["enum"],
+        json!(["spec_change", "code_fix", "discovery_batch", "none", null])
+    );
+    assert_eq!(
         api::component_schema("AnswerDecision").unwrap()["properties"]["work_items"]["maxItems"],
         50
+    );
+    assert_eq!(
+        api::component_schema("AnswerDecision").unwrap()["properties"]["operations"]["type"],
+        "array"
+    );
+    assert_eq!(
+        api::component_schema("AnswerDecision").unwrap()["properties"]["operations"]["items"]
+            ["properties"]["type"]["enum"],
+        api::component_schema("DiscoveryBatch").unwrap()["properties"]["operations"]["items"]
+            ["properties"]["type"]["enum"]
     );
     assert_eq!(
         api::component_schema("DecisionProducedReference").unwrap()["discriminator"]
@@ -1578,7 +1592,7 @@ async fn openapi_describes_every_registered_operation() {
     );
     assert_eq!(
         api::component_schema("AnswerDecision").unwrap()["properties"]["action"]["enum"],
-        json!(["spec_change", "code_fix", "none", null])
+        json!(["spec_change", "code_fix", "discovery_batch", "none", null])
     );
     assert_eq!(
         document["paths"]["/api/orgs/{org_id}/decision-answers"]["post"]["requestBody"]["content"]
@@ -2031,6 +2045,11 @@ async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
     )
     .await;
     let actor_subject = members[0]["subject"].as_str().unwrap();
+    sqlx::query("UPDATE memberships SET role='member' WHERE org_id=$1 AND subject='local'")
+        .bind(org_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
     let passive_decision_id =
         add_decision(&server, &store, project_id, "wording-drift", "http-passive").await;
     let passive = server
@@ -2241,6 +2260,171 @@ async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
             call(&router, method, &path, body).await.status(),
             StatusCode::NOT_FOUND
         );
+    }
+}
+
+#[tokio::test]
+async fn decision_answers_accept_typed_actions_and_reject_invalid_payloads_atomically() {
+    let (server, _dir, db) = test_server().await;
+    let router = server.router();
+    let org_id = Uuid::parse_str(&default_org_id(&router).await).unwrap();
+    let project = create_project(&router, "Decision propagation HTTP").await;
+    let project_id = Uuid::parse_str(project["id"].as_str().unwrap()).unwrap();
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    let answer_url = |id: Uuid| format!("/api/orgs/{org_id}/decisions/{id}/answer");
+
+    for (kind, action) in [
+        ("spec-mismatch", "spec_change"),
+        ("wording-drift", "code_fix"),
+    ] {
+        let decision_id = add_decision(&server, &store, project_id, kind, action).await;
+        let payload = if action == "code_fix" {
+            json!({
+                "answer": "Apply the requested correction",
+                "action": action,
+                "work_items": [{"title": format!("{action} task"), "description": "Review the answer."}]
+            })
+        } else {
+            json!({"answer": "Apply the requested correction", "action": action})
+        };
+        let response = call(
+            &router,
+            Method::POST,
+            &answer_url(decision_id),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let answer = json(response).await;
+        assert_eq!(answer["action"], action);
+        assert_eq!(answer["produced"].as_array().unwrap().len(), 1);
+        assert_eq!(answer["produced"][0]["type"], "board_item");
+        if action == "code_fix" {
+            let retry = json(
+                call(
+                    &router,
+                    Method::POST,
+                    &answer_url(decision_id),
+                    Some(payload),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(retry["id"], answer["id"]);
+            assert_eq!(retry["produced"], answer["produced"]);
+        }
+        let history = json(
+            call(
+                &router,
+                Method::GET,
+                &format!("/api/orgs/{org_id}/decisions/{decision_id}/history"),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(history["events"][0]["produced"], answer["produced"]);
+        assert_schema_keys_match_payload("DecisionAnswerResult", &answer);
+        assert_schema_keys_match_payload("DecisionAnswerEvent", &history["events"][0]);
+    }
+
+    let discovery_id =
+        add_decision(&server, &store, project_id, "spec-mismatch", "discovery").await;
+    let persona = json(
+        call(
+            &router,
+            Method::POST,
+            &format!("/api/orgs/{org_id}/personas"),
+            Some(json!({"name":"Customer", "role":"Uses the product"})),
+        )
+        .await,
+    )
+    .await;
+    let persona_id = persona["id"].as_str().unwrap();
+    let response = call(
+            &router,
+            Method::POST,
+            &answer_url(discovery_id),
+            Some(json!({
+                "answer": "Record the product facts",
+                "action": "discovery_batch",
+                "operations": [
+                    {"type":"attach_persona", "arguments":{"persona_id":persona_id}},
+                    {"type":"create_story", "arguments":{"persona_id":persona_id, "title":"Find a report", "as_a":"customer", "i_want":"a report", "so_that":"I can act", "acceptance_criteria":["Report is listed"]}},
+                    {"type":"create_job", "arguments":{"persona_id":persona_id, "situation":"At work", "motivation":"Save time", "outcome":"Finish sooner"}}
+                ]
+            })),
+        )
+        .await;
+    let status = response.status();
+    let discovery = json(response).await;
+    assert_eq!(status, StatusCode::OK, "{discovery}");
+    assert_eq!(discovery["action"], "discovery_batch");
+    assert_eq!(discovery["produced"].as_array().unwrap().len(), 3);
+    assert_eq!(discovery["produced"][0]["kind"], "persona");
+    assert_eq!(discovery["produced"][1]["kind"], "story");
+    assert_eq!(discovery["produced"][2]["kind"], "job");
+    assert_schema_keys_match_payload("DecisionAnswerResult", &discovery);
+    let (_, discovery_history) = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/orgs/{org_id}/decisions/{discovery_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        discovery_history["events"][0]["produced"],
+        discovery["produced"]
+    );
+
+    let none_id = add_decision(&server, &store, project_id, "wording-drift", "none").await;
+    let none = json(
+        call(
+            &router,
+            Method::POST,
+            &answer_url(none_id),
+            Some(json!({"answer":"No change needed", "action":"none"})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(none["produced"], json!([{"type":"no_action"}]));
+
+    for (suffix, payload) in [
+        (
+            "clarification",
+            json!({"answer":"No", "action":"clarification"}),
+        ),
+        (
+            "malformed-operation",
+            json!({"answer":"No", "action":"discovery_batch", "operations":[{"type":"unknown", "arguments":{}}]}),
+        ),
+        (
+            "wrong-action-input",
+            json!({"answer":"No", "action":"none", "operations":[{"type":"create_persona", "arguments":{"name":"Bad", "role":"Bad"}}]}),
+        ),
+    ] {
+        let decision_id = add_decision(&server, &store, project_id, "wording-drift", suffix).await;
+        let response = call(
+            &router,
+            Method::POST,
+            &answer_url(decision_id),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{suffix}");
+        let history = json(
+            call(
+                &router,
+                Method::GET,
+                &format!("/api/orgs/{org_id}/decisions/{decision_id}/history"),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(history["decision"]["answer_state"], "open", "{suffix}");
+        assert_eq!(history["events"], json!([]), "{suffix}");
     }
 }
 

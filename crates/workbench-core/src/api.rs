@@ -1615,7 +1615,7 @@ fn component_schemas() -> Value {
         "DecisionAnswerEventList": { "type":"array", "items":{"$ref":"#/components/schemas/DecisionAnswerEvent"} },
         "DecisionAnswerResult": { "type":"object", "required":["id","org_id","project_id","decision_id","subject","answer","action","normalized_input","produced","created_at","attempt"], "properties":{"id":{"type":"string","format":"uuid"},"org_id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"decision_id":{"type":"string","format":"uuid"},"subject":{"type":"string"},"answer":{"type":"string"},"action":{"type":"string","enum":["spec_change","code_fix","clarification","discovery_batch","none"]},"normalized_input":{},"produced":{"type":"array","items":{"$ref":"#/components/schemas/DecisionProducedReference"}},"created_at":{"type":"string","format":"date-time"},"attempt":{"anyOf":[{"$ref":"#/components/schemas/Attempt"},{"type":"null"}]}} },
         "DecisionHistory": { "type":"object", "required":["decision","events"], "properties":{"decision":{"$ref":"#/components/schemas/DecisionDetail"},"events":{"$ref":"#/components/schemas/DecisionAnswerEventList"}} },
-        "AnswerDecision": { "type":"object", "required":["answer"], "additionalProperties":false, "properties":{"answer":{"type":"string","minLength":1,"maxLength":4000},"action":{"type":["string","null"],"enum":["spec_change","code_fix","none",null]},"work_items":{"type":"array","maxItems":50,"items":{"$ref":"#/components/schemas/DecisionWorkItemDraft"}}} },
+        "AnswerDecision": { "type":"object", "required":["answer"], "additionalProperties":false, "properties":{"answer":{"type":"string","minLength":1,"maxLength":4000},"action":{"type":["string","null"],"enum":["spec_change","code_fix","discovery_batch","none",null]},"work_items":{"type":"array","maxItems":50,"items":{"$ref":"#/components/schemas/DecisionWorkItemDraft"}},"operations":{"type":"array","items":{"type":"object","required":["type","arguments"],"properties":{"type":{"type":"string","enum":["create_persona","update_persona","archive_persona","attach_persona","detach_persona","create_story","update_story","archive_story","create_job","update_job","archive_job"]},"arguments":{"type":"object"}},"additionalProperties":false}}} },
         "GateSetting": { "type":"object", "required":["enabled","locked"], "additionalProperties":false, "properties":{"enabled":{"type":"boolean"},"locked":{"type":"boolean"}} },
         "WorkflowPolicy": { "type":"object", "required":["org_id","spec","preview","operator-review","promote"], "properties":{"org_id":{"type":"string","format":"uuid"},"spec":{"$ref":"#/components/schemas/GateSetting"},"preview":{"$ref":"#/components/schemas/GateSetting"},"operator-review":{"$ref":"#/components/schemas/GateSetting"},"promote":{"$ref":"#/components/schemas/GateSetting"}} },
         "WorkflowPolicyPatch": { "type":"object", "additionalProperties":false, "properties":{"spec":{"$ref":"#/components/schemas/GateSetting"},"preview":{"$ref":"#/components/schemas/GateSetting"},"operator-review":{"$ref":"#/components/schemas/GateSetting"},"promote":{"$ref":"#/components/schemas/GateSetting"}} },
@@ -2740,8 +2740,15 @@ mod tests {
         assert_eq!(history["annotations"]["readOnlyHint"], true);
         assert!(tools.iter().all(|tool| !matches!(
             tool["name"].as_str(),
-            Some("answer_decision" | "answer_decisions")
+            Some("answer_decision" | "answer_decisions" | "reconcile_decisions")
         )));
+        assert!(!OPERATIONS.iter().any(|operation| {
+            operation.id == "reconcile_decisions"
+                || operation
+                    .mcp
+                    .as_ref()
+                    .is_some_and(|tool| tool.name == "reconcile_decisions")
+        }));
     }
 
     #[test]
@@ -2805,6 +2812,7 @@ mod tests {
         assert_eq!(tools["ttlMs"], 300_000);
         assert_eq!(tools["cacheScope"], "public");
         let tools = tools["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 64);
         let declared_names: HashSet<_> = OPERATIONS
             .iter()
             .filter_map(|operation| operation.mcp.as_ref().map(|mcp| mcp.name))
