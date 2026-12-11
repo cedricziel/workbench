@@ -13,7 +13,7 @@ use crate::domain::{
 use crate::ports::{
     Agent, Builder, ChatModel, Deployer, Repository, Sandbox, SandboxCommand, SandboxError,
     SandboxExecutionResult, SandboxFile, SandboxLimits, SandboxOutput, SandboxRequest,
-    SandboxSession, SpecWriter, Store,
+    SandboxResult, SandboxSession, SpecWriter, Store,
 };
 use crate::{Error, Result};
 use async_trait::async_trait;
@@ -26,11 +26,24 @@ use tokio::sync::{mpsc, Barrier, Notify};
 use uuid::Uuid;
 
 struct FakeSandboxState {
-    sessions: std::collections::HashMap<Uuid, SandboxLimits>,
+    sessions: std::collections::HashMap<Uuid, FakeSandboxSession>,
     next_session: u128,
-    lifecycle: Vec<&'static str>,
+    lifecycle: Vec<(&'static str, Uuid)>,
     output: Vec<SandboxFile>,
     failures: VecDeque<SandboxError>,
+}
+
+struct FakeSandboxSession {
+    limits: SandboxLimits,
+    phase: FakeSandboxPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FakeSandboxPhase {
+    Started,
+    Transferred,
+    Executed,
+    Collected,
 }
 
 impl Default for FakeSandboxState {
@@ -66,10 +79,13 @@ impl FakeSandbox {
     pub fn set_output(&self, files: Vec<SandboxFile>) {
         self.state().output = files;
     }
+
+    /// Injects an error into the next Sandbox method call, regardless of method.
     pub fn fail_next(&self, error: SandboxError) {
         self.state().failures.push_back(error);
     }
-    pub fn lifecycle(&self) -> Vec<&'static str> {
+
+    pub fn lifecycle(&self) -> Vec<(&'static str, Uuid)> {
         self.state().lifecycle.clone()
     }
 
@@ -80,40 +96,43 @@ impl FakeSandbox {
 
 #[async_trait]
 impl Sandbox for FakeSandbox {
-    async fn start(
-        &self,
-        request: SandboxRequest,
-    ) -> std::result::Result<SandboxSession, SandboxError> {
-        request.limits.validate_tree(&request.input)?;
+    async fn start(&self, request: SandboxRequest) -> SandboxResult<SandboxSession> {
         let mut state = self.state();
-        state.lifecycle.push("start");
-        if let Some(error) = Self::injected_failure(&mut state) {
-            return Err(error);
-        }
         let session = SandboxSession {
             id: Uuid::from_u128(state.next_session),
         };
-        state.next_session += 1;
-        state.sessions.insert(session.id, request.limits);
-        Ok(session)
-    }
-
-    async fn transfer(
-        &self,
-        session: &SandboxSession,
-        input: &[SandboxFile],
-        _environment: &std::collections::BTreeMap<String, String>,
-    ) -> std::result::Result<(), SandboxError> {
-        let mut state = self.state();
-        state.lifecycle.push("transfer");
+        state.lifecycle.push(("start", session.id));
         if let Some(error) = Self::injected_failure(&mut state) {
             return Err(error);
         }
-        let limits = state
+        state.next_session += 1;
+        state.sessions.insert(
+            session.id,
+            FakeSandboxSession {
+                limits: request.limits().clone(),
+                phase: FakeSandboxPhase::Started,
+            },
+        );
+        Ok(session)
+    }
+
+    async fn transfer(&self, session: &SandboxSession, files: &[SandboxFile]) -> SandboxResult<()> {
+        let mut state = self.state();
+        state.lifecycle.push(("transfer", session.id));
+        if let Some(error) = Self::injected_failure(&mut state) {
+            return Err(error);
+        }
+        let session_state = state
             .sessions
-            .get(&session.id)
+            .get_mut(&session.id)
             .ok_or_else(|| SandboxError::InvalidLifecycle("unknown session".into()))?;
-        limits.validate_tree(input)?;
+        if session_state.phase != FakeSandboxPhase::Started {
+            return Err(SandboxError::InvalidLifecycle(
+                "transfer requires a newly started session".into(),
+            ));
+        }
+        session_state.limits.validate_tree(files)?;
+        session_state.phase = FakeSandboxPhase::Transferred;
         Ok(())
     }
 
@@ -121,42 +140,49 @@ impl Sandbox for FakeSandbox {
         &self,
         session: &SandboxSession,
         _command: SandboxCommand,
-    ) -> std::result::Result<SandboxExecutionResult, SandboxError> {
+    ) -> SandboxResult<SandboxExecutionResult> {
         let mut state = self.state();
-        state.lifecycle.push("execute");
+        state.lifecycle.push(("execute", session.id));
         if let Some(error) = Self::injected_failure(&mut state) {
             return Err(error);
         }
-        state
+        let session_state = state
             .sessions
-            .get(&session.id)
+            .get_mut(&session.id)
             .ok_or_else(|| SandboxError::InvalidLifecycle("unknown session".into()))?;
+        if session_state.phase != FakeSandboxPhase::Transferred {
+            return Err(SandboxError::InvalidLifecycle(
+                "execute requires transferred files".into(),
+            ));
+        }
+        session_state.phase = FakeSandboxPhase::Executed;
         Ok(SandboxExecutionResult { exit_code: 0 })
     }
 
-    async fn collect(
-        &self,
-        session: &SandboxSession,
-    ) -> std::result::Result<SandboxOutput, SandboxError> {
+    async fn collect(&self, session: &SandboxSession) -> SandboxResult<SandboxOutput> {
         let mut state = self.state();
-        state.lifecycle.push("collect");
+        state.lifecycle.push(("collect", session.id));
         if let Some(error) = Self::injected_failure(&mut state) {
             return Err(error);
         }
-        let limits = state
+        let output = state.output.clone();
+        let session_state = state
             .sessions
-            .get(&session.id)
+            .get_mut(&session.id)
             .ok_or_else(|| SandboxError::InvalidLifecycle("unknown session".into()))?;
-        limits.validate_tree(&state.output)?;
-        Ok(SandboxOutput {
-            files: state.output.clone(),
-            result: SandboxExecutionResult { exit_code: 0 },
-        })
+        if session_state.phase != FakeSandboxPhase::Executed {
+            return Err(SandboxError::InvalidLifecycle(
+                "collect requires a completed execution".into(),
+            ));
+        }
+        session_state.limits.validate_tree(&output)?;
+        session_state.phase = FakeSandboxPhase::Collected;
+        Ok(SandboxOutput { files: output })
     }
 
-    async fn destroy(&self, session: SandboxSession) -> std::result::Result<(), SandboxError> {
+    async fn destroy(&self, session: SandboxSession) -> SandboxResult<()> {
         let mut state = self.state();
-        state.lifecycle.push("destroy");
+        state.lifecycle.push(("destroy", session.id));
         if let Some(error) = Self::injected_failure(&mut state) {
             return Err(error);
         }
@@ -1649,24 +1675,33 @@ mod sandbox_tests {
     use super::*;
     use crate::ports::{
         SandboxCommand, SandboxError, SandboxFile, SandboxLimits, SandboxRequest,
-        SandboxRuntimeConfig,
+        SandboxRuntimeConfig, SandboxRuntimeMode,
     };
+    use std::collections::BTreeMap;
+
+    fn limits() -> SandboxLimits {
+        SandboxLimits::new(
+            500,
+            128 * 1024 * 1024,
+            1024 * 1024 * 1024,
+            32,
+            Duration::from_secs(30),
+            1024 * 1024,
+            100,
+        )
+        .unwrap()
+    }
 
     fn request() -> SandboxRequest {
-        SandboxRequest {
-            limits: SandboxLimits::new(
-                1,
-                128 * 1024 * 1024,
-                1024 * 1024 * 1024,
-                32,
-                Duration::from_secs(30),
-                1024 * 1024,
-                100,
-            )
-            .unwrap(),
-            input: vec![SandboxFile::new("src/main.rs", b"fn main() {}".to_vec()).unwrap()],
-            environment: [("MODEL_URL".to_string(), "http://gateway".to_string())].into(),
-        }
+        SandboxRequest::new(
+            limits(),
+            [("MODEL_URL".to_string(), "http://gateway".to_string())].into(),
+        )
+        .unwrap()
+    }
+
+    fn input() -> Vec<SandboxFile> {
+        vec![SandboxFile::new("src/main.rs", b"fn main() {}".to_vec()).unwrap()]
     }
 
     #[tokio::test]
@@ -1676,9 +1711,7 @@ mod sandbox_tests {
             SandboxFile::new("dist/index.html", b"ok".to_vec()).unwrap()
         ]);
         let session = fake.start(request()).await.unwrap();
-        fake.transfer(&session, &request().input, &request().environment)
-            .await
-            .unwrap();
+        fake.transfer(&session, &input()).await.unwrap();
         let result = fake
             .execute(
                 &session,
@@ -1688,12 +1721,18 @@ mod sandbox_tests {
             .await
             .unwrap();
         let output = fake.collect(&session).await.unwrap();
-        fake.destroy(session).await.unwrap();
+        fake.destroy(session.clone()).await.unwrap();
         assert_eq!(result.exit_code, 0);
-        assert_eq!(output.files[0].path.to_string_lossy(), "dist/index.html");
+        assert_eq!(output.files[0].path().to_string_lossy(), "dist/index.html");
         assert_eq!(
             fake.lifecycle(),
-            vec!["start", "transfer", "execute", "collect", "destroy"]
+            vec![
+                ("start", session.id),
+                ("transfer", session.id),
+                ("execute", session.id),
+                ("collect", session.id),
+                ("destroy", session.id)
+            ]
         );
     }
 
@@ -1701,10 +1740,7 @@ mod sandbox_tests {
     async fn fake_sandbox_cleans_up_after_an_injected_execution_failure() {
         let fake = FakeSandbox::new();
         let session = fake.start(request()).await.unwrap();
-        let req = request();
-        fake.transfer(&session, &req.input, &req.environment)
-            .await
-            .unwrap();
+        fake.transfer(&session, &input()).await.unwrap();
         fake.fail_next(SandboxError::Timeout);
         let result = fake
             .execute(&session, SandboxCommand::new("opencode", ["run"]).unwrap())
@@ -1712,32 +1748,235 @@ mod sandbox_tests {
         assert_eq!(result, Err(SandboxError::Timeout));
         fake.destroy(session).await.unwrap();
         assert_eq!(
-            fake.lifecycle(),
+            fake.lifecycle()
+                .iter()
+                .map(|(call, _)| *call)
+                .collect::<Vec<_>>(),
             vec!["start", "transfer", "execute", "destroy"]
         );
     }
 
+    #[tokio::test]
+    async fn fake_sandbox_reports_nonzero_exit_as_an_error() {
+        let fake = FakeSandbox::new();
+        let session = fake.start(request()).await.unwrap();
+        fake.transfer(&session, &input()).await.unwrap();
+        fake.fail_next(SandboxError::NonZeroExit { code: 7 });
+        assert_eq!(
+            fake.execute(&session, SandboxCommand::new("opencode", ["run"]).unwrap())
+                .await,
+            Err(SandboxError::NonZeroExit { code: 7 })
+        );
+    }
+
     #[test]
-    fn sandbox_rejects_unsafe_paths_and_invalid_limits_or_runtime() {
+    fn runtime_config_trims_name_and_requires_runsc_in_production() {
+        let config = SandboxRuntimeConfig::new(" runsc ", SandboxRuntimeMode::Production).unwrap();
+        assert_eq!(config.runtime_name(), "runsc");
+        assert!(SandboxRuntimeConfig::new("runc", SandboxRuntimeMode::Production).is_err());
+        assert!(SandboxRuntimeConfig::new("runc", SandboxRuntimeMode::Development).is_ok());
+        assert!(SandboxRuntimeConfig::new("  ", SandboxRuntimeMode::Development).is_err());
+    }
+
+    #[test]
+    fn subsecond_wall_clock_limit_is_valid() {
+        let limits = SandboxLimits::new(500, 1, 1, 1, Duration::from_millis(1), 1, 1).unwrap();
+        assert_eq!(limits.wall_clock(), Duration::from_millis(1));
+        assert_eq!(limits.millicpus(), 500);
+    }
+
+    #[test]
+    fn sandbox_rejects_unsafe_paths() {
+        for path in ["", "/absolute", "a\\b", ".GIT/config"] {
+            assert!(
+                matches!(
+                    SandboxFile::new(path, vec![]),
+                    Err(SandboxError::TransferRejected(_))
+                ),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_rejects_duplicate_and_prefix_conflicting_paths() {
+        let limits = limits();
+        let duplicate = [
+            SandboxFile::new("a", vec![]).unwrap(),
+            SandboxFile::new("a", vec![]).unwrap(),
+        ];
         assert!(matches!(
-            SandboxFile::new("../secret", vec![]),
+            limits.validate_tree(&duplicate),
             Err(SandboxError::TransferRejected(_))
         ));
+        let conflict = [
+            SandboxFile::new("a", vec![]).unwrap(),
+            SandboxFile::new("a/b", vec![]).unwrap(),
+        ];
         assert!(matches!(
-            SandboxFile::symlink("link", "target"),
+            limits.validate_tree(&conflict),
             Err(SandboxError::TransferRejected(_))
         ));
+    }
+
+    #[test]
+    fn sandbox_rejects_nul_in_argv_as_invalid_command() {
         assert!(matches!(
-            SandboxLimits::new(1, 1, 1, 1, Duration::from_secs(1), 1, 1)
-                .unwrap()
-                .validate_tree(&[SandboxFile::new("large", vec![0, 1]).unwrap()]),
+            SandboxCommand::new("tool", ["ok", "bad\0arg"]),
+            Err(SandboxError::InvalidCommand(_))
+        ));
+    }
+
+    #[test]
+    fn sandbox_rejects_invalid_environment_keys() {
+        for key in ["", "BAD=KEY", "BAD\0KEY"] {
+            let environment = BTreeMap::from([(key.to_string(), "value".to_string())]);
+            assert!(
+                matches!(
+                    SandboxRequest::new(limits(), environment),
+                    Err(SandboxError::InvalidConfiguration(_))
+                ),
+                "{key:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_sandbox_rejects_transfer_after_destroy() {
+        let fake = FakeSandbox::new();
+        let session = fake.start(request()).await.unwrap();
+        fake.destroy(session.clone()).await.unwrap();
+        assert!(matches!(
+            fake.transfer(&session, &input()).await,
+            Err(SandboxError::InvalidLifecycle(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fake_sandbox_rejects_double_destroy() {
+        let fake = FakeSandbox::new();
+        let session = fake.start(request()).await.unwrap();
+        fake.destroy(session.clone()).await.unwrap();
+        assert!(matches!(
+            fake.destroy(session).await,
+            Err(SandboxError::InvalidLifecycle(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fake_sandbox_rejects_unknown_session() {
+        let fake = FakeSandbox::new();
+        let unknown = SandboxSession {
+            id: Uuid::from_u128(999),
+        };
+        assert!(matches!(
+            fake.transfer(&unknown, &[]).await,
+            Err(SandboxError::InvalidLifecycle(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fake_sandbox_rejects_collect_over_output_limit() {
+        let fake = FakeSandbox::new();
+        fake.set_output(vec![
+            SandboxFile::new("out", vec![0; 1024 * 1024 + 1]).unwrap()
+        ]);
+        let req = SandboxRequest::new(
+            SandboxLimits::new(1, 1, 1, 1, Duration::from_secs(1), 1024 * 1024, 1).unwrap(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let session = fake.start(req).await.unwrap();
+        fake.transfer(&session, &[]).await.unwrap();
+        fake.execute(
+            &session,
+            SandboxCommand::new("tool", Vec::<String>::new()).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fake.collect(&session).await,
             Err(SandboxError::LimitExceeded(
                 crate::ports::SandboxLimitKind::ArchiveBytes
             ))
+        );
+    }
+
+    #[test]
+    fn sandbox_rejects_archive_file_count_over_limit() {
+        let files = [
+            SandboxFile::new("a", vec![]).unwrap(),
+            SandboxFile::new("b", vec![]).unwrap(),
+        ];
+        let limits = SandboxLimits::new(1, 1, 1, 1, Duration::from_secs(1), 10, 1).unwrap();
+        assert_eq!(
+            limits.validate_tree(&files),
+            Err(SandboxError::LimitExceeded(
+                crate::ports::SandboxLimitKind::ArchiveFiles
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_sandbox_can_fail_start() {
+        let fake = FakeSandbox::new();
+        fake.fail_next(SandboxError::Unavailable("offline".into()));
+        assert_eq!(
+            fake.start(request()).await,
+            Err(SandboxError::Unavailable("offline".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_sandbox_can_fail_destroy() {
+        let fake = FakeSandbox::new();
+        let session = fake.start(request()).await.unwrap();
+        fake.fail_next(SandboxError::Unavailable("offline".into()));
+        assert_eq!(
+            fake.destroy(session.clone()).await,
+            Err(SandboxError::Unavailable("offline".into()))
+        );
+        fake.destroy(session).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_sandbox_gives_each_run_a_distinct_session() {
+        let fake = FakeSandbox::new();
+        let first = fake.start(request()).await.unwrap();
+        let second = fake.start(request()).await.unwrap();
+        assert_ne!(first.id, second.id);
+        let starts = fake
+            .lifecycle()
+            .into_iter()
+            .filter(|(call, _)| *call == "start")
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>();
+        assert_eq!(starts, vec![first.id, second.id]);
+    }
+
+    #[tokio::test]
+    async fn fake_sandbox_enforces_call_order_and_rejects_repeated_calls() {
+        let fake = FakeSandbox::new();
+        let session = fake.start(request()).await.unwrap();
+        let command = || SandboxCommand::new("tool", Vec::<String>::new()).unwrap();
+        assert!(matches!(
+            fake.execute(&session, command()).await,
+            Err(SandboxError::InvalidLifecycle(_))
         ));
-        assert!(SandboxLimits::new(0, 1, 1, 1, Duration::from_secs(1), 1, 1).is_err());
-        assert!(SandboxRuntimeConfig::new("", false, false).is_err());
-        assert!(SandboxRuntimeConfig::new("runc", false, false).is_err());
-        assert!(SandboxRuntimeConfig::new("runc", true, true).is_ok());
+        fake.transfer(&session, &input()).await.unwrap();
+        assert!(matches!(
+            fake.transfer(&session, &input()).await,
+            Err(SandboxError::InvalidLifecycle(_))
+        ));
+        fake.execute(&session, command()).await.unwrap();
+        assert!(matches!(
+            fake.execute(&session, command()).await,
+            Err(SandboxError::InvalidLifecycle(_))
+        ));
+        fake.collect(&session).await.unwrap();
+        assert!(matches!(
+            fake.collect(&session).await,
+            Err(SandboxError::InvalidLifecycle(_))
+        ));
     }
 }

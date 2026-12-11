@@ -12,30 +12,32 @@ use crate::domain::{
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
 use async_trait::async_trait;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-type SandboxResult<T> = std::result::Result<T, SandboxError>;
+pub type SandboxResult<T> = std::result::Result<T, SandboxError>;
 
 /// Resource ceilings applied to one disposable sandbox session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxLimits {
-    pub cpu_millis: u64,
-    pub memory_bytes: u64,
-    pub disk_bytes: u64,
-    pub process_count: u32,
-    pub wall_clock: Duration,
-    pub archive_bytes: u64,
-    pub archive_files: usize,
+    millicpus: u64,
+    memory_bytes: u64,
+    disk_bytes: u64,
+    process_count: u32,
+    wall_clock: Duration,
+    archive_bytes: u64,
+    archive_files: usize,
 }
 
 impl SandboxLimits {
+    /// Builds positive resource limits. `millicpus` is measured in one-thousandth of a CPU.
     pub fn new(
-        cpu_millis: u64,
+        millicpus: u64,
         memory_bytes: u64,
         disk_bytes: u64,
         process_count: u32,
@@ -44,11 +46,10 @@ impl SandboxLimits {
         archive_files: usize,
     ) -> SandboxResult<Self> {
         for (name, value) in [
-            ("cpu_millis", cpu_millis),
+            ("millicpus", millicpus),
             ("memory_bytes", memory_bytes),
             ("disk_bytes", disk_bytes),
             ("process_count", process_count as u64),
-            ("wall_clock_secs", wall_clock.as_secs()),
             ("archive_bytes", archive_bytes),
             ("archive_files", archive_files as u64),
         ] {
@@ -58,8 +59,13 @@ impl SandboxLimits {
                 )));
             }
         }
+        if wall_clock.is_zero() {
+            return Err(SandboxError::InvalidConfiguration(
+                "wall_clock must be positive".into(),
+            ));
+        }
         Ok(Self {
-            cpu_millis,
+            millicpus,
             memory_bytes,
             disk_bytes,
             process_count,
@@ -69,9 +75,53 @@ impl SandboxLimits {
         })
     }
 
+    pub fn millicpus(&self) -> u64 {
+        self.millicpus
+    }
+    pub fn memory_bytes(&self) -> u64 {
+        self.memory_bytes
+    }
+    pub fn disk_bytes(&self) -> u64 {
+        self.disk_bytes
+    }
+    pub fn process_count(&self) -> u32 {
+        self.process_count
+    }
+    pub fn wall_clock(&self) -> Duration {
+        self.wall_clock
+    }
+    pub fn archive_bytes(&self) -> u64 {
+        self.archive_bytes
+    }
+    pub fn archive_files(&self) -> usize {
+        self.archive_files
+    }
+
     pub fn validate_tree(&self, files: &[SandboxFile]) -> SandboxResult<()> {
+        let mut paths = BTreeSet::new();
         for file in files {
             file.validate()?;
+            let path = file.path.to_string_lossy().into_owned();
+            if !paths.insert(path.clone()) {
+                return Err(SandboxError::TransferRejected(format!(
+                    "duplicate sandbox path: {path}"
+                )));
+            }
+        }
+        for path in &paths {
+            let mut prefix = String::new();
+            let components = path.split('/').collect::<Vec<_>>();
+            for component in &components[..components.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(component);
+                if paths.contains(&prefix) {
+                    return Err(SandboxError::TransferRejected(format!(
+                        "conflicting sandbox paths: {prefix} and {path}"
+                    )));
+                }
+            }
         }
         if files.len() > self.archive_files {
             return Err(SandboxError::LimitExceeded(SandboxLimitKind::ArchiveFiles));
@@ -92,35 +142,45 @@ impl SandboxLimits {
 /// Runtime policy validated before a sandbox adapter is started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxRuntimeConfig {
-    pub runtime_name: String,
+    runtime_name: String,
+    mode: SandboxRuntimeMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxRuntimeMode {
+    Production,
+    Development,
 }
 
 impl SandboxRuntimeConfig {
-    pub fn new(
-        runtime_name: impl Into<String>,
-        allow_runc: bool,
-        development_mode: bool,
-    ) -> SandboxResult<Self> {
-        let runtime_name = runtime_name.into();
+    pub fn new(runtime_name: impl Into<String>, mode: SandboxRuntimeMode) -> SandboxResult<Self> {
+        let runtime_name = runtime_name.into().trim().to_owned();
         if runtime_name.trim().is_empty() {
             return Err(SandboxError::InvalidConfiguration(
                 "sandbox runtime name is required".into(),
             ));
         }
-        if runtime_name == "runc" && !(allow_runc && development_mode) {
+        if mode == SandboxRuntimeMode::Production && runtime_name != "runsc" {
             return Err(SandboxError::InvalidConfiguration(
-                "runc requires explicit development or test mode".into(),
+                "production sandbox runtime must be runsc".into(),
             ));
         }
-        Ok(Self { runtime_name })
+        Ok(Self { runtime_name, mode })
+    }
+
+    pub fn runtime_name(&self) -> &str {
+        &self.runtime_name
+    }
+    pub fn mode(&self) -> SandboxRuntimeMode {
+        self.mode
     }
 }
 
 /// A regular file in a transferred tree, addressed by a safe relative path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxFile {
-    pub path: PathBuf,
-    pub contents: Vec<u8>,
+    path: PathBuf,
+    contents: Vec<u8>,
 }
 
 impl SandboxFile {
@@ -147,22 +207,61 @@ impl SandboxFile {
                 self.path.display()
             )));
         }
+        if self.path.components().any(|part| {
+            matches!(part, std::path::Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".git"))
+        }) {
+            return Err(SandboxError::TransferRejected(format!(
+                "git metadata paths are not allowed: {}",
+                self.path.display()
+            )));
+        }
         Ok(())
     }
 
-    pub fn symlink(path: impl Into<PathBuf>, _target: impl AsRef<Path>) -> SandboxResult<Self> {
-        Err(SandboxError::TransferRejected(format!(
-            "symlinks are not allowed: {}",
-            path.into().display()
-        )))
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn contents(&self) -> &[u8] {
+        &self.contents
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxRequest {
-    pub limits: SandboxLimits,
-    pub input: Vec<SandboxFile>,
-    pub environment: BTreeMap<String, String>,
+    limits: SandboxLimits,
+    environment: BTreeMap<String, String>,
+}
+
+impl SandboxRequest {
+    pub fn new(
+        limits: SandboxLimits,
+        environment: BTreeMap<String, String>,
+    ) -> SandboxResult<Self> {
+        validate_environment(&environment)?;
+        Ok(Self {
+            limits,
+            environment,
+        })
+    }
+
+    pub fn limits(&self) -> &SandboxLimits {
+        &self.limits
+    }
+    pub fn environment(&self) -> &BTreeMap<String, String> {
+        &self.environment
+    }
+}
+
+fn validate_environment(environment: &BTreeMap<String, String>) -> SandboxResult<()> {
+    if environment
+        .keys()
+        .any(|key| key.is_empty() || key.contains('\0') || key.contains('='))
+    {
+        return Err(SandboxError::InvalidConfiguration(
+            "environment keys must be nonempty and contain neither NUL nor '='".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,8 +272,8 @@ pub struct SandboxSession {
 /// A fixed executable and argv; shell parsing is never performed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxCommand {
-    pub program: String,
-    pub args: Vec<String>,
+    program: String,
+    args: Vec<String>,
 }
 
 impl SandboxCommand {
@@ -187,11 +286,18 @@ impl SandboxCommand {
         let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
         if program.is_empty() || program.contains('\0') || args.iter().any(|arg| arg.contains('\0'))
         {
-            return Err(SandboxError::TransferRejected(
+            return Err(SandboxError::InvalidCommand(
                 "command and argv must be nonempty NUL-free values".into(),
             ));
         }
         Ok(Self { program, args })
+    }
+
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+    pub fn args(&self) -> &[String] {
+        &self.args
     }
 }
 
@@ -206,9 +312,23 @@ pub enum SandboxLimitKind {
     ArchiveFiles,
 }
 
+impl fmt::Display for SandboxLimitKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Cpu => "CPU",
+            Self::Memory => "memory",
+            Self::Disk => "disk",
+            Self::Processes => "process count",
+            Self::WallClock => "wall clock",
+            Self::ArchiveBytes => "archive bytes",
+            Self::ArchiveFiles => "archive files",
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SandboxError {
-    #[error("sandbox limit exceeded: {0:?}")]
+    #[error("sandbox limit exceeded: {0}")]
     LimitExceeded(SandboxLimitKind),
     #[error("sandbox execution timed out")]
     Timeout,
@@ -216,10 +336,16 @@ pub enum SandboxError {
     NonZeroExit { code: i32 },
     #[error("sandbox transfer rejected: {0}")]
     TransferRejected(String),
+    #[error("invalid sandbox command: {0}")]
+    InvalidCommand(String),
     #[error("invalid sandbox configuration: {0}")]
     InvalidConfiguration(String),
     #[error("invalid sandbox lifecycle: {0}")]
     InvalidLifecycle(String),
+    #[error("sandbox unavailable: {0}")]
+    Unavailable(String),
+    #[error("sandbox runtime unavailable: {name}")]
+    RuntimeUnavailable { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,32 +356,20 @@ pub struct SandboxExecutionResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxOutput {
     pub files: Vec<SandboxFile>,
-    pub result: SandboxExecutionResult,
 }
 
 /// Runs a fixed command in a disposable, bounded environment with no host path mounts.
 #[async_trait]
 pub trait Sandbox: Send + Sync {
-    async fn start(
-        &self,
-        request: SandboxRequest,
-    ) -> std::result::Result<SandboxSession, SandboxError>;
-    async fn transfer(
-        &self,
-        session: &SandboxSession,
-        input: &[SandboxFile],
-        environment: &BTreeMap<String, String>,
-    ) -> std::result::Result<(), SandboxError>;
+    async fn start(&self, request: SandboxRequest) -> SandboxResult<SandboxSession>;
+    async fn transfer(&self, session: &SandboxSession, files: &[SandboxFile]) -> SandboxResult<()>;
     async fn execute(
         &self,
         session: &SandboxSession,
         command: SandboxCommand,
-    ) -> std::result::Result<SandboxExecutionResult, SandboxError>;
-    async fn collect(
-        &self,
-        session: &SandboxSession,
-    ) -> std::result::Result<SandboxOutput, SandboxError>;
-    async fn destroy(&self, session: SandboxSession) -> std::result::Result<(), SandboxError>;
+    ) -> SandboxResult<SandboxExecutionResult>;
+    async fn collect(&self, session: &SandboxSession) -> SandboxResult<SandboxOutput>;
+    async fn destroy(&self, session: SandboxSession) -> SandboxResult<()>;
 }
 
 /// Turns a natural-language request into files in a project working tree.
