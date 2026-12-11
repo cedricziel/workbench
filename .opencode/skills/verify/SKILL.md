@@ -1028,6 +1028,71 @@ A request to the server must produce a backend export on the collector's
 collector must log the server's `authorization` header, which the browser
 never sent. A `text/plain` body must return `415`.
 
+## 10. Customer-loop smoke test
+
+Use the local Postgres server, a fresh database, an ephemeral HTTP port, and a
+temporary data directory. This path creates only throwaway organizations,
+projects, contacts, decisions, sheets, and intake records. It does not call an
+external service.
+
+```sh
+set -euo pipefail
+df -h /
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+DATA=$(mktemp -d "${TMPDIR:-/tmp}/workbench-customer.XXXXXX")
+DB=workbench-customer-$$
+BASE_DATABASE_URL="${WORKBENCH_TEST_POSTGRES_URL:-postgres://workbench@127.0.0.1:55433/workbench}"
+DATABASE_URL=$(python3 - "$BASE_DATABASE_URL" "$DB" <<'PY'
+from urllib.parse import urlsplit, urlunsplit
+import sys
+base, database = sys.argv[1:]
+url = urlsplit(base)
+print(urlunsplit((url.scheme, url.netloc, "/" + database, url.query, url.fragment)))
+PY
+)
+PID=
+cleanup() {
+  if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi
+  dropdb --if-exists --maintenance-db="$BASE_DATABASE_URL" "$DB" >/dev/null 2>&1 || true
+  rm -rf "$DATA"
+}
+trap cleanup EXIT
+createdb --maintenance-db="$BASE_DATABASE_URL" "$DB"
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$PWD/target" cargo build -p workbench-server
+WORKBENCH_ADDR=127.0.0.1:$PORT WORKBENCH_DATA_DIR="$DATA" \
+WORKBENCH_DATABASE_URL="$DATABASE_URL" \
+WORKBENCH_CUSTOMER_LINK_SECRET=customer-smoke-secret-at-least-32-bytes \
+  ./target/debug/workbench serve >"$DATA/server.log" 2>&1 &
+PID=$!
+for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break; sleep 0.2; done
+
+python3 scripts/verify_customer_loop.py "$PORT" "$DATABASE_URL" "$DATA"
+```
+
+The script creates an org and project, creates a contact, sets required intake
+fields, and seeds one `customer-question` in the project's first board stage.
+It issues a sheet containing that decision. It confirms that protected sheet
+metadata has no token, the public read renders the question, and a public answer
+appears in org decision history with the sheet and contact attribution. It
+submits a CSV with a missing required field. It confirms that intake status
+includes a `data-gap`, its digest, header, and row count. The script makes
+enough public requests to reach 60 total, then confirms request 61 returns
+`429`.
+
+Run the focused integration tests against the same fresh database contract to
+verify OIDC protection and the exact MCP tool inventory and reads:
+
+```sh
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$PWD/target" cargo test -p workbench-server --test http_api customer_http_routes_scope_and_redact_links_and_answers -- --exact
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$PWD/target" cargo test -p workbench-server --test auth oidc_exempts_only_the_three_customer_link_routes -- --exact
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$PWD/target" cargo test -p workbench-server --test mcp customer_sheet_mcp_read_is_project_scoped_and_redacts_link_token -- --exact
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$PWD/target" cargo test -p workbench-server --test mcp customer_intake_mcp_read_is_project_scoped -- --exact
+CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$PWD/target" cargo test -p workbench-server --test mcp tool_inventory_is_project_first -- --exact
+```
+
+These tests use disposable fixtures. Do not point them at a shared database or
+use real customer data.
+
 ## What this covers
 
 - Customer HTTP contracts: contact and profile setup, one-time link replacement, public sheet rendering, scoped answers, CSV gap questions, intake summaries, rate limiting, and the 2 MiB body cap (`customer_http_routes_scope_and_redact_links_and_answers`).
