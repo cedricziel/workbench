@@ -47,8 +47,8 @@ pub use usage::UsageTotals;
 const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 const WORKER_LEASE_LOCK_KEY: i64 = SCHEMA_LOCK_KEY ^ 0x4c45415345;
 
-/// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
-/// lacks this version re-runs the batch; one that has it runs no DDL at all.
+/// Bump whenever `SCHEMA` changes. A missing marker permits creation only when
+/// the configured schema has no application tables; other versions are refused.
 const SCHEMA_VERSION: i32 = 22;
 
 /// Postgres SQLSTATE for a detected deadlock.
@@ -61,7 +61,7 @@ const DEADLOCK_DETECTED: &str = "40P01";
 /// The batch is idempotent but not lock-free: `ALTER TABLE ... ADD COLUMN IF
 /// NOT EXISTS` takes ACCESS EXCLUSIVE on the table even when the column is
 /// already there, and holds it until the transaction ends. It therefore runs
-/// only when the version marker says the schema is not current; see
+/// only for an empty schema state; see
 /// `ensure_schema`. The marker row is written by `apply_schema`, in the same
 /// transaction, so a database either has the whole schema and its marker or
 /// neither.
@@ -945,66 +945,123 @@ impl PostgresStore {
 ///   DDL batch and the dispatch poller, was the 40P01 deadlock behind RAK-48.
 ///   The advisory lock below only serializes DDL against other DDL and could
 ///   never have prevented it.
-/// - When the schema is missing or stale, the advisory lock makes processes
-///   take turns and the marker is re-checked under it, so the loser of a race
-///   finds the work done and skips it. A fresh database has no data session to
-///   collide with. An upgrade of a database that has live sessions can still
-///   lose a lock cycle to one; that path alone retries once, loudly.
+/// - When the schema is missing, the advisory lock makes processes take turns
+///   and the schema state is re-checked under it, so the loser of a race finds
+///   the work done and skips it. A fresh database has no data session to collide
+///   with; creation can still retry once if a lock cycle occurs.
 async fn ensure_schema(pool: &PgPool) -> Result<()> {
-    {
-        let mut conn = pool.acquire().await.map_err(db_err)?;
-        if schema_is_current(&mut conn).await.map_err(db_err)? {
-            return Ok(());
-        }
+    let mut conn = pool.acquire().await.map_err(db_err)?;
+    match schema_status(&mut conn).await.map_err(db_err)? {
+        SchemaStatus::Current => return Ok(()),
+        SchemaStatus::Incompatible(found) => return Err(schema_version_error(&found)),
+        SchemaStatus::Missing => {}
     }
     match apply_schema(pool).await {
-        Err(err) if is_deadlock(&err) => {
+        Err(SchemaApplyError::Database(err)) if is_deadlock(&err) => {
             tracing::error!(
                 sqlstate = DEADLOCK_DETECTED,
                 error = %err,
                 "schema upgrade deadlocked with another session; retrying once"
             );
-            apply_schema(pool).await.map_err(db_err)
+            apply_schema(pool).await.map_err(schema_apply_error)
         }
-        other => other.map_err(db_err),
+        Err(SchemaApplyError::Incompatible(found)) => Err(schema_version_error(&found)),
+        Err(SchemaApplyError::Database(err)) => Err(db_err(err)),
+        Ok(()) => Ok(()),
     }
 }
 
 /// Takes the advisory lock, re-checks the marker, and only then runs the batch
 /// and records the version, all in one transaction.
-async fn apply_schema(pool: &PgPool) -> std::result::Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    lock_schema(&mut tx).await?;
-    if schema_is_current(&mut tx).await? {
-        return tx.commit().await;
+async fn apply_schema(pool: &PgPool) -> std::result::Result<(), SchemaApplyError> {
+    let mut tx = pool.begin().await.map_err(SchemaApplyError::Database)?;
+    lock_schema(&mut tx)
+        .await
+        .map_err(SchemaApplyError::Database)?;
+    match schema_status(&mut tx)
+        .await
+        .map_err(SchemaApplyError::Database)?
+    {
+        SchemaStatus::Current => {
+            return tx.commit().await.map_err(SchemaApplyError::Database);
+        }
+        SchemaStatus::Missing => {}
+        SchemaStatus::Incompatible(found) => return Err(SchemaApplyError::Incompatible(found)),
     }
-    sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
+    sqlx::raw_sql(SCHEMA)
+        .execute(&mut *tx)
+        .await
+        .map_err(SchemaApplyError::Database)?;
     sqlx::query("DELETE FROM workbench_schema")
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(SchemaApplyError::Database)?;
     sqlx::query("INSERT INTO workbench_schema (version) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(SCHEMA_VERSION)
         .execute(&mut *tx)
-        .await?;
-    tx.commit().await
+        .await
+        .map_err(SchemaApplyError::Database)?;
+    tx.commit().await.map_err(SchemaApplyError::Database)
+}
+
+enum SchemaStatus {
+    Current,
+    Missing,
+    Incompatible(String),
+}
+
+enum SchemaApplyError {
+    Database(sqlx::Error),
+    Incompatible(String),
+}
+
+fn schema_apply_error(error: SchemaApplyError) -> Error {
+    match error {
+        SchemaApplyError::Database(error) => db_err(error),
+        SchemaApplyError::Incompatible(found) => schema_version_error(&found),
+    }
+}
+
+fn schema_version_error(found: &str) -> Error {
+    Error::Store(format!(
+        "database schema has found version {found}; expected version {SCHEMA_VERSION}. Workbench does not migrate schemas; the database must be dropped and recreated"
+    ))
 }
 
 /// A missing marker table is checked by name first: querying it directly would
 /// fail, and a failed statement aborts the transaction it ran in.
-async fn schema_is_current(
+async fn schema_status(
     conn: &mut sqlx::PgConnection,
-) -> std::result::Result<bool, sqlx::Error> {
+) -> std::result::Result<SchemaStatus, sqlx::Error> {
     let marker_table_exists: bool =
         sqlx::query_scalar("SELECT to_regclass('workbench_schema') IS NOT NULL")
             .fetch_one(&mut *conn)
             .await?;
-    if !marker_table_exists {
-        return Ok(false);
+    if marker_table_exists {
+        let versions: Vec<i32> = sqlx::query_scalar("SELECT version FROM workbench_schema")
+            .fetch_all(&mut *conn)
+            .await?;
+        if let Some(version) = versions.iter().find(|version| **version != SCHEMA_VERSION) {
+            return Ok(SchemaStatus::Incompatible(version.to_string()));
+        }
+        if !versions.is_empty() {
+            return Ok(SchemaStatus::Current);
+        }
     }
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workbench_schema WHERE version = $1)")
-        .bind(SCHEMA_VERSION)
-        .fetch_one(&mut *conn)
-        .await
+
+    let application_tables_exist: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_tables
+            WHERE schemaname = current_schema() AND tablename <> 'workbench_schema'
+        )",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if application_tables_exist {
+        Ok(SchemaStatus::Incompatible("unversioned".into()))
+    } else {
+        Ok(SchemaStatus::Missing)
+    }
 }
 
 fn is_deadlock(err: &sqlx::Error) -> bool {
@@ -5106,7 +5163,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_upgrades_an_existing_projects_table() {
+    async fn unversioned_projects_table_is_rejected_without_reapplying_schema() {
         let db = TestDatabase::start().await;
         let store = PostgresStore::connect(db.url()).await.unwrap();
         let org = store
@@ -5121,15 +5178,25 @@ mod tests {
             .execute(store.pool())
             .await
             .unwrap();
-        // A database that needs this upgrade predates the version marker.
+        // Simulate an existing schema whose marker was not recorded.
         sqlx::query("DELETE FROM workbench_schema")
             .execute(store.pool())
             .await
             .unwrap();
 
-        let reopened = PostgresStore::connect(db.url()).await.unwrap();
-        let loaded = reopened.get_project(project.id).await.unwrap().unwrap();
-        assert_eq!(loaded.repository_origin, RepositoryOrigin::Managed);
+        let error = match PostgresStore::connect(db.url()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("an unversioned projects table must be rejected"),
+        };
+        assert!(error.contains("unversioned"), "{error}");
+        let column_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+             WHERE table_name='projects' AND column_name='repository_origin')",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(!column_exists);
     }
 
     #[tokio::test]
@@ -6560,10 +6627,58 @@ mod tests {
         assert_eq!(marker_versions(pool).await, vec![SCHEMA_VERSION]);
     }
 
-    /// A database that predates the marker, or one written by an older schema
-    /// version, gets the batch again and ends up current.
     #[tokio::test]
-    async fn connect_reapplies_the_schema_when_the_marker_is_missing_or_stale() {
+    async fn stale_schema_version_fails_with_recreate_guidance_before_ddl() {
+        let (db, store) = store().await;
+        sqlx::query("DROP TABLE skills")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let found_version = SCHEMA_VERSION - 1;
+        sqlx::query("UPDATE workbench_schema SET version = $1")
+            .bind(found_version)
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let error = match PostgresStore::connect(db.url()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a stale schema version must be rejected"),
+        };
+
+        assert!(error.contains(&found_version.to_string()), "{error}");
+        assert!(error.contains(&SCHEMA_VERSION.to_string()), "{error}");
+        assert!(error.contains("does not migrate schemas"), "{error}");
+        assert!(error.contains("must be dropped and recreated"), "{error}");
+        assert!(!table_exists(store.pool(), "skills").await);
+        assert_eq!(marker_versions(store.pool()).await, vec![found_version]);
+    }
+
+    #[tokio::test]
+    async fn unversioned_application_table_fails_with_recreate_guidance_before_ddl() {
+        let db = TestDatabase::start().await;
+        let pool = PgPool::connect(db.url()).await.unwrap();
+        sqlx::query("CREATE TABLE projects (id uuid PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let error = match PostgresStore::connect(db.url()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("an unversioned application table must be rejected"),
+        };
+
+        assert!(error.contains("unversioned"), "{error}");
+        assert!(error.contains(&SCHEMA_VERSION.to_string()), "{error}");
+        assert!(error.contains("does not migrate schemas"), "{error}");
+        assert!(error.contains("must be dropped and recreated"), "{error}");
+        assert!(!table_exists(&pool, "workbench_schema").await);
+        assert!(!table_exists(&pool, "skills").await);
+    }
+
+    /// Existing application tables without a current marker are refused.
+    #[tokio::test]
+    async fn connect_refuses_missing_or_stale_schema_markers() {
         let (db, store) = store().await;
         let pool = store.pool().clone();
 
@@ -6575,57 +6690,37 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let reconnected = PostgresStore::connect(db.url()).await.unwrap();
-        assert!(table_exists(reconnected.pool(), "skills").await);
-        assert_eq!(
-            marker_versions(reconnected.pool()).await,
-            vec![SCHEMA_VERSION]
+        let unversioned_error = match PostgresStore::connect(db.url()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a missing schema marker must be rejected"),
+        };
+        assert!(
+            unversioned_error.contains("unversioned"),
+            "{unversioned_error}"
         );
+        assert!(!table_exists(&pool, "skills").await);
+        assert!(marker_versions(&pool).await.is_empty());
 
-        sqlx::query("DROP TABLE skills")
+        let found_version = 6;
+        sqlx::query("INSERT INTO workbench_schema (version) VALUES ($1)")
+            .bind(found_version)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("UPDATE workbench_schema SET version = version - 1")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let upgraded = PostgresStore::connect(db.url()).await.unwrap();
-        assert!(table_exists(upgraded.pool(), "skills").await);
-        assert!(marker_versions(upgraded.pool())
-            .await
-            .contains(&SCHEMA_VERSION));
-
-        sqlx::query(
-            "ALTER TABLE work_items DROP COLUMN kind CASCADE,
-             DROP COLUMN decision_kind CASCADE, DROP COLUMN question CASCADE,
-             DROP COLUMN options CASCADE, DROP COLUMN default_applied CASCADE,
-             DROP COLUMN blocking CASCADE, DROP COLUMN audience CASCADE,
-             DROP COLUMN answer_state CASCADE, DROP COLUMN answer CASCADE,
-             DROP COLUMN answered_by CASCADE, DROP COLUMN answered_at CASCADE,
-             DROP COLUMN dedupe_key CASCADE, DROP COLUMN previous_decision_id CASCADE",
-        )
-        .execute(upgraded.pool())
-        .await
-        .unwrap();
-        sqlx::query("UPDATE workbench_schema SET version=6")
-            .execute(upgraded.pool())
-            .await
-            .unwrap();
-        let migrated = PostgresStore::connect(db.url()).await.unwrap();
-        let has_kind: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM information_schema.columns
-             WHERE table_name='work_items' AND column_name='kind')",
-        )
-        .fetch_one(migrated.pool())
-        .await
-        .unwrap();
-        assert!(has_kind);
-        assert_eq!(marker_versions(migrated.pool()).await, vec![SCHEMA_VERSION]);
+        let stale_error = match PostgresStore::connect(db.url()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a stale schema marker must be rejected"),
+        };
+        assert!(
+            stale_error.contains(&found_version.to_string()),
+            "{stale_error}"
+        );
+        assert!(!table_exists(&pool, "skills").await);
+        assert_eq!(marker_versions(&pool).await, vec![found_version]);
     }
 
     #[tokio::test]
-    async fn stale_schema_marker_restores_gate_columns_table_and_index() {
+    async fn stale_schema_marker_does_not_restore_gate_columns_table_or_index() {
         let (db, store) = store().await;
         sqlx::query(
             "ALTER TABLE attempts DROP CONSTRAINT attempts_gate_decision_fk,
@@ -6647,31 +6742,35 @@ mod tests {
             .await
             .unwrap();
 
-        let restored = PostgresStore::connect(db.url()).await.unwrap();
+        let error = match PostgresStore::connect(db.url()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a stale schema marker must be rejected"),
+        };
+        assert!(error.contains("does not migrate schemas"), "{error}");
         for column in ["gate_decision_id", "gate_checkpoint"] {
             let present: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM information_schema.columns
                  WHERE table_name='attempts' AND column_name=$1)",
             )
             .bind(column)
-            .fetch_one(restored.pool())
+            .fetch_one(store.pool())
             .await
             .unwrap();
-            assert!(present, "missing attempts.{column}");
+            assert!(!present, "unexpected attempts.{column}");
         }
-        assert!(table_exists(restored.pool(), "attempt_gate_decisions").await);
+        assert!(!table_exists(store.pool(), "attempt_gate_decisions").await);
         let index_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pg_indexes
              WHERE tablename='attempt_gate_decisions'",
         )
-        .fetch_one(restored.pool())
+        .fetch_one(store.pool())
         .await
         .unwrap();
-        assert!(index_count >= 3);
+        assert_eq!(index_count, 0);
     }
 
     #[tokio::test]
-    async fn stale_schema_marker_restores_gateway_inflight_tokens() {
+    async fn stale_schema_marker_does_not_restore_gateway_inflight_tokens() {
         let (db, store) = store().await;
         sqlx::query("ALTER TABLE model_reservations DROP COLUMN inflight_tokens CASCADE")
             .execute(store.pool())
@@ -6682,28 +6781,35 @@ mod tests {
             .await
             .unwrap();
 
-        let upgraded = PostgresStore::connect(db.url()).await.unwrap();
+        let error = match PostgresStore::connect(db.url()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a stale schema marker must be rejected"),
+        };
+        assert!(error.contains("does not migrate schemas"), "{error}");
         let column_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM information_schema.columns
              WHERE table_name = 'model_reservations' AND column_name = 'inflight_tokens')",
         )
-        .fetch_one(upgraded.pool())
+        .fetch_one(store.pool())
         .await
         .unwrap();
         let constraint_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_constraint
              WHERE conname = 'model_reservations_inflight_tokens_nonnegative')",
         )
-        .fetch_one(upgraded.pool())
+        .fetch_one(store.pool())
         .await
         .unwrap();
-        assert!(column_exists);
-        assert!(constraint_exists);
-        assert_eq!(marker_versions(upgraded.pool()).await, vec![SCHEMA_VERSION]);
+        assert!(!column_exists);
+        assert!(!constraint_exists);
+        assert_eq!(
+            marker_versions(store.pool()).await,
+            vec![SCHEMA_VERSION - 1]
+        );
     }
 
     #[tokio::test]
-    async fn answer_event_schema_upgrade_drops_defaults_and_legacy_column() {
+    async fn stale_answer_event_schema_is_not_rewritten() {
         let (db, store) = store().await;
         sqlx::query(
             "ALTER TABLE decision_answer_events
@@ -6720,7 +6826,11 @@ mod tests {
             .await
             .unwrap();
 
-        let upgraded = PostgresStore::connect(db.url()).await.unwrap();
+        let error = match PostgresStore::connect(db.url()).await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a stale schema marker must be rejected"),
+        };
+        assert!(error.contains("does not migrate schemas"), "{error}");
         let columns = sqlx::query(
             "SELECT column_name, column_default
              FROM information_schema.columns
@@ -6733,21 +6843,21 @@ mod tests {
             "produced".to_owned(),
             "resulting_work_item_ids".to_owned(),
         ])
-        .fetch_all(upgraded.pool())
+        .fetch_all(store.pool())
         .await
         .unwrap();
-        assert_eq!(columns.len(), 3);
+        assert_eq!(columns.len(), 4);
         for column in columns {
             let name: String = column.try_get("column_name").unwrap();
             let default: Option<String> = column.try_get("column_default").unwrap();
-            assert!(default.is_none(), "{name} retained default {default:?}");
+            assert!(default.is_some(), "{name} lost its old default");
         }
         let checks: Vec<String> = sqlx::query_scalar(
             "SELECT conname FROM pg_constraint
              WHERE conrelid='decision_answer_events'::regclass AND contype='c'
              ORDER BY conname",
         )
-        .fetch_all(upgraded.pool())
+        .fetch_all(store.pool())
         .await
         .unwrap();
         for constraint in [
@@ -6757,7 +6867,10 @@ mod tests {
         ] {
             assert!(checks.iter().any(|name| name == constraint));
         }
-        assert_eq!(marker_versions(upgraded.pool()).await, vec![SCHEMA_VERSION]);
+        assert_eq!(
+            marker_versions(store.pool()).await,
+            vec![SCHEMA_VERSION - 1]
+        );
     }
 
     #[tokio::test]

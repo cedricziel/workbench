@@ -448,10 +448,12 @@ change there; no surface or pipeline code moves.
 
 ### Startup and recovery
 
-1. Create `$WORKBENCH_DATA_DIR`, connect to `$WORKBENCH_DATABASE_URL`, create
-   the schema under an advisory lock unless the `workbench_schema` version
-   marker is already current (then no DDL runs), and subscribe to the queue's
-   notification channel.
+1. Create `$WORKBENCH_DATA_DIR` and connect to `$WORKBENCH_DATABASE_URL`. A
+   current `workbench_schema` marker skips DDL; a stale marker or existing
+   application tables without a current marker fails startup with the found
+   (or `unversioned`) and expected versions. Only an empty schema is created
+   under an advisory lock, with its state re-checked under the lock. Then
+   subscribe to the queue's notification channel.
 2. Mark every attempt in `specifying`, `generating`, `building`, or `deploying`
    `failed` with "attempt interrupted by restart" and append a log line. Keep
    `queued` and `awaiting_*` attempts, including their gate checkpoints.
@@ -462,8 +464,9 @@ change there; no surface or pipeline code moves.
 5. Build adapters; fail fast on invalid configuration, a missing `git` binary,
    or an unreachable database.
 
-There is no migration path. An older database is abandoned; use a fresh one. A
-`workbench.db` left in the data directory is ignored.
+There is no migration path. Drop and recreate a stale or unversioned database;
+Workbench does not apply DDL to an existing application schema. A `workbench.db`
+left in the data directory is ignored.
 
 ### Planned adapters
 
