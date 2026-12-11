@@ -36,6 +36,123 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tracing::Instrument;
 use uuid::Uuid;
 
+fn normalize_decision_discovery_operations(
+    operations: &[crate::domain::DiscoveryBatchOperation],
+    actor: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<crate::domain::DiscoveryBatchOperation> {
+    use crate::domain::DiscoveryBatchOperation as Operation;
+    operations
+        .iter()
+        .map(|operation| match operation {
+            Operation::CreatePersona(persona) => {
+                let mut persona = persona.clone();
+                persona.id = Uuid::new_v4();
+                persona.version = 1;
+                persona.origin = crate::domain::Origin::Human;
+                persona.created_by = actor.to_owned();
+                persona.updated_by = actor.to_owned();
+                persona.created_at = now;
+                persona.updated_at = now;
+                persona.archived_at = None;
+                Operation::CreatePersona(persona)
+            }
+            Operation::UpdatePersona {
+                org_id,
+                persona_id,
+                base_version,
+                content,
+                ..
+            } => Operation::UpdatePersona {
+                org_id: *org_id,
+                persona_id: *persona_id,
+                base_version: *base_version,
+                content: content.clone(),
+                updated_by: actor.to_owned(),
+            },
+            Operation::ArchivePersona {
+                org_id, persona_id, ..
+            } => Operation::ArchivePersona {
+                org_id: *org_id,
+                persona_id: *persona_id,
+                archived_by: actor.to_owned(),
+            },
+            Operation::AttachPersona {
+                project_id,
+                persona_id,
+                version,
+            } => Operation::AttachPersona {
+                project_id: *project_id,
+                persona_id: *persona_id,
+                version: *version,
+            },
+            Operation::DetachPersona {
+                project_id,
+                persona_id,
+            } => Operation::DetachPersona {
+                project_id: *project_id,
+                persona_id: *persona_id,
+            },
+            Operation::CreateStory {
+                project_id,
+                content,
+                ..
+            } => Operation::CreateStory {
+                project_id: *project_id,
+                content: content.clone(),
+                created_by: actor.to_owned(),
+            },
+            Operation::UpdateStory {
+                project_id,
+                story_id,
+                content,
+                ..
+            } => Operation::UpdateStory {
+                project_id: *project_id,
+                story_id: *story_id,
+                content: content.clone(),
+                updated_by: actor.to_owned(),
+            },
+            Operation::ArchiveStory {
+                project_id,
+                story_id,
+                ..
+            } => Operation::ArchiveStory {
+                project_id: *project_id,
+                story_id: *story_id,
+                archived_by: actor.to_owned(),
+            },
+            Operation::CreateJob {
+                project_id,
+                content,
+                ..
+            } => Operation::CreateJob {
+                project_id: *project_id,
+                content: content.clone(),
+                created_by: actor.to_owned(),
+            },
+            Operation::UpdateJob {
+                project_id,
+                job_id,
+                content,
+                ..
+            } => Operation::UpdateJob {
+                project_id: *project_id,
+                job_id: *job_id,
+                content: content.clone(),
+                updated_by: actor.to_owned(),
+            },
+            Operation::ArchiveJob {
+                project_id, job_id, ..
+            } => Operation::ArchiveJob {
+                project_id: *project_id,
+                job_id: *job_id,
+                archived_by: actor.to_owned(),
+            },
+        })
+        .collect()
+}
+
 /// Orchestrates the standard pipeline: checkout + generate -> commit -> build
 /// -> stage deploy -> persist `deployed` -> activate.
 ///
@@ -155,9 +272,10 @@ fn classify_answer_action(
             Ok(Action::SpecChange)
         }
         Some(Action::CodeFix) => Ok(Action::CodeFix),
-        Some(Action::Clarification | Action::DiscoveryBatch | Action::SpecChange) => Err(
-            Error::InvalidRequest("answer action is not valid for this decision kind".into()),
-        ),
+        Some(Action::DiscoveryBatch) => Ok(Action::DiscoveryBatch),
+        Some(Action::Clarification | Action::SpecChange) => Err(Error::InvalidRequest(
+            "answer action is not valid for this decision kind".into(),
+        )),
     }
 }
 
@@ -167,10 +285,7 @@ fn validate_answer_action_input(
 ) -> Result<()> {
     use crate::domain::DecisionAnswerAction as Action;
 
-    if matches!(
-        requested,
-        Some(Action::Clarification | Action::DiscoveryBatch)
-    ) {
+    if matches!(requested, Some(Action::Clarification)) {
         return Err(Error::InvalidRequest(
             "answer action is not supported for member submissions".into(),
         ));
@@ -399,7 +514,37 @@ impl Factory {
         action: Option<crate::domain::DecisionAnswerAction>,
         work_items: &[crate::domain::DecisionWorkItemDraft],
     ) -> Result<crate::store::DecisionAnswerResult> {
+        self.answer_decision_with_discovery_operations(
+            org_id,
+            subject,
+            decision_id,
+            answer,
+            action,
+            work_items,
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn answer_decision_with_discovery_operations(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+        answer: &str,
+        action: Option<crate::domain::DecisionAnswerAction>,
+        work_items: &[crate::domain::DecisionWorkItemDraft],
+        discovery_operations: &[crate::store::DiscoveryBatchOperation],
+    ) -> Result<crate::store::DecisionAnswerResult> {
         validate_answer_action_input(action, work_items)?;
+        if (action == Some(crate::domain::DecisionAnswerAction::DiscoveryBatch))
+            != !discovery_operations.is_empty()
+        {
+            return Err(Error::InvalidRequest(
+                "discovery_batch answers require typed discovery operations".into(),
+            ));
+        }
         let supplied_work_items = work_items;
         let kind = self
             .store
@@ -408,21 +553,39 @@ impl Factory {
         let kind = DecisionKind::parse(&kind)
             .ok_or_else(|| Error::InvalidRequest("unsupported decision kind".into()))?;
         let action = classify_answer_action(kind, action)?;
-        let work_items = if action == crate::domain::DecisionAnswerAction::None {
+        let work_items = if action == crate::domain::DecisionAnswerAction::None
+            || action == crate::domain::DecisionAnswerAction::DiscoveryBatch
+        {
             Vec::new()
         } else if work_items.is_empty() {
             vec![decision_output_draft(kind, decision_id, answer, action)?]
         } else {
             work_items.to_vec()
         };
-        let normalized_input =
-            serde_json::json!({"action": action, "work_items": supplied_work_items});
+        let discovery_operations = normalize_decision_discovery_operations(
+            discovery_operations,
+            subject,
+            crate::domain::now(),
+        );
+        let normalized_input = if discovery_operations.is_empty() {
+            serde_json::json!({"action": action, "work_items": supplied_work_items})
+        } else {
+            serde_json::json!({
+                "action": action,
+                "work_items": supplied_work_items,
+                "discovery_operations": discovery_operations
+                    .iter()
+                    .map(crate::domain::DiscoveryBatchOperation::normalized_input)
+                    .collect::<Vec<_>>(),
+            })
+        };
         let command = crate::domain::DecisionAnswerCommand {
             answer: answer.to_owned(),
             action,
             normalized_input,
             work_items,
             discovery_references: Vec::new(),
+            discovery_operations,
         };
         let result = self
             .store
@@ -3121,6 +3284,102 @@ mod tests {
             result.event.normalized_input,
             json!({"action":"code_fix", "work_items":supplied})
         );
+    }
+
+    #[tokio::test]
+    async fn factory_accepts_typed_discovery_batch_for_product_decisions() {
+        let h = harness().await;
+        let project = h.create_project(Some("Discovery answer")).await.unwrap();
+        let decision = create_open_decision(&h, &project, "spec-mismatch").await;
+        let persona_id = Uuid::new_v4();
+        let operations = [crate::store::DiscoveryBatchOperation::CreatePersona(
+            crate::domain::Persona {
+                id: persona_id,
+                org_id: h.project_org_id,
+                name: "Customer".into(),
+                role: "Uses the product".into(),
+                goals: vec![],
+                pains: vec![],
+                constraints: vec![],
+                version: 1,
+                origin: crate::domain::Origin::Human,
+                created_by: "untrusted".into(),
+                updated_by: "untrusted".into(),
+                created_at: crate::domain::now(),
+                updated_at: crate::domain::now(),
+                archived_at: None,
+            },
+        )];
+
+        let result = h
+            .factory
+            .answer_decision_with_discovery_operations(
+                h.project_org_id,
+                "owner",
+                decision.id,
+                "Record the customer persona",
+                Some(crate::domain::DecisionAnswerAction::DiscoveryBatch),
+                &[],
+                &operations,
+            )
+            .await
+            .unwrap();
+
+        let mut retry_persona = match &operations[0] {
+            crate::store::DiscoveryBatchOperation::CreatePersona(persona) => persona.clone(),
+            _ => unreachable!(),
+        };
+        retry_persona.id = Uuid::new_v4();
+        retry_persona.origin = crate::domain::Origin::Assistant;
+        retry_persona.created_by = "another-untrusted-value".into();
+        retry_persona.updated_by = "another-untrusted-value".into();
+        retry_persona.created_at += chrono::Duration::days(1);
+        retry_persona.updated_at += chrono::Duration::days(1);
+        let retry = h
+            .factory
+            .answer_decision_with_discovery_operations(
+                h.project_org_id,
+                "owner",
+                decision.id,
+                "Record the customer persona",
+                Some(crate::domain::DecisionAnswerAction::DiscoveryBatch),
+                &[],
+                &[crate::store::DiscoveryBatchOperation::CreatePersona(
+                    retry_persona,
+                )],
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.event.id, result.event.id);
+        let crate::domain::DecisionProducedReference::DiscoveryEntity {
+            id: produced_persona_id,
+            ..
+        } = &result.event.produced[0]
+        else {
+            panic!("expected persona output")
+        };
+        assert_eq!(result.event.subject, "owner");
+        assert_eq!(
+            result.event.action,
+            crate::domain::DecisionAnswerAction::DiscoveryBatch
+        );
+        assert_eq!(
+            result.event.produced,
+            [crate::domain::DecisionProducedReference::DiscoveryEntity {
+                kind: crate::domain::DiscoveryEntityKind::Persona,
+                id: *produced_persona_id,
+            }]
+        );
+        assert_ne!(*produced_persona_id, persona_id);
+        let persona = h
+            .store
+            .get_persona(h.project_org_id, *produced_persona_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persona.created_by, "owner");
+        assert_eq!(persona.updated_by, "owner");
+        assert_eq!(persona.origin, crate::domain::Origin::Human);
     }
 
     #[tokio::test]
