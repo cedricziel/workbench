@@ -41,14 +41,15 @@ impl PostgresStore {
         }
         let inserted = sqlx::query_scalar::<_, Uuid>(
             "INSERT INTO model_usage
-             (id, request_id, org_id, project_id, attempt_id, provider, model,
+             (id, request_id, estimated, org_id, project_id, attempt_id, provider, model,
               input_tokens, output_tokens, month, recorded_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (provider, request_id) DO NOTHING
              RETURNING id",
         )
         .bind(Uuid::new_v4())
         .bind(&usage.request_id)
+        .bind(usage.estimated)
         .bind(usage.org_id)
         .bind(usage.project_id)
         .bind(usage.attempt_id)
@@ -63,7 +64,7 @@ impl PostgresStore {
         .map_err(db_err)?;
         let Some(_) = inserted else {
             let existing = sqlx::query(
-                "SELECT org_id, project_id, attempt_id, model, input_tokens, output_tokens,
+                "SELECT estimated, org_id, project_id, attempt_id, model, input_tokens, output_tokens,
                         month, recorded_at
                  FROM model_usage WHERE provider = $1 AND request_id = $2",
             )
@@ -72,7 +73,8 @@ impl PostgresStore {
             .fetch_one(&mut *tx)
             .await
             .map_err(db_err)?;
-            let same = existing.try_get::<Uuid, _>("org_id").map_err(db_err)? == usage.org_id
+            let same = existing.try_get::<bool, _>("estimated").map_err(db_err)? == usage.estimated
+                && existing.try_get::<Uuid, _>("org_id").map_err(db_err)? == usage.org_id
                 && existing.try_get::<Uuid, _>("project_id").map_err(db_err)? == usage.project_id
                 && existing.try_get::<Uuid, _>("attempt_id").map_err(db_err)? == usage.attempt_id
                 && existing.try_get::<String, _>("model").map_err(db_err)? == usage.model

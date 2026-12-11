@@ -37,6 +37,8 @@ pub enum Error {
     WorkspaceNotFound(Uuid),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("model token budget exhausted")]
+    BudgetExhausted,
     #[error("bulk decision request failed")]
     DecisionBulkFailures {
         failures: Vec<DecisionBulkFailure>,
