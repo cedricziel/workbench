@@ -11,10 +11,10 @@ Each group is one reviewable PR and must stay below 500 changed lines. If a grou
 
 ## 2. Worker token management (PR 2)
 
-- [x] 2.1 Add `WORKBENCH_OPERATOR_GROUP` parsing and validation; verify startup rejects an empty configured group and unit tests resolve operator identities from IdP groups.
-- [x] 2.2 Add high-entropy worker token issue, hash-only storage, listing, and revocation; verify raw tokens appear only in the issue response and revoked tokens fail authentication.
-- [x] 2.3 Add operator-only worker management routes; verify non-operators receive `404`, worker records omit hashes, and person API tokens cannot manage workers.
-- [x] 2.4 Document operator group setup and worker-token issuance in `README.md`; verify every documented environment variable matches the parser.
+- [ ] 2.1 Add `WORKBENCH_OPERATOR_GROUP` parsing and validation; verify startup rejects an empty configured group and unit tests resolve operator identities from IdP groups.
+- [ ] 2.2 Add high-entropy worker token issue, hash-only storage, listing, and revocation; verify raw tokens appear only in the issue response and revoked tokens fail authentication.
+- [ ] 2.3 Add operator-only worker management routes; verify non-operators receive `404`, worker records omit hashes, and person API tokens cannot manage workers.
+- [ ] 2.4 Document operator group setup and worker-token issuance in `README.md`; verify every documented environment variable matches the parser.
 
 ## 3. Worker HTTP API (PR 3)
 

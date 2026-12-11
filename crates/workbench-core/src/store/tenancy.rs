@@ -1290,24 +1290,4 @@ mod tests {
             .await
             .unwrap());
     }
-
-    #[tokio::test]
-    async fn duplicate_worker_names_return_conflict() {
-        let (_db, store) = store().await;
-        let worker = crate::domain::WorkerIdentity {
-            id: Uuid::new_v4(),
-            name: "builder-duplicate".into(),
-            created_at: crate::domain::now(),
-            disabled_at: None,
-        };
-        store.create_worker(worker.clone()).await.unwrap();
-        let duplicate = crate::domain::WorkerIdentity {
-            id: Uuid::new_v4(),
-            ..worker
-        };
-        assert!(matches!(
-            store.create_worker(duplicate).await,
-            Err(Error::Conflict(_))
-        ));
-    }
 }

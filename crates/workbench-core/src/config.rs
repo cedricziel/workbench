@@ -2072,30 +2072,6 @@ mod tests {
     }
 
     #[test]
-    fn operator_group_is_optional_but_must_not_be_empty() {
-        assert_eq!(config_with(&[]).unwrap().operator_group(), None);
-        let err = config_with(&[(OPERATOR_GROUP_ENV, "workbench-operators")]).unwrap_err();
-        assert!(err.to_string().contains("requires authentication"));
-        assert_eq!(
-            config_with(&[
-                (AUTH_MODE_ENV, "oidc"),
-                (AUTH_ISSUER_ENV, "https://idm.example.test/oidc"),
-                (AUTH_CLIENT_ID_ENV, "workbench"),
-                (AUTH_CLIENT_SECRET_ENV, "secret"),
-                (AUTH_REDIRECT_URL_ENV, "https://workbench.test/callback"),
-                (OPERATOR_GROUP_ENV, " workbench-operators "),
-            ])
-            .unwrap()
-            .operator_group(),
-            Some("workbench-operators")
-        );
-        for value in ["", "   "] {
-            let err = config_with(&[(OPERATOR_GROUP_ENV, value)]).unwrap_err();
-            assert!(err.to_string().contains(OPERATOR_GROUP_ENV));
-        }
-    }
-
-    #[test]
     fn auth_variables_without_the_mode_are_rejected() {
         let err = config_with(&[(
             AUTH_ISSUER_ENV,

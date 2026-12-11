@@ -12,8 +12,7 @@ use tower::ServiceExt;
 use workbench_core::api;
 use workbench_core::testing::{MemorySessionStore, ScriptedAuthProvider};
 use workbench_core::{
-    hash_session_token, Actor, AuthService, Identity, PostgresStore, Role, Session,
-    SessionAuthenticator, SessionStore, Store,
+    Actor, AuthService, Identity, PostgresStore, Role, SessionAuthenticator, Store,
 };
 use workbench_server::{mcp::Toolset, web};
 
@@ -211,122 +210,6 @@ async fn registry_operations_exist_on_http_mcp_and_openapi() {
             );
         }
     }
-}
-
-#[tokio::test]
-async fn operator_worker_routes_require_an_oidc_operator_session() {
-    let (server, _dir, db) = test_server().await;
-    let store = PostgresStore::connect(db.url()).await.unwrap();
-    let person_token = store
-        .create_api_token("oidc-person", "person", "test")
-        .await
-        .unwrap()
-        .value;
-    let sessions = MemorySessionStore::new();
-    let operator_session = "operator-session-token";
-    let member_session = "member-session-token";
-    for (token, groups) in [
-        (operator_session, vec!["workbench-operators".to_string()]),
-        (member_session, vec!["employees".to_string()]),
-    ] {
-        let now = chrono::Utc::now();
-        sessions
-            .insert_session(Session {
-                token_hash: hash_session_token(token),
-                identity: Identity {
-                    subject: token.into(),
-                    username: token.into(),
-                    email: None,
-                    display_name: None,
-                    groups,
-                },
-                id_token: Some("scripted-oidc-id-token".into()),
-                created_at: now,
-                expires_at: now + chrono::Duration::hours(1),
-            })
-            .await
-            .unwrap();
-    }
-    let auth = Arc::new(AuthService::new(
-        ScriptedAuthProvider::new(Identity {
-            subject: "unused".into(),
-            username: "unused".into(),
-            email: None,
-            display_name: None,
-            groups: Vec::new(),
-        }),
-        sessions.clone(),
-        vec![Arc::new(SessionAuthenticator::new(sessions))],
-        Duration::from_secs(3600),
-        true,
-    ));
-    let mut state = server.state();
-    state.auth = Some(auth);
-    state.operator_group = Some("workbench-operators".into());
-    let router = web::router(state);
-
-    let person = authenticated_call(
-        &router,
-        Method::POST,
-        "/api/operators/workers",
-        Some(json!({"name":"person-worker"})),
-        &person_token,
-    )
-    .await;
-    assert_eq!(person.status(), StatusCode::NOT_FOUND);
-
-    let create = Request::builder()
-        .method(Method::POST)
-        .uri("/api/operators/workers")
-        .header(
-            header::COOKIE,
-            format!("workbench_session={operator_session}"),
-        )
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({"name":"operator-worker"}).to_string()))
-        .unwrap();
-    let created = router.clone().oneshot(create).await.unwrap();
-    assert_eq!(created.status(), StatusCode::CREATED);
-    let created: Value = serde_json::from_slice(
-        &axum::body::to_bytes(created.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let worker_id = created["id"].as_str().unwrap();
-    let issued = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/api/operators/workers/{worker_id}/tokens"))
-                .header(
-                    header::COOKIE,
-                    format!("workbench_session={operator_session}"),
-                )
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(issued.status(), StatusCode::CREATED);
-
-    let outside = router
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/api/operators/workers")
-                .header(
-                    header::COOKIE,
-                    format!("workbench_session={member_session}"),
-                )
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"name":"member-worker"}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(outside.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

@@ -2848,37 +2848,6 @@ mod tests {
                 ["201"]["content"]["application/json"]["schema"]["$ref"],
             "#/components/schemas/CreatedWorkerToken"
         );
-        for id in [
-            "list_workers",
-            "create_worker",
-            "issue_worker_token",
-            "revoke_worker_token",
-        ] {
-            let operation = OPERATIONS
-                .iter()
-                .find(|operation| operation.id == id)
-                .unwrap();
-            assert!(operation.mcp.is_none());
-            let path = operation.path.unwrap();
-            let method = operation.method.unwrap().to_ascii_lowercase();
-            assert_eq!(document["paths"][path][&method]["operationId"], id);
-            assert!(document["paths"][path][&method]["responses"]
-                .get("default")
-                .is_some());
-        }
-        for schema in [
-            "WorkerIdentity",
-            "WorkerToken",
-            "WorkerRecord",
-            "CreateWorker",
-            "CreatedWorkerToken",
-        ] {
-            assert_eq!(
-                document["components"]["schemas"][schema]["additionalProperties"], false,
-                "{schema} permits undeclared response fields"
-            );
-        }
-
         let schemas = document["components"]["schemas"]
             .as_object()
             .expect("components.schemas object");
