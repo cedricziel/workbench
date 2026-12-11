@@ -201,6 +201,7 @@ mod tests {
             dir: dir.to_path_buf(),
             manifest: manifest(),
             result: workbench_core::AgentResult::empty(),
+            app_spec: workbench_core::AppSpec::default(),
         }
     }
 

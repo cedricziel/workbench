@@ -3460,7 +3460,7 @@ impl Factory {
                 format!("generating with `{}` agent", self.agent.name()),
             )
             .await?;
-            let generated = self
+            let mut generated = self
                 .agent
                 .generate(
                     &request,
@@ -3473,6 +3473,7 @@ impl Factory {
                 )
                 .await?;
             validate_generated_project(&generated, &worktree)?;
+            generated.app_spec = crate::AppSpec::read_from(&worktree)?;
             attempt.agent_result = Some(generated.result.clone());
             self.persist_attempt(attempt).await?;
             for error in self
@@ -5557,6 +5558,30 @@ mod tests {
         assert_eq!(finished.stage, Stage::Failed);
         assert_eq!(h.repository.commits(), 1);
         assert_eq!(h.builder.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_app_spec_fails_before_build_or_deployment() {
+        let h = harness().await;
+        let project = h.create_project(Some("invalid app spec")).await.unwrap();
+        for source in [
+            "version = 1\nkind = \"web\"\nport = 8080\nextra = true\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
+            "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/../secret\"\n",
+            "version = 1\nkind = \"web\"\nport = 0\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
+            "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"secret\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"string\"\n",
+            "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n\n[resources.limits]\ncpu_millis = 4001\n",
+        ] {
+            h.agent.set_app_spec_source(source);
+            let queued = h
+                .factory
+                .submit_attempt(project.id, "generate an app")
+                .await
+                .unwrap();
+            let finished = wait_terminal(h.store.as_ref(), queued.id).await;
+            assert_eq!(finished.stage, Stage::Failed);
+        }
+        assert_eq!(h.builder.calls(), 0);
+        assert!(h.deployer.staged().is_empty());
     }
 
     #[tokio::test]

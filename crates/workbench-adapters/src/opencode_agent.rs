@@ -503,6 +503,7 @@ fn install_output(
         dir: dir.to_path_buf(),
         manifest,
         result: index.agent_result,
+        app_spec: workbench_core::AppSpec::default(),
     })
 }
 
@@ -582,6 +583,10 @@ mod tests {
     fn output_files_with_manifest(manifest: &[u8]) -> Vec<SandboxFile> {
         let project_files = vec![
             ("app.json", manifest.to_vec()),
+            (
+                "workbench.app.toml",
+                b"version = 1\nkind = \"static\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n".to_vec(),
+            ),
             ("index.html", b"<!doctype html><title>ok</title>".to_vec()),
             (
                 "extra.txt",
