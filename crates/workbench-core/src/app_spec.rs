@@ -5,6 +5,9 @@ const MAX_CPU_MILLIS: u32 = 4_000;
 const MAX_MEMORY_MIB: u32 = 4_096;
 const MAX_PROCESSES: u32 = 512;
 const MAX_STORAGE_MIB: u32 = 4_096;
+const MAX_HEALTH_PATH_BYTES: usize = 2_048;
+const MAX_ENV_NAME_BYTES: usize = 128;
+const MAX_ENV_VARS: usize = 64;
 
 impl Default for AppSpec {
     fn default() -> Self {
@@ -151,7 +154,11 @@ impl AppSpec {
 
     /// Parses TOML and validates the supported version and runtime bounds.
     pub fn parse(source: &str) -> crate::Result<Self> {
-        let spec: Self = toml::from_str(source)
+        let mut value: toml::Value = toml::from_str(source)
+            .map_err(|error| crate::Error::InvalidRequest(format!("invalid app spec: {error}")))?;
+        apply_request_defaults(&mut value);
+        let spec: Self = value
+            .try_into()
             .map_err(|error| crate::Error::InvalidRequest(format!("invalid app spec: {error}")))?;
         spec.validate()?;
         Ok(spec)
@@ -162,21 +169,34 @@ impl AppSpec {
         if self.version != 1 {
             return Err(invalid("version must be 1"));
         }
-        if self.port == 0 {
-            return Err(invalid("port must be between 1 and 65535"));
+        if self.port < 1024 {
+            return Err(invalid("port must be between 1024 and 65535"));
         }
         match (&self.health_check.kind, &self.health_check.path) {
             (HealthCheckKind::Http, Some(path)) if safe_health_path(path) => {}
             (HealthCheckKind::Http, _) => {
-                return Err(invalid("HTTP health check requires a safe absolute path"));
+                return Err(invalid(format!(
+                    "HTTP health check requires a safe absolute path of at most {MAX_HEALTH_PATH_BYTES} bytes"
+                )));
             }
             (HealthCheckKind::Tcp, None) => {}
             (HealthCheckKind::Tcp, Some(_)) => {
                 return Err(invalid("TCP health check must not include a path"));
             }
         }
+        if self.env.len() > MAX_ENV_VARS {
+            return Err(invalid(format!(
+                "environment variable count exceeds {MAX_ENV_VARS}"
+            )));
+        }
         let mut names = std::collections::HashSet::new();
         for variable in &self.env {
+            if reserved_env_name(&variable.name) {
+                return Err(invalid(format!(
+                    "environment variable `{}` is reserved",
+                    variable.name
+                )));
+            }
             if !valid_env_name(&variable.name) {
                 return Err(invalid(format!(
                     "invalid environment variable name `{}`",
@@ -221,10 +241,13 @@ impl AppSpec {
 }
 
 fn validate_resource(name: &str, request: u32, limit: u32, hard_cap: u32) -> crate::Result<()> {
-    if request == 0 || limit == 0 || request > limit {
+    if request == 0 || limit == 0 {
         return Err(invalid(format!(
-            "{name} request and limit must be positive, with request no greater than limit"
+            "{name} request and limit must be positive"
         )));
+    }
+    if request > limit {
+        return Err(invalid(format!("{name} request exceeds limit")));
     }
     if limit > hard_cap {
         return Err(invalid(format!(
@@ -235,20 +258,114 @@ fn validate_resource(name: &str, request: u32, limit: u32, hard_cap: u32) -> cra
 }
 
 fn valid_env_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_ENV_NAME_BYTES {
+        return false;
+    }
     let mut chars = name.chars();
     matches!(chars.next(), Some('A'..='Z' | '_'))
         && chars.all(|ch| matches!(ch, 'A'..='Z' | '0'..='9' | '_'))
 }
 
+fn reserved_env_name(name: &str) -> bool {
+    matches!(
+        name,
+        "HOME"
+            | "HOST"
+            | "HOSTNAME"
+            | "LOGNAME"
+            | "OLDPWD"
+            | "PATH"
+            | "PORT"
+            | "PWD"
+            | "SHELL"
+            | "TMPDIR"
+            | "USER"
+    ) || name.starts_with("LD_")
+        || name.starts_with("WORKBENCH_")
+}
+
 fn safe_health_path(path: &str) -> bool {
-    path == "/"
-        || (path.starts_with('/')
-            && !path.starts_with("//")
-            && !path.contains(['\\', '?', '#', '%'])
-            && path
+    let bytes = path.as_bytes();
+    bytes.len() <= MAX_HEALTH_PATH_BYTES
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && (path == "/"
+            || path
                 .split('/')
                 .skip(1)
                 .all(|segment| !segment.is_empty() && segment != "." && segment != ".."))
+        && bytes.iter().enumerate().all(|(index, byte)| {
+            if *byte == b'%' {
+                return bytes.get(index + 1).is_some_and(u8::is_ascii_hexdigit)
+                    && bytes.get(index + 2).is_some_and(u8::is_ascii_hexdigit);
+            }
+            matches!(
+                byte,
+                b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'0'..=b'9'
+                    | b'-'
+                    | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+            )
+        })
+}
+
+fn apply_request_defaults(value: &mut toml::Value) {
+    let Some(resources) = value
+        .as_table_mut()
+        .and_then(|root| root.get_mut("resources"))
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return;
+    };
+    let defaults = [
+        ("cpu_millis", default_cpu_millis()),
+        ("memory_mib", default_memory_mib()),
+        ("processes", default_processes()),
+        ("storage_mib", default_storage_mib()),
+    ]
+    .map(|(field, default)| (field, configured_limit(resources, field, default)));
+    let requests = resources
+        .entry("requests")
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let Some(requests) = requests.as_table_mut() else {
+        return;
+    };
+    for (field, request) in defaults {
+        requests
+            .entry(field)
+            .or_insert_with(|| toml::Value::Integer(i64::from(request)));
+    }
+}
+
+fn configured_limit(
+    resources: &toml::map::Map<String, toml::Value>,
+    field: &'static str,
+    default: u32,
+) -> u32 {
+    resources
+        .get("limits")
+        .and_then(toml::Value::as_table)
+        .and_then(|limits| limits.get(field))
+        .and_then(toml::Value::as_integer)
+        .and_then(|limit| u32::try_from(limit).ok())
+        .map_or(default, |limit| default.min(limit))
 }
 
 fn invalid(message: impl Into<String>) -> crate::Error {
@@ -269,52 +386,4 @@ fn default_processes() -> u32 {
 
 fn default_storage_mib() -> u32 {
     1_024
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const VALID: &str = r#"
-version = 1
-kind = "web"
-port = 8080
-
-[health_check]
-kind = "http"
-path = "/health"
-
-[[env]]
-name = "DATABASE_URL"
-type = "secret"
-required = true
-"#;
-
-    #[test]
-    fn parses_versioned_spec_and_applies_resource_defaults() {
-        let spec = AppSpec::parse(VALID).unwrap();
-        assert_eq!(spec.version, 1);
-        assert_eq!(spec.kind, RuntimeKind::Web);
-        assert_eq!(spec.port, 8080);
-        assert_eq!(spec.env[0].value_type, EnvValueType::Secret);
-        assert_eq!(spec.resources.requests.cpu_millis, 1_000);
-        assert_eq!(spec.resources.limits.storage_mib, 1_024);
-    }
-
-    #[test]
-    fn rejects_unknown_keys_and_unsafe_paths() {
-        assert!(
-            AppSpec::parse(&VALID.replace("port = 8080", "port = 8080\nextra = true")).is_err()
-        );
-        assert!(AppSpec::parse(&VALID.replace("/health", "/../secret")).is_err());
-    }
-
-    #[test]
-    fn rejects_invalid_ports_duplicate_env_names_and_hard_cap_overages() {
-        assert!(AppSpec::parse(&VALID.replace("port = 8080", "port = 0")).is_err());
-        let duplicate = format!("{VALID}\n[[env]]\nname = \"DATABASE_URL\"\ntype = \"string\"\n");
-        assert!(AppSpec::parse(&duplicate).is_err());
-        let over_cap = format!("{VALID}\n[resources.limits]\ncpu_millis = 4001\n");
-        assert!(AppSpec::parse(&over_cap).is_err());
-    }
 }

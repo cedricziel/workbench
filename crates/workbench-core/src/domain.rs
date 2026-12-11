@@ -1,4 +1,3 @@
-use crate::app_spec::AppSpec;
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -1702,7 +1701,6 @@ pub struct GeneratedProject {
     pub dir: PathBuf,
     pub manifest: Manifest,
     pub result: AgentResult,
-    pub app_spec: AppSpec,
 }
 
 /// Output of the build stage: the immutable tree that gets deployed.

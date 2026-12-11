@@ -71,7 +71,6 @@ impl Agent for TemplateAgent {
             dir: dir.to_path_buf(),
             manifest,
             result: workbench_core::AgentResult::empty(),
-            app_spec: workbench_core::AppSpec::default(),
         })
     }
 }

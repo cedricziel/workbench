@@ -466,7 +466,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let artifact = StaticBuilder::new(&builds).build(&generated).await.unwrap();
+        let artifact = StaticBuilder::new(&builds)
+            .build(&generated, &workbench_core::AppSpec::default())
+            .await
+            .unwrap();
         let deployment = LocalDeployer::new(&deployments)
             .stage(&artifact, &project, attempt)
             .await
