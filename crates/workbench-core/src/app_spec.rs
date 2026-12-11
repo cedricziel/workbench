@@ -76,7 +76,7 @@ pub enum EnvValueType {
     Secret,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceBounds {
     #[serde(default = "ResourceRequests::default")]
@@ -109,15 +109,6 @@ pub struct ResourceLimits {
     pub processes: u32,
     #[serde(default = "default_storage_mib")]
     pub storage_mib: u32,
-}
-
-impl Default for ResourceBounds {
-    fn default() -> Self {
-        Self {
-            requests: ResourceRequests::default(),
-            limits: ResourceLimits::default(),
-        }
-    }
 }
 
 impl Default for ResourceRequests {
