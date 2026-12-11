@@ -1,5 +1,41 @@
 # Deployment
 
+## Deploying sandbox workers
+
+Run coding-agent sandboxes on a dedicated Linux host with Docker Engine and
+the configured `runsc` runtime. This host is independent of the factory host;
+it does not need hive or TrueNAS. The factory connects to it through
+`WORKBENCH_DOCKER_API_URL`. Use HTTPS or an authenticated private API proxy.
+Never expose an unauthenticated Docker API endpoint.
+
+Install gVisor and register its runtime with Docker. Set
+`WORKBENCH_SANDBOX_RUNTIME=runsc`. Use a digest-pinned opencode image in
+`WORKBENCH_SANDBOX_IMAGE`. The adapter fixes the image entrypoint to
+`/usr/local/bin/opencode` and never mounts host paths or the Docker socket.
+
+Create a dedicated Docker network and set its name in
+`WORKBENCH_SANDBOX_NETWORK`. Set
+`WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS` to the model gateway and configured
+Forge hosts. Apply a host firewall or egress proxy rule to that network that
+allows only those destinations and denies the factory control plane, upstream
+provider, and other hosts. Docker network isolation by itself does not filter
+egress by destination. Keep the allowed-destination list in
+`WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS` aligned with the firewall rules.
+
+The Docker storage driver must honor per-container `StorageOpt.size` for the
+configured disk limit. The adapter fails container creation if the host cannot
+apply that limit. The adapter also sets CPU, memory, process, and wall-clock
+limits for each session.
+
+Set `WORKBENCH_SANDBOX_MODE=development` or `test` only on a development or
+test worker to permit `WORKBENCH_SANDBOX_RUNTIME=runc`. The adapter emits a
+warning that gVisor isolation is disabled. Production mode accepts only
+`runsc`; the adapter never silently falls back.
+
+The Docker integration test is skipped unless
+`WORKBENCH_DOCKER_INTEGRATION=1`. Set the Docker API URL, digest-pinned image,
+network name, and allowed destination list before opting in.
+
 Workbench deploys itself to **hive**, a TrueNAS SCALE box, on every push to
 `main`. Hive runs TrueNAS 27, which no longer exposes the REST API, so the
 deploy script drives the **hive MCP server** (JSON-RPC 2.0 over HTTPS) instead.
