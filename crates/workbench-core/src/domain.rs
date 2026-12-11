@@ -1723,12 +1723,16 @@ impl OciDigest {
         let hex = value
             .strip_prefix("sha256:")
             .ok_or_else(|| crate::Error::InvalidRequest("OCI digest must use sha256".into()))?;
-        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return Err(crate::Error::InvalidRequest(
-                "OCI digest must contain 64 hexadecimal characters".into(),
+                "OCI digest must contain 64 lowercase hexadecimal characters".into(),
             ));
         }
-        Ok(Self(format!("sha256:{}", hex.to_ascii_lowercase())))
+        Ok(Self(value))
     }
 
     /// Returns the canonical `sha256:<hex>` representation.
@@ -2693,6 +2697,19 @@ mod tests {
         let slug = slugify(&format!("{} b", "a".repeat(47)));
         assert_eq!(slug, format!("{}-b", "a".repeat(47)));
         assert_eq!(slug.len(), 49);
+    }
+
+    #[test]
+    fn oci_digest_requires_lowercase_sha256() {
+        let hex = "a".repeat(64);
+        let digest = OciDigest::parse(format!("sha256:{hex}")).unwrap();
+        assert_eq!(digest.as_str(), format!("sha256:{hex}"));
+        assert!(OciDigest::parse(format!("sha256:{}", "A".repeat(64))).is_err());
+        assert!(OciDigest::parse("sha512:abcd").is_err());
+        assert!(OciDigest::parse(format!("sha256:{}", "z".repeat(64))).is_err());
+        assert!(
+            serde_json::from_str::<OciDigest>(&format!("\"sha256:{}\"", "A".repeat(64))).is_err()
+        );
     }
 
     #[test]
