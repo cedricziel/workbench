@@ -4054,7 +4054,7 @@ mod tests {
             sheet.id
         );
         let digest = crate::customer::CustomerLinkService::digest(token.as_str());
-        let requests: i64 = sqlx::query_scalar(
+        let requests: i32 = sqlx::query_scalar(
             "SELECT cardinality(request_times) FROM customer_sheet_links WHERE digest=$1",
         )
         .bind(&digest)
