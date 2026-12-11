@@ -816,6 +816,8 @@ pub trait Store: Send + Sync {
     ) -> Result<Attempt>;
     /// Records a provider-reported response once per provider request id.
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool>;
+    async fn reserve_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool>;
+    async fn release_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool>;
     async fn model_usage_totals(
         &self,
         _: OrgId,

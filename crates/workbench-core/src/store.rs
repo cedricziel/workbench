@@ -41,7 +41,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 14;
+const SCHEMA_VERSION: i32 = 16;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -267,6 +267,7 @@ CREATE TABLE IF NOT EXISTS model_reservations (
   month           date NOT NULL CHECK (EXTRACT(DAY FROM month) = 1),
   reserved_tokens bigint NOT NULL CHECK (reserved_tokens > 0),
   used_tokens     bigint NOT NULL DEFAULT 0 CHECK (used_tokens >= 0),
+  inflight_tokens bigint NOT NULL DEFAULT 0 CHECK (inflight_tokens >= 0),
   overrun_tokens  bigint NOT NULL DEFAULT 0 CHECK (overrun_tokens >= 0),
   remaining_tokens bigint NOT NULL CHECK (remaining_tokens >= 0),
   CHECK (remaining_tokens <= GREATEST(reserved_tokens - used_tokens, 0)),
@@ -1824,6 +1825,14 @@ impl Store for PostgresStore {
         PostgresStore::record_model_usage(self, usage).await
     }
 
+    async fn reserve_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool> {
+        PostgresStore::reserve_model_tokens(self, attempt_id, tokens).await
+    }
+
+    async fn release_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool> {
+        PostgresStore::release_model_tokens(self, attempt_id, tokens).await
+    }
+
     async fn model_usage_totals(
         &self,
         org_id: Uuid,
@@ -3370,6 +3379,8 @@ mod tests {
             .insert_attempt_with_revision(Attempt::new(&project, "meter this"), "test")
             .await
             .unwrap();
+        assert!(store.reserve_model_tokens(attempt.id, 40).await.unwrap());
+        assert!(!store.reserve_model_tokens(attempt.id, 61).await.unwrap());
         let usage = crate::domain::ModelUsage {
             request_id: "provider-response-1".into(),
             org_id: project.org_id,
@@ -3383,6 +3394,7 @@ mod tests {
             recorded_at: attempt.created_at,
         };
         assert!(store.record_model_usage(usage.clone()).await.unwrap());
+        assert!(store.release_model_tokens(attempt.id, 40).await.unwrap());
         assert!(!store.record_model_usage(usage).await.unwrap());
         let conflicting = crate::domain::ModelUsage {
             request_id: "provider-response-1".into(),

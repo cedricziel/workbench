@@ -100,6 +100,48 @@ impl PostgresStore {
         Ok(true)
     }
 
+    pub async fn reserve_model_tokens(&self, attempt_id: Uuid, tokens: i64) -> Result<bool> {
+        if tokens <= 0 {
+            return Err(Error::InvalidRequest(
+                "model token reservation must be positive".into(),
+            ));
+        }
+        let changed = sqlx::query(
+            "UPDATE model_reservations
+             SET inflight_tokens = inflight_tokens + $1,
+                 remaining_tokens = remaining_tokens - $1, updated_at = now()
+             WHERE attempt_id = $2 AND released_at IS NULL
+               AND remaining_tokens >= $1",
+        )
+        .bind(tokens)
+        .bind(attempt_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(changed.rows_affected() == 1)
+    }
+
+    pub async fn release_model_tokens(&self, attempt_id: Uuid, tokens: i64) -> Result<bool> {
+        if tokens <= 0 {
+            return Err(Error::InvalidRequest(
+                "model token reservation must be positive".into(),
+            ));
+        }
+        let changed = sqlx::query(
+            "UPDATE model_reservations
+             SET inflight_tokens = inflight_tokens - $1,
+                 remaining_tokens = GREATEST(reserved_tokens - used_tokens - (inflight_tokens - $1), 0),
+                 updated_at = now()
+             WHERE attempt_id = $2 AND inflight_tokens >= $1",
+        )
+        .bind(tokens)
+        .bind(attempt_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(changed.rows_affected() == 1)
+    }
+
     pub async fn model_usage_totals(
         &self,
         org_id: Uuid,
@@ -188,7 +230,8 @@ impl PostgresStore {
         .map_err(db_err)?;
         sqlx::query(
             "UPDATE model_reservations
-             SET used_tokens = $1, overrun_tokens = GREATEST($1 - reserved_tokens, 0),
+             SET used_tokens = $1, inflight_tokens = 0,
+                 overrun_tokens = GREATEST($1 - reserved_tokens, 0),
                  remaining_tokens = 0, released_at = COALESCE(released_at, $2), updated_at = $2
              WHERE attempt_id = $3",
         )
@@ -218,7 +261,8 @@ impl PostgresStore {
     ) -> Result<bool> {
         let changed = sqlx::query(
             "UPDATE model_reservations
-             SET remaining_tokens = 0, released_at = COALESCE(released_at, $1), updated_at = $1
+             SET remaining_tokens = 0, inflight_tokens = 0,
+                 released_at = COALESCE(released_at, $1), updated_at = $1
              WHERE attempt_id = $2 AND remaining_tokens > 0",
         )
         .bind(at)
@@ -311,7 +355,7 @@ pub(super) async fn release_attempt_reservations(
         return Ok(());
     }
     sqlx::query(
-        "UPDATE model_reservations SET remaining_tokens = 0,
+        "UPDATE model_reservations SET remaining_tokens = 0, inflight_tokens = 0,
          released_at = COALESCE(released_at, $1), updated_at = $1
          WHERE attempt_id = ANY($2) AND remaining_tokens > 0",
     )
@@ -389,7 +433,7 @@ async fn update_reservation_usage(
         "UPDATE model_reservations
          SET used_tokens = $1, overrun_tokens = GREATEST($1 - reserved_tokens, 0),
              remaining_tokens = CASE WHEN released_at IS NULL
-                 THEN GREATEST(reserved_tokens - $1, 0) ELSE 0 END,
+                 THEN GREATEST(reserved_tokens - $1 - inflight_tokens, 0) ELSE 0 END,
              updated_at = $2
          WHERE attempt_id = $3",
     )
