@@ -5655,7 +5655,7 @@ mod tests {
             .await
             .unwrap());
         let persisted = store.get_attempt(lease.attempt_id).await.unwrap().unwrap();
-        assert_eq!(persisted.name, "original");
+        assert_eq!(persisted.name, project.slug);
         assert_eq!(persisted.stage, Stage::Specifying);
     }
 
