@@ -550,6 +550,7 @@ pub trait Store: Send + Sync {
     }
     async fn issue_customer_sheet_link(
         &self,
+        _: ProjectId,
         _: Uuid,
         _: &str,
         _: chrono::DateTime<chrono::Utc>,
@@ -561,7 +562,15 @@ pub trait Store: Send + Sync {
         &self,
         _: &str,
         _: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Option<crate::store::CustomerSheet>> {
+    ) -> Result<crate::store::CustomerSheetLinkLookup> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    async fn answer_customer_decision(
+        &self,
+        _: &str,
+        _: Uuid,
+        _: &str,
+    ) -> Result<crate::store::DecisionAnswerResult> {
         Err(crate::Error::Store("customer storage unavailable".into()))
     }
     async fn revoke_customer_sheet_link(
@@ -589,14 +598,14 @@ pub trait Store: Send + Sync {
         _: &crate::store::CustomerIntakeSubmission,
         _: Uuid,
         _: &[crate::store::CustomerDataGapDraft],
-    ) -> Result<crate::store::CustomerIntakeSubmission> {
+    ) -> Result<crate::store::CustomerIntakeResult> {
         Err(crate::Error::Store("customer storage unavailable".into()))
     }
     async fn get_customer_intake_summary(
         &self,
         _: ProjectId,
         _: Uuid,
-    ) -> Result<Option<crate::store::CustomerIntakeSubmission>> {
+    ) -> Result<Option<crate::store::CustomerIntakeResult>> {
         Err(crate::Error::Store("customer storage unavailable".into()))
     }
     /// Creates an org and its first owner membership atomically.
