@@ -60,6 +60,7 @@ tempfile = "3"
 tar = "0.4"
 testcontainers = "0.28"
 thiserror = "2"
+toml = "0.8"
 tokio = { version = "1", features = [
     "fs",
     "io-std",

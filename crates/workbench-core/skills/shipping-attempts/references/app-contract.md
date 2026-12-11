@@ -19,6 +19,29 @@ read it instead of guessing from file names.
 | `entry`       | yes      | File to serve, relative to the project root.         |
 | `description` | no       | Free text.                                           |
 
+Every generated project also contains a root `workbench.app.toml` file. It is
+version 1 and declares the runtime port and health check. `kind` is `static` or
+`web`; an HTTP health check includes a safe absolute `path`, while a TCP check
+does not. Optional `env` entries declare uppercase environment names and their
+`string`, `integer`, `boolean`, or `secret` type.
+
+```toml
+version = 1
+kind = "static"
+port = 8080
+
+[health_check]
+kind = "http"
+path = "/"
+```
+
+Optional `[resources.requests]` and `[resources.limits]` fields accept
+`cpu_millis`, `memory_mib`, `processes`, and `storage_mib`. Each defaults to
+1000, 512, 128, and 1024 respectively. Limits must be at least their requests
+and cannot exceed 4000 CPU millicores, 4096 MiB memory, 512 processes, or 4096
+MiB storage. Unknown keys, unsafe paths, and duplicate environment names fail
+the attempt before building.
+
 ## What the build checks
 
 The static builder, in the `building` stage:

@@ -613,6 +613,11 @@ impl Agent for FakeAgent {
             )
             .await?;
         }
+        tokio::fs::write(
+            dir.join("workbench.app.toml"),
+            "version = 1\nkind = \"static\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
+        )
+        .await?;
         Ok(GeneratedProject {
             dir: dir.to_path_buf(),
             result,
@@ -692,7 +697,11 @@ impl Builder for FakeBuilder {
         "fake"
     }
 
-    async fn build(&self, project: &GeneratedProject) -> Result<Artifact> {
+    async fn build(
+        &self,
+        project: &GeneratedProject,
+        _app_spec: &crate::AppSpec,
+    ) -> Result<Artifact> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail.load(Ordering::SeqCst) {
             return Err(Error::Build("build rejected".into()));

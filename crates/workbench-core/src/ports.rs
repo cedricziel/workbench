@@ -1,4 +1,5 @@
 use crate::agents::{AgentDefinition, Run, Skill, Trigger};
+use crate::app_spec::AppSpec;
 use crate::domain::{
     Actor, ApiToken, Approval, Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId,
     ChatDelta, ChatMessage, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId,
@@ -472,7 +473,7 @@ pub trait ChatModel: Send + Sync {
 #[async_trait]
 pub trait Builder: Send + Sync {
     fn name(&self) -> &'static str;
-    async fn build(&self, project: &GeneratedProject) -> Result<Artifact>;
+    async fn build(&self, project: &GeneratedProject, app_spec: &AppSpec) -> Result<Artifact>;
 }
 
 /// Publishes artifacts in two phases: `stage` materializes an immutable version,

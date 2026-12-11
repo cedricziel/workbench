@@ -4,7 +4,7 @@
 
 ### Requirement: Generated repositories declare an app contract
 
-Each generated repository SHALL contain a versioned `workbench.app.toml` app spec. The spec SHALL declare runtime kind, listen port, health check, environment variable schema, and CPU, memory, and storage requests and limits. The factory SHALL validate the spec before building and SHALL reject unknown fields, unsupported runtime kinds, invalid ports, unsafe paths, and invalid resource bounds.
+Each generated repository SHALL contain a versioned `workbench.app.toml` app spec. The spec SHALL declare runtime kind, listen port, health check, environment variable schema, and CPU, memory, and storage requests and limits. The factory SHALL validate the spec before building and SHALL reject unknown fields, unsupported runtime kinds, ports below 1024 or above 65535, unsafe paths, and invalid resource bounds.
 
 #### Scenario: Validate a web app spec
 

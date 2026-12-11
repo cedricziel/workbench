@@ -3505,6 +3505,7 @@ impl Factory {
                 )
                 .await?;
             validate_generated_project(&generated, &worktree)?;
+            let app_spec = crate::AppSpec::read_from(&worktree)?;
             attempt.agent_result = Some(generated.result.clone());
             self.persist_attempt(attempt).await?;
             for error in self
@@ -3523,11 +3524,12 @@ impl Factory {
                 self.public.repository_name(&project.repository_url)
             ));
             self.persist_attempt(attempt).await?;
-            Ok::<_, Error>(generated)
+            Ok::<_, Error>((generated, app_spec))
         }
         .instrument(tracing::info_span!("generating"))
         .await?;
 
+        let (generated, app_spec) = generated;
         let artifact = async {
             self.transition(
                 attempt,
@@ -3535,7 +3537,7 @@ impl Factory {
                 format!("building with `{}`", self.builder.name()),
             )
             .await?;
-            self.builder.build(&generated).await
+            self.builder.build(&generated, &app_spec).await
         }
         .instrument(tracing::info_span!("building"))
         .await?;
