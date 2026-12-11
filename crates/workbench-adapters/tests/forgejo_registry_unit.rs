@@ -20,7 +20,14 @@ struct StateData {
     wrong_digest: bool,
     reject_auth: bool,
     persistent_503: bool,
-    requests: std::sync::Mutex<Vec<(Method, String, Option<String>, Option<String>)>>,
+    requests: std::sync::Mutex<Vec<RequestRecord>>,
+}
+
+struct RequestRecord {
+    method: Method,
+    path: String,
+    content_type: Option<String>,
+    accept: Option<String>,
 }
 
 async fn respond(
@@ -39,12 +46,12 @@ async fn respond(
         .get("accept")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    state.requests.lock().unwrap().push((
-        request.method().clone(),
-        path.clone(),
+    state.requests.lock().unwrap().push(RequestRecord {
+        method: request.method().clone(),
+        path: path.clone(),
         content_type,
         accept,
-    ));
+    });
     if state.persistent_503 {
         return (StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new());
     }
@@ -242,17 +249,17 @@ async fn push_uses_manifest_media_type_and_index_accept_header() {
     let requests = state.requests.lock().unwrap();
     let manifests: Vec<_> = requests
         .iter()
-        .filter(|(method, path, _, _)| *method == Method::PUT && path.contains("/manifests/"))
+        .filter(|request| request.method == Method::PUT && request.path.contains("/manifests/"))
         .collect();
     assert_eq!(manifests.len(), 2);
-    assert!(manifests.iter().any(|(_, _, content_type, _)| {
-        content_type.as_deref() == Some("application/vnd.oci.image.manifest.v1+json")
+    assert!(manifests.iter().any(|request| {
+        request.content_type.as_deref() == Some("application/vnd.oci.image.manifest.v1+json")
     }));
-    assert!(manifests.iter().any(|(_, _, content_type, _)| {
-        content_type.as_deref() == Some("application/vnd.oci.image.index.v1+json")
+    assert!(manifests.iter().any(|request| {
+        request.content_type.as_deref() == Some("application/vnd.oci.image.index.v1+json")
     }));
-    assert!(manifests.iter().all(|(_, _, _, accept)| {
-        accept.as_deref()
+    assert!(manifests.iter().all(|request| {
+        request.accept.as_deref()
             == Some("application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json")
     }));
     server.abort();
