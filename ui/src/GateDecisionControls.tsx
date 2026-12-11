@@ -25,11 +25,14 @@ export function GateDecisionControls({
 }) {
   const [stage, setStage] = useState(attemptStage);
   const [busy, setBusy] = useState(false);
+  const [savingVerdict, setSavingVerdict] = useState<"proceed" | "stop" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const canAnswer = audience === "member" || role === "owner" || role === "admin";
 
   const answer = async (verdict: "proceed" | "stop") => {
+    if (verdict === "stop" && !window.confirm("Stop this attempt? It will be marked failed.")) return;
     setBusy(true);
+    setSavingVerdict(verdict);
     setError(null);
     try {
       const result = await answerDecision(orgId, decisionId, verdict);
@@ -39,27 +42,29 @@ export function GateDecisionControls({
       setError(failure instanceof Error ? failure.message : "Could not answer the gate.");
     } finally {
       setBusy(false);
+      setSavingVerdict(null);
     }
   };
 
   return (
-    <section className="gate-decision" aria-label={`${gate} gate decision`}>
+    <fieldset className="gate-decision">
+      <legend>{gate} gate decision</legend>
       <p><strong>{gate}</strong> · Attempt {attemptId}</p>
       <p>Attempt {stage}</p>
       <p>Audience: {audience}</p>
       {canAnswer && !disabled ? (
         <div className="settings-actions">
           <button type="button" disabled={busy} onClick={() => void answer("proceed")}>
-            {busy ? "Saving…" : "Proceed"}
+            {savingVerdict === "proceed" ? "Saving…" : "Proceed"}
           </button>
           <button type="button" className="danger" disabled={busy} onClick={() => void answer("stop")}>
-            Stop
+            {savingVerdict === "stop" ? "Saving…" : "Stop"}
           </button>
         </div>
-      ) : audience === "operator" && role === "member" ? (
+      ) : !canAnswer ? (
         <p className="muted">An org owner or admin must answer this gate.</p>
       ) : null}
       {error ? <p className="banner small" role="alert">{error}</p> : null}
-    </section>
+    </fieldset>
   );
 }

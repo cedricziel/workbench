@@ -1166,12 +1166,14 @@ pre {
 .workflow-gate,
 .gate-decision {
   display: grid;
+  min-width: 0;
   gap: 0.45rem;
   border: 1px solid var(--line);
   border-radius: 0.6rem;
   padding: 0.8rem;
 }
-.workflow-gate h3,
+.workflow-gate legend,
+.gate-decision legend,
 .gate-decision p {
   margin: 0;
 }

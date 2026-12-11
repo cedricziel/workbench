@@ -37,6 +37,10 @@ type Destination =
   | "org-workflow"
   | "project-workflow";
 
+function projectPath(slug: string, destination: Destination): string {
+  return `/projects/${slug}/${destination === "project-workflow" ? "workflow" : destination}`;
+}
+
 type Identity = {
   authenticated: boolean;
   mode?: string;
@@ -211,8 +215,15 @@ export default function App() {
     if (changedOrg) {
       setProjectId("");
       setDecisionId(null);
-      if (destinationRef.current === "decision-inbox") {
-        window.history.replaceState({}, "", "/decision-inbox");
+      if (
+        destinationRef.current === "decision-inbox" ||
+        destinationRef.current === "org-workflow"
+      ) {
+        window.history.replaceState(
+          {},
+          "",
+          destinationRef.current === "decision-inbox" ? "/decision-inbox" : "/org-workflow",
+        );
       } else {
         window.history.replaceState({}, "", "/");
         setDestination("overview");
@@ -304,7 +315,7 @@ export default function App() {
           : next === "org-workflow"
             ? "/org-workflow"
           : next !== "overview" && active
-            ? `/projects/${active.slug}/${next === "project-workflow" ? "workflow" : next}`
+            ? projectPath(active.slug, next)
             : "/";
       window.history.pushState({}, "", path);
       setDestination(next);
@@ -341,7 +352,7 @@ export default function App() {
         window.history.pushState(
           {},
           "",
-          `/projects/${project.slug}/${destination === "project-workflow" ? "workflow" : destination}`,
+          projectPath(project.slug, destination),
         );
       }
     },
@@ -362,7 +373,7 @@ export default function App() {
         window.history.pushState(
           {},
           "",
-          `/projects/${project.slug}/${destination === "project-workflow" ? "workflow" : destination}`,
+          projectPath(project.slug, destination),
         );
       }
     },
@@ -411,7 +422,7 @@ export default function App() {
         window.history.pushState(
           {},
           "",
-          `/projects/${project.slug}/${destination === "project-workflow" ? "workflow" : destination}`,
+          projectPath(project.slug, destination),
         );
       }
       return null;
@@ -438,6 +449,8 @@ export default function App() {
         setDestination("overview");
       }
     });
+
+  const currentRole = orgs.find((org) => org.id === orgId)?.role ?? undefined;
 
   return (
     <ShellContext.Provider value={{ projectId, projects, selectProject }}>
@@ -603,7 +616,7 @@ export default function App() {
             ) : destination === "board" ? (
               <BoardPage
                 focusItemId={boardItemId}
-                role={orgs.find((org) => org.id === projects.find((item) => item.id === projectId)?.org_id)?.role ?? undefined}
+                role={currentRole}
                 onFocused={() => setBoardItemId(null)}
                 onOpenDecision={openDecision}
               />
@@ -614,7 +627,7 @@ export default function App() {
             ) : destination === "decision-inbox" ? (
               <DecisionInboxPage
                 orgId={orgId}
-                role={orgs.find((org) => org.id === orgId)?.role ?? undefined}
+                role={currentRole}
                 decisionId={decisionId}
                 onSelectDecision={(id) => {
                   const path = id
@@ -628,7 +641,7 @@ export default function App() {
             ) : destination === "org-workflow" ? (
               <OrgWorkflowSettingsPage
                 orgId={orgId}
-                role={orgs.find((org) => org.id === orgId)?.role ?? undefined}
+                role={currentRole}
               />
             ) : destination === "project-workflow" ? (
               <ProjectWorkflowSettingsPage projectId={projectId} />
