@@ -489,7 +489,8 @@ mod tests {
             vec![
                 "README.md".to_string(),
                 "app.json".to_string(),
-                "index.html".to_string()
+                "index.html".to_string(),
+                "workbench.app.toml".to_string()
             ]
         );
         assert!(!tracked.iter().any(|path| path.starts_with("builds")));
