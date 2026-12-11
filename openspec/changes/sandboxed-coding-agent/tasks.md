@@ -24,10 +24,10 @@ Each numbered group is one reviewable PR targeting fewer than 500 changed lines.
 
 ## 4. PR 4 — Docker and gVisor sandbox adapter
 
-- [ ] 4.1 Add the Docker adapter using the configured Docker API endpoint and runtime name, fixed opencode image entrypoint, archive transfer, bounded resources, and disposable container lifecycle; verify adapter unit tests with a fake Docker API.
+- [x] 4.1 Add the Docker adapter using the configured Docker API endpoint and runtime name, fixed opencode image entrypoint, archive transfer, bounded resources, and disposable container lifecycle; verify adapter unit tests with a fake Docker API.
 - [ ] 4.2 Enforce gateway and Forge egress through the dedicated sandbox network and host policy contract; verify the opt-in integration test allows those destinations and denies an unlisted host.
-- [ ] 4.3 Add the opt-in Docker integration test for `runsc`, resource limits, file transfer, timeout, and cleanup; verify ordinary CI skips it when Docker and gVisor are unavailable.
-- [ ] 4.4 Document the dedicated Linux host, Docker API endpoint, configured `runsc` name, required egress policy, and explicit loud `runc` dev/test fallback; verify the deployment guide has no hive requirement.
+- [x] 4.3 Add the opt-in Docker integration test for `runsc`, resource limits, file transfer, timeout, and cleanup; verify ordinary CI skips it when Docker and gVisor are unavailable.
+- [x] 4.4 Document the dedicated Linux host, Docker API endpoint, configured `runsc` name, required egress policy, and explicit loud `runc` dev/test fallback; verify the deployment guide has no hive requirement.
 
 ## 5. PR 5 — opencode agent and attempt integration
 

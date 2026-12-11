@@ -310,6 +310,12 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 | `WORKBENCH_MODEL`                         | —                             | Model ID that supports tool calling.                                                                            |
 | `WORKBENCH_MODEL_API_KEY`                 | —                             | Model API key; kept server-side and never logged.                                                               |
 | `WORKBENCH_MODEL_TIMEOUT`                 | `60`                          | Model request timeout in seconds.                                                                               |
+| `WORKBENCH_DOCKER_API_URL`               | unset                         | Docker API endpoint for coding-agent sandboxes. Required when sandboxed generation is enabled.                |
+| `WORKBENCH_SANDBOX_RUNTIME`              | unset                         | Docker runtime name, normally `runsc`. Production requires `runsc`.                                           |
+| `WORKBENCH_SANDBOX_MODE`                 | `production`                  | `production`, `development`, or `test`. Only development and test modes permit `runc`.                        |
+| `WORKBENCH_SANDBOX_IMAGE`                | unset                         | Digest-pinned opencode image used for sandbox sessions.                                                       |
+| `WORKBENCH_SANDBOX_NETWORK`              | unset                         | Pre-created dedicated Docker network attached to each sandbox.                                                |
+| `WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS`  | unset                         | Comma-separated gateway and Forge hosts allowed by the Docker host's egress policy.                           |
 | `WORKBENCH_AUTH`                          | `disabled`                    | `disabled` or `oidc`. Any other auth variable requires `oidc`.                                                  |
 | `WORKBENCH_AUTH_ISSUER`                   | —                             | OIDC issuer, e.g. `https://idm.example.com/oauth2/openid/workbench`. Do not append the discovery path.          |
 | `WORKBENCH_AUTH_CLIENT_ID`                | —                             | OIDC client id.                                                                                                 |
@@ -331,6 +337,11 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 The three `WORKBENCH_MODEL_*` credentials must be set together or not at all. With
 no model configured, the console still loads but `POST /api/chat` returns `503`.
 The model must implement OpenAI-compatible chat completions with tool calls.
+
+The sandbox adapter reads these settings when sandboxed generation is selected. Configure the
+dedicated Linux Docker host and its network firewall as described in the
+[sandbox deployment guide](docs/deployment.md#deploying-sandbox-workers).
+Docker network membership alone does not restrict destination hosts.
 
 Generate a bearer token with `openssl rand -hex 32` and register it as
 `name=<token>`. Rotate by replacing the entry and restarting. The token is
