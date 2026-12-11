@@ -3019,6 +3019,9 @@ impl Factory {
         fields(
             workbench.attempt.id = %id,
             workbench.project.id = tracing::field::Empty,
+            workbench.org.id = tracing::field::Empty,
+            workbench.outcome = tracing::field::Empty,
+            workbench.duration = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         )
     )]
@@ -3030,6 +3033,8 @@ impl Factory {
         let project = self.get_project(attempt.project_id).await?;
         tracing::Span::current()
             .record("workbench.project.id", tracing::field::display(project.id));
+        tracing::Span::current()
+            .record("workbench.org.id", tracing::field::display(project.org_id));
 
         let started = Instant::now();
         let result = self.execute(&mut attempt, &project).await;
@@ -3038,6 +3043,8 @@ impl Factory {
             Ok(_) => "awaiting-gate",
             Err(_) => "failed",
         };
+        tracing::Span::current().record("workbench.outcome", outcome);
+        tracing::Span::current().record("workbench.duration", started.elapsed().as_secs_f64());
         self.attempt_duration.record(
             started.elapsed().as_secs_f64(),
             &[KeyValue::new("workbench.attempt.outcome", outcome)],
@@ -7577,7 +7584,10 @@ mod tests {
             let project = h.create_project(Some("notes")).await.unwrap();
             let attempt = h
                 .store
-                .insert_attempt_with_revision(Attempt::new(&project, "add a page"), "system")
+                .insert_attempt_with_revision(
+                    Attempt::new(&project, "private prompt marker"),
+                    "system",
+                )
                 .await
                 .unwrap();
             let _ = h.factory.run_attempt(attempt.id).await;
@@ -7605,7 +7615,38 @@ mod tests {
                 .attributes
                 .iter()
                 .any(|kv| kv.key.as_str() == "workbench.project.id"));
+            let allowed = [
+                "otel.name",
+                "otel.status_code",
+                "workbench.attempt.id",
+                "workbench.project.id",
+                "workbench.org.id",
+                "workbench.outcome",
+                "workbench.duration",
+                "code.file.path",
+                "code.line.number",
+                "code.module.name",
+                "thread.id",
+                "thread.name",
+                "target",
+                "busy_ns",
+                "idle_ns",
+            ];
+            for attribute in &attempt.attributes {
+                let key = attribute.key.as_str();
+                assert!(
+                    allowed.contains(&key),
+                    "unexpected attempt attribute: {key}"
+                );
+                assert!(!attribute
+                    .value
+                    .to_string()
+                    .contains("private prompt marker"));
+            }
             assert_eq!(attempt.status, Status::Unset);
+            assert!(attempt.attributes.iter().any(|kv| {
+                kv.key.as_str() == "workbench.outcome" && kv.value.to_string() == "deployed"
+            }));
             for stage in ["specifying", "generating", "building", "deploying"] {
                 let span = spans
                     .iter()

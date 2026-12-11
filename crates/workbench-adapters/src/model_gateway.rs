@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
+use tracing::Instrument;
 use workbench_core::{
     domain::ModelUsage, AttemptScope, Error, ModelGateway, Result, Store, VerifiedScope,
 };
@@ -104,6 +105,52 @@ impl OpenAiCompatibleGateway {
         max_tokens: i64,
         request: Value,
     ) -> Result<Value> {
+        let span = tracing::info_span!(
+            "model_gateway.request",
+            workbench.attempt.id = %scope.attempt_id,
+            workbench.project.id = %scope.project_id,
+            workbench.org.id = %scope.org_id,
+            workbench.model.provider = %self.provider,
+            workbench.model.name = %self.model,
+            workbench.upstream.status_code = tracing::field::Empty,
+            workbench.usage.input_tokens = tracing::field::Empty,
+            workbench.usage.output_tokens = tracing::field::Empty,
+            workbench.outcome = tracing::field::Empty,
+            workbench.duration = tracing::field::Empty,
+        );
+        let started = Instant::now();
+        let result = self
+            .complete_scoped_inner(scope, max_tokens, request)
+            .instrument(span.clone())
+            .await;
+        span.record(
+            "workbench.outcome",
+            if result.is_ok() { "success" } else { "failed" },
+        );
+        span.record("workbench.duration", started.elapsed().as_secs_f64());
+        if let Ok(response) = &result {
+            if let Some(tokens) = response
+                .pointer("/usage/prompt_tokens")
+                .and_then(Value::as_i64)
+            {
+                span.record("workbench.usage.input_tokens", tokens);
+            }
+            if let Some(tokens) = response
+                .pointer("/usage/completion_tokens")
+                .and_then(Value::as_i64)
+            {
+                span.record("workbench.usage.output_tokens", tokens);
+            }
+        }
+        result
+    }
+
+    async fn complete_scoped_inner(
+        &self,
+        scope: AttemptScope,
+        max_tokens: i64,
+        request: Value,
+    ) -> Result<Value> {
         if max_tokens <= 0 {
             return Err(Error::InvalidRequest("max_tokens must be positive".into()));
         }
@@ -176,10 +223,13 @@ impl OpenAiCompatibleGateway {
         let request_id = uuid::Uuid::new_v4().to_string();
         let this = self.clone_for_task();
         let task_request_id = request_id.clone();
-        let task = tokio::spawn(async move {
-            this.dispatch_and_account(scope, reservation, request, task_request_id)
-                .await
-        });
+        let task = tokio::spawn(
+            async move {
+                this.dispatch_and_account(scope, reservation, request, task_request_id)
+                    .await
+            }
+            .instrument(tracing::Span::current()),
+        );
         match task.await {
             Ok(result) => result,
             Err(error) => {
@@ -237,6 +287,10 @@ impl OpenAiCompatibleGateway {
                 return Err(Error::Chat("model request failed".into()));
             }
         };
+        tracing::Span::current().record(
+            "workbench.upstream.status_code",
+            i64::from(response.status().as_u16()),
+        );
         if !response.status().is_success() {
             tracing::warn!(status = %response.status(), provider = %self.provider, "model gateway upstream rejected request");
             self.record_estimated_and_release(scope, reservation, &request_id)
@@ -277,6 +331,8 @@ impl OpenAiCompatibleGateway {
                 .await?;
             return Err(Error::Chat("model response omitted request id".into()));
         };
+        tracing::Span::current().record("workbench.usage.input_tokens", input_tokens);
+        tracing::Span::current().record("workbench.usage.output_tokens", output_tokens);
         let recorded_at = Utc::now();
         let usage = ModelUsage {
             request_id: request_id.clone(),
@@ -405,9 +461,84 @@ mod tests {
         routing::post,
         Json, Router,
     };
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
+    use tracing_subscriber::layer::SubscriberExt;
     use workbench_core::{AttemptScope, ModelUsage};
+
+    struct SpanTelemetry {
+        exporter: InMemorySpanExporter,
+        provider: SdkTracerProvider,
+        _subscriber: tracing::subscriber::DefaultGuard,
+    }
+
+    fn span_telemetry() -> SpanTelemetry {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        });
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+        SpanTelemetry {
+            exporter,
+            provider,
+            _subscriber: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    fn assert_safe_attributes(span: &opentelemetry_sdk::trace::SpanData) {
+        const ALLOWED: &[&str] = &[
+            "code.file.path",
+            "code.line.number",
+            "code.module.name",
+            "thread.id",
+            "thread.name",
+            "target",
+            "busy_ns",
+            "idle_ns",
+            "workbench.attempt.id",
+            "workbench.project.id",
+            "workbench.org.id",
+            "workbench.model.provider",
+            "workbench.model.name",
+            "workbench.upstream.status_code",
+            "workbench.usage.input_tokens",
+            "workbench.usage.output_tokens",
+            "workbench.outcome",
+            "workbench.duration",
+        ];
+        let values = span
+            .attributes
+            .iter()
+            .map(|attribute| {
+                let key = attribute.key.as_str();
+                assert!(
+                    ALLOWED.contains(&key),
+                    "unexpected telemetry attribute: {key}"
+                );
+                attribute.value.to_string()
+            })
+            .collect::<Vec<_>>();
+        for value in values {
+            for sensitive in [
+                "private prompt marker",
+                "generated source marker",
+                "top-secret-provider-key",
+                "response body marker",
+            ] {
+                assert!(
+                    !value.contains(sensitive),
+                    "sensitive telemetry value: {value}"
+                );
+            }
+        }
+    }
 
     #[derive(Default)]
     struct FakeLedger {
@@ -581,6 +712,40 @@ mod tests {
             ["reserve", "record", "release"]
         );
         assert_eq!(ledger.usage.lock().unwrap()[0].input_tokens, 8);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn gateway_telemetry_records_usage_without_request_content_or_credentials() {
+        let telemetry = span_telemetry();
+        let response = serde_json::json!({
+            "id":"resp-1",
+            "usage":{"prompt_tokens":8,"completion_tokens":10},
+            "choices":[{"message":{"content":"generated source marker"}}]
+        });
+        let (gateway, _, _) = gateway(response, StatusCode::OK, true).await;
+        let request = serde_json::json!({
+            "model":"caller-model",
+            "max_tokens":40,
+            "messages":[{"role":"user", "content":"private prompt marker"}]
+        });
+        gateway.complete_scoped(scope(), 40, request).await.unwrap();
+
+        telemetry.provider.force_flush().unwrap();
+        let spans = telemetry.exporter.get_finished_spans().unwrap();
+        let span = spans
+            .iter()
+            .find(|span| span.name == "model_gateway.request")
+            .expect("gateway request span");
+        assert_safe_attributes(span);
+        assert!(span.attributes.iter().any(|kv| {
+            kv.key.as_str() == "workbench.usage.input_tokens" && kv.value.to_string() == "8"
+        }));
+        assert!(span.attributes.iter().any(|kv| {
+            kv.key.as_str() == "workbench.usage.output_tokens" && kv.value.to_string() == "10"
+        }));
+        assert!(spans
+            .iter()
+            .any(|finished| finished.name == "model_gateway.request"));
     }
 
     #[tokio::test]

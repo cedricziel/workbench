@@ -27,8 +27,12 @@ workbench-core = { path = "../workbench-core" }
 axum.workspace = true
 chrono.workspace = true
 jsonwebtoken.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 serde.workspace = true
 tempfile.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 workbench-core = { path = "../workbench-core", features = ["test-support", "testing"] }
