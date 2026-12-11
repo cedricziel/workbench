@@ -347,8 +347,8 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 
 When `WORKBENCH_MODEL_GATEWAY_ENABLED=true` while
 `WORKBENCH_CODING_AGENT_MODE=template` (the default), the template agent makes
-no gateway calls and receives no gateway credentials. Configured token ceilings
-still reserve tokens at queue admission and apply to attempts in either mode.
+no gateway calls and receives no gateway credentials. Token ceilings reserve
+budget at queue admission only in `sandboxed` mode; template mode ignores them.
 
 ### Sandboxed coding agent and gateway settings
 
@@ -413,7 +413,7 @@ reservation, overrun, and release time. The UTC month starts at midnight on
 the first calendar day of the attempt's creation time. Provider usage is
 charged to that reservation month even when a response arrives in a later
 month. An unset budget ceiling is unlimited.
-Whenever
+In `sandboxed` mode, whenever
 `WORKBENCH_MODEL_MAX_TOKENS_PER_ATTEMPT` is set, queue admission reserves that
 amount before it creates the attempt. Set the attempt ceiling when either
 monthly ceiling is set; queue admission reserves that amount against both
