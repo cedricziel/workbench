@@ -236,7 +236,7 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
 curl -fsS "$INBOX_URL" | python3 -c 'import json,sys; d=json.load(sys.stdin); xs=[x for g in d["groups"] for x in g["decisions"]]; assert next(x for x in xs if x["id"] == sys.argv[1])["changed"]' "$DIRECTION_ID"
 
 curl -fsS -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decisions/$DIRECTION_ID/answer" \
-  -H 'content-type: application/json' -d '{"answer":"compact","resulting_work_item_ids":[]}' \
+  -H 'content-type: application/json' -d '{"answer":"compact"}' \
   | python3 -c 'import json,sys; assert json.load(sys.stdin)["decision_id"] == sys.argv[1]' "$DIRECTION_ID"
 curl -fsS "$INBOX_URL" \
   | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(x["id"] == sys.argv[1] for x in d["answered_since_last_look"]), d' "$DIRECTION_ID"
