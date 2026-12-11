@@ -81,7 +81,7 @@ impl PostgresStore {
     pub async fn create_customer_contact(&self, contact: CustomerContact) -> Result<()> {
         validate_language_tag(&contact.language_tag)?;
         sqlx::query("INSERT INTO customer_contacts (id, project_id, label, language_tag, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6)")
-            .bind(contact.id).bind(contact.project_id).bind(contact.label).bind(contact.language_tag)
+            .bind(contact.id).bind(contact.project_id).bind(contact.label).bind(contact.language_tag.to_ascii_lowercase())
             .bind(contact.created_at).bind(contact.updated_at).execute(&self.pool).await.map_err(db_err)?;
         Ok(())
     }

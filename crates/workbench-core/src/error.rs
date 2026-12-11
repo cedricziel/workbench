@@ -13,6 +13,8 @@ pub enum Error {
     ProjectNotFound(Uuid),
     #[error("project not found: {0}")]
     ProjectSlugNotFound(String),
+    #[error("customer contact not found: {0}")]
+    CustomerContactNotFound(Uuid),
     #[error("attempt not found: {0}")]
     AttemptNotFound(Uuid),
     #[error("board stage not found: {0}")]

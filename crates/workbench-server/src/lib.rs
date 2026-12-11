@@ -15,8 +15,9 @@ use workbench_adapters::{
     write_askpass_script, CargoChecker, DeterministicReconciler, DockerSandbox,
     DockerSandboxConfig, ForgejoClient, ForgejoPullRequests, ForgejoRepository, ForgejoWebhook,
     GitWorkspace, GithubClient, GithubWebhook, LocalDeployer, LocalRepository, ModelSpecWriter,
-    OidcProvider, OpenAiChatModel, OpenAiCompatibleGateway, OpencodeAgent, StaticBuilder,
-    TemplateAgent, TemplateSpecWriter, DEFAULT_CHECK_TIMEOUT,
+    OidcProvider, OpenAiChatModel, OpenAiCompatibleGateway, OpencodeAgent,
+    PassthroughCustomerTranslator, StaticBuilder, TemplateAgent, TemplateSpecWriter,
+    DEFAULT_CHECK_TIMEOUT,
 };
 use workbench_core::{
     Actor, AgentRunner, AuthService, BoardStore, ChatModel, Config, ConversationStore, EventStore,
@@ -247,6 +248,7 @@ impl Server {
             Arc::new(CargoChecker::new(DEFAULT_CHECK_TIMEOUT)),
             pull_requests,
             paths,
+            Arc::new(PassthroughCustomerTranslator),
         )
         .with_reconciler(Arc::new(DeterministicReconciler))
         .with_events(event_store, runner);

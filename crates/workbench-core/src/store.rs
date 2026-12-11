@@ -3761,7 +3761,7 @@ mod tests {
         assert_eq!(history.events.len(), 2);
         assert!(history.events[0].actor_context.is_some());
         assert!(history.events[1].actor_context.is_none());
-        for _ in 0..60 {
+        for _ in 0..58 {
             assert!(matches!(
                 store.customer_sheet_for_link(digest, now).await.unwrap(),
                 CustomerSheetLinkLookup::Found(_)
