@@ -1,4 +1,4 @@
-import { requireOk } from "./auth";
+import { request } from "./api";
 
 export const workflowGates = [
   "spec",
@@ -21,15 +21,6 @@ export type EffectiveGate = {
 export type ProjectWorkflowSettings = Record<WorkflowGate, EffectiveGate> & {
   project_id: string;
 };
-
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = requireOk(await fetch(path, init));
-  const body = (await response.json().catch(() => null)) as
-    | (T & { error?: string })
-    | null;
-  if (!response.ok) throw new Error(body?.error ?? `request failed (${response.status})`);
-  return body as T;
-}
 
 const patch = (body: unknown): RequestInit => ({
   method: "PATCH",
@@ -60,7 +51,12 @@ export const updateProjectWorkflowSettings = (
     patch(body),
   );
 
-export function gateFromQuestion(question: string): WorkflowGate | null {
-  const match = question.match(/the (spec|preview|promote|operator-review) workflow gate/i);
-  return (match?.[1].toLowerCase() as WorkflowGate | undefined) ?? null;
+export function gateForAttemptStage(stage: string): WorkflowGate | null {
+  switch (stage) {
+    case "awaiting_spec": return "spec";
+    case "awaiting_preview": return "preview";
+    case "awaiting_operator_review": return "operator-review";
+    case "awaiting_promote": return "promote";
+    default: return null;
+  }
 }

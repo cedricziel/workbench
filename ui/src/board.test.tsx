@@ -226,4 +226,73 @@ describe("BoardPage", () => {
       screen.queryByRole("button", { name: "start" }),
     ).not.toBeInTheDocument();
   });
+
+  it("connects a gate card to its waiting attempt on another work item", async () => {
+    const decisionCard: BoardItem = {
+      ...board.stages[0].items[0],
+      id: "decision-1",
+      title: "Preview candidate",
+      decision: {
+        kind: "direction",
+        question: "Can we review this candidate?",
+        options: [
+          { value: "proceed", label: "Proceed" },
+          { value: "stop", label: "Stop" },
+        ],
+        default_applied: null,
+        blocking: "blocks-release",
+        audience: "member",
+        answer_state: "open",
+        answer: null,
+        answered_by: null,
+        answered_at: null,
+        dedupe_key: "gate-decision",
+        previous_decision_id: null,
+      },
+    };
+    const waitingCard: BoardItem = {
+      ...board.stages[0].items[0],
+      id: "work-1",
+      title: "Build candidate",
+      latest_attempt: {
+        id: "attempt-1",
+        project_id: project.id,
+        prompt: "Build candidate",
+        stage: "awaiting_preview",
+        logs: [],
+        deployment: null,
+        work_item_id: "work-1",
+        gate_decision_id: "decision-1",
+        discovery_revision: 0,
+      },
+    };
+    const gateBoard: Board = {
+      ...board,
+      stages: board.stages.map((stage, index) =>
+        index === 0 ? { ...stage, items: [decisionCard, waitingCard] } : stage,
+      ),
+    };
+    vi.mocked(getBoard).mockResolvedValueOnce(gateBoard);
+    vi.mocked(getWorkItem).mockImplementation(async (_projectId, itemId) => ({
+      ...(itemId === decisionCard.id ? decisionCard : waitingCard),
+      attempts: itemId === decisionCard.id ? [] : [waitingCard.latest_attempt!],
+    }));
+    const onOpenDecision = vi.fn();
+    render(
+      <ShellContext.Provider
+        value={{ projectId: project.id, projects: [project], selectProject: vi.fn() }}
+      >
+        <LiveStateContext.Provider value={liveValue()}>
+          <BoardPage role="admin" onOpenDecision={onOpenDecision} />
+        </LiveStateContext.Provider>
+      </ShellContext.Provider>,
+    );
+
+    expect(await screen.findByText(/preview gate · Attempt attempt-1/)).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Preview candidate"));
+    expect(await screen.findByText("Audience: member")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Proceed" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open gate decision" }));
+    expect(onOpenDecision).toHaveBeenCalledWith("decision-1");
+  });
 });
