@@ -33,6 +33,8 @@ Require `workbench.app.toml` at the repository root. Version 1 declares `kind` (
 
 Use TOML because generated repositories already use TOML configuration and it can be reviewed without a generator-specific schema service. `static` apps still become images with a small file server, so the deployer handles one artifact kind. Defer `job` apps until scheduling has its own lifecycle contract.
 
+Accept container ports from 1024 through 65535. App containers run as rootless processes with capabilities dropped, so they cannot bind privileged ports.
+
 **Rejected:** Infer the run command and port from repository files. Inference is ambiguous and can silently expose the wrong process. Keep the existing `app.json` manifest as a second contract. That would make build and runtime metadata disagree.
 
 ### Build in a fresh rootless BuildKit sandbox

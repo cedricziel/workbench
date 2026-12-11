@@ -169,5 +169,6 @@ report a commit, so rolling back to one fails that check.
 Rollback is only safe when **no storage-layout change happened between the two
 versions**. Workbench has no migrations: the schema is created at startup with
 `CREATE TABLE IF NOT EXISTS`, so an older binary can misread or fail on a newer
-layout. If a layout change is in between, restore a snapshot taken before the
-upgrade, or start from an empty database.
+layout. Startup now refuses stale or unversioned schemas before applying DDL;
+if a layout change is in between, restore a snapshot taken before the upgrade,
+or start from an empty database.

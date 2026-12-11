@@ -1,4 +1,5 @@
 use crate::agents::{AgentDefinition, Run, Skill, Trigger};
+use crate::app_spec::AppSpec;
 use crate::domain::{
     Actor, ApiToken, Approval, Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId,
     ChatDelta, ChatMessage, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId,
@@ -22,64 +23,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-/// Distinguishes durable production bindings from attempt-isolated previews.
-pub enum DeploymentEnvironment {
-    Production,
-    Preview,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-/// Scope for provider operations; production bindings stay stable across attempts.
-pub struct DeploymentIdentity {
-    pub project_id: crate::ProjectId,
-    pub environment: DeploymentEnvironment,
-    pub attempt_id: crate::AttemptId,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-/// A plaintext value passed only through deployment-time runtime configuration.
-pub struct RuntimeEnvironmentVariable {
-    pub name: String,
-    pub value: String,
-}
-
-impl fmt::Debug for RuntimeEnvironmentVariable {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RuntimeEnvironmentVariable")
-            .field("name", &self.name)
-            .field("value", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[async_trait]
-/// Creates and removes declared services. Repeated operations for one binding must be safe.
-pub trait ServiceProvisioner: Send + Sync {
-    async fn provision(
-        &self,
-        identity: &DeploymentIdentity,
-        services: &[crate::ServiceDeclaration],
-    ) -> Result<Vec<RuntimeEnvironmentVariable>>;
-
-    async fn deprovision(
-        &self,
-        identity: &DeploymentIdentity,
-        services: &[crate::ServiceDeclaration],
-    ) -> Result<()>;
-}
-
-#[async_trait]
-/// Resolves only app-declared secrets for one deployment identity.
-pub trait SecretStore: Send + Sync {
-    async fn resolve_for_deployment(
-        &self,
-        identity: &DeploymentIdentity,
-        secrets: &[crate::SecretReference],
-    ) -> Result<Vec<RuntimeEnvironmentVariable>>;
-}
 
 #[async_trait]
 /// Translates customer-facing strings and reports the language actually returned.
@@ -530,7 +473,7 @@ pub trait ChatModel: Send + Sync {
 #[async_trait]
 pub trait Builder: Send + Sync {
     fn name(&self) -> &'static str;
-    async fn build(&self, project: &GeneratedProject) -> Result<Artifact>;
+    async fn build(&self, project: &GeneratedProject, app_spec: &AppSpec) -> Result<Artifact>;
 }
 
 /// Publishes artifacts in two phases: `stage` materializes an immutable version,
@@ -1078,6 +1021,34 @@ pub trait Store: Send + Sync {
     async fn update_attempt(&self, attempt: Attempt) -> Result<()>;
     async fn create_worker(&self, _: crate::domain::WorkerIdentity) -> Result<()> {
         Err(crate::Error::Store("worker storage unavailable".into()))
+    }
+    async fn list_workers(&self) -> Result<Vec<crate::domain::WorkerRecord>> {
+        Err(crate::Error::Store("worker storage unavailable".into()))
+    }
+    async fn issue_worker_token(
+        &self,
+        _worker_id: crate::domain::WorkerId,
+    ) -> Result<Option<crate::domain::CreatedWorkerToken>> {
+        Err(crate::Error::Store(
+            "worker token storage unavailable".into(),
+        ))
+    }
+    async fn revoke_worker_token(
+        &self,
+        _worker_id: crate::domain::WorkerId,
+        _token_id: Uuid,
+    ) -> Result<bool> {
+        Err(crate::Error::Store(
+            "worker token storage unavailable".into(),
+        ))
+    }
+    async fn authenticate_worker_token(
+        &self,
+        _token: &str,
+    ) -> Result<Option<crate::domain::WorkerIdentity>> {
+        Err(crate::Error::Store(
+            "worker token storage unavailable".into(),
+        ))
     }
     async fn lease_next_attempt(
         &self,

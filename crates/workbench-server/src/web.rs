@@ -24,12 +24,13 @@ use uuid::Uuid;
 use workbench_core::{
     Actor, AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
     CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
-    CodeWorkspaceWriteResult, ConversationStore, CreatedApiToken, CreatedInvite, Delivery,
-    DiscoveryRevision, Error, Factory, Forge, Job, JobContent, Manifest, Origin, Persona,
-    PersonaContent, PersonaVersion, Priority, PublicView, PublishedEvent, PublishedWorkspace,
-    RepoDiff, Role, RosterEntry, Run, Skill, SkillFileContent, SkillPatch, StagePatch, Store,
-    Thread, ThreadDetail, ThreadId, Trigger, TriggerPatch, UserStory, UserStoryContent,
-    WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch,
+    CodeWorkspaceWriteResult, ConversationStore, CreatedApiToken, CreatedInvite,
+    CreatedWorkerToken, Delivery, DiscoveryRevision, Error, Factory, Forge, Identity, Job,
+    JobContent, Manifest, Origin, Persona, PersonaContent, PersonaVersion, Priority, PublicView,
+    PublishedEvent, PublishedWorkspace, RepoDiff, Role, RosterEntry, Run, Skill, SkillFileContent,
+    SkillPatch, StagePatch, Store, Thread, ThreadDetail, ThreadId, Trigger, TriggerPatch,
+    UserStory, UserStoryContent, WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput,
+    WorkItemPatch, WorkerIdentity,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -50,6 +51,7 @@ pub struct AppState {
     pub chat: Option<Arc<ChatService>>,
     pub conversations: Arc<dyn ConversationStore>,
     pub auth: Option<Arc<AuthService>>,
+    pub operator_group: Option<String>,
     pub store: Arc<dyn Store>,
     pub webhooks: Vec<Arc<dyn WebhookProvider>>,
     pub tasks: rmcp::task_manager::TaskManager,
@@ -125,6 +127,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/invites/{token}/accept", post(accept_invite))
         .route("/api/tokens", post(create_token).get(list_tokens))
         .route("/api/tokens/{id}", delete(delete_token))
+        .route(
+            "/api/operators/workers",
+            get(list_workers).post(create_worker),
+        )
+        .route(
+            "/api/operators/workers/{worker_id}/tokens",
+            post(issue_worker_token),
+        )
+        .route(
+            "/api/operators/workers/{worker_id}/tokens/{token_id}",
+            delete(revoke_worker_token),
+        )
         .route("/otlp/v1/traces", post(crate::relay::traces))
         .route("/otlp/v1/logs", post(crate::relay::logs))
         .route("/api/events", get(events))
@@ -1463,6 +1477,72 @@ async fn delete_token(
     let id = parse_uuid(&id, "token")?;
     if !state.factory.revoke_api_token(&actor.subject, id).await? {
         return Err(ApiError::NotFound(format!("token not found: {id}")));
+    }
+    Ok(Json(json!({"deleted": true})))
+}
+
+fn require_operator(group: Option<&str>, identity: Option<&Identity>) -> Result<(), ApiError> {
+    if group.is_some_and(|group| {
+        identity.is_some_and(|identity| identity.groups.iter().any(|g| g == group))
+    }) {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound("not found".into()))
+    }
+}
+
+async fn list_workers(
+    State(state): State<AppState>,
+    identity: Option<Extension<Identity>>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(state.operator_group.as_deref(), identity.as_deref())?;
+    Ok(Json(json!(state.factory.list_workers().await?)))
+}
+
+async fn create_worker(
+    State(state): State<AppState>,
+    identity: Option<Extension<Identity>>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<WorkerIdentity>), ApiError> {
+    require_operator(state.operator_group.as_deref(), identity.as_deref())?;
+    let object = body_object(extract_body(body)?)?;
+    reject_unknown(&object, &["name"])?;
+    let worker = state
+        .factory
+        .create_worker(&required_string(&object, "name")?)
+        .await?;
+    Ok((StatusCode::CREATED, Json(worker)))
+}
+
+async fn issue_worker_token(
+    State(state): State<AppState>,
+    identity: Option<Extension<Identity>>,
+    AxumPath(worker_id): AxumPath<String>,
+) -> Result<(StatusCode, Json<CreatedWorkerToken>), ApiError> {
+    require_operator(state.operator_group.as_deref(), identity.as_deref())?;
+    let worker_id = parse_uuid(&worker_id, "worker")?;
+    let token = state
+        .factory
+        .issue_worker_token(worker_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("worker not found".into()))?;
+    Ok((StatusCode::CREATED, Json(token)))
+}
+
+async fn revoke_worker_token(
+    State(state): State<AppState>,
+    identity: Option<Extension<Identity>>,
+    AxumPath((worker_id, token_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(state.operator_group.as_deref(), identity.as_deref())?;
+    let worker_id = parse_uuid(&worker_id, "worker")?;
+    let token_id = parse_uuid(&token_id, "token")?;
+    if !state
+        .factory
+        .revoke_worker_token(worker_id, token_id)
+        .await?
+    {
+        return Err(ApiError::NotFound("worker token not found".into()));
     }
     Ok(Json(json!({"deleted": true})))
 }
@@ -3919,6 +3999,31 @@ mod tests {
     use include_dir::{DirEntry, File};
     use tokio::sync::broadcast;
     use workbench_core::Event;
+
+    #[test]
+    fn operator_group_must_match_an_identity_group() {
+        let person_token_identity = Identity {
+            subject: "person".into(),
+            username: "person".into(),
+            email: None,
+            display_name: None,
+            groups: Vec::new(),
+        };
+        for result in [
+            require_operator(None, Some(&person_token_identity)),
+            require_operator(Some("operators"), Some(&person_token_identity)),
+        ] {
+            assert_eq!(
+                result.unwrap_err().into_response().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let operator = Identity {
+            groups: vec!["operators".into()],
+            ..person_token_identity
+        };
+        assert!(require_operator(Some("operators"), Some(&operator)).is_ok());
+    }
 
     #[test]
     fn public_rate_limit_preserves_retry_after_and_customer_markup_is_escaped() {

@@ -72,6 +72,49 @@ pub struct WorkerIdentity {
     pub disabled_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerToken {
+    pub id: Uuid,
+    pub worker_id: WorkerId,
+    #[serde(skip)]
+    pub token_hash: String,
+    pub created_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for WorkerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerToken")
+            .field("id", &self.id)
+            .field("worker_id", &self.worker_id)
+            .field("token_hash", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedWorkerToken {
+    pub token: WorkerToken,
+    pub value: String,
+}
+
+impl fmt::Debug for CreatedWorkerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedWorkerToken")
+            .field("token", &self.token)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRecord {
+    pub worker: WorkerIdentity,
+    pub tokens: Vec<WorkerToken>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptLease {
     pub id: LeaseId,
@@ -1702,7 +1745,6 @@ pub struct GeneratedProject {
     pub dir: PathBuf,
     pub manifest: Manifest,
     pub result: AgentResult,
-    pub app_spec: AppSpec,
 }
 
 /// Output of the build stage: the immutable tree that gets deployed.
@@ -1724,12 +1766,16 @@ impl OciDigest {
         let hex = value
             .strip_prefix("sha256:")
             .ok_or_else(|| crate::Error::InvalidRequest("OCI digest must use sha256".into()))?;
-        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return Err(crate::Error::InvalidRequest(
-                "OCI digest must contain 64 hexadecimal characters".into(),
+                "OCI digest must contain 64 lowercase hexadecimal characters".into(),
             ));
         }
-        Ok(Self(format!("sha256:{}", hex.to_ascii_lowercase())))
+        Ok(Self(value))
     }
 
     /// Returns the canonical `sha256:<hex>` representation.
@@ -2694,6 +2740,19 @@ mod tests {
         let slug = slugify(&format!("{} b", "a".repeat(47)));
         assert_eq!(slug, format!("{}-b", "a".repeat(47)));
         assert_eq!(slug.len(), 49);
+    }
+
+    #[test]
+    fn oci_digest_requires_lowercase_sha256() {
+        let hex = "a".repeat(64);
+        let digest = OciDigest::parse(format!("sha256:{hex}")).unwrap();
+        assert_eq!(digest.as_str(), format!("sha256:{hex}"));
+        assert!(OciDigest::parse(format!("sha256:{}", "A".repeat(64))).is_err());
+        assert!(OciDigest::parse("sha512:abcd").is_err());
+        assert!(OciDigest::parse(format!("sha256:{}", "z".repeat(64))).is_err());
+        assert!(
+            serde_json::from_str::<OciDigest>(&format!("\"sha256:{}\"", "A".repeat(64))).is_err()
+        );
     }
 
     #[test]

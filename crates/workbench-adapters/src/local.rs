@@ -2,12 +2,13 @@ use async_trait::async_trait;
 use std::path::{Component, Path, PathBuf};
 use workbench_core::util::{copy_dir, copy_dir_excluding};
 use workbench_core::{
-    Artifact, AttemptId, Builder, Deployer, Deployment, Error, GeneratedProject, Project, Result,
+    AppSpec, Artifact, AttemptId, Builder, Deployer, Deployment, Error, GeneratedProject, Project,
+    Result,
 };
 
 /// Copies the generated project into a clean artifact tree and validates the
-/// standard contract. A container builder can replace this without touching
-/// the pipeline.
+/// standard contract. Its descriptor digest hashes sorted paths and contents,
+/// not an OCI manifest.
 pub struct StaticBuilder {
     root: PathBuf,
 }
@@ -36,7 +37,7 @@ impl Builder for StaticBuilder {
         "static"
     }
 
-    async fn build(&self, project: &GeneratedProject) -> Result<Artifact> {
+    async fn build(&self, project: &GeneratedProject, app_spec: &AppSpec) -> Result<Artifact> {
         let entry = safe_join(&project.dir, &project.manifest.entry).ok_or_else(|| {
             Error::Build(format!("invalid entry path: {}", project.manifest.entry))
         })?;
@@ -58,19 +59,78 @@ impl Builder for StaticBuilder {
         copy_dir_excluding(&project.dir, &build_dir, Some(".git"))
             .await
             .map_err(|err| Error::Build(err.to_string()))?;
+        let digest = artifact_tree_digest(&build_dir)?;
 
         Ok(Artifact {
             dir: build_dir,
             image: workbench_core::OciImageDescriptor {
                 repository: "local/static".into(),
-                digest: workbench_core::OciDigest::parse(format!(
-                    "sha256:{}",
-                    workbench_core::sha256_hex(&tokio::fs::read(entry).await?)
-                ))?,
-                app_spec: project.app_spec.clone(),
+                digest: workbench_core::OciDigest::parse(format!("sha256:{digest}"))?,
+                app_spec: app_spec.clone(),
             },
         })
     }
+}
+
+fn artifact_tree_digest(root: &Path) -> Result<String> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut entries = Vec::new();
+    while let Some(directory) = pending.pop() {
+        for entry in
+            std::fs::read_dir(directory).map_err(|error| Error::Build(error.to_string()))?
+        {
+            let entry = entry.map_err(|error| Error::Build(error.to_string()))?;
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| Error::Build(error.to_string()))?
+                .components()
+                .map(|component| {
+                    component
+                        .as_os_str()
+                        .to_str()
+                        .ok_or_else(|| Error::Build("artifact path is not UTF-8".into()))
+                })
+                .collect::<Result<Vec<_>>>()?
+                .join("/");
+            let file_type = entry
+                .file_type()
+                .map_err(|error| Error::Build(error.to_string()))?;
+            let (kind, contents) = if file_type.is_dir() {
+                pending.push(path);
+                (0, Vec::new())
+            } else if file_type.is_file() {
+                (
+                    1,
+                    std::fs::read(&path).map_err(|error| Error::Build(error.to_string()))?,
+                )
+            } else if file_type.is_symlink() {
+                (
+                    2,
+                    std::fs::read_link(&path)
+                        .map_err(|error| Error::Build(error.to_string()))?
+                        .to_string_lossy()
+                        .into_owned()
+                        .into_bytes(),
+                )
+            } else {
+                return Err(Error::Build(format!(
+                    "unsupported artifact entry: {relative}"
+                )));
+            };
+            entries.push((relative, kind, contents));
+        }
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut tree = Vec::new();
+    for (path, kind, contents) in entries {
+        tree.extend_from_slice(&(path.len() as u64).to_be_bytes());
+        tree.extend_from_slice(path.as_bytes());
+        tree.push(kind);
+        tree.extend_from_slice(&(contents.len() as u64).to_be_bytes());
+        tree.extend_from_slice(&contents);
+    }
+    Ok(workbench_core::sha256_hex(&tree))
 }
 
 /// Publishes artifacts under the deployments root. Each attempt gets an
@@ -208,7 +268,6 @@ mod tests {
             dir: dir.to_path_buf(),
             manifest: manifest(),
             result: workbench_core::AgentResult::empty(),
-            app_spec: workbench_core::AppSpec::default(),
         }
     }
 
@@ -243,7 +302,7 @@ mod tests {
             .unwrap();
 
         let err = StaticBuilder::new(dir.path().join("builds"))
-            .build(&project)
+            .build(&project, &workbench_core::AppSpec::default())
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Build(_)));
@@ -264,12 +323,48 @@ mod tests {
             .unwrap();
 
         let artifact = StaticBuilder::new(dir.path().join("builds"))
-            .build(&generated(&attempt_dir))
+            .build(
+                &generated(&attempt_dir),
+                &workbench_core::AppSpec::default(),
+            )
             .await
             .unwrap();
         assert_eq!(artifact.dir, dir.path().join("builds").join("attempt-1"));
         assert!(artifact.dir.join("index.html").is_file());
         assert!(!artifact.dir.join(".git").exists());
+    }
+
+    #[tokio::test]
+    async fn build_digest_covers_the_sorted_artifact_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempt_dir = dir.path().join("worktrees").join("attempt-1");
+        tokio::fs::create_dir_all(&attempt_dir).await.unwrap();
+        tokio::fs::write(attempt_dir.join("index.html"), "page")
+            .await
+            .unwrap();
+        tokio::fs::write(attempt_dir.join("README.md"), "first")
+            .await
+            .unwrap();
+        let builder = StaticBuilder::new(dir.path().join("builds"));
+        let spec = workbench_core::AppSpec::default();
+        let first = builder
+            .build(&generated(&attempt_dir), &spec)
+            .await
+            .unwrap();
+        let same = builder
+            .build(&generated(&attempt_dir), &spec)
+            .await
+            .unwrap();
+        assert_eq!(first.image.digest, same.image.digest);
+
+        tokio::fs::write(attempt_dir.join("README.md"), "second")
+            .await
+            .unwrap();
+        let changed = builder
+            .build(&generated(&attempt_dir), &spec)
+            .await
+            .unwrap();
+        assert_ne!(first.image.digest, changed.image.digest);
     }
 
     #[tokio::test]
@@ -397,7 +492,10 @@ mod tests {
         let builds = dir.path().join("builds");
 
         let err = StaticBuilder::new(&builds)
-            .build(&generated(&attempt_dir))
+            .build(
+                &generated(&attempt_dir),
+                &workbench_core::AppSpec::default(),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -425,7 +523,10 @@ mod tests {
         std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         let built = StaticBuilder::new(dir.path().join("builds"))
-            .build(&generated(&attempt_dir))
+            .build(
+                &generated(&attempt_dir),
+                &workbench_core::AppSpec::default(),
+            )
             .await;
         std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o755)).unwrap();
 

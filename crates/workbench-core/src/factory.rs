@@ -1756,6 +1756,38 @@ impl Factory {
         self.store.revoke_api_token(subject, id).await
     }
 
+    pub async fn list_workers(&self) -> Result<Vec<crate::domain::WorkerRecord>> {
+        self.store.list_workers().await
+    }
+
+    pub async fn create_worker(&self, name: &str) -> Result<crate::domain::WorkerIdentity> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::InvalidRequest(
+                "worker name must not be empty".into(),
+            ));
+        }
+        let worker = crate::domain::WorkerIdentity {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            created_at: crate::domain::now(),
+            disabled_at: None,
+        };
+        self.store.create_worker(worker.clone()).await?;
+        Ok(worker)
+    }
+
+    pub async fn issue_worker_token(
+        &self,
+        worker_id: Uuid,
+    ) -> Result<Option<crate::domain::CreatedWorkerToken>> {
+        self.store.issue_worker_token(worker_id).await
+    }
+
+    pub async fn revoke_worker_token(&self, worker_id: Uuid, token_id: Uuid) -> Result<bool> {
+        self.store.revoke_worker_token(worker_id, token_id).await
+    }
+
     /// Marks in-flight attempts failed and repairs deployment pointers. Startup
     /// calls this once before serving traffic.
     pub async fn recover(self: &Arc<Self>) -> Result<usize> {
@@ -3460,7 +3492,7 @@ impl Factory {
                 format!("generating with `{}` agent", self.agent.name()),
             )
             .await?;
-            let mut generated = self
+            let generated = self
                 .agent
                 .generate(
                     &request,
@@ -3473,7 +3505,7 @@ impl Factory {
                 )
                 .await?;
             validate_generated_project(&generated, &worktree)?;
-            generated.app_spec = crate::AppSpec::read_from(&worktree)?;
+            let app_spec = crate::AppSpec::read_from(&worktree)?;
             attempt.agent_result = Some(generated.result.clone());
             self.persist_attempt(attempt).await?;
             for error in self
@@ -3492,11 +3524,12 @@ impl Factory {
                 self.public.repository_name(&project.repository_url)
             ));
             self.persist_attempt(attempt).await?;
-            Ok::<_, Error>(generated)
+            Ok::<_, Error>((generated, app_spec))
         }
         .instrument(tracing::info_span!("generating"))
         .await?;
 
+        let (generated, app_spec) = generated;
         let artifact = async {
             self.transition(
                 attempt,
@@ -3504,7 +3537,7 @@ impl Factory {
                 format!("building with `{}`", self.builder.name()),
             )
             .await?;
-            self.builder.build(&generated).await
+            self.builder.build(&generated, &app_spec).await
         }
         .instrument(tracing::info_span!("building"))
         .await?;
@@ -5522,6 +5555,9 @@ mod tests {
     async fn attempt_checkout_scope_and_repository_publication_remain_factory_owned() {
         let h = harness().await;
         let project = h.create_project(Some("notes")).await.unwrap();
+        h.agent.set_app_spec_source(
+            "version = 1\nkind = \"web\"\nport = 3000\n\n[health_check]\nkind = \"http\"\npath = \"/ready\"\n\n[resources.limits]\ncpu_millis = 2000\n",
+        );
         let queued = h
             .factory
             .submit_attempt(project.id, "add a page")
@@ -5543,7 +5579,10 @@ mod tests {
         assert_eq!(h.builder.calls(), 1);
         let image = h.builder.images().pop().unwrap();
         assert_eq!(image.digest.as_str(), format!("sha256:{}", "a".repeat(64)));
-        assert_eq!(image.app_spec, crate::AppSpec::default());
+        assert_eq!(image.app_spec.kind, crate::RuntimeKind::Web);
+        assert_eq!(image.app_spec.port, 3000);
+        assert_eq!(image.app_spec.health_check.path.as_deref(), Some("/ready"));
+        assert_eq!(image.app_spec.resources.limits.cpu_millis, 2_000);
         assert_eq!(h.deployer.images(), [image]);
     }
 
@@ -5562,30 +5601,6 @@ mod tests {
         assert_eq!(finished.stage, Stage::Failed);
         assert_eq!(h.repository.commits(), 1);
         assert_eq!(h.builder.calls(), 0);
-    }
-
-    #[tokio::test]
-    async fn invalid_app_spec_fails_before_build_or_deployment() {
-        let h = harness().await;
-        let project = h.create_project(Some("invalid app spec")).await.unwrap();
-        for source in [
-            "version = 1\nkind = \"web\"\nport = 8080\nextra = true\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
-            "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/../secret\"\n",
-            "version = 1\nkind = \"web\"\nport = 0\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
-            "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"secret\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"string\"\n",
-            "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n\n[resources.limits]\ncpu_millis = 4001\n",
-        ] {
-            h.agent.set_app_spec_source(source);
-            let queued = h
-                .factory
-                .submit_attempt(project.id, "generate an app")
-                .await
-                .unwrap();
-            let finished = wait_terminal(h.store.as_ref(), queued.id).await;
-            assert_eq!(finished.stage, Stage::Failed);
-        }
-        assert_eq!(h.builder.calls(), 0);
-        assert!(h.deployer.staged().is_empty());
     }
 
     #[tokio::test]

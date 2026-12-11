@@ -34,9 +34,8 @@ pub use agents::{
     MAX_SKILLS_PER_AGENT, MAX_SKILL_BODY_LEN, MAX_TRIGGER_PROMPT_LEN, MAX_TURNS, PLACEHOLDERS,
 };
 pub use app_spec::{
-    AppSpec, EnvValueType, EnvVar, EnvironmentBinding, EnvironmentBindingSource, HealthCheck,
-    HealthCheckKind, ResourceBounds, ResourceLimits, ResourceRequests, RuntimeKind,
-    SecretReference, SecretScope, ServiceBindingField, ServiceDeclaration, ServiceKind,
+    AppSpec, EnvValueType, EnvVar, HealthCheck, HealthCheckKind, ResourceBounds, ResourceLimits,
+    ResourceRequests, RuntimeKind,
 };
 pub use auth::{
     cookie_value, hash_session_token, random_session_token, sanitize_return_to, AuthProvider,
@@ -58,7 +57,7 @@ pub use config::{
     MODEL_GATEWAY_AGENT_URL_ENV, MODEL_GATEWAY_API_KEY_ENV, MODEL_GATEWAY_BASE_URL_ENV,
     MODEL_GATEWAY_ENABLED_ENV, MODEL_GATEWAY_MODEL_ENV, MODEL_GATEWAY_PROVIDER_ENV,
     MODEL_GATEWAY_SIGNING_SECRET_ENV, MODEL_GATEWAY_TIMEOUT_SECS_ENV, MODEL_NAME_ENV,
-    MODEL_TIMEOUT_ENV, RUN_TIMEOUT_ENV, SANDBOX_ALLOWED_DESTINATIONS_ENV,
+    MODEL_TIMEOUT_ENV, OPERATOR_GROUP_ENV, RUN_TIMEOUT_ENV, SANDBOX_ALLOWED_DESTINATIONS_ENV,
     SANDBOX_CREDENTIAL_LIFETIME_SECS, SANDBOX_CREDENTIAL_STARTUP_MARGIN_SECS, SANDBOX_IMAGE_ENV,
     SANDBOX_MODE_ENV, SANDBOX_NETWORK_ENV, SANDBOX_RUNTIME_ENV,
 };
@@ -76,7 +75,7 @@ pub use domain::{
     ChatToolResult, ChatTranscript, ChatTurn, CheckKind, CheckResult, CodeWorkspace,
     CodeWorkspaceDeletion, CodeWorkspaceEntry, CodeWorkspaceEntryKind, CodeWorkspaceFile,
     CodeWorkspaceId, CodeWorkspaceListing, CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts,
-    CreatedApiToken, CreatedInvite, DecisionAnswer, DecisionAnswerActorContext,
+    CreatedApiToken, CreatedInvite, CreatedWorkerToken, DecisionAnswer, DecisionAnswerActorContext,
     DecisionAnswerEvent, DecisionAnswerState, DecisionAudience, DecisionBlockingLevel,
     DecisionEvidence, DecisionKind, DecisionOption, Deployment, DiscoveryRevision,
     DiscoveryRevisionId, DiscoveryWorkingSet, EffectiveGateSetting, GateCheckpoint, GateSetting,
@@ -88,8 +87,9 @@ pub use domain::{
     ReconciliationConflict, RepoDiff, RepositoryOrigin, Role, RosterEntry, SnapshotDigest,
     SpecSignal, Stage, StageCount, StagePatch, Thread, ThreadDetail, ThreadId, ThreadMessage,
     ToolDefinition, UserStory, UserStoryId, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
-    WorkItemPatch, WorkflowGate, WorkflowPolicy, WorkflowPolicyPatch, WorkflowSettings,
-    AGENT_RESULT_CONTRACT, DEFAULT_BRANCH, MAX_SLUG_LEN,
+    WorkItemPatch, WorkerId, WorkerIdentity, WorkerRecord, WorkerToken, WorkflowGate,
+    WorkflowPolicy, WorkflowPolicyPatch, WorkflowSettings, AGENT_RESULT_CONTRACT, DEFAULT_BRANCH,
+    MAX_SLUG_LEN,
 };
 pub use domain::{JobContent, UserStoryContent};
 pub use error::{DecisionBulkFailure, Error, Result};
@@ -101,12 +101,10 @@ pub use gateway::{
 };
 pub use ports::{
     Agent, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
-    ConversationStore, Deployer, DeploymentEnvironment, DeploymentIdentity, EventStore,
-    ForgeClient, ModelGateway, PullRequests, Reconciler, Repository, RuntimeEnvironmentVariable,
-    Sandbox, SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimitKind,
-    SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult, SandboxRuntimeConfig,
-    SandboxRuntimeMode, SandboxSession, SecretStore, ServiceProvisioner, SpecWriter, Store,
-    Workspace,
+    ConversationStore, Deployer, EventStore, ForgeClient, ModelGateway, PullRequests, Reconciler,
+    Repository, Sandbox, SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile,
+    SandboxLimitKind, SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult,
+    SandboxRuntimeConfig, SandboxRuntimeMode, SandboxSession, SpecWriter, Store, Workspace,
 };
 pub use public_view::PublicView;
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
