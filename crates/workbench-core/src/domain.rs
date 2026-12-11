@@ -60,6 +60,34 @@ mod model_usage_tests {
 }
 pub type ThreadId = Uuid;
 pub type CodeWorkspaceId = Uuid;
+pub type WorkerId = Uuid;
+pub type LeaseId = Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerIdentity {
+    pub id: WorkerId,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub disabled_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptLease {
+    pub id: LeaseId,
+    pub attempt_id: AttemptId,
+    pub worker_id: WorkerId,
+    pub fencing_value: i64,
+    pub expires_at: DateTime<Utc>,
+    pub released_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseClaim {
+    pub id: LeaseId,
+    pub attempt_id: AttemptId,
+    pub worker_id: WorkerId,
+    pub fencing_value: i64,
+}
 
 /// How a persona version entered the org library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

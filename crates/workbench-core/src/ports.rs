@@ -1018,6 +1018,50 @@ pub trait Store: Send + Sync {
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>>;
     async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>>;
     async fn update_attempt(&self, attempt: Attempt) -> Result<()>;
+    async fn create_worker(&self, _: crate::domain::WorkerIdentity) -> Result<()> {
+        Err(crate::Error::Store("worker storage unavailable".into()))
+    }
+    async fn lease_next_attempt(
+        &self,
+        _worker_id: crate::domain::WorkerId,
+        _ttl_secs: i64,
+        _max_concurrency: i64,
+    ) -> Result<Option<(Attempt, crate::domain::AttemptLease)>> {
+        Err(crate::Error::Store(
+            "worker lease storage unavailable".into(),
+        ))
+    }
+    async fn heartbeat_lease(
+        &self,
+        _claim: &crate::domain::LeaseClaim,
+        _ttl_secs: i64,
+    ) -> Result<Option<crate::domain::AttemptLease>> {
+        Err(crate::Error::Store(
+            "worker lease storage unavailable".into(),
+        ))
+    }
+    async fn update_attempt_for_lease(
+        &self,
+        _claim: &crate::domain::LeaseClaim,
+        _attempt: Attempt,
+    ) -> Result<bool> {
+        Err(crate::Error::Store(
+            "worker lease storage unavailable".into(),
+        ))
+    }
+    async fn release_lease(&self, _claim: &crate::domain::LeaseClaim) -> Result<bool> {
+        Err(crate::Error::Store(
+            "worker lease storage unavailable".into(),
+        ))
+    }
+    async fn recover_expired_leases(
+        &self,
+        _at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<Attempt>> {
+        Err(crate::Error::Store(
+            "worker lease storage unavailable".into(),
+        ))
+    }
     /// Claims the oldest queued attempt whose project has no running attempt,
     /// moving it to `generating` in the same statement so a claim cannot leave
     /// an attempt stuck between queued and running. Returns `None` when nothing
