@@ -1083,6 +1083,16 @@ impl Store for NoWakeupStore {
             .decision_history(org_id, subject, decision_id)
             .await
     }
+    async fn decision_project_id(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+        decision_id: uuid::Uuid,
+    ) -> Result<uuid::Uuid> {
+        self.inner
+            .decision_project_id(org_id, subject, decision_id)
+            .await
+    }
     async fn decision_kind(
         &self,
         org_id: uuid::Uuid,
@@ -1454,6 +1464,16 @@ impl Store for InsertFailingStore {
     ) -> Result<crate::store::DecisionHistory> {
         self.inner
             .decision_history(org_id, subject, decision_id)
+            .await
+    }
+    async fn decision_project_id(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+        decision_id: uuid::Uuid,
+    ) -> Result<uuid::Uuid> {
+        self.inner
+            .decision_project_id(org_id, subject, decision_id)
             .await
     }
     async fn decision_kind(

@@ -32,7 +32,7 @@ Each group is one reviewable PR and must stay below 500 changed lines. Land each
 
 ## 5. Surface contract and integration (PR 5)
 
-- [ ] 5.1 Add failing HTTP and shared-registry tests for the typed action contract and answer output; verify invalid payloads fail without answering.
-- [ ] 5.2 Update the HTTP answer operation and response schema; verify the route, OpenAPI shape, auth checks, and answer history.
-- [ ] 5.3 Verify no MCP answer operation was added and any reconciliation operation calls Factory; check exact MCP inventory and adapter wiring boundaries.
-- [ ] 5.4 Add focused end-to-end coverage for spec action, code-fix action, discovery batch, idempotent retry, correction, reconciliation, and unchanged workflow-gates proceed/stop behavior; run `openspec validate decision-propagation --strict`.
+- [x] 5.1 Add failing HTTP and shared-registry tests for the typed action contract and answer output; verify invalid payloads fail without answering.
+- [x] 5.2 Update the HTTP answer operation and response schema; verify the route, OpenAPI shape, auth checks, and answer history.
+- [x] 5.3 Verify no MCP answer operation was added and any reconciliation operation calls Factory; check exact MCP inventory and adapter wiring boundaries.
+- [x] 5.4 Add focused end-to-end coverage for spec action, code-fix action, discovery batch, idempotent retry, correction, reconciliation, and unchanged workflow-gates proceed/stop behavior; run `openspec validate decision-propagation --strict`.

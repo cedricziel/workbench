@@ -604,7 +604,11 @@ impl Factory {
     }
 
     /// Files deterministic conflicts through the project's open-decision dedupe key.
-    pub(crate) async fn reconcile_signals(
+    /// Files conflicts found between the supplied specification and implementation signals.
+    ///
+    /// `attempt` must be deployed and belong to `project`. Repeated findings use the
+    /// project's existing decision deduplication rules.
+    pub async fn reconcile_signals(
         &self,
         attempt: &Attempt,
         project: &Project,
@@ -859,6 +863,17 @@ impl Factory {
     ) -> Result<crate::store::DecisionHistory> {
         self.store
             .decision_history(org_id, subject, decision_id)
+            .await
+    }
+
+    pub async fn decision_project_id(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+    ) -> Result<crate::domain::ProjectId> {
+        self.store
+            .decision_project_id(org_id, subject, decision_id)
             .await
     }
 

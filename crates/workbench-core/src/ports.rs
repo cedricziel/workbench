@@ -859,6 +859,12 @@ pub trait Store: Send + Sync {
         subject: &str,
         decision_id: Uuid,
     ) -> Result<crate::store::DecisionHistory>;
+    async fn decision_project_id(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+    ) -> Result<Uuid>;
     /// Returns only the decision kind, or not-found when the member cannot read it.
     async fn decision_kind(&self, org_id: Uuid, subject: &str, decision_id: Uuid)
         -> Result<String>;
