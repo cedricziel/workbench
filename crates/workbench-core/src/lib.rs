@@ -9,6 +9,7 @@ pub mod error;
 pub mod event;
 mod event_store;
 mod factory;
+pub mod gateway;
 pub mod ports;
 mod public_view;
 pub mod recovery;
@@ -78,10 +79,14 @@ pub use domain::{JobContent, UserStoryContent};
 pub use error::{DecisionBulkFailure, Error, Result};
 pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
+pub use gateway::{
+    AttemptCredentialClaims, AttemptCredentialVerifier, AttemptScope,
+    HmacAttemptCredentialVerifier, VerifiedScope,
+};
 pub use ports::{
     Agent, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
-    ConversationStore, Deployer, EventStore, ForgeClient, PullRequests, Repository, Sandbox,
-    SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimitKind,
+    ConversationStore, Deployer, EventStore, ForgeClient, ModelGateway, PullRequests, Repository,
+    Sandbox, SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimitKind,
     SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult, SandboxRuntimeConfig,
     SandboxRuntimeMode, SandboxSession, SpecWriter, Store, Workspace,
 };

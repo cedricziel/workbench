@@ -1686,6 +1686,7 @@ pub struct ModelReservation {
     pub month: NaiveDate,
     pub reserved_tokens: i64,
     pub used_tokens: i64,
+    pub inflight_tokens: i64,
     pub overrun_tokens: i64,
     pub remaining_tokens: i64,
     pub released_at: Option<DateTime<Utc>>,

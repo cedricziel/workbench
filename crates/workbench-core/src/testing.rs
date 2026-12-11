@@ -1029,6 +1029,14 @@ impl Store for NoWakeupStore {
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool> {
         self.inner.record_model_usage(usage).await
     }
+
+    async fn reserve_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool> {
+        self.inner.reserve_model_tokens(attempt_id, tokens).await
+    }
+
+    async fn release_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool> {
+        self.inner.release_model_tokens(attempt_id, tokens).await
+    }
     async fn model_usage_totals(
         &self,
         org_id: crate::domain::OrgId,
@@ -1384,6 +1392,14 @@ impl Store for InsertFailingStore {
 
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool> {
         self.inner.record_model_usage(usage).await
+    }
+
+    async fn reserve_model_tokens(&self, _: AttemptId, _: i64) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn release_model_tokens(&self, _: AttemptId, _: i64) -> Result<bool> {
+        Ok(false)
     }
     async fn model_usage_totals(
         &self,

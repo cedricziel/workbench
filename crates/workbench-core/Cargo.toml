@@ -12,6 +12,7 @@ test-support = ["dep:testcontainers"]
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
 hmac.workspace = true
 include_dir.workspace = true

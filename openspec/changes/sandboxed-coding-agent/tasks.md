@@ -17,8 +17,8 @@ Each numbered group is one reviewable PR targeting fewer than 500 changed lines.
 
 ## 3. PR 3 — Metered model gateway
 
-- [ ] 3.1 Add the model-gateway port and short-lived attempt credential verifier; verify tests cover valid scope, expiration, revocation, project mismatch, and org mismatch.
-- [ ] 3.2 Implement a gateway adapter that forwards to one configured OpenAI-compatible upstream, enforces attempt reservations, records provider-reported usage, and sanitizes errors; verify adapter tests use a fake upstream for success, failure, missing usage, and budget exhaustion.
+- [x] 3.1 Add the model-gateway port and short-lived attempt credential verifier; verify tests cover valid scope, expiration, revocation, project mismatch, and org mismatch.
+- [x] 3.2 Implement a gateway adapter that forwards to one configured OpenAI-compatible upstream, enforces attempt reservations, records provider-reported usage, and sanitizes errors; verify adapter tests use a fake upstream for success, failure, missing usage, and budget exhaustion.
 - [ ] 3.3 Add the gateway HTTP route and startup validation for provider, model, base URL, credential, and budgets; verify HTTP tests prove credentials and request content are not returned or logged.
 - [ ] 3.4 Document gateway configuration and explain that no provider or model default exists; verify the documented enabled-mode configuration matches startup validation.
 
