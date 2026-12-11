@@ -82,15 +82,14 @@ pub use domain::{
     GateCheckpoint, GateSetting, GeneratedProject, GenerationRequest, ImplementationSignal, Invite,
     Job, JobId, LeaseClaim, LogLine, Manifest, Membership, MessageStatus, ModelReservation,
     ModelUsage, NewPullRequest, NewThreadMessage, OciDigest, OciImageDescriptor, Org, OrgWithRole,
-    Origin, Overview, Persona,
-    PersonaContent, PersonaId, PersonaVersion, Priority, Project, ProjectId, ProjectOverview,
-    ProjectWorkflowGatePatch, ProjectWorkflowOverrides, PublishedWorkspace, PullRequest,
-    ReconciliationConflict, RepoDiff, RepositoryOrigin, Role, RosterEntry, SnapshotDigest,
-    SpecSignal, Stage, StageCount, StagePatch, Thread, ThreadDetail, ThreadId, ThreadMessage,
-    ToolDefinition, UserStory, UserStoryId, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
-    WorkItemPatch, WorkerId, WorkerIdentity, WorkerRecord, WorkerToken, WorkflowGate,
-    WorkflowPolicy, WorkflowPolicyPatch, WorkflowSettings, AGENT_RESULT_CONTRACT, DEFAULT_BRANCH,
-    MAX_SLUG_LEN,
+    Origin, Overview, Persona, PersonaContent, PersonaId, PersonaVersion, Priority, Project,
+    ProjectId, ProjectOverview, ProjectWorkflowGatePatch, ProjectWorkflowOverrides,
+    PublishedWorkspace, PullRequest, ReconciliationConflict, RepoDiff, RepositoryOrigin, Role,
+    RosterEntry, SnapshotDigest, SpecSignal, Stage, StageCount, StagePatch, Thread, ThreadDetail,
+    ThreadId, ThreadMessage, ToolDefinition, UserStory, UserStoryId, WorkItem, WorkItemDetail,
+    WorkItemId, WorkItemInput, WorkItemPatch, WorkerId, WorkerIdentity, WorkerRecord, WorkerToken,
+    WorkflowGate, WorkflowPolicy, WorkflowPolicyPatch, WorkflowSettings, AGENT_RESULT_CONTRACT,
+    DEFAULT_BRANCH, MAX_SLUG_LEN,
 };
 pub use domain::{JobContent, UserStoryContent};
 pub use error::{DecisionBulkFailure, Error, Result};
