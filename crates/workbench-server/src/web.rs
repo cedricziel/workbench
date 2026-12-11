@@ -1376,6 +1376,8 @@ async fn archive_job(
 struct AnswerDecisionRequest {
     answer: String,
     #[serde(default)]
+    action: Option<workbench_core::domain::DecisionAnswerAction>,
+    #[serde(default)]
     work_items: Vec<workbench_core::domain::DecisionWorkItemDraft>,
 }
 
@@ -1449,6 +1451,7 @@ async fn answer_decision(
             &actor.subject,
             decision_id,
             &request.answer,
+            request.action,
             &request.work_items,
         )
         .await?;

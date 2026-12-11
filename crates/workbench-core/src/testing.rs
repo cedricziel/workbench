@@ -707,6 +707,8 @@ impl Deployer for FakeDeployer {
 pub struct NoWakeupStore {
     pub inner: Arc<dyn Store>,
     pub answer_after_open: Option<String>,
+    pub decision_kind_calls: Option<Arc<AtomicUsize>>,
+    pub decision_answer_calls: Option<Arc<AtomicUsize>>,
 }
 
 #[async_trait]
@@ -968,6 +970,9 @@ impl Store for NoWakeupStore {
         command: &crate::domain::DecisionAnswerCommand,
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::store::DecisionAnswerResult> {
+        if let Some(calls) = &self.decision_answer_calls {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner
             .answer_decision(org_id, subject, decision_id, command, at)
             .await
@@ -993,6 +998,17 @@ impl Store for NoWakeupStore {
         self.inner
             .decision_history(org_id, subject, decision_id)
             .await
+    }
+    async fn decision_kind(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+        decision_id: uuid::Uuid,
+    ) -> Result<String> {
+        if let Some(calls) = &self.decision_kind_calls {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.decision_kind(org_id, subject, decision_id).await
     }
     async fn insert_attempt_with_revision(
         &self,
@@ -1314,6 +1330,14 @@ impl Store for InsertFailingStore {
         self.inner
             .decision_history(org_id, subject, decision_id)
             .await
+    }
+    async fn decision_kind(
+        &self,
+        org_id: uuid::Uuid,
+        subject: &str,
+        decision_id: uuid::Uuid,
+    ) -> Result<String> {
+        self.inner.decision_kind(org_id, subject, decision_id).await
     }
     async fn insert_attempt_with_revision(
         &self,

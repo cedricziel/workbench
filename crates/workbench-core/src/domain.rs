@@ -1011,7 +1011,6 @@ pub enum DecisionKind {
     WordingDrift,
     DefaultApplied,
     SpecMismatch,
-    SpecConflict,
 }
 
 impl DecisionKind {
@@ -1021,8 +1020,17 @@ impl DecisionKind {
             Self::WordingDrift => "wording-drift",
             Self::DefaultApplied => "default-applied",
             Self::SpecMismatch => "spec-mismatch",
-            Self::SpecConflict => "spec-conflict",
         }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "direction" => Self::Direction,
+            "wording-drift" => Self::WordingDrift,
+            "default-applied" => Self::DefaultApplied,
+            "spec-mismatch" => Self::SpecMismatch,
+            _ => return None,
+        })
     }
 }
 
@@ -1150,12 +1158,6 @@ impl AgentResult {
                 ));
                 continue;
             }
-            if decision.kind == DecisionKind::SpecConflict {
-                errors.push(format!(
-                    "decisions[{index}]: spec conflicts must come from reconciliation"
-                ));
-                continue;
-            }
             if let Err(error) = validate_agent_entry(AgentEntryValidation {
                 kind: decision.kind,
                 question: &decision.question,
@@ -1240,9 +1242,7 @@ fn validate_agent_entry(entry: AgentEntryValidation<'_>) -> crate::Result<()> {
     let valid_kind_fields = match kind {
         DecisionKind::Direction => !options.is_empty(),
         DecisionKind::DefaultApplied => default_applied.is_some(),
-        DecisionKind::WordingDrift | DecisionKind::SpecMismatch | DecisionKind::SpecConflict => {
-            true
-        }
+        DecisionKind::WordingDrift | DecisionKind::SpecMismatch => true,
     };
     if question.trim().is_empty()
         || question.len() > MAX_DECISION_QUESTION_LENGTH
@@ -2925,6 +2925,16 @@ mod tenancy_domain_tests {
     }
 
     #[test]
+    fn decision_kind_parses_only_supported_kinds() {
+        assert_eq!(
+            DecisionKind::parse("direction"),
+            Some(DecisionKind::Direction)
+        );
+        assert_eq!(DecisionKind::parse("spec-conflict"), None,);
+        assert_eq!(DecisionKind::parse("unknown"), None);
+    }
+
+    #[test]
     fn agent_result_validation_enforces_kind_fields_and_unique_options() {
         let valid_evidence = r#"[{"source":"request","detail":"The request names two routes."}]"#;
         for decisions in [
@@ -2936,9 +2946,6 @@ mod tenancy_domain_tests {
             ),
             format!(
                 r#"[{{"kind":"wording-drift","question":"Choose","evidence":{valid_evidence},"options":[{{"value":"a","label":"A"}},{{"value":" a ","label":"Duplicate"}}],"blocking":"blocks-work","audience":"member"}}]"#
-            ),
-            format!(
-                r#"[{{"kind":"spec-conflict","question":"Choose","evidence":{valid_evidence},"options":[],"blocking":"blocks-work","audience":"member"}}]"#
             ),
             format!(
                 r#"[{{"kind":"direction","question":"{}","evidence":{valid_evidence},"options":[{{"value":"a","label":"A"}}],"blocking":"blocks-work","audience":"member"}}]"#,

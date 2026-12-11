@@ -1577,6 +1577,10 @@ async fn openapi_describes_every_registered_operation() {
         "#/components/schemas/AnswerDecision"
     );
     assert_eq!(
+        api::component_schema("AnswerDecision").unwrap()["properties"]["action"]["enum"],
+        json!(["spec_change", "code_fix", "none", null])
+    );
+    assert_eq!(
         document["paths"]["/api/orgs/{org_id}/decision-answers"]["post"]["requestBody"]["content"]
             ["application/json"]["schema"]["$ref"],
         "#/components/schemas/AnswerDecisions"
@@ -2237,6 +2241,56 @@ async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
             StatusCode::NOT_FOUND
         );
     }
+}
+
+#[tokio::test]
+async fn decision_answer_http_accepts_none_and_rejects_submitted_clarification() {
+    let (server, _dir, db) = test_server().await;
+    let router = server.router();
+    let org_id = Uuid::parse_str(&default_org_id(&router).await).unwrap();
+    let project = create_project(&router, "Decision answer actions").await;
+    let project_id = Uuid::parse_str(project["id"].as_str().unwrap()).unwrap();
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    let no_action_id =
+        add_decision(&server, &store, project_id, "wording-drift", "http-none").await;
+
+    let none = call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/decisions/{no_action_id}/answer"),
+        Some(json!({"answer":"No change needed", "action":"none"})),
+    )
+    .await;
+    assert_eq!(none.status(), StatusCode::OK);
+    let none = json(none).await;
+    assert_eq!(none["action"], "none");
+    assert_eq!(none["produced"], json!([{"type":"no_action"}]));
+
+    let clarification_id = add_decision(
+        &server,
+        &store,
+        project_id,
+        "wording-drift",
+        "http-clarification",
+    )
+    .await;
+    let rejected = call(
+        &router,
+        Method::POST,
+        &format!("/api/orgs/{org_id}/decisions/{clarification_id}/answer"),
+        Some(json!({"answer":"Clarify this", "action":"clarification"})),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let (_, history) = api_json(
+        &router,
+        Method::GET,
+        &format!("/api/orgs/{org_id}/decisions/{clarification_id}/history"),
+        None,
+    )
+    .await;
+    assert_eq!(history["decision"]["answer_state"], "open");
+    assert!(history["events"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
