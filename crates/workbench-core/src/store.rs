@@ -5737,13 +5737,13 @@ mod tests {
         }
 
         let (claimed, lease) = store
-            .lease_next_attempt(worker, 90, 3)
+            .lease_next_attempt(worker, 90, 1)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(claimed.id, available.id);
         assert!(store
-            .lease_next_attempt(worker, 90, 3)
+            .lease_next_attempt(worker, 90, 1)
             .await
             .unwrap()
             .is_none());
@@ -5768,19 +5768,46 @@ mod tests {
             .await
             .unwrap());
         let (next, next_lease) = store
-            .lease_next_attempt(worker, 90, 3)
+            .lease_next_attempt(worker, 90, 1)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(next.id, available_second.id);
         assert_eq!(next_lease.attempt_id, available_second.id);
         assert!(store
-            .lease_next_attempt(worker, 90, 3)
+            .lease_next_attempt(worker, 90, 1)
             .await
             .unwrap()
             .is_none());
         assert_eq!(
             store.get_attempt(second.id).await.unwrap().unwrap().stage,
+            Stage::Queued
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_attempt_with_non_worker_resume_stage_preserves_project_fifo() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "worker-fifo-resume").await;
+        let project = new_project("lease-fifo-resume-stage");
+        store.insert_project(project.clone()).await.unwrap();
+        let mut earlier = Attempt::new(&project, "earlier deploying checkpoint");
+        earlier.gate_checkpoint = Some(crate::domain::GateCheckpoint {
+            resume_stage: Stage::Deploying,
+            deployment: None,
+            spec_snapshot: None,
+        });
+        let later = Attempt::new(&project, "later queued attempt");
+        store.insert_attempt(earlier.clone()).await.unwrap();
+        store.insert_attempt(later.clone()).await.unwrap();
+
+        assert!(store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.get_attempt(later.id).await.unwrap().unwrap().stage,
             Stage::Queued
         );
     }
