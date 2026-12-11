@@ -2,7 +2,8 @@ use async_trait::async_trait;
 use std::path::{Component, Path, PathBuf};
 use workbench_core::util::{copy_dir, copy_dir_excluding};
 use workbench_core::{
-    Artifact, AttemptId, Builder, Deployer, Deployment, Error, GeneratedProject, Project, Result,
+    AppSpec, Artifact, AttemptId, Builder, Deployer, Deployment, Error, GeneratedProject, Project,
+    Result,
 };
 
 /// Copies the generated project into a clean artifact tree and validates the
@@ -36,7 +37,7 @@ impl Builder for StaticBuilder {
         "static"
     }
 
-    async fn build(&self, project: &GeneratedProject) -> Result<Artifact> {
+    async fn build(&self, project: &GeneratedProject, app_spec: &AppSpec) -> Result<Artifact> {
         let entry = safe_join(&project.dir, &project.manifest.entry).ok_or_else(|| {
             Error::Build(format!("invalid entry path: {}", project.manifest.entry))
         })?;
@@ -67,7 +68,7 @@ impl Builder for StaticBuilder {
                     "sha256:{}",
                     workbench_core::sha256_hex(&tokio::fs::read(entry).await?)
                 ))?,
-                app_spec: project.app_spec.clone(),
+                app_spec: app_spec.clone(),
             },
         })
     }
@@ -208,7 +209,6 @@ mod tests {
             dir: dir.to_path_buf(),
             manifest: manifest(),
             result: workbench_core::AgentResult::empty(),
-            app_spec: workbench_core::AppSpec::default(),
         }
     }
 
@@ -243,7 +243,7 @@ mod tests {
             .unwrap();
 
         let err = StaticBuilder::new(dir.path().join("builds"))
-            .build(&project)
+            .build(&project, &workbench_core::AppSpec::default())
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Build(_)));
@@ -264,7 +264,10 @@ mod tests {
             .unwrap();
 
         let artifact = StaticBuilder::new(dir.path().join("builds"))
-            .build(&generated(&attempt_dir))
+            .build(
+                &generated(&attempt_dir),
+                &workbench_core::AppSpec::default(),
+            )
             .await
             .unwrap();
         assert_eq!(artifact.dir, dir.path().join("builds").join("attempt-1"));
@@ -397,7 +400,10 @@ mod tests {
         let builds = dir.path().join("builds");
 
         let err = StaticBuilder::new(&builds)
-            .build(&generated(&attempt_dir))
+            .build(
+                &generated(&attempt_dir),
+                &workbench_core::AppSpec::default(),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -425,7 +431,10 @@ mod tests {
         std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o000)).unwrap();
 
         let built = StaticBuilder::new(dir.path().join("builds"))
-            .build(&generated(&attempt_dir))
+            .build(
+                &generated(&attempt_dir),
+                &workbench_core::AppSpec::default(),
+            )
             .await;
         std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(0o755)).unwrap();
 

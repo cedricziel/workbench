@@ -1702,7 +1702,6 @@ pub struct GeneratedProject {
     pub dir: PathBuf,
     pub manifest: Manifest,
     pub result: AgentResult,
-    pub app_spec: AppSpec,
 }
 
 /// Output of the build stage: the immutable tree that gets deployed.

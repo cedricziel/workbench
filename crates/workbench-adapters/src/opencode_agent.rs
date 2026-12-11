@@ -503,7 +503,6 @@ fn install_output(
         dir: dir.to_path_buf(),
         manifest,
         result: index.agent_result,
-        app_spec: workbench_core::AppSpec::default(),
     })
 }
 

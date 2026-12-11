@@ -444,7 +444,6 @@ struct AgentState {
 
 pub struct FakeAgent {
     state: Mutex<AgentState>,
-    app_spec_source: Mutex<String>,
     fail: AtomicBool,
     delete_spec: AtomicBool,
     omit_manifest: AtomicBool,
@@ -457,9 +456,6 @@ impl FakeAgent {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(AgentState::default()),
-            app_spec_source: Mutex::new(
-                "version = 1\nkind = \"static\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n".into(),
-            ),
             fail: AtomicBool::new(false),
             delete_spec: AtomicBool::new(false),
             omit_manifest: AtomicBool::new(false),
@@ -528,13 +524,6 @@ impl FakeAgent {
 
     pub fn omit_manifest(&self) {
         self.omit_manifest.store(true, Ordering::SeqCst);
-    }
-
-    pub fn set_app_spec_source(&self, source: impl Into<String>) {
-        *self
-            .app_spec_source
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = source.into();
     }
 
     pub fn calls(&self) -> usize {
@@ -624,17 +613,15 @@ impl Agent for FakeAgent {
             )
             .await?;
         }
-        let app_spec_source = self
-            .app_spec_source
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
-        tokio::fs::write(dir.join("workbench.app.toml"), app_spec_source).await?;
+        tokio::fs::write(
+            dir.join("workbench.app.toml"),
+            "version = 1\nkind = \"static\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
+        )
+        .await?;
         Ok(GeneratedProject {
             dir: dir.to_path_buf(),
             result,
             manifest,
-            app_spec: crate::AppSpec::default(),
         })
     }
 }
@@ -719,7 +706,11 @@ impl Builder for FakeBuilder {
         "fake"
     }
 
-    async fn build(&self, project: &GeneratedProject) -> Result<Artifact> {
+    async fn build(
+        &self,
+        project: &GeneratedProject,
+        app_spec: &crate::AppSpec,
+    ) -> Result<Artifact> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail.load(Ordering::SeqCst) {
             return Err(Error::Build("build rejected".into()));
@@ -727,7 +718,7 @@ impl Builder for FakeBuilder {
         let image = crate::OciImageDescriptor {
             repository: "fake/workbench".into(),
             digest: crate::OciDigest::parse(format!("sha256:{}", "a".repeat(64)))?,
-            app_spec: project.app_spec.clone(),
+            app_spec: app_spec.clone(),
         };
         self.images
             .lock()
