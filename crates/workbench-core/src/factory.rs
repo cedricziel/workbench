@@ -958,6 +958,7 @@ impl Factory {
             work_items,
             discovery_references: Vec::new(),
             discovery_operations,
+            actor_context: None,
         };
         let result = self
             .store

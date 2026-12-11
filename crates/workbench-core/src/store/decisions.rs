@@ -784,7 +784,7 @@ impl PostgresStore {
             if state == "answered" {
                 let existing = sqlx::query(
                     "SELECT id, org_id, project_id, decision_id, subject, answer,
-                            action, normalized_input, produced, created_at
+                            action, normalized_input, produced, actor_context, created_at
                      FROM decision_answer_events WHERE decision_id=$1 AND subject=$2
                      ORDER BY seq LIMIT 1",
                 )
@@ -798,6 +798,7 @@ impl PostgresStore {
                     if event.answer == command.answer
                         && event.action == command.action
                         && event.normalized_input == command.normalized_input
+                        && event.actor_context == command.actor_context
                         && answer_outputs_match(&mut tx, &event, command).await?
                     {
                         event.supersedes =
@@ -1218,7 +1219,7 @@ impl PostgresStore {
         };
         let rows = sqlx::query(
             "SELECT id, org_id, project_id, decision_id, subject, answer,
-                    action, normalized_input, produced, created_at
+                    action, normalized_input, produced, actor_context, created_at
              FROM decision_answer_events WHERE org_id=$1 AND decision_id=$2 ORDER BY seq",
         )
         .bind(org_id)
@@ -1267,14 +1268,17 @@ fn decision_gate_from_row(row: &sqlx::postgres::PgRow) -> Result<Option<Decision
 fn validate_draft(draft: &DecisionDraft) -> Result<()> {
     if !matches!(
         draft.kind.as_str(),
-        "direction" | "wording-drift" | "default-applied" | "spec-mismatch" | "spec-conflict"
+        "direction"
+            | "wording-drift"
+            | "default-applied"
+            | "spec-mismatch"
+            | "spec-conflict"
+            | "customer-question"
+            | "data-gap"
     ) {
         return Err(Error::InvalidRequest("unsupported decision kind".into()));
     }
-    if !matches!(
-        draft.audience.as_str(),
-        "member" | "end-customer" | "operator"
-    ) {
+    if !matches!(draft.audience.as_str(), "member" | "customer" | "operator") {
         return Err(Error::InvalidRequest(
             "unsupported decision audience".into(),
         ));
@@ -1657,10 +1661,10 @@ async fn append_answer(
     let row = sqlx::query(
         "INSERT INTO decision_answer_events
          (id, org_id, project_id, decision_id, subject, answer, action,
-          normalized_input, produced, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+          normalized_input, produced, actor_context, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
          RETURNING id, org_id, project_id, decision_id, subject, answer,
-                   action, normalized_input, produced, created_at",
+                   action, normalized_input, produced, actor_context, created_at",
     )
     .bind(event.event_id)
     .bind(event.org_id)
@@ -1671,6 +1675,7 @@ async fn append_answer(
     .bind(Json(event.command.action))
     .bind(Json(event.command.normalized_input.clone()))
     .bind(Json(event.produced))
+    .bind(event.command.actor_context.as_ref().map(Json))
     .fetch_one(&mut **tx)
     .await
     .map_err(super::constraint_err)?;
@@ -1689,7 +1694,7 @@ async fn latest_answer_reference(
     };
     let row = sqlx::query(
         "SELECT id, org_id, project_id, decision_id, subject, answer,
-                action, normalized_input, produced, created_at
+                action, normalized_input, produced, actor_context, created_at
          FROM decision_answer_events WHERE decision_id=$1 ORDER BY seq DESC LIMIT 1",
     )
     .bind(previous_decision_id)
@@ -1766,12 +1771,17 @@ fn map_event(row: &sqlx::postgres::PgRow) -> Result<DecisionAnswerEvent> {
                     .into(),
             )
         })?;
+    let actor_context = row
+        .try_get::<Option<Json<crate::domain::DecisionAnswerActorContext>>, _>("actor_context")
+        .map_err(db_err)?
+        .map(|value| value.0);
     Ok(DecisionAnswerEvent {
         id: row.try_get("id").map_err(db_err)?,
         org_id: row.try_get("org_id").map_err(db_err)?,
         project_id: row.try_get("project_id").map_err(db_err)?,
         decision_id: row.try_get("decision_id").map_err(db_err)?,
         subject: row.try_get("subject").map_err(db_err)?,
+        actor_context,
         answer: row.try_get("answer").map_err(db_err)?,
         action: action.0,
         normalized_input: normalized_input.0,
@@ -2427,6 +2437,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn customer_decision_values_are_canonical_and_validated() {
+        let fixture = fixture().await;
+        let mut customer = draft(&fixture, "scenario:customer-question");
+        customer.kind = "customer-question".into();
+        customer.audience = "customer".into();
+        validate_draft(&customer).unwrap();
+        let mut invalid_kind = customer.clone();
+        invalid_kind.kind = "not-a-kind".into();
+        assert!(matches!(
+            validate_draft(&invalid_kind),
+            Err(Error::InvalidRequest(_))
+        ));
+        let mut legacy_audience = customer;
+        legacy_audience.audience = "end-customer".into();
+        assert!(matches!(
+            validate_draft(&legacy_audience),
+            Err(Error::InvalidRequest(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn filing_deduplicates_and_answer_history_survives_reconnect() {
         let fixture = fixture().await;
         let affected = fixture
@@ -2475,13 +2506,18 @@ mod tests {
         assert_eq!(inbox_item.source_attempt_ids, vec![fixture.attempt]);
         assert_eq!(inbox_item.affected_work_item_ids, vec![affected.id]);
 
+        let mut answer = crate::domain::DecisionAnswerCommand::no_action("Label A");
+        answer.actor_context = Some(crate::domain::DecisionAnswerActorContext {
+            contact_id: Uuid::from_u128(42),
+            sheet_id: Uuid::from_u128(43),
+        });
         fixture
             .store
             .answer_decision(
                 fixture.org,
                 &fixture.subject,
                 first.decision.id,
-                &crate::domain::DecisionAnswerCommand::no_action("Label A"),
+                &answer,
                 Utc::now(),
             )
             .await
@@ -2493,6 +2529,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(history.decision.answer_state, "answered");
+        assert_eq!(
+            history.events[0].actor_context.as_ref().unwrap().contact_id,
+            Uuid::from_u128(42)
+        );
         assert_eq!(history.decision.evidence.len(), 1);
         assert!(history
             .decision
@@ -2882,8 +2922,8 @@ mod tests {
     #[tokio::test]
     async fn answer_rejects_empty_answers_and_non_member_or_answered_records() {
         let fixture = fixture().await;
-        let mut end_customer = draft(&fixture, "scenario:end-customer");
-        end_customer.audience = "end-customer".into();
+        let mut end_customer = draft(&fixture, "scenario:customer");
+        end_customer.audience = "customer".into();
         let end_customer = fixture.store.file_decision(&end_customer).await.unwrap();
         let mut operator = draft(&fixture, "scenario:operator");
         operator.audience = "operator".into();
@@ -3284,7 +3324,7 @@ mod tests {
             .unwrap();
         let inaccessible = Uuid::new_v4();
         let mut end_customer = draft(&fixture, "scenario:bulk-audience");
-        end_customer.audience = "end-customer".into();
+        end_customer.audience = "customer".into();
         let end_customer = fixture.store.file_decision(&end_customer).await.unwrap();
         let answered = fixture
             .store
@@ -3482,6 +3522,7 @@ mod tests {
                 id: foreign_job,
             }],
             discovery_operations: Vec::new(),
+            actor_context: None,
         };
         let error = fixture
             .store
@@ -3581,6 +3622,7 @@ mod tests {
                 work_items: Vec::new(),
                 discovery_references: vec![reference],
                 discovery_operations: Vec::new(),
+                actor_context: None,
             };
             let error = fixture
                 .store
@@ -3633,6 +3675,7 @@ mod tests {
                 id: persona_id,
             }],
             discovery_operations: Vec::new(),
+            actor_context: None,
         };
 
         let error = fixture
