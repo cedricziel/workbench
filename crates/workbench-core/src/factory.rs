@@ -3570,6 +3570,7 @@ impl Factory {
                 )
                 .await?;
             validate_generated_project(&generated, &worktree)?;
+            let app_spec = crate::AppSpec::read_from(&worktree)?;
             attempt.agent_result = Some(generated.result.clone());
             self.persist_attempt(attempt).await?;
             for error in self
@@ -3588,11 +3589,12 @@ impl Factory {
                 self.public.repository_name(&project.repository_url)
             ));
             self.persist_attempt(attempt).await?;
-            Ok::<_, Error>(generated)
+            Ok::<_, Error>((generated, app_spec))
         }
         .instrument(tracing::info_span!("generating"))
         .await?;
 
+        let (generated, app_spec) = generated;
         let artifact = async {
             self.transition(
                 attempt,
@@ -3600,7 +3602,7 @@ impl Factory {
                 format!("building with `{}`", self.builder.name()),
             )
             .await?;
-            self.builder.build(&generated).await
+            self.builder.build(&generated, &app_spec).await
         }
         .instrument(tracing::info_span!("building"))
         .await?;
@@ -5618,6 +5620,9 @@ mod tests {
     async fn attempt_checkout_scope_and_repository_publication_remain_factory_owned() {
         let h = harness().await;
         let project = h.create_project(Some("notes")).await.unwrap();
+        h.agent.set_app_spec_source(
+            "version = 1\nkind = \"web\"\nport = 3000\n\n[health_check]\nkind = \"http\"\npath = \"/ready\"\n\n[resources.limits]\ncpu_millis = 2000\n",
+        );
         let queued = h
             .factory
             .submit_attempt(project.id, "add a page")
@@ -5637,6 +5642,13 @@ mod tests {
         assert_eq!(h.agent.commits_at_generate(), [1]);
         assert_eq!(h.repository.commits(), 2);
         assert_eq!(h.builder.calls(), 1);
+        let image = h.builder.images().pop().unwrap();
+        assert_eq!(image.digest.as_str(), format!("sha256:{}", "a".repeat(64)));
+        assert_eq!(image.app_spec.kind, crate::RuntimeKind::Web);
+        assert_eq!(image.app_spec.port, 3000);
+        assert_eq!(image.app_spec.health_check.path.as_deref(), Some("/ready"));
+        assert_eq!(image.app_spec.resources.limits.cpu_millis, 2_000);
+        assert_eq!(h.deployer.images(), [image]);
     }
 
     #[tokio::test]

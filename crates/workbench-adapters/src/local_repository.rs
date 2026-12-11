@@ -466,7 +466,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let artifact = StaticBuilder::new(&builds).build(&generated).await.unwrap();
+        let artifact = StaticBuilder::new(&builds)
+            .build(&generated, &workbench_core::AppSpec::default())
+            .await
+            .unwrap();
         let deployment = LocalDeployer::new(&deployments)
             .stage(&artifact, &project, attempt)
             .await
@@ -489,7 +492,8 @@ mod tests {
             vec![
                 "README.md".to_string(),
                 "app.json".to_string(),
-                "index.html".to_string()
+                "index.html".to_string(),
+                "workbench.app.toml".to_string()
             ]
         );
         assert!(!tracked.iter().any(|path| path.starts_with("builds")));

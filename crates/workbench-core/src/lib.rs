@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod api;
+pub mod app_spec;
 pub mod auth;
 pub mod config;
 pub mod customer;
@@ -31,6 +32,10 @@ pub use agents::{
     Trigger, TriggerPatch, AGENT_TOOLS, DEFAULT_MAX_TURNS, MAX_AGENT_PROMPT_LEN,
     MAX_DESCRIPTION_LEN, MAX_NAME_LEN, MAX_REPOSITORY_PATTERNS, MAX_REPOSITORY_PATTERN_LEN,
     MAX_SKILLS_PER_AGENT, MAX_SKILL_BODY_LEN, MAX_TRIGGER_PROMPT_LEN, MAX_TURNS, PLACEHOLDERS,
+};
+pub use app_spec::{
+    AppSpec, EnvValueType, EnvVar, HealthCheck, HealthCheckKind, ResourceBounds, ResourceLimits,
+    ResourceRequests, RuntimeKind,
 };
 pub use auth::{
     cookie_value, hash_session_token, random_session_token, sanitize_return_to, AuthProvider,
@@ -76,7 +81,8 @@ pub use domain::{
     Deployment, DiscoveryRevision, DiscoveryRevisionId, DiscoveryWorkingSet, EffectiveGateSetting,
     GateCheckpoint, GateSetting, GeneratedProject, GenerationRequest, ImplementationSignal, Invite,
     Job, JobId, LeaseClaim, LogLine, Manifest, Membership, MessageStatus, ModelReservation,
-    ModelUsage, NewPullRequest, NewThreadMessage, Org, OrgWithRole, Origin, Overview, Persona,
+    ModelUsage, NewPullRequest, NewThreadMessage, OciDigest, OciImageDescriptor, Org, OrgWithRole,
+    Origin, Overview, Persona,
     PersonaContent, PersonaId, PersonaVersion, Priority, Project, ProjectId, ProjectOverview,
     ProjectWorkflowGatePatch, ProjectWorkflowOverrides, PublishedWorkspace, PullRequest,
     ReconciliationConflict, RepoDiff, RepositoryOrigin, Role, RosterEntry, SnapshotDigest,

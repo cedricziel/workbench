@@ -1,3 +1,4 @@
+use crate::app_spec::AppSpec;
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -1772,7 +1773,59 @@ pub struct GeneratedProject {
 #[derive(Debug, Clone)]
 pub struct Artifact {
     pub dir: PathBuf,
-    pub manifest: Manifest,
+    pub image: OciImageDescriptor,
+}
+
+/// A validated content digest for an OCI image manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct OciDigest(String);
+
+impl OciDigest {
+    /// Parses a sha256 digest with exactly 64 hexadecimal characters.
+    pub fn parse(value: impl Into<String>) -> crate::Result<Self> {
+        let value = value.into();
+        let hex = value
+            .strip_prefix("sha256:")
+            .ok_or_else(|| crate::Error::InvalidRequest("OCI digest must use sha256".into()))?;
+        if hex.len() != 64
+            || !hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(crate::Error::InvalidRequest(
+                "OCI digest must contain 64 lowercase hexadecimal characters".into(),
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    /// Returns the canonical `sha256:<hex>` representation.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for OciDigest {
+    type Error = crate::Error;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<OciDigest> for String {
+    fn from(value: OciDigest) -> Self {
+        value.0
+    }
+}
+
+/// Image identity and validated runtime contract returned by a builder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OciImageDescriptor {
+    pub repository: String,
+    pub digest: OciDigest,
+    pub app_spec: AppSpec,
 }
 
 /// Where an artifact ended up.
@@ -2709,6 +2762,19 @@ mod tests {
         let slug = slugify(&format!("{} b", "a".repeat(47)));
         assert_eq!(slug, format!("{}-b", "a".repeat(47)));
         assert_eq!(slug.len(), 49);
+    }
+
+    #[test]
+    fn oci_digest_requires_lowercase_sha256() {
+        let hex = "a".repeat(64);
+        let digest = OciDigest::parse(format!("sha256:{hex}")).unwrap();
+        assert_eq!(digest.as_str(), format!("sha256:{hex}"));
+        assert!(OciDigest::parse(format!("sha256:{}", "A".repeat(64))).is_err());
+        assert!(OciDigest::parse("sha512:abcd").is_err());
+        assert!(OciDigest::parse(format!("sha256:{}", "z".repeat(64))).is_err());
+        assert!(
+            serde_json::from_str::<OciDigest>(&format!("\"sha256:{}\"", "A".repeat(64))).is_err()
+        );
     }
 
     #[test]
