@@ -3,11 +3,11 @@ use crate::domain::{
     Actor, ApiToken, Approval, Artifact, Attempt, AttemptId, Board, BoardStage, BoardStageId,
     ChatDelta, ChatMessage, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId,
     Counts, CreatedApiToken, CreatedInvite, Deployment, DiscoveryRevision, DiscoveryWorkingSet,
-    GeneratedProject, GenerationRequest, Invite, Job, JobContent, JobId, Membership,
-    NewPullRequest, NewThreadMessage, Org, OrgId, Overview, Persona, PersonaContent, PersonaId,
-    PersonaVersion, Project, ProjectId, PullRequest, RepoDiff, Role, RosterEntry, Thread,
-    ThreadDetail, ThreadId, ToolDefinition, UserStory, UserStoryContent, UserStoryId, WorkItem,
-    WorkItemDetail, WorkItemId,
+    GeneratedProject, GenerationRequest, ImplementationSignal, Invite, Job, JobContent, JobId,
+    Membership, NewPullRequest, NewThreadMessage, Org, OrgId, Overview, Persona, PersonaContent,
+    PersonaId, PersonaVersion, Project, ProjectId, PullRequest, ReconciliationConflict, RepoDiff,
+    Role, RosterEntry, SpecSignal, Thread, ThreadDetail, ThreadId, ToolDefinition, UserStory,
+    UserStoryContent, UserStoryId, WorkItem, WorkItemDetail, WorkItemId,
 };
 use crate::gateway::VerifiedScope;
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
@@ -21,6 +21,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+/// Compares specification facts with implementation facts.
+#[async_trait]
+pub trait Reconciler: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    async fn reconcile(
+        &self,
+        specification: &[SpecSignal],
+        implementation: &[ImplementationSignal],
+    ) -> Result<Vec<ReconciliationConflict>>;
+}
 
 #[async_trait]
 pub trait ModelGateway: Send + Sync {

@@ -48,9 +48,11 @@ Rejected alternative: store a second propagation queue and apply outputs later. 
 
 ### 4. Bound deterministic reconciliation and expose an optional agent port
 
-Define typed `SpecSignal` and `ImplementationSignal` inputs. The first deterministic rule reads explicit `workbench:required-file <relative-path>` markers from `SPEC.md` and checks each path against the generated file inventory. A missing required path is a conflict. The rule does not parse arbitrary prose or execute the application. File `spec-conflict` decisions with a subject key derived from project and signal identifiers; route them through `file_decisions` so repeated checks append evidence under the existing open-decision dedupe key.
+Define typed `SpecSignal` and `ImplementationSignal` inputs. The first deterministic rule reads explicit `workbench:required-file <relative-path>` markers from the rendered `SPEC.md` snapshot committed before generation and checks each normalized path against the generated file inventory. Marker parsing skips fenced code, accepts spaces or tabs after the keyword, and ignores trailing `#` comments. Paths must be relative file paths of at most 200 characters. Reject absolute paths, parent traversal, empty paths, and directory paths with a warning. A missing required file is a conflict. Symlinked files count as present. The rule does not parse arbitrary prose or execute the application. It evaluates required-file and generated-file signals; semantic signals remain unsupported unless an optional assessor handles them. File `spec-conflict` decisions with a subject key derived from project and signal identifiers; route them through `file_decisions` so repeated checks append evidence under the existing open-decision dedupe key.
 
-Add a `Reconciler` port in `workbench-core` that accepts the signals and returns structured conflicts. The deterministic adapter handles the required-file comparison. A future model adapter may assess ambiguous prose, but its result must use the same validated conflict type and filing path. With no model configured, unsupported comparisons produce no decision. Run reconciliation as an explicit `Factory` operation after a successful attempt has committed its specification and implementation. Reconciliation errors are reported as reconciliation errors and do not retroactively fail a deployed attempt.
+Add a `Reconciler` port in `workbench-core` that accepts the signals and returns structured conflicts. The deterministic adapter handles the required-file comparison. A future model adapter may assess ambiguous prose, but its result must use the same validated conflict type and filing path. With no model configured, unsupported comparisons produce no decision. Run reconciliation after `settle_attempt` and cap it at five seconds. This keeps reconciliation out of the attempt's main work while bounding the time a dispatch worker remains occupied. A timeout or reconciliation error is logged and does not change the successful attempt.
+
+Do not append identical evidence from the same attempt when it is already the latest evidence row. Do not update the decision timestamp when filing adds no evidence. If a member answers a `spec-conflict` with `none`, suppress future filing for that subject in the project because the member accepted the finding. Any other answer permits filing again when a later attempt still lacks the required file. Keep an open conflict open when a later attempt adds the file; resolving the decision remains a member action.
 
 Rejected alternatives: use `Agent::generate` to infer conflicts from the entire repository, or execute tests in an isolated sandbox. The first couples review to generation; the second depends on sandbox infrastructure outside this slice.
 
@@ -65,10 +67,10 @@ Add no `direction` handling to propagation and no attempt state changes. Verify 
 ## Risks / Trade-offs
 
 - **Typed actions increase answer payload size** → enforce existing size limits and validate each action before opening the store transaction.
-- **A schema comparison can report false conflicts** → only compare exact structured identifiers and values; require evidence and route every result through the existing dedupe key.
+- **A required-file check can report false conflicts** → compare normalized file paths, require evidence, and route each result through the existing dedupe key.
 - **Discovery batch reuse can widen the store refactor** → keep the extracted transaction helper private and test both existing batch calls and answer propagation.
 - **A correction can leave obsolete work visible** → link new outputs to superseded outputs and retain earlier events; let normal board actions resolve obsolete items.
-- **The deterministic reconciler has narrow coverage** → report which signal types it evaluated and leave unsupported semantic comparisons to the optional port.
+- **The deterministic reconciler has narrow coverage** → log which signal types it evaluated and leave unsupported semantic comparisons to the optional port.
 
 ## Migration Plan
 

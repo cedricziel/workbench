@@ -380,6 +380,34 @@ impl PostgresStore {
             if !project_exists {
                 return Err(Error::ProjectNotFound(draft.project_id));
             }
+            let suppressed = sqlx::query(
+                "SELECT wi.id, wi.project_id, wi.question, wi.decision_kind,
+                        wi.answer_state, wi.created_at, wi.updated_at
+                 FROM work_items wi
+                 WHERE wi.project_id=$1 AND wi.kind='decision'
+                   AND wi.decision_kind='spec-conflict'
+                   AND wi.decision_kind=$2 AND wi.dedupe_key=$3
+                   AND wi.answer_state='answered'
+                   AND EXISTS (
+                     SELECT 1 FROM decision_answer_events event
+                     WHERE event.project_id=wi.project_id AND event.decision_id=wi.id
+                       AND event.action='\"none\"'::jsonb
+                   )
+                 ORDER BY wi.answered_at DESC, wi.seq DESC LIMIT 1",
+            )
+            .bind(draft.project_id)
+            .bind(&draft.kind)
+            .bind(&draft.dedupe_key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if let Some(row) = suppressed {
+                results.push(FileDecisionResult {
+                    decision: map_decision(&row)?,
+                    created: false,
+                });
+                continue;
+            }
             let stage = sqlx::query(
                 "SELECT auto_start FROM board_stages WHERE id=$1 AND project_id=$2 FOR UPDATE",
             )
@@ -411,7 +439,7 @@ impl PostgresStore {
                       ORDER BY answered_at DESC, seq DESC LIMIT 1), now(), now())
             ON CONFLICT (project_id, decision_kind, dedupe_key)
                WHERE kind='decision' AND answer_state='open'
-             DO UPDATE SET updated_at=now()
+             DO UPDATE SET dedupe_key=EXCLUDED.dedupe_key
              RETURNING id, project_id, question, decision_kind, answer_state, created_at, updated_at,
                        (xmax=0) AS created",
             )
@@ -430,19 +458,45 @@ impl PostgresStore {
             .await
             .map_err(super::constraint_err)?
             .ok_or(Error::ProjectNotFound(draft.project_id))?;
-            let decision = map_decision(&row)?;
+            let mut decision = map_decision(&row)?;
             let created: bool = row.try_get("created").map_err(db_err)?;
-            sqlx::query(
-                "INSERT INTO decision_evidence (project_id, decision_id, attempt_id, evidence, created_at)
-             VALUES ($1, $2, $3, $4, now())",
+            let repeated_evidence: bool = sqlx::query_scalar(
+                "SELECT COALESCE((
+                   SELECT attempt_id=$2 AND evidence=$3
+                   FROM decision_evidence
+                   WHERE decision_id=$1
+                   ORDER BY seq DESC LIMIT 1
+                 ), false)",
             )
-            .bind(draft.project_id)
             .bind(decision.id)
             .bind(draft.attempt_id)
             .bind(Json(&draft.evidence))
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await
-            .map_err(super::constraint_err)?;
+            .map_err(db_err)?;
+            if !repeated_evidence {
+                sqlx::query(
+                    "INSERT INTO decision_evidence (project_id, decision_id, attempt_id, evidence, created_at)
+                 VALUES ($1, $2, $3, $4, now())",
+                )
+                .bind(draft.project_id)
+                .bind(decision.id)
+                .bind(draft.attempt_id)
+                .bind(Json(&draft.evidence))
+                .execute(&mut *tx)
+                .await
+                .map_err(super::constraint_err)?;
+                let updated_row = sqlx::query(
+                    "UPDATE work_items SET updated_at=now() WHERE id=$1
+                     RETURNING id, project_id, question, decision_kind, answer_state,
+                               created_at, updated_at",
+                )
+                .bind(decision.id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                decision = map_decision(&updated_row)?;
+            }
             for affected_id in &draft.affected_work_item_ids {
                 sqlx::query(
                     "INSERT INTO decision_affected_work_items (project_id, decision_id, affected_work_item_id)
@@ -1169,7 +1223,7 @@ fn decision_gate_from_row(row: &sqlx::postgres::PgRow) -> Result<Option<Decision
 fn validate_draft(draft: &DecisionDraft) -> Result<()> {
     if !matches!(
         draft.kind.as_str(),
-        "direction" | "wording-drift" | "default-applied" | "spec-mismatch"
+        "direction" | "wording-drift" | "default-applied" | "spec-mismatch" | "spec-conflict"
     ) {
         return Err(Error::InvalidRequest("unsupported decision kind".into()));
     }
@@ -1873,6 +1927,7 @@ mod tests {
                 crate::domain::GateCheckpoint {
                     resume_stage: crate::domain::Stage::Generating,
                     deployment: None,
+                    spec_snapshot: None,
                 },
             )
             .await
@@ -2012,6 +2067,7 @@ mod tests {
                         target: "/tmp/release".into(),
                         adapter: "fake".into(),
                     }),
+                    spec_snapshot: None,
                 },
             )
             .await
@@ -2081,6 +2137,7 @@ mod tests {
                 crate::domain::GateCheckpoint {
                     resume_stage: crate::domain::Stage::Generating,
                     deployment: None,
+                    spec_snapshot: None,
                 },
             )
             .await
@@ -2135,6 +2192,7 @@ mod tests {
                 crate::domain::GateCheckpoint {
                     resume_stage: crate::domain::Stage::Generating,
                     deployment: None,
+                    spec_snapshot: None,
                 },
             )
             .await
@@ -2192,6 +2250,7 @@ mod tests {
                 crate::domain::GateCheckpoint {
                     resume_stage: crate::domain::Stage::Building,
                     deployment: None,
+                    spec_snapshot: None,
                 },
             )
             .await
@@ -2247,6 +2306,7 @@ mod tests {
                 crate::domain::GateCheckpoint {
                     resume_stage: crate::domain::Stage::Generating,
                     deployment: None,
+                    spec_snapshot: None,
                 },
             )
             .await
@@ -2331,7 +2391,7 @@ mod tests {
                 .fetch_one(&fixture.store.pool)
                 .await
                 .unwrap();
-        assert_eq!(evidence_count, 2);
+        assert_eq!(evidence_count, 1);
         let inbox = fixture
             .store
             .decision_inbox(fixture.org, &fixture.subject, false)
@@ -2359,7 +2419,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(history.decision.answer_state, "answered");
-        assert_eq!(history.decision.evidence.len(), 2);
+        assert_eq!(history.decision.evidence.len(), 1);
         assert!(history
             .decision
             .evidence

@@ -12,10 +12,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use workbench_adapters::{
-    write_askpass_script, CargoChecker, ForgejoClient, ForgejoPullRequests, ForgejoRepository,
-    ForgejoWebhook, GitWorkspace, GithubClient, GithubWebhook, LocalDeployer, LocalRepository,
-    ModelSpecWriter, OidcProvider, OpenAiChatModel, StaticBuilder, TemplateAgent,
-    TemplateSpecWriter, DEFAULT_CHECK_TIMEOUT,
+    write_askpass_script, CargoChecker, DeterministicReconciler, ForgejoClient,
+    ForgejoPullRequests, ForgejoRepository, ForgejoWebhook, GitWorkspace, GithubClient,
+    GithubWebhook, LocalDeployer, LocalRepository, ModelSpecWriter, OidcProvider, OpenAiChatModel,
+    StaticBuilder, TemplateAgent, TemplateSpecWriter, DEFAULT_CHECK_TIMEOUT,
 };
 use workbench_core::{
     Actor, AgentRunner, AuthService, BoardStore, ChatModel, Config, ConversationStore, EventStore,
@@ -186,6 +186,7 @@ impl Server {
             pull_requests,
             paths,
         )
+        .with_reconciler(Arc::new(DeterministicReconciler))
         .with_events(event_store, runner);
         factory.set_public_view(PublicView::new(config.forgejo()));
         factory.set_concurrency(config.concurrency());

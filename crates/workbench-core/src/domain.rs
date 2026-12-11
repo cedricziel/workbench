@@ -1194,6 +1194,7 @@ pub enum DecisionKind {
     WordingDrift,
     DefaultApplied,
     SpecMismatch,
+    SpecConflict,
 }
 
 impl DecisionKind {
@@ -1203,6 +1204,7 @@ impl DecisionKind {
             Self::WordingDrift => "wording-drift",
             Self::DefaultApplied => "default-applied",
             Self::SpecMismatch => "spec-mismatch",
+            Self::SpecConflict => "spec-conflict",
         }
     }
 
@@ -1212,6 +1214,7 @@ impl DecisionKind {
             "wording-drift" => Self::WordingDrift,
             "default-applied" => Self::DefaultApplied,
             "spec-mismatch" => Self::SpecMismatch,
+            "spec-conflict" => Self::SpecConflict,
             _ => return None,
         })
     }
@@ -1242,6 +1245,28 @@ pub struct DecisionEvidence {
     pub detail: String,
     #[serde(default)]
     pub location: Option<String>,
+}
+
+/// A specification fact available to deterministic reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpecSignal {
+    RequiredFile { path: String },
+    Semantic { id: String, statement: String },
+}
+
+/// An implementation fact available to deterministic reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImplementationSignal {
+    File { path: String },
+    Semantic { id: String, statement: String },
+}
+
+/// A deterministic disagreement with enough provenance to file a decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciliationConflict {
+    pub subject: String,
+    pub question: String,
+    pub evidence: Vec<DecisionEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1335,6 +1360,12 @@ impl AgentResult {
     pub fn validation_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
         for (index, decision) in self.decisions.iter().enumerate() {
+            if decision.kind == DecisionKind::SpecConflict {
+                errors.push(format!(
+                    "decisions[{index}]: spec conflicts must be produced by reconciliation"
+                ));
+                continue;
+            }
             if decision.kind == DecisionKind::SpecMismatch {
                 errors.push(format!(
                     "decisions[{index}]: spec mismatches must use the spec_mismatches array"
@@ -1425,7 +1456,9 @@ fn validate_agent_entry(entry: AgentEntryValidation<'_>) -> crate::Result<()> {
     let valid_kind_fields = match kind {
         DecisionKind::Direction => !options.is_empty(),
         DecisionKind::DefaultApplied => default_applied.is_some(),
-        DecisionKind::WordingDrift | DecisionKind::SpecMismatch => true,
+        DecisionKind::WordingDrift | DecisionKind::SpecMismatch | DecisionKind::SpecConflict => {
+            true
+        }
     };
     if question.trim().is_empty()
         || question.len() > MAX_DECISION_QUESTION_LENGTH
@@ -1837,6 +1870,7 @@ pub struct WorkflowSettings {
 pub struct GateCheckpoint {
     pub resume_stage: Stage,
     pub deployment: Option<Deployment>,
+    pub spec_snapshot: Option<String>,
 }
 
 pub type BoardStageId = Uuid;
@@ -3189,12 +3223,22 @@ mod tenancy_domain_tests {
             DecisionKind::parse("direction"),
             Some(DecisionKind::Direction)
         );
-        assert_eq!(DecisionKind::parse("spec-conflict"), None,);
+        assert_eq!(
+            DecisionKind::parse("spec-conflict"),
+            Some(DecisionKind::SpecConflict)
+        );
         assert_eq!(DecisionKind::parse("unknown"), None);
     }
 
     #[test]
     fn agent_result_validation_enforces_kind_fields_and_unique_options() {
+        let conflict = AgentResult::from_json(
+            r#"{"decisions":[{"kind":"spec-conflict","question":"Missing file","evidence":[{"source":"spec","detail":"required"}],"options":[],"blocking":"informational","audience":"member"}],"spec_mismatches":[]}"#,
+        );
+        assert!(conflict
+            .unwrap_err()
+            .to_string()
+            .contains("must be produced by reconciliation"));
         let valid_evidence = r#"[{"source":"request","detail":"The request names two routes."}]"#;
         for decisions in [
             format!(
