@@ -61,7 +61,14 @@ impl Builder for StaticBuilder {
 
         Ok(Artifact {
             dir: build_dir,
-            manifest: project.manifest.clone(),
+            image: workbench_core::OciImageDescriptor {
+                repository: "local/static".into(),
+                digest: workbench_core::OciDigest::parse(format!(
+                    "sha256:{}",
+                    workbench_core::sha256_hex(&tokio::fs::read(entry).await?)
+                ))?,
+                app_spec: project.app_spec.clone(),
+            },
         })
     }
 }
@@ -208,7 +215,12 @@ mod tests {
     fn artifact(dir: &Path) -> Artifact {
         Artifact {
             dir: dir.to_path_buf(),
-            manifest: manifest(),
+            image: workbench_core::OciImageDescriptor {
+                repository: "local/static".into(),
+                digest: workbench_core::OciDigest::parse(format!("sha256:{}", "b".repeat(64)))
+                    .unwrap(),
+                app_spec: workbench_core::AppSpec::default(),
+            },
         }
     }
 

@@ -1709,7 +1709,55 @@ pub struct GeneratedProject {
 #[derive(Debug, Clone)]
 pub struct Artifact {
     pub dir: PathBuf,
-    pub manifest: Manifest,
+    pub image: OciImageDescriptor,
+}
+
+/// A validated content digest for an OCI image manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct OciDigest(String);
+
+impl OciDigest {
+    /// Parses a sha256 digest with exactly 64 hexadecimal characters.
+    pub fn parse(value: impl Into<String>) -> crate::Result<Self> {
+        let value = value.into();
+        let hex = value
+            .strip_prefix("sha256:")
+            .ok_or_else(|| crate::Error::InvalidRequest("OCI digest must use sha256".into()))?;
+        if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(crate::Error::InvalidRequest(
+                "OCI digest must contain 64 hexadecimal characters".into(),
+            ));
+        }
+        Ok(Self(format!("sha256:{}", hex.to_ascii_lowercase())))
+    }
+
+    /// Returns the canonical `sha256:<hex>` representation.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for OciDigest {
+    type Error = crate::Error;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<OciDigest> for String {
+    fn from(value: OciDigest) -> Self {
+        value.0
+    }
+}
+
+/// Image identity and validated runtime contract returned by a builder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OciImageDescriptor {
+    pub repository: String,
+    pub digest: OciDigest,
+    pub app_spec: AppSpec,
 }
 
 /// Where an artifact ended up.

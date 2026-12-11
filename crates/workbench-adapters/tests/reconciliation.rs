@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use workbench_adapters::LocalDeployer;
 use workbench_core::{
-    reconcile_deployments, test_support::TestDatabase, Artifact, Attempt, AttemptId, Deployer,
-    Manifest, PostgresStore, Project, Stage, Store,
+    reconcile_deployments, test_support::TestDatabase, AppSpec, Artifact, Attempt, AttemptId,
+    Deployer, OciDigest, OciImageDescriptor, PostgresStore, Project, Stage, Store,
 };
 
 fn artifact(dir: &Path, content: &str) -> Artifact {
@@ -10,11 +10,10 @@ fn artifact(dir: &Path, content: &str) -> Artifact {
     std::fs::write(dir.join("index.html"), content).unwrap();
     Artifact {
         dir: dir.to_path_buf(),
-        manifest: Manifest {
-            name: "notes".into(),
-            kind: workbench_core::AppKind::Static,
-            entry: "index.html".into(),
-            description: None,
+        image: OciImageDescriptor {
+            repository: "local/static".into(),
+            digest: OciDigest::parse(format!("sha256:{}", "c".repeat(64))).unwrap(),
+            app_spec: AppSpec::default(),
         },
     }
 }

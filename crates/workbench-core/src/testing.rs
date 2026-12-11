@@ -685,6 +685,7 @@ impl SpecWriter for FakeSpecWriter {
 pub struct FakeBuilder {
     fail: AtomicBool,
     calls: AtomicUsize,
+    images: Mutex<Vec<crate::OciImageDescriptor>>,
 }
 
 impl FakeBuilder {
@@ -692,6 +693,7 @@ impl FakeBuilder {
         Arc::new(Self {
             fail: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
+            images: Mutex::new(Vec::new()),
         })
     }
 
@@ -701,6 +703,13 @@ impl FakeBuilder {
 
     pub fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    pub fn images(&self) -> Vec<crate::OciImageDescriptor> {
+        self.images
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 }
 
@@ -715,9 +724,18 @@ impl Builder for FakeBuilder {
         if self.fail.load(Ordering::SeqCst) {
             return Err(Error::Build("build rejected".into()));
         }
+        let image = crate::OciImageDescriptor {
+            repository: "fake/workbench".into(),
+            digest: crate::OciDigest::parse(format!("sha256:{}", "a".repeat(64)))?,
+            app_spec: project.app_spec.clone(),
+        };
+        self.images
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(image.clone());
         Ok(Artifact {
             dir: project.dir.clone(),
-            manifest: project.manifest.clone(),
+            image,
         })
     }
 }
@@ -725,6 +743,7 @@ impl Builder for FakeBuilder {
 #[derive(Default)]
 struct DeployerState {
     staged: Vec<AttemptId>,
+    images: Vec<crate::OciImageDescriptor>,
     activated: Vec<AttemptId>,
     deactivated: Vec<ProjectId>,
     fail_stage: bool,
@@ -755,6 +774,10 @@ impl FakeDeployer {
         self.state().staged.clone()
     }
 
+    pub fn images(&self) -> Vec<crate::OciImageDescriptor> {
+        self.state().images.clone()
+    }
+
     pub fn activated(&self) -> Vec<AttemptId> {
         self.state().activated.clone()
     }
@@ -772,7 +795,7 @@ impl Deployer for FakeDeployer {
 
     async fn stage(
         &self,
-        _artifact: &Artifact,
+        artifact: &Artifact,
         project: &Project,
         attempt: AttemptId,
     ) -> Result<Deployment> {
@@ -781,6 +804,7 @@ impl Deployer for FakeDeployer {
             return Err(Error::Deploy("stage rejected".into()));
         }
         state.staged.push(attempt);
+        state.images.push(artifact.image.clone());
         Ok(Deployment {
             url: project.url.clone(),
             target: format!("/fake/{}", attempt),

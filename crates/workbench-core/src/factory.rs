@@ -5541,6 +5541,10 @@ mod tests {
         assert_eq!(h.agent.commits_at_generate(), [1]);
         assert_eq!(h.repository.commits(), 2);
         assert_eq!(h.builder.calls(), 1);
+        let image = h.builder.images().pop().unwrap();
+        assert_eq!(image.digest.as_str(), format!("sha256:{}", "a".repeat(64)));
+        assert_eq!(image.app_spec, crate::AppSpec::default());
+        assert_eq!(h.deployer.images(), [image]);
     }
 
     #[tokio::test]

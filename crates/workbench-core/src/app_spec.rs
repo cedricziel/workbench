@@ -317,4 +317,16 @@ required = true
         let over_cap = format!("{VALID}\n[resources.limits]\ncpu_millis = 4001\n");
         assert!(AppSpec::parse(&over_cap).is_err());
     }
+
+    #[test]
+    fn oci_digest_is_normalized_and_rejects_malformed_serialized_values() {
+        let digest = crate::OciDigest::parse(format!("sha256:{}", "A".repeat(64))).unwrap();
+        assert_eq!(digest.as_str(), format!("sha256:{}", "a".repeat(64)));
+        assert!(crate::OciDigest::parse("sha512:abcd").is_err());
+        assert!(serde_json::from_str::<crate::OciDigest>(&format!(
+            "\"sha256:{}\"",
+            "z".repeat(64)
+        ))
+        .is_err());
+    }
 }
