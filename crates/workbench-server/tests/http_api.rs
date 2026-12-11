@@ -2099,6 +2099,44 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     .await;
     assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
+    let unissued = json(
+        common::call(
+            &router,
+            Method::POST,
+            &format!("/api/projects/{project_id}/customer-sheets"),
+            Some(json!({"contact_id":contact_id,"decision_ids":[uncaptured_decision_id]})),
+        )
+        .await,
+    )
+    .await;
+    let unissued_sheet_id = unissued["sheet"]["id"].as_str().unwrap();
+    let unissued_token = unissued["token"].as_str().unwrap();
+    let pool = sqlx::PgPool::connect(db.url()).await.unwrap();
+    sqlx::query("DELETE FROM customer_sheet_links WHERE sheet_id=$1")
+        .bind(Uuid::parse_str(unissued_sheet_id).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let unissued_metadata = json(
+        common::call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/customer-sheets/{unissued_sheet_id}"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(unissued_metadata["link_status"], "unissued");
+    let unissued_page = common::call(
+        &router,
+        Method::GET,
+        &format!("/customer/sheets/{unissued_token}"),
+        None,
+    )
+    .await;
+    assert_eq!(unissued_page.status(), StatusCode::NOT_FOUND);
+
     let revoked = json(
         common::call(
             &router,
@@ -2151,7 +2189,6 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     .await;
     let expired_sheet_id = expired["sheet"]["id"].as_str().unwrap();
     let expired_token = expired["token"].as_str().unwrap();
-    let pool = sqlx::PgPool::connect(db.url()).await.unwrap();
     sqlx::query("UPDATE customer_sheets SET expires_at=now()-interval '1 second' WHERE id=$1")
         .bind(Uuid::parse_str(expired_sheet_id).unwrap())
         .execute(&pool)
