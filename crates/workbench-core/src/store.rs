@@ -76,13 +76,11 @@ pub async fn cleanup_registry_images(
                 crate::ports::ImageReferences::default(),
             )
             .await?
-        {
-            if store
+            && store
                 .forget_registry_image(now, &repository, &digest)
                 .await?
-            {
-                cleaned += 1;
-            }
+        {
+            cleaned += 1;
         }
     }
     Ok(cleaned)
