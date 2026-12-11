@@ -1480,6 +1480,14 @@ fn operation_object(operation: &Operation) -> Value {
             "required": true,
             "content": { "text/csv": { "schema": { "type": "string", "format": "binary", "maxLength": 2097152 } } }
         });
+    } else if operation.id == "answer_public_customer_decision" {
+        object["requestBody"] = json!({
+            "required": true,
+            "content": {
+                "application/json": { "schema": response_schema("CustomerAnswer") },
+                "application/x-www-form-urlencoded": { "schema": response_schema("CustomerAnswer") }
+            }
+        });
     } else if let Some(request) = operation.request {
         object["requestBody"] = json!({
             "required": true,
@@ -2620,7 +2628,7 @@ fn component_schemas() -> Value {
         "CustomerSheetLink": { "type":"object", "required":["token"], "properties":{"token":{"type":"string"}} },
         "CustomerIntakeProfile": { "type":"object", "required":["id","project_id","required_fields","updated_at"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"required_fields":{"type":"array","items":{"type":"string"}},"updated_at":{"type":"string","format":"date-time"}} },
         "CustomerIntakeProfileInput": { "type":"object", "required":["required_fields"], "additionalProperties":false, "properties":{"required_fields":{"type":"array","maxItems":100,"items":{"type":"string"}}} },
-        "CustomerIntakeResult": { "type":"object", "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"sheet_id":{"type":["string","null"],"format":"uuid"},"profile_id":{"type":"string","format":"uuid"},"submitted_at":{"type":"string","format":"date-time"},"content_digest":{"type":"string"},"header":{"type":"array","items":{"type":"string"}},"row_count":{"type":"integer"},"decision_ids":{"type":"array","items":{"type":"string","format":"uuid"}}} },
+        "CustomerIntakeResult": { "type":"object", "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"sheet_id":{"type":["string","null"],"format":"uuid"},"profile_id":{"type":"string","format":"uuid"},"submitted_at":{"type":"string","format":"date-time"},"content_digest":{"type":"string"},"header":{"type":"array","items":{"type":"string"}},"row_count":{"type":"integer"},"decision_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"missing_fields":{"type":"array","items":{"type":"string"}}} },
         "CustomerAnswer": { "type":"object", "required":["answer"], "additionalProperties":false, "properties":{"answer":{"type":"string","minLength":1,"maxLength":4000}} },
         "CreateProject": {
             "type": "object",

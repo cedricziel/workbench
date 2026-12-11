@@ -149,6 +149,14 @@ pub async fn require_auth(
         request.extensions_mut().insert(Actor::local());
         return next.run(request).await;
     };
+    if is_non_public_customer_path(request.uri().path()) {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::REFERRER_POLICY, "no-referrer")],
+            "not found",
+        )
+            .into_response();
+    }
     if is_public(request.uri().path()) {
         return next.run(request).await;
     }
@@ -201,6 +209,21 @@ pub async fn require_auth(
     }
 }
 
+#[cfg(test)]
+mod customer_path_tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_customer_routes_are_public() {
+        assert!(is_public("/customer/sheets/token"));
+        assert!(is_public("/customer/sheets/token/intake"));
+        assert!(!is_public("/customer/sheets/token/"));
+        assert!(!is_public("/customer/sheets/token/extra"));
+        assert!(!is_customer_link_path("/customer/sheets/token/"));
+        assert!(is_non_public_customer_path("/customer/sheets/token/"));
+    }
+}
+
 pub(super) fn bearer_value(header: &str) -> Option<&str> {
     let (scheme, value) = header.split_once(' ')?;
     (scheme.eq_ignore_ascii_case(BEARER_SCHEME) && !value.trim().is_empty()).then(|| value.trim())
@@ -248,6 +271,10 @@ fn is_customer_link_path(path: &str) -> bool {
     matches!(segments.as_slice(), ["customer", "sheets", token] if !token.is_empty())
         || matches!(segments.as_slice(), ["customer", "sheets", token, "intake"] if !token.is_empty())
         || matches!(segments.as_slice(), ["customer", "sheets", token, "decisions", decision, "answer"] if !token.is_empty() && !decision.is_empty())
+}
+
+fn is_non_public_customer_path(path: &str) -> bool {
+    path.starts_with("/customer/") && !is_customer_link_path(path)
 }
 
 fn wants_json(path: &str) -> bool {
