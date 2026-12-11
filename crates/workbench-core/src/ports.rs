@@ -1012,12 +1012,6 @@ pub trait Store: Send + Sync {
     async fn create_worker(&self, _: crate::domain::WorkerIdentity) -> Result<()> {
         Err(crate::Error::Store("worker storage unavailable".into()))
     }
-    async fn get_worker(
-        &self,
-        _id: crate::domain::WorkerId,
-    ) -> Result<Option<crate::domain::WorkerIdentity>> {
-        Err(crate::Error::Store("worker storage unavailable".into()))
-    }
     async fn lease_next_attempt(
         &self,
         _worker_id: crate::domain::WorkerId,
@@ -1037,20 +1031,16 @@ pub trait Store: Send + Sync {
             "worker lease storage unavailable".into(),
         ))
     }
-    async fn authorize_lease(
+    async fn update_attempt_for_lease(
         &self,
         _claim: &crate::domain::LeaseClaim,
-        _at: chrono::DateTime<chrono::Utc>,
+        _attempt: Attempt,
     ) -> Result<bool> {
         Err(crate::Error::Store(
             "worker lease storage unavailable".into(),
         ))
     }
-    async fn release_lease(
-        &self,
-        _claim: &crate::domain::LeaseClaim,
-        _at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<bool> {
+    async fn release_lease(&self, _claim: &crate::domain::LeaseClaim) -> Result<bool> {
         Err(crate::Error::Store(
             "worker lease storage unavailable".into(),
         ))

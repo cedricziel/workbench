@@ -44,6 +44,7 @@ pub use usage::UsageTotals;
 
 /// Serializes schema creation across processes starting at the same time.
 const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
+const WORKER_LEASE_LOCK_KEY: i64 = SCHEMA_LOCK_KEY ^ 0x4c45415345;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
@@ -2115,34 +2116,7 @@ impl Store for PostgresStore {
 
     async fn update_attempt(&self, attempt: Attempt) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query(
-            "UPDATE attempts
-             SET name = $1, prompt = $2, stage = $3, logs = $4, error = $5,
-                 deployment = $6, agent_result = $7, work_item_id = $8, origin_stage_id = $9,
-                 discovery_revision = $10, gate_decision_id = $11, gate_checkpoint = $12,
-                 updated_at = $13
-             WHERE id = $14",
-        )
-        .bind(&attempt.name)
-        .bind(&attempt.prompt)
-        .bind(attempt.stage.as_str())
-        .bind(Json(&attempt.logs))
-        .bind(&attempt.error)
-        .bind(attempt.deployment.as_ref().map(Json))
-        .bind(attempt.agent_result.as_ref().map(Json))
-        .bind(attempt.work_item_id)
-        .bind(attempt.origin_stage_id)
-        .bind(attempt.discovery_revision)
-        .bind(attempt.gate_decision_id)
-        .bind(attempt.gate_checkpoint.as_ref().map(Json))
-        .bind(attempt.updated_at)
-        .bind(attempt.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if attempt.stage.is_terminal() {
-            usage::release_attempt_reservations(&mut tx, &[attempt.id], attempt.updated_at).await?;
-        }
+        update_attempt_tx(&mut tx, &attempt).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -2161,23 +2135,6 @@ impl Store for PostgresStore {
         Ok(())
     }
 
-    async fn get_worker(&self, id: WorkerId) -> Result<Option<WorkerIdentity>> {
-        sqlx::query("SELECT id, name, created_at, disabled_at FROM workers WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?
-            .map(|row| {
-                Ok(WorkerIdentity {
-                    id: row.try_get("id").map_err(db_err)?,
-                    name: row.try_get("name").map_err(db_err)?,
-                    created_at: row.try_get("created_at").map_err(db_err)?,
-                    disabled_at: row.try_get("disabled_at").map_err(db_err)?,
-                })
-            })
-            .transpose()
-    }
-
     async fn lease_next_attempt(
         &self,
         worker_id: WorkerId,
@@ -2187,14 +2144,14 @@ impl Store for PostgresStore {
         if ttl_secs <= 0 || max_concurrency <= 0 {
             return Err(Error::Store("lease limits must be positive".into()));
         }
-        let at = crate::domain::now();
-        let expires_at = at + chrono::Duration::seconds(ttl_secs);
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SCHEMA_LOCK_KEY ^ 0x4c45415345)
+            .bind(WORKER_LEASE_LOCK_KEY)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        let at = crate::domain::now();
+        let expires_at = at + chrono::Duration::seconds(ttl_secs);
         recover_expired_leases_tx(&mut tx, at).await?;
         let worker_active: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM workers WHERE id = $1 AND disabled_at IS NULL)",
@@ -2246,18 +2203,23 @@ impl Store for PostgresStore {
         .map_err(db_err)?;
         let lease_id = LeaseId::new_v4();
         let query = format!(
-            "UPDATE attempts a SET stage = CASE
-               WHEN EXISTS (SELECT 1 FROM attempt_artifacts x WHERE x.attempt_id=a.id AND x.kind='source') THEN 'building'
-               ELSE COALESCE(a.gate_checkpoint->>'resume_stage', 'specifying') END,
+            "UPDATE attempts a SET stage = COALESCE(a.gate_checkpoint->>'resume_stage', 'specifying'),
              updated_at=$1 WHERE a.id=$2 RETURNING {ATTEMPT_COLUMNS}"
         );
-        let row = sqlx::query(AssertSqlSafe(query))
+        let row = match sqlx::query(AssertSqlSafe(query))
             .bind(at)
             .bind(attempt_id)
             .fetch_one(&mut *tx)
             .await
-            .map_err(db_err)?;
-        sqlx::query(
+        {
+            Ok(row) => row,
+            Err(err) if is_unique_violation(&err) => {
+                tx.rollback().await.map_err(db_err)?;
+                return Ok(None);
+            }
+            Err(err) => return Err(db_err(err)),
+        };
+        let inserted = sqlx::query(
             "INSERT INTO attempt_leases (id, attempt_id, worker_id, fencing_value, expires_at, created_at)
              VALUES ($1, $2, $3, $4, $5, $6)",
         )
@@ -2268,8 +2230,14 @@ impl Store for PostgresStore {
         .bind(expires_at)
         .bind(at)
         .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        .await;
+        if let Err(err) = inserted {
+            if is_unique_violation(&err) {
+                tx.rollback().await.map_err(db_err)?;
+                return Ok(None);
+            }
+            return Err(db_err(err));
+        }
         tx.commit().await.map_err(db_err)?;
         Ok(Some((
             attempt_from_row(&row)?,
@@ -2292,58 +2260,90 @@ impl Store for PostgresStore {
         if ttl_secs <= 0 {
             return Err(Error::Store("lease limits must be positive".into()));
         }
-        let at = crate::domain::now();
-        let expires_at = at + chrono::Duration::seconds(ttl_secs);
-        sqlx::query(
-            "UPDATE attempt_leases l SET expires_at=$1
-             FROM workers w WHERE l.id=$2 AND l.attempt_id=$3 AND l.worker_id=$4
-               AND l.fencing_value=$5 AND l.released_at IS NULL AND l.expires_at>$6
-               AND w.id=l.worker_id AND w.disabled_at IS NULL",
-        )
-        .bind(expires_at)
-        .bind(claim.id)
-        .bind(claim.attempt_id)
-        .bind(claim.worker_id)
-        .bind(claim.fencing_value)
-        .bind(at)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)
-        .map(|result| {
-            (result.rows_affected() == 1).then_some(AttemptLease {
-                id: claim.id,
-                attempt_id: claim.attempt_id,
-                worker_id: claim.worker_id,
-                fencing_value: claim.fencing_value,
-                expires_at,
-                released_at: None,
-            })
-        })
-    }
-
-    async fn authorize_lease(&self, claim: &LeaseClaim, at: DateTime<Utc>) -> Result<bool> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM attempt_leases l JOIN workers w ON w.id=l.worker_id
-             WHERE l.id=$1 AND l.attempt_id=$2 AND l.worker_id=$3 AND l.fencing_value=$4
-               AND l.released_at IS NULL AND l.expires_at>$5 AND w.disabled_at IS NULL)",
-        )
-        .bind(claim.id)
-        .bind(claim.attempt_id)
-        .bind(claim.worker_id)
-        .bind(claim.fencing_value)
-        .bind(at)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)
-    }
-
-    async fn release_lease(&self, claim: &LeaseClaim, at: DateTime<Utc>) -> Result<bool> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SCHEMA_LOCK_KEY ^ 0x4c45415345)
+        let lease = sqlx::query(
+            "SELECT l.expires_at, l.released_at, w.disabled_at
+             FROM attempt_leases l JOIN workers w ON w.id=l.worker_id
+             WHERE l.id=$1 AND l.attempt_id=$2 AND l.worker_id=$3 AND l.fencing_value=$4
+             FOR UPDATE OF l, w",
+        )
+        .bind(claim.id)
+        .bind(claim.attempt_id)
+        .bind(claim.worker_id)
+        .bind(claim.fencing_value)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let at = crate::domain::now();
+        let active = lease.is_some_and(|row| {
+            let expires_at: DateTime<Utc> = row.get("expires_at");
+            let released_at: Option<DateTime<Utc>> = row.get("released_at");
+            let disabled_at: Option<DateTime<Utc>> = row.get("disabled_at");
+            expires_at > at && released_at.is_none() && disabled_at.is_none()
+        });
+        if !active {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(None);
+        }
+        let expires_at = at + chrono::Duration::seconds(ttl_secs);
+        sqlx::query("UPDATE attempt_leases SET expires_at=$1 WHERE id=$2")
+            .bind(expires_at)
+            .bind(claim.id)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(AttemptLease {
+            id: claim.id,
+            attempt_id: claim.attempt_id,
+            worker_id: claim.worker_id,
+            fencing_value: claim.fencing_value,
+            expires_at,
+            released_at: None,
+        }))
+    }
+
+    async fn update_attempt_for_lease(&self, claim: &LeaseClaim, attempt: Attempt) -> Result<bool> {
+        if attempt.id != claim.attempt_id {
+            return Ok(false);
+        }
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let lease = sqlx::query(
+            "SELECT l.expires_at, l.released_at, w.disabled_at
+             FROM attempt_leases l JOIN workers w ON w.id=l.worker_id
+             WHERE l.id=$1 AND l.attempt_id=$2 AND l.worker_id=$3 AND l.fencing_value=$4
+             FOR UPDATE OF l, w",
+        )
+        .bind(claim.id)
+        .bind(claim.attempt_id)
+        .bind(claim.worker_id)
+        .bind(claim.fencing_value)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let current = lease.is_some_and(|row| {
+            let expires_at: DateTime<Utc> = row.get("expires_at");
+            let released_at: Option<DateTime<Utc>> = row.get("released_at");
+            let disabled_at: Option<DateTime<Utc>> = row.get("disabled_at");
+            expires_at > crate::domain::now() && released_at.is_none() && disabled_at.is_none()
+        });
+        if !current {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(false);
+        }
+        update_attempt_tx(&mut tx, &attempt).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
+    }
+
+    async fn release_lease(&self, claim: &LeaseClaim) -> Result<bool> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(WORKER_LEASE_LOCK_KEY)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let at = crate::domain::now();
         let released = sqlx::query(
             "UPDATE attempt_leases l SET released_at=$1 FROM workers w
              WHERE l.id=$2 AND l.attempt_id=$3 AND l.worker_id=$4 AND l.fencing_value=$5
@@ -2376,7 +2376,7 @@ impl Store for PostgresStore {
     async fn recover_expired_leases(&self, at: DateTime<Utc>) -> Result<Vec<Attempt>> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(SCHEMA_LOCK_KEY ^ 0x4c45415345)
+            .bind(WORKER_LEASE_LOCK_KEY)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -2387,10 +2387,17 @@ impl Store for PostgresStore {
 
     async fn claim_next_attempt(&self) -> Result<Option<Attempt>> {
         let query = CLAIM_NEXT.replace("{ATTEMPT_COLUMNS}", ATTEMPT_COLUMNS);
-        match sqlx::query(AssertSqlSafe(query))
-            .fetch_optional(&self.pool)
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(WORKER_LEASE_LOCK_KEY)
+            .execute(&mut *tx)
             .await
-        {
+            .map_err(db_err)?;
+        let result = sqlx::query(AssertSqlSafe(query))
+            .fetch_optional(&mut *tx)
+            .await;
+        tx.commit().await.map_err(db_err)?;
+        match result {
             Ok(Some(row)) => Ok(Some(attempt_from_row(&row)?)),
             Ok(None) => Ok(None),
             // Another worker claimed a queued attempt of the same project first,
@@ -3137,19 +3144,16 @@ async fn recover_expired_leases_tx(
     let query = format!(
         "WITH expired AS (
            UPDATE attempt_leases l SET released_at=$1
-           FROM attempts a
-           WHERE l.attempt_id=a.id AND l.released_at IS NULL AND l.expires_at<=$1
-             AND a.stage IN ('specifying', 'generating', 'building')
+           WHERE l.released_at IS NULL AND l.expires_at<=$1
            RETURNING l.attempt_id
          )
          UPDATE attempts a SET
-           stage = CASE WHEN EXISTS (
-             SELECT 1 FROM attempt_artifacts x WHERE x.attempt_id=a.id AND x.kind='build'
-           ) THEN 'deploying' ELSE 'queued' END,
+           stage = 'queued',
            logs = a.logs || jsonb_build_array(jsonb_build_object(
              'at', $2::text, 'message', 'worker lease expired; attempt recovered')),
            updated_at=$1
          FROM expired e WHERE a.id=e.attempt_id
+           AND a.stage IN ('specifying', 'generating', 'building')
          RETURNING {ATTEMPT_COLUMNS_A}"
     );
     sqlx::query(AssertSqlSafe(query))
@@ -3161,6 +3165,38 @@ async fn recover_expired_leases_tx(
         .iter()
         .map(attempt_from_row)
         .collect()
+}
+
+async fn update_attempt_tx(tx: &mut Transaction<'_, Postgres>, attempt: &Attempt) -> Result<()> {
+    sqlx::query(
+        "UPDATE attempts
+         SET name = $1, prompt = $2, stage = $3, logs = $4, error = $5,
+             deployment = $6, agent_result = $7, work_item_id = $8, origin_stage_id = $9,
+             discovery_revision = $10, gate_decision_id = $11, gate_checkpoint = $12,
+             updated_at = $13
+         WHERE id = $14",
+    )
+    .bind(&attempt.name)
+    .bind(&attempt.prompt)
+    .bind(attempt.stage.as_str())
+    .bind(Json(&attempt.logs))
+    .bind(&attempt.error)
+    .bind(attempt.deployment.as_ref().map(Json))
+    .bind(attempt.agent_result.as_ref().map(Json))
+    .bind(attempt.work_item_id)
+    .bind(attempt.origin_stage_id)
+    .bind(attempt.discovery_revision)
+    .bind(attempt.gate_decision_id)
+    .bind(attempt.gate_checkpoint.as_ref().map(Json))
+    .bind(attempt.updated_at)
+    .bind(attempt.id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    if attempt.stage.is_terminal() {
+        usage::release_attempt_reservations(tx, &[attempt.id], attempt.updated_at).await?;
+    }
+    Ok(())
 }
 
 fn stage_from_row(row: &PgRow) -> Result<BoardStage> {
@@ -5458,23 +5494,20 @@ mod tests {
         let (one, two) = tokio::join!(one, two);
         let leases = [one.unwrap(), two.unwrap()];
         assert_eq!(leases.iter().filter(|lease| lease.is_some()).count(), 1);
-        let (_, lease) = leases.into_iter().flatten().next().unwrap();
+        let (claimed, lease) = leases.into_iter().flatten().next().unwrap();
         let claim = LeaseClaim {
             id: lease.id,
             attempt_id: lease.attempt_id,
             worker_id: lease.worker_id,
             fencing_value: lease.fencing_value,
         };
-        assert!(store
-            .authorize_lease(&claim, crate::domain::now())
-            .await
-            .unwrap());
         let extended = store.heartbeat_lease(&claim, 180).await.unwrap().unwrap();
-        assert!(extended.expires_at > lease.expires_at);
         assert!(store
-            .release_lease(&claim, crate::domain::now())
+            .update_attempt_for_lease(&claim, claimed.clone())
             .await
             .unwrap());
+        assert!(extended.expires_at > lease.expires_at);
+        assert!(store.release_lease(&claim).await.unwrap());
         let (_, replacement) = store
             .lease_next_attempt(second, 90, 2)
             .await
@@ -5483,7 +5516,23 @@ mod tests {
         assert!(replacement.fencing_value > lease.fencing_value);
         assert!(store.heartbeat_lease(&claim, 90).await.unwrap().is_none());
         assert!(!store
-            .authorize_lease(&claim, crate::domain::now())
+            .update_attempt_for_lease(&claim, claimed)
+            .await
+            .unwrap());
+        let replacement_claim = LeaseClaim {
+            id: replacement.id,
+            attempt_id: replacement.attempt_id,
+            worker_id: replacement.worker_id,
+            fencing_value: replacement.fencing_value,
+        };
+        assert!(!store
+            .update_attempt_for_lease(
+                &LeaseClaim {
+                    fencing_value: replacement_claim.fencing_value - 1,
+                    ..replacement_claim.clone()
+                },
+                store.get_attempt(attempt.id).await.unwrap().unwrap(),
+            )
             .await
             .unwrap());
     }
@@ -5521,6 +5570,13 @@ mod tests {
             .execute(&store.pool)
             .await
             .unwrap();
+        let claim = LeaseClaim {
+            id: lease.id,
+            attempt_id: lease.attempt_id,
+            worker_id: lease.worker_id,
+            fencing_value: lease.fencing_value,
+        };
+        assert!(store.heartbeat_lease(&claim, 90).await.unwrap().is_none());
         let recovered = store
             .recover_expired_leases(crate::domain::now())
             .await
@@ -5545,6 +5601,175 @@ mod tests {
         );
         assert!(store
             .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_lease_is_released_when_attempt_is_waiting_at_a_gate() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "worker").await;
+        let project = new_project("lease-gate-expiry");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "work");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (mut leased, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        leased.stage = Stage::AwaitingPreview;
+        store.update_attempt(leased).await.unwrap();
+        let expired_at = crate::domain::now() - chrono::Duration::seconds(1);
+        sqlx::query("UPDATE attempt_leases SET expires_at=$1 WHERE id=$2")
+            .bind(expired_at)
+            .bind(lease.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        assert!(store
+            .recover_expired_leases(crate::domain::now())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+            "SELECT released_at FROM attempt_leases WHERE id=$1"
+        )
+        .bind(lease.id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap()
+        .is_some());
+
+        let mut queued = store.get_attempt(attempt.id).await.unwrap().unwrap();
+        queued.stage = Stage::Queued;
+        store.update_attempt(queued).await.unwrap();
+        assert!(store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn stale_lease_cannot_update_attempt_after_replacement() {
+        let (_db, store) = store().await;
+        let worker_a = insert_worker(&store, "first").await;
+        let worker_b = insert_worker(&store, "second").await;
+        let project = new_project("lease-stale-write");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "work");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, stale_lease) = store
+            .lease_next_attempt(worker_a, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let stale_claim = LeaseClaim {
+            id: stale_lease.id,
+            attempt_id: stale_lease.attempt_id,
+            worker_id: stale_lease.worker_id,
+            fencing_value: stale_lease.fencing_value,
+        };
+        let expired_at = crate::domain::now() - chrono::Duration::seconds(1);
+        sqlx::query("UPDATE attempt_leases SET expires_at=$1 WHERE id=$2")
+            .bind(expired_at)
+            .bind(stale_lease.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store
+            .recover_expired_leases(crate::domain::now())
+            .await
+            .unwrap();
+        let (mut replacement_attempt, replacement) = store
+            .lease_next_attempt(worker_b, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let current_claim = LeaseClaim {
+            id: replacement.id,
+            attempt_id: replacement.attempt_id,
+            worker_id: replacement.worker_id,
+            fencing_value: replacement.fencing_value,
+        };
+        replacement_attempt.name = "replacement write".into();
+        assert!(store
+            .update_attempt_for_lease(&current_claim, replacement_attempt.clone())
+            .await
+            .unwrap());
+        replacement_attempt.name = "stale write".into();
+        assert!(!store
+            .update_attempt_for_lease(&stale_claim, replacement_attempt)
+            .await
+            .unwrap());
+        assert_eq!(
+            store.get_attempt(attempt.id).await.unwrap().unwrap().name,
+            "replacement write"
+        );
+        assert!(!store
+            .update_attempt_for_lease(
+                &LeaseClaim {
+                    fencing_value: current_claim.fencing_value - 1,
+                    ..current_claim.clone()
+                },
+                store.get_attempt(attempt.id).await.unwrap().unwrap(),
+            )
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn disabled_workers_cannot_lease_attempts() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "disabled").await;
+        sqlx::query("UPDATE workers SET disabled_at=$1 WHERE id=$2")
+            .bind(crate::domain::now())
+            .bind(worker)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store.lease_next_attempt(worker, 90, 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn leases_respect_project_exclusion_above_global_limit() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "worker").await;
+        let project = new_project("lease-project-limit");
+        let other_project = new_project("lease-project-other");
+        store.insert_project(project.clone()).await.unwrap();
+        store.insert_project(other_project.clone()).await.unwrap();
+        let first = Attempt::new(&project, "first");
+        let second = Attempt::new(&project, "second");
+        let other = Attempt::new(&other_project, "other");
+        store.insert_attempt(first.clone()).await.unwrap();
+        store.insert_attempt(second).await.unwrap();
+        store.insert_attempt(other.clone()).await.unwrap();
+        assert_eq!(
+            store
+                .lease_next_attempt(worker, 90, 3)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .id,
+            first.id
+        );
+        assert_eq!(
+            store
+                .lease_next_attempt(worker, 90, 3)
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .id,
+            other.id
+        );
+        assert!(store
+            .lease_next_attempt(worker, 90, 3)
             .await
             .unwrap()
             .is_none());

@@ -31,6 +31,8 @@ See proposal.md for the motivation and the spec deltas for the external behavior
 
 The control plane owns the queue, lease records, token hashes, checkpoints, and accepted artifacts. A worker API request performs a conditional lease transaction in the same Postgres store as attempt state. The API returns a lease id, monotonically increasing fencing value, expiry, attempt input, and the most recent accepted artifact checkpoint. Every heartbeat, report, artifact operation, and release checks the worker id, lease id, fencing value, and expiry.
 
+During the lease-persistence slice, the legacy in-process dispatcher and worker lease claims are separate execution modes. They share the lease advisory lock so they cannot claim concurrently; wiring a process to both modes is unsupported until the worker API replaces the legacy dispatcher. The legacy claim path does not apply the worker concurrency limit.
+
 Do not give workers database credentials or add a second queue. A separate broker would duplicate queue ownership and make project ordering and workflow-gate state harder to enforce.
 
 ### Use worker-specific tokens and operator group authorization
@@ -59,7 +61,7 @@ The `awaiting_*` states have no worker lease. Gate approval returns the attempt 
 
 ### Transfer source and build output through attempt-scoped archives
 
-The control plane uses its Repository adapter to create an attempt source snapshot without `.git` metadata or Forgejo credentials. The worker downloads the snapshot through its lease. It runs the sandbox and builder locally, then uploads generated source and build output as separate archives with SHA-256 digests.
+The control plane uses its Repository adapter to create an attempt source snapshot without `.git` metadata or Forgejo credentials. The worker downloads the snapshot through its lease. It runs the sandbox and builder locally, then uploads generated source and build output as separate archives with SHA-256 digests. Until task group 5 adds artifact writes, lease acquisition and expiry recovery ignore artifact metadata and resume only from the saved stage checkpoint.
 
 The control plane accepts only current-lease uploads, validates compressed and expanded size, rejects absolute paths, `..` path components, and symlinks, and stores accepted archives under the configured data directory. Set the default maximum archive size to 512 MiB. The control plane applies generated source to its own checkout and commits through the Repository port. It restores build output into a temporary local artifact directory and passes that directory to the existing Deployer port. `LocalDeployer` therefore continues to serve from control-plane-owned files.
 

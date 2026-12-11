@@ -33,6 +33,7 @@ Each group is one reviewable PR and must stay below 500 changed lines. If a grou
 
 ## 5. Attempt archive transfer and adapter handoff (PR 5)
 
+- Lease acquisition and expiry recovery stay artifact-agnostic until this group adds artifact writes.
 - [ ] 5.1 Add control-plane source snapshot creation without `.git` metadata or Forgejo credentials; verify snapshots contain the attempt input and exclude repository authentication data.
 - [ ] 5.2 Add generated-source and build archive uploads with SHA-256 checks, compressed and expanded size limits, and path and symlink rejection; verify valid and malicious archive tests.
 - [ ] 5.3 Persist accepted archives by attempt and digest, restore generated source into the control-plane checkout, and commit through Repository; verify an adapter boundary test confirms workers never push to Forgejo.
