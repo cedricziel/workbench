@@ -22,15 +22,15 @@ use tokio_stream::wrappers::{BroadcastStream, IntervalStream, ReceiverStream};
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 use workbench_core::{
-    Actor, AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
-    CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
-    CodeWorkspaceWriteResult, ConversationStore, CreatedApiToken, CreatedInvite,
-    CreatedWorkerToken, Delivery, DiscoveryRevision, Error, Factory, Forge, Identity, Job,
-    JobContent, Manifest, Origin, Persona, PersonaContent, PersonaVersion, Priority, PublicView,
-    PublishedEvent, PublishedWorkspace, RepoDiff, Role, RosterEntry, Run, Skill, SkillFileContent,
-    SkillPatch, StagePatch, Store, Thread, ThreadDetail, ThreadId, Trigger, TriggerPatch,
-    UserStory, UserStoryContent, WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput,
-    WorkItemPatch, WorkerIdentity,
+    Actor, AgentDefinition, AgentPatch, AttemptArtifactMetadata, AuthService, ChatRole,
+    CheckResult, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId,
+    CodeWorkspaceListing, CodeWorkspaceWriteResult, ConversationStore, CreatedApiToken,
+    CreatedInvite, CreatedWorkerToken, Delivery, DiscoveryRevision, Error, Factory, Forge,
+    Identity, Job, JobContent, LeaseClaim, Manifest, Origin, Persona, PersonaContent,
+    PersonaVersion, Priority, PublicView, PublishedEvent, PublishedWorkspace, RepoDiff, Role,
+    RosterEntry, Run, Skill, SkillFileContent, SkillPatch, Stage, StagePatch, Store, Thread,
+    ThreadDetail, ThreadId, Trigger, TriggerPatch, UserStory, UserStoryContent, WebhookEventKind,
+    WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch, WorkerIdentity,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -139,6 +139,20 @@ pub fn router(state: AppState) -> Router {
             "/api/operators/workers/{worker_id}/tokens/{token_id}",
             delete(revoke_worker_token),
         )
+        .route("/api/workers/v1/leases", post(worker_lease))
+        .route(
+            "/api/workers/v1/leases/{lease_id}/heartbeat",
+            post(worker_heartbeat),
+        )
+        .route(
+            "/api/workers/v1/leases/{lease_id}/reports",
+            post(worker_report),
+        )
+        .route(
+            "/api/workers/v1/leases/{lease_id}/artifacts/{kind}",
+            get(worker_get_artifact).put(worker_put_artifact),
+        )
+        .route("/api/workers/v1/leases/{lease_id}", delete(worker_release))
         .route("/otlp/v1/traces", post(crate::relay::traces))
         .route("/otlp/v1/logs", post(crate::relay::logs))
         .route("/api/events", get(events))
@@ -1545,6 +1559,242 @@ async fn revoke_worker_token(
         return Err(ApiError::NotFound("worker token not found".into()));
     }
     Ok(Json(json!({"deleted": true})))
+}
+
+const WORKER_LEASE_TTL_SECS: i64 = 90;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerLeaseRef {
+    attempt_id: Uuid,
+    fencing_value: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerReport {
+    attempt_id: Uuid,
+    fencing_value: i64,
+    stage: String,
+    message: String,
+    #[serde(default)]
+    agent_result: Option<workbench_core::AgentResult>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactMetadataInput {
+    attempt_id: Uuid,
+    fencing_value: i64,
+    digest: String,
+    byte_size: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactMetadataQuery {
+    attempt_id: Uuid,
+    fencing_value: i64,
+}
+
+fn worker_claim(
+    lease_id: &str,
+    reference: &WorkerLeaseRef,
+    worker: &WorkerIdentity,
+) -> Result<LeaseClaim, ApiError> {
+    Ok(LeaseClaim {
+        id: parse_uuid(lease_id, "lease")?,
+        attempt_id: reference.attempt_id,
+        worker_id: worker.id,
+        fencing_value: reference.fencing_value,
+    })
+}
+
+fn extract_typed_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    body.map(|Json(value)| value)
+        .map_err(|rejection| ApiError::BadRequest(rejection.body_text()))
+}
+
+async fn worker_lease(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+) -> Result<Json<Value>, ApiError> {
+    let leased = state
+        .factory
+        .lease_next_attempt(worker.id, WORKER_LEASE_TTL_SECS)
+        .await?;
+    Ok(Json(match leased {
+        Some((attempt, lease)) => json!({"lease": lease, "attempt": attempt}),
+        None => json!({"lease": null, "attempt": null}),
+    }))
+}
+
+async fn worker_heartbeat(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    AxumPath(lease_id): AxumPath<String>,
+    body: Result<Json<WorkerLeaseRef>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let claim = worker_claim(&lease_id, &extract_typed_body(body)?, &worker)?;
+    let lease = state
+        .factory
+        .heartbeat_lease(&claim, WORKER_LEASE_TTL_SECS)
+        .await?
+        .ok_or_else(|| ApiError::Conflict("lease is foreign, expired, or stale".into()))?;
+    Ok(Json(json!({"lease": lease})))
+}
+
+async fn worker_report(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    AxumPath(lease_id): AxumPath<String>,
+    body: Result<Json<WorkerReport>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let report = extract_typed_body(body)?;
+    if report.message.trim().is_empty() || report.message.len() > 4000 {
+        return Err(ApiError::BadRequest(
+            "message must contain 1 to 4000 characters".into(),
+        ));
+    }
+    let reference = WorkerLeaseRef {
+        attempt_id: report.attempt_id,
+        fencing_value: report.fencing_value,
+    };
+    let claim = worker_claim(&lease_id, &reference, &worker)?;
+    let stage = Stage::parse(&report.stage)
+        .ok_or_else(|| ApiError::Conflict("worker report has an invalid stage".into()))?;
+    let mut attempt = match state.factory.get_attempt(claim.attempt_id).await {
+        Ok(attempt) => attempt,
+        Err(Error::AttemptNotFound(_)) => {
+            return Err(ApiError::Conflict(
+                "lease is foreign, expired, or stale".into(),
+            ))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !attempt.stage.allows_worker_transition(stage) {
+        return Err(ApiError::Conflict(
+            "worker report has an illegal stage transition".into(),
+        ));
+    }
+    attempt.stage = stage;
+    attempt.logs.push(workbench_core::LogLine {
+        at: workbench_core::domain::now(),
+        message: report.message,
+    });
+    if report.agent_result.is_some() {
+        attempt.agent_result = report.agent_result;
+    }
+    if stage == Stage::Failed {
+        attempt.error = report.error;
+    }
+    attempt.updated_at = workbench_core::domain::now();
+    if !state
+        .factory
+        .update_attempt_for_lease(&claim, attempt.clone())
+        .await?
+    {
+        return Err(ApiError::Conflict(
+            "lease is foreign, expired, or stale".into(),
+        ));
+    }
+    Ok(Json(json!({"attempt": attempt})))
+}
+
+async fn worker_get_artifact(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    AxumPath((lease_id, kind)): AxumPath<(String, String)>,
+    Query(query): Query<ArtifactMetadataQuery>,
+) -> Result<Json<AttemptArtifactMetadata>, ApiError> {
+    validate_artifact_kind(&kind)?;
+    let claim = worker_claim(
+        &lease_id,
+        &WorkerLeaseRef {
+            attempt_id: query.attempt_id,
+            fencing_value: query.fencing_value,
+        },
+        &worker,
+    )?;
+    let metadata = state
+        .factory
+        .get_artifact_metadata_for_lease(&claim, &kind)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("artifact metadata not found".into()))?;
+    Ok(Json(metadata))
+}
+
+async fn worker_put_artifact(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    AxumPath((lease_id, kind)): AxumPath<(String, String)>,
+    body: Result<Json<ArtifactMetadataInput>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    validate_artifact_kind(&kind)?;
+    let input = extract_typed_body(body)?;
+    if input.byte_size < 0
+        || input.digest.len() != 64
+        || !input.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(ApiError::BadRequest(
+            "digest must be 64 hexadecimal characters and byte_size non-negative".into(),
+        ));
+    }
+    let claim = worker_claim(
+        &lease_id,
+        &WorkerLeaseRef {
+            attempt_id: input.attempt_id,
+            fencing_value: input.fencing_value,
+        },
+        &worker,
+    )?;
+    if !state
+        .factory
+        .put_artifact_metadata_for_lease(
+            &claim,
+            &kind,
+            &input.digest.to_ascii_lowercase(),
+            input.byte_size,
+        )
+        .await?
+    {
+        return Err(ApiError::Conflict(
+            "lease is foreign, expired, or stale".into(),
+        ));
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(
+            json!({"accepted": true, "kind": kind, "digest": input.digest.to_ascii_lowercase(), "byte_size": input.byte_size}),
+        ),
+    ))
+}
+
+fn validate_artifact_kind(kind: &str) -> Result<(), ApiError> {
+    if matches!(kind, "source" | "build") {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest(
+            "artifact kind must be source or build".into(),
+        ))
+    }
+}
+
+async fn worker_release(
+    State(state): State<AppState>,
+    Extension(worker): Extension<WorkerIdentity>,
+    AxumPath(lease_id): AxumPath<String>,
+    body: Result<Json<WorkerLeaseRef>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let claim = worker_claim(&lease_id, &extract_typed_body(body)?, &worker)?;
+    if !state.factory.release_lease(&claim).await? {
+        return Err(ApiError::Conflict(
+            "lease is foreign, expired, or stale".into(),
+        ));
+    }
+    Ok(Json(json!({"released": true})))
 }
 
 async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {

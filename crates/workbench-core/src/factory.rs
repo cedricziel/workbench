@@ -1788,6 +1788,62 @@ impl Factory {
         self.store.revoke_worker_token(worker_id, token_id).await
     }
 
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
+    }
+
+    pub async fn lease_next_attempt(
+        &self,
+        worker_id: crate::domain::WorkerId,
+        ttl_secs: i64,
+    ) -> Result<Option<(Attempt, crate::domain::AttemptLease)>> {
+        self.store
+            .lease_next_attempt(worker_id, ttl_secs, self.concurrency as i64)
+            .await
+    }
+
+    pub async fn heartbeat_lease(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        ttl_secs: i64,
+    ) -> Result<Option<crate::domain::AttemptLease>> {
+        self.store.heartbeat_lease(claim, ttl_secs).await
+    }
+
+    pub async fn update_attempt_for_lease(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        attempt: Attempt,
+    ) -> Result<bool> {
+        self.store.update_attempt_for_lease(claim, attempt).await
+    }
+
+    pub async fn release_lease(&self, claim: &crate::domain::LeaseClaim) -> Result<bool> {
+        self.store.release_lease(claim).await
+    }
+
+    pub async fn put_artifact_metadata_for_lease(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        kind: &str,
+        digest: &str,
+        byte_size: i64,
+    ) -> Result<bool> {
+        self.store
+            .put_artifact_metadata_for_lease(claim, kind, digest, byte_size)
+            .await
+    }
+
+    pub async fn get_artifact_metadata_for_lease(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        kind: &str,
+    ) -> Result<Option<crate::domain::AttemptArtifactMetadata>> {
+        self.store
+            .get_artifact_metadata_for_lease(claim, kind)
+            .await
+    }
+
     /// Marks in-flight attempts failed and repairs deployment pointers. Startup
     /// calls this once before serving traffic.
     pub async fn recover(self: &Arc<Self>) -> Result<usize> {

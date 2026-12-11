@@ -2370,6 +2370,20 @@ impl Store for PostgresStore {
             tx.rollback().await.map_err(db_err)?;
             return Ok(false);
         }
+        let stage: Option<String> =
+            sqlx::query_scalar("SELECT stage FROM attempts WHERE id=$1 FOR UPDATE")
+                .bind(claim.attempt_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let valid_transition = stage
+            .as_deref()
+            .and_then(crate::domain::Stage::parse)
+            .is_some_and(|stage| stage.allows_worker_transition(attempt.stage));
+        if !valid_transition {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(false);
+        }
         update_attempt_tx(&mut tx, &attempt).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(true)
@@ -2410,6 +2424,83 @@ impl Store for PostgresStore {
         }
         tx.commit().await.map_err(db_err)?;
         Ok(released.is_some())
+    }
+
+    async fn put_artifact_metadata_for_lease(
+        &self,
+        claim: &LeaseClaim,
+        kind: &str,
+        digest: &str,
+        byte_size: i64,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let valid = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM attempt_leases l JOIN workers w ON w.id=l.worker_id
+             WHERE l.id=$1 AND l.attempt_id=$2 AND l.worker_id=$3 AND l.fencing_value=$4
+             AND l.released_at IS NULL AND l.expires_at>now() AND w.disabled_at IS NULL
+             FOR UPDATE OF l, w)",
+        )
+        .bind(claim.id)
+        .bind(claim.attempt_id)
+        .bind(claim.worker_id)
+        .bind(claim.fencing_value)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if !valid {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO attempt_artifacts (attempt_id, kind, digest, byte_size, storage_key, created_at)
+             VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT (attempt_id, kind, digest) DO UPDATE SET byte_size=EXCLUDED.byte_size",
+        )
+        .bind(claim.attempt_id)
+        .bind(kind)
+        .bind(digest)
+        .bind(byte_size)
+        .bind(format!("metadata-only:{digest}"))
+        .bind(crate::domain::now())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
+    }
+
+    async fn get_artifact_metadata_for_lease(
+        &self,
+        claim: &LeaseClaim,
+        kind: &str,
+    ) -> Result<Option<crate::domain::AttemptArtifactMetadata>> {
+        let row = sqlx::query(
+            "SELECT a.attempt_id, a.kind, a.digest, a.byte_size, a.created_at
+             FROM attempt_artifacts a
+             JOIN attempt_leases l ON l.attempt_id=a.attempt_id
+             JOIN workers w ON w.id=l.worker_id
+             WHERE a.attempt_id=$1 AND a.kind=$2 AND l.id=$3 AND l.worker_id=$4
+             AND l.fencing_value=$5 AND l.released_at IS NULL AND l.expires_at>now()
+             AND w.disabled_at IS NULL ORDER BY a.created_at DESC LIMIT 1",
+        )
+        .bind(claim.attempt_id)
+        .bind(kind)
+        .bind(claim.id)
+        .bind(claim.worker_id)
+        .bind(claim.fencing_value)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(|row| {
+            Ok(crate::domain::AttemptArtifactMetadata {
+                attempt_id: row.try_get("attempt_id").map_err(db_err)?,
+                kind: row.try_get("kind").map_err(db_err)?,
+                digest: row.try_get("digest").map_err(db_err)?,
+                byte_size: row.try_get("byte_size").map_err(db_err)?,
+                created_at: row.try_get("created_at").map_err(db_err)?,
+            })
+        })
+        .transpose()
     }
 
     async fn recover_expired_leases(&self, at: DateTime<Utc>) -> Result<Vec<Attempt>> {
@@ -5684,6 +5775,66 @@ mod tests {
         let persisted = store.get_attempt(lease.attempt_id).await.unwrap().unwrap();
         assert_eq!(persisted.name, project.slug);
         assert_eq!(persisted.stage, Stage::Specifying);
+    }
+
+    #[tokio::test]
+    async fn artifact_metadata_is_fenced_to_the_active_lease() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "artifact-worker").await;
+        let project = new_project("artifact-metadata");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "metadata");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = LeaseClaim {
+            id: lease.id,
+            attempt_id: lease.attempt_id,
+            worker_id: lease.worker_id,
+            fencing_value: lease.fencing_value,
+        };
+
+        assert!(store
+            .put_artifact_metadata_for_lease(
+                &claim,
+                "source",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                2048,
+            )
+            .await
+            .unwrap());
+        let metadata = store
+            .get_artifact_metadata_for_lease(&claim, "source")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.attempt_id, attempt.id);
+        assert_eq!(metadata.kind, "source");
+        assert_eq!(metadata.byte_size, 2048);
+
+        sqlx::query("UPDATE attempt_leases SET expires_at=$1 WHERE id=$2")
+            .bind(crate::domain::now() - chrono::Duration::seconds(1))
+            .bind(lease.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(!store
+            .put_artifact_metadata_for_lease(
+                &claim,
+                "build",
+                "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                512,
+            )
+            .await
+            .unwrap());
+        assert!(store
+            .get_artifact_metadata_for_lease(&claim, "source")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

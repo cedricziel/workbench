@@ -124,6 +124,15 @@ pub struct AttemptLease {
     pub released_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptArtifactMetadata {
+    pub attempt_id: AttemptId,
+    pub kind: String,
+    pub digest: String,
+    pub byte_size: i64,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseClaim {
     pub id: LeaseId,
@@ -1231,6 +1240,19 @@ impl Stage {
             "failed" => Stage::Failed,
             _ => return None,
         })
+    }
+
+    pub fn allows_worker_transition(self, next: Self) -> bool {
+        next == self
+            || matches!(
+                (self, next),
+                (Stage::Specifying, Stage::Generating)
+                    | (Stage::Generating, Stage::Building)
+                    | (
+                        Stage::Specifying | Stage::Generating | Stage::Building,
+                        Stage::Failed
+                    )
+            )
     }
 }
 
@@ -3087,6 +3109,15 @@ mod tests {
             );
         }
         assert_eq!(Stage::parse("unknown"), None);
+    }
+
+    #[test]
+    fn worker_stage_transitions_follow_the_pipeline_order() {
+        assert!(Stage::Specifying.allows_worker_transition(Stage::Generating));
+        assert!(Stage::Generating.allows_worker_transition(Stage::Building));
+        assert!(Stage::Building.allows_worker_transition(Stage::Failed));
+        assert!(!Stage::Specifying.allows_worker_transition(Stage::Building));
+        assert!(!Stage::Building.allows_worker_transition(Stage::Deployed));
     }
 
     #[test]

@@ -209,6 +209,9 @@ token with `POST /api/operators/workers/{worker_id}/tokens`. Store the returned
 `DELETE /api/operators/workers/{worker_id}/tokens/{token_id}` revokes a token.
 Person API tokens do not grant operator access.
 
+See [the worker API contract](docs/worker-api.md) for lease, report, artifact
+metadata, and release payloads.
+
 With no auth configured, `/` and the API stay open for local development and
 tests. Health checks use `/api/health`, which is always public. It also reports the build `version`, `commit`, and `built_at`.
 

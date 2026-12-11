@@ -18,10 +18,10 @@ Each group is one reviewable PR and must stay below 500 changed lines. If a grou
 
 ## 3. Worker HTTP API (PR 3)
 
-- [ ] 3.1 Add worker-token authentication for `/api/workers/v1/*`; verify worker tokens are isolated from person API, MCP, and session authentication.
-- [ ] 3.2 Implement lease, heartbeat, report, artifact, and release routes; verify request and response schemas, status codes, and OpenAPI output.
-- [ ] 3.3 Enforce lease id, worker id, fencing value, expiry, and legal stage transitions on every mutation; verify foreign, expired, stale, and invalid reports return `409` without changing the attempt.
-- [ ] 3.4 Document the worker API contract and route payloads; verify the examples match generated OpenAPI schemas.
+- [x] 3.1 Add worker-token authentication for `/api/workers/v1/*`; verify worker tokens are isolated from person API, MCP, and session authentication.
+- [x] 3.2 Implement lease, heartbeat, report, artifact, and release routes; verify request and response schemas, status codes, and OpenAPI output.
+- [x] 3.3 Enforce lease id, worker id, fencing value, expiry, and legal stage transitions on every mutation; verify foreign, expired, stale, and invalid reports return `409` without changing the attempt.
+- [x] 3.4 Document the worker API contract and route payloads; verify the examples match generated OpenAPI schemas.
 
 ## 4. Worker runtime and local HTTP execution (PR 4)
 
