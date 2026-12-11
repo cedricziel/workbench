@@ -1,4 +1,4 @@
-use chrono::{DateTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 pub type ProjectId = Uuid;
+pub type OrgId = Uuid;
 pub type AttemptId = Uuid;
 pub type PersonaId = Uuid;
 pub type UserStoryId = Uuid;
@@ -21,6 +22,40 @@ pub const DEFAULT_BRANCH: &str = "main";
 /// repository's default branch; integration is a human or merge step.
 pub fn attempt_branch(attempt: AttemptId) -> String {
     format!("attempt/{attempt}")
+}
+
+#[cfg(test)]
+mod model_usage_tests {
+    use super::{model_usage_month, ModelUsage};
+    use chrono::{DateTime, NaiveDate, Utc};
+    use uuid::Uuid;
+
+    #[test]
+    fn model_usage_serializes_attribution_and_utc_month() {
+        let at = DateTime::parse_from_rfc3339("2026-03-01T00:30:00+02:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let usage = ModelUsage {
+            request_id: "response-1".into(),
+            org_id: Uuid::nil(),
+            project_id: Uuid::nil(),
+            attempt_id: Uuid::nil(),
+            provider: "example".into(),
+            model: "model-v1".into(),
+            input_tokens: 7,
+            output_tokens: 11,
+            month: model_usage_month(at),
+            recorded_at: at,
+        };
+        assert_eq!(usage.month, NaiveDate::from_ymd_opt(2026, 2, 1).unwrap());
+        assert_eq!(usage.total_tokens(), Some(18));
+        let encoded = serde_json::to_value(&usage).unwrap();
+        assert_eq!(encoded["month"], "2026-02-01");
+        assert_eq!(
+            serde_json::from_value::<ModelUsage>(encoded).unwrap(),
+            usage
+        );
+    }
 }
 pub type ThreadId = Uuid;
 pub type CodeWorkspaceId = Uuid;
@@ -1436,6 +1471,57 @@ pub struct Attempt {
     pub gate_checkpoint: Option<GateCheckpoint>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// A completed provider response attributed to one attempt and UTC month.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    pub request_id: String,
+    pub org_id: Uuid,
+    pub project_id: ProjectId,
+    pub attempt_id: AttemptId,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub month: NaiveDate,
+    pub recorded_at: DateTime<Utc>,
+}
+
+impl ModelUsage {
+    pub fn total_tokens(&self) -> Option<i64> {
+        self.input_tokens.checked_add(self.output_tokens)
+    }
+}
+
+/// Token ceiling held against project and org monthly budgets for an attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelReservation {
+    pub org_id: Uuid,
+    pub project_id: ProjectId,
+    pub attempt_id: AttemptId,
+    pub month: NaiveDate,
+    pub reserved_tokens: i64,
+    pub used_tokens: i64,
+    pub overrun_tokens: i64,
+    pub remaining_tokens: i64,
+    pub released_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub fn model_usage_month(at: DateTime<Utc>) -> NaiveDate {
+    NaiveDate::from_ymd_opt(at.year(), at.month(), 1).expect("valid UTC month")
+}
+
+pub fn can_reserve(limit: Option<i64>, used: i64, reserved: i64, request: i64) -> bool {
+    used >= 0
+        && reserved >= 0
+        && request >= 0
+        && used
+            .checked_add(reserved)
+            .and_then(|total| total.checked_add(request))
+            .is_some_and(|total| limit.is_none_or(|limit| total <= limit))
 }
 
 impl Attempt {

@@ -25,6 +25,7 @@ use uuid::Uuid;
 mod decisions;
 mod discovery;
 mod tenancy;
+mod usage;
 pub use crate::domain::DecisionAnswerEvent;
 pub use decisions::{
     AnsweredSinceLastLook, DecisionAffectedWorkItem, DecisionAnswerResult, DecisionDetail,
@@ -33,13 +34,14 @@ pub use decisions::{
     StoredDecision, MAX_BULK_DECISIONS, MAX_DECISION_ANSWER_LENGTH, MAX_RESULTING_WORK_ITEMS,
 };
 pub use discovery::DiscoveryBatchOperation;
+pub use usage::UsageTotals;
 
 /// Serializes schema creation across processes starting at the same time.
 const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 14;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -241,6 +243,46 @@ CREATE TABLE IF NOT EXISTS attempts (
   FOREIGN KEY (project_id, origin_stage_id) REFERENCES board_stages(project_id, id)
     ON DELETE SET NULL (origin_stage_id)
 );
+
+CREATE TABLE IF NOT EXISTS model_usage (
+  id           uuid PRIMARY KEY,
+  request_id   text NOT NULL,
+  org_id       uuid NOT NULL REFERENCES orgs(id),
+  project_id   uuid NOT NULL REFERENCES projects(id),
+  attempt_id   uuid NOT NULL,
+  provider     text NOT NULL,
+  model        text NOT NULL,
+  input_tokens bigint NOT NULL CHECK (input_tokens >= 0),
+  output_tokens bigint NOT NULL CHECK (output_tokens >= 0),
+  month        date NOT NULL CHECK (EXTRACT(DAY FROM month) = 1),
+  recorded_at  timestamptz NOT NULL,
+  UNIQUE (provider, request_id),
+  FOREIGN KEY (project_id, attempt_id) REFERENCES attempts(project_id, id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS model_reservations (
+  attempt_id      uuid PRIMARY KEY,
+  org_id          uuid NOT NULL REFERENCES orgs(id),
+  project_id      uuid NOT NULL REFERENCES projects(id),
+  month           date NOT NULL CHECK (EXTRACT(DAY FROM month) = 1),
+  reserved_tokens bigint NOT NULL CHECK (reserved_tokens > 0),
+  used_tokens     bigint NOT NULL DEFAULT 0 CHECK (used_tokens >= 0),
+  overrun_tokens  bigint NOT NULL DEFAULT 0 CHECK (overrun_tokens >= 0),
+  remaining_tokens bigint NOT NULL CHECK (remaining_tokens >= 0),
+  CHECK (remaining_tokens <= GREATEST(reserved_tokens - used_tokens, 0)),
+  released_at     timestamptz,
+  created_at      timestamptz NOT NULL,
+  updated_at      timestamptz NOT NULL,
+  FOREIGN KEY (project_id, attempt_id) REFERENCES attempts(project_id, id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS model_usage_by_org_month ON model_usage(org_id, month);
+CREATE INDEX IF NOT EXISTS model_usage_by_project_month ON model_usage(project_id, month);
+CREATE INDEX IF NOT EXISTS model_usage_by_attempt ON model_usage(attempt_id);
+CREATE INDEX IF NOT EXISTS model_reservations_by_org_month ON model_reservations(org_id, month)
+  WHERE remaining_tokens > 0;
+CREATE INDEX IF NOT EXISTS model_reservations_by_project_month ON model_reservations(project_id, month)
+  WHERE remaining_tokens > 0;
 
 ALTER TABLE attempts
   ADD COLUMN IF NOT EXISTS agent_result jsonb,
@@ -646,6 +688,7 @@ CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions(expires_at);
 pub struct PostgresStore {
     pool: PgPool,
     discovery_limits: crate::config::DiscoveryLimits,
+    model_budgets: crate::config::ModelBudgetLimits,
     wakeup: Option<Arc<Notify>>,
     listener: Mutex<Option<JoinHandle<()>>>,
 }
@@ -715,18 +758,32 @@ impl PostgresStore {
         database_url: &str,
         discovery_limits: crate::config::DiscoveryLimits,
     ) -> Result<Self> {
+        Self::connect_with_limits(
+            database_url,
+            discovery_limits,
+            crate::config::ModelBudgetLimits::default(),
+        )
+        .await
+    }
+
+    pub async fn connect_with_limits(
+        database_url: &str,
+        discovery_limits: crate::config::DiscoveryLimits,
+        model_budgets: crate::config::ModelBudgetLimits,
+    ) -> Result<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(10)
             .connect(database_url)
             .await
             .map_err(db_err)?;
-        Self::from_pool(pool, database_url, discovery_limits).await
+        Self::from_pool(pool, database_url, discovery_limits, model_budgets).await
     }
 
     async fn from_pool(
         pool: PgPool,
         database_url: &str,
         discovery_limits: crate::config::DiscoveryLimits,
+        model_budgets: crate::config::ModelBudgetLimits,
     ) -> Result<Self> {
         ensure_schema(&pool).await?;
 
@@ -741,6 +798,7 @@ impl PostgresStore {
         Ok(Self {
             pool,
             discovery_limits,
+            model_budgets,
             wakeup,
             listener: Mutex::new(listener),
         })
@@ -1660,6 +1718,15 @@ impl Store for PostgresStore {
         .await
         .map_err(db_err)?;
         if changed.rows_affected() == 1 {
+            let attempt_ids: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM attempts WHERE project_id = $1
+                 AND stage NOT IN ('failed', 'deployed')",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            usage::release_attempt_reservations(&mut tx, &attempt_ids, deleted_at).await?;
             // A soft delete keeps the project row, so the foreign key's
             // ON DELETE SET NULL never fires. Clear the scope explicitly.
             sqlx::query("UPDATE threads SET project_id = NULL WHERE project_id = $1")
@@ -1753,6 +1820,42 @@ impl Store for PostgresStore {
         PostgresStore::insert_attempt_with_revision(self, attempt, created_by).await
     }
 
+    async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool> {
+        PostgresStore::record_model_usage(self, usage).await
+    }
+
+    async fn model_usage_totals(
+        &self,
+        org_id: Uuid,
+        project_id: Option<Uuid>,
+        month: chrono::NaiveDate,
+    ) -> Result<UsageTotals> {
+        PostgresStore::model_usage_totals(self, org_id, project_id, month).await
+    }
+
+    async fn get_model_reservation(
+        &self,
+        attempt_id: AttemptId,
+    ) -> Result<Option<crate::domain::ModelReservation>> {
+        PostgresStore::get_model_reservation(self, attempt_id).await
+    }
+
+    async fn reconcile_model_reservation(
+        &self,
+        attempt_id: AttemptId,
+        at: DateTime<Utc>,
+    ) -> Result<Option<crate::domain::ModelReservation>> {
+        PostgresStore::reconcile_model_reservation(self, attempt_id, at).await
+    }
+
+    async fn release_model_reservation(
+        &self,
+        attempt_id: AttemptId,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        PostgresStore::release_model_reservation(self, attempt_id, at).await
+    }
+
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
         let query = format!(
             "SELECT {ATTEMPT_COLUMNS_A} FROM attempts a
@@ -1780,6 +1883,7 @@ impl Store for PostgresStore {
     }
 
     async fn update_attempt(&self, attempt: Attempt) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
             "UPDATE attempts
              SET name = $1, prompt = $2, stage = $3, logs = $4, error = $5,
@@ -1802,9 +1906,13 @@ impl Store for PostgresStore {
         .bind(attempt.gate_checkpoint.as_ref().map(Json))
         .bind(attempt.updated_at)
         .bind(attempt.id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        if attempt.stage.is_terminal() {
+            usage::release_attempt_reservations(&mut tx, &[attempt.id], attempt.updated_at).await?;
+        }
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -1829,6 +1937,7 @@ impl Store for PostgresStore {
 
     async fn fail_running_attempts(&self, reason: &str) -> Result<Vec<Attempt>> {
         let now = crate::domain::now();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let message = format!("failed: {reason}");
         let query = format!(
             "UPDATE attempts
@@ -1845,10 +1954,20 @@ impl Store for PostgresStore {
             .bind(now.to_rfc3339())
             .bind(message)
             .bind(now)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await
             .map_err(db_err)?;
-        rows.iter().map(attempt_from_row).collect()
+        let attempts = rows
+            .iter()
+            .map(attempt_from_row)
+            .collect::<Result<Vec<_>>>()?;
+        let attempt_ids = attempts
+            .iter()
+            .map(|attempt| attempt.id)
+            .collect::<Vec<_>>();
+        usage::release_attempt_reservations(&mut tx, &attempt_ids, now).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(attempts)
     }
 
     async fn counts(&self) -> Result<Counts> {
@@ -3183,6 +3302,14 @@ mod tests {
         (db, store)
     }
 
+    async fn store_with_model_budgets(
+        budgets: crate::config::ModelBudgetLimits,
+    ) -> (TestDatabase, PostgresStore) {
+        let (db, mut store) = store().await;
+        store.model_budgets = budgets;
+        (db, store)
+    }
+
     #[tokio::test]
     async fn project_slugs_are_unique_within_each_org() {
         let (_db, store) = store().await;
@@ -3231,6 +3358,263 @@ mod tests {
             target: "/data/deployments/project/attempt".into(),
             adapter: "local".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn usage_recording_is_idempotent_and_reservation_reconciliation_is_atomic() {
+        let limits = crate::config::ModelBudgetLimits::new(Some(100), None, None).unwrap();
+        let (_db, store) = store_with_model_budgets(limits).await;
+        let project = new_project("usage-ledger");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = store
+            .insert_attempt_with_revision(Attempt::new(&project, "meter this"), "test")
+            .await
+            .unwrap();
+        let usage = crate::domain::ModelUsage {
+            request_id: "provider-response-1".into(),
+            org_id: project.org_id,
+            project_id: project.id,
+            attempt_id: attempt.id,
+            provider: "fake".into(),
+            model: "fake-model".into(),
+            input_tokens: 7,
+            output_tokens: 11,
+            month: crate::domain::model_usage_month(attempt.created_at),
+            recorded_at: attempt.created_at,
+        };
+        assert!(store.record_model_usage(usage.clone()).await.unwrap());
+        assert!(!store.record_model_usage(usage).await.unwrap());
+        let conflicting = crate::domain::ModelUsage {
+            request_id: "provider-response-1".into(),
+            org_id: project.org_id,
+            project_id: project.id,
+            attempt_id: attempt.id,
+            provider: "fake".into(),
+            model: "fake-model".into(),
+            input_tokens: 7,
+            output_tokens: 12,
+            month: crate::domain::model_usage_month(attempt.created_at),
+            recorded_at: attempt.created_at,
+        };
+        assert!(matches!(
+            store.record_model_usage(conflicting.clone()).await,
+            Err(Error::Conflict(_))
+        ));
+        let totals = store
+            .model_usage_totals(
+                project.org_id,
+                Some(project.id),
+                crate::domain::model_usage_month(attempt.created_at),
+            )
+            .await
+            .unwrap();
+        assert_eq!(totals.usage_tokens, 18);
+        assert_eq!(totals.reserved_tokens, 82);
+
+        let reconciled = store
+            .reconcile_model_reservation(attempt.id, attempt.updated_at)
+            .await
+            .unwrap();
+        let reconciled = reconciled.unwrap();
+        assert_eq!(reconciled.used_tokens, 18);
+        assert_eq!(reconciled.remaining_tokens, 0);
+        assert!(reconciled.released_at.is_some());
+        assert!(!store
+            .release_model_reservation(attempt.id, attempt.updated_at)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn releasing_a_queued_attempt_reservation_is_idempotent() {
+        let limits = crate::config::ModelBudgetLimits::new(Some(100), None, None).unwrap();
+        let (_db, store) = store_with_model_budgets(limits).await;
+        let project = new_project("usage-release");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = store
+            .insert_attempt_with_revision(Attempt::new(&project, "release this"), "test")
+            .await
+            .unwrap();
+        assert!(store
+            .release_model_reservation(attempt.id, attempt.updated_at)
+            .await
+            .unwrap());
+        assert!(!store
+            .release_model_reservation(attempt.id, attempt.updated_at)
+            .await
+            .unwrap());
+        let reservation = store
+            .get_model_reservation(attempt.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reservation.remaining_tokens, 0);
+        assert_eq!(reservation.used_tokens, 0);
+        let usage = crate::domain::ModelUsage {
+            request_id: "late-usage-after-release".into(),
+            org_id: project.org_id,
+            project_id: project.id,
+            attempt_id: attempt.id,
+            provider: "fake".into(),
+            model: "fake-model".into(),
+            input_tokens: 3,
+            output_tokens: 2,
+            month: crate::domain::model_usage_month(attempt.created_at),
+            recorded_at: attempt.created_at,
+        };
+        assert!(store.record_model_usage(usage).await.unwrap());
+        let reservation = store
+            .get_model_reservation(attempt.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reservation.used_tokens, 5);
+        assert_eq!(reservation.remaining_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn soft_deleting_project_releases_queued_reservations() {
+        let limits = crate::config::ModelBudgetLimits::new(Some(100), None, None).unwrap();
+        let (_db, store) = store_with_model_budgets(limits).await;
+        let project = new_project("usage-delete");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = store
+            .insert_attempt_with_revision(Attempt::new(&project, "queued"), "test")
+            .await
+            .unwrap();
+        assert!(store
+            .soft_delete_project(project.id, crate::domain::now())
+            .await
+            .unwrap());
+        let reservation = store
+            .get_model_reservation(attempt.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reservation.remaining_tokens, 0);
+        assert!(reservation.released_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn terminal_attempt_writers_release_reservations() {
+        let limits = crate::config::ModelBudgetLimits::new(Some(100), None, None).unwrap();
+        let (_db, store) = store_with_model_budgets(limits).await;
+        let first = new_project("usage-update-release");
+        let second = new_project("usage-recovery-release");
+        store.insert_project(first.clone()).await.unwrap();
+        store.insert_project(second.clone()).await.unwrap();
+        let mut completed = store
+            .insert_attempt_with_revision(Attempt::new(&first, "complete"), "test")
+            .await
+            .unwrap();
+        completed.stage = Stage::Failed;
+        store.update_attempt(completed.clone()).await.unwrap();
+        let mut running = Attempt::new(&second, "recover");
+        running.stage = Stage::Generating;
+        let running = store
+            .insert_attempt_with_revision(running, "test")
+            .await
+            .unwrap();
+        store.fail_running_attempts("restart").await.unwrap();
+        for id in [completed.id, running.id] {
+            let reservation = store.get_model_reservation(id).await.unwrap().unwrap();
+            assert_eq!(reservation.remaining_tokens, 0);
+            assert!(reservation.released_at.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_attempts_reserve_only_the_remaining_org_budget() {
+        let limits =
+            crate::config::ModelBudgetLimits::new(Some(100), Some(100), Some(250)).unwrap();
+        let (_db, store) = store_with_model_budgets(limits).await;
+        let mut projects = Vec::new();
+        for index in 0..10 {
+            let project = new_project(&format!("usage-race-{index}"));
+            store.insert_project(project.clone()).await.unwrap();
+            projects.push(project);
+        }
+        let barrier = Arc::new(tokio::sync::Barrier::new(projects.len()));
+        let store = Arc::new(store);
+        let mut tasks = Vec::new();
+        for project in &projects {
+            let project = project.clone();
+            let store = Arc::clone(&store);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                store
+                    .insert_attempt_with_revision(Attempt::new(&project, "race"), "test")
+                    .await
+            }));
+        }
+        let mut admitted = 0;
+        for task in tasks {
+            if task.await.unwrap().is_ok() {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, 2);
+        assert_eq!(store.counts().await.unwrap().attempts, 2);
+        let totals = store
+            .model_usage_totals(
+                projects[0].org_id,
+                None,
+                crate::domain::model_usage_month(projects[0].created_at),
+            )
+            .await
+            .unwrap();
+        assert_eq!(totals.reserved_tokens, 200);
+    }
+
+    #[tokio::test]
+    async fn provider_overrun_is_recorded_and_reported() {
+        let limits = crate::config::ModelBudgetLimits::new(Some(20), Some(20), Some(20)).unwrap();
+        let (_db, store) = store_with_model_budgets(limits).await;
+        let project = new_project("usage-rollback");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = store
+            .insert_attempt_with_revision(Attempt::new(&project, "meter this"), "test")
+            .await
+            .unwrap();
+        let usage = crate::domain::ModelUsage {
+            request_id: "too-many-tokens".into(),
+            org_id: project.org_id,
+            project_id: project.id,
+            attempt_id: attempt.id,
+            provider: "fake".into(),
+            model: "fake-model".into(),
+            input_tokens: 15,
+            output_tokens: 6,
+            month: crate::domain::model_usage_month(attempt.created_at),
+            recorded_at: attempt.created_at + chrono::Duration::days(40),
+        };
+        assert!(store.record_model_usage(usage).await.unwrap());
+        let totals = store
+            .model_usage_totals(
+                project.org_id,
+                Some(project.id),
+                crate::domain::model_usage_month(attempt.created_at),
+            )
+            .await
+            .unwrap();
+        assert_eq!(totals.usage_tokens, 21);
+        assert_eq!(totals.reserved_tokens, 0);
+        let reservation = store
+            .get_model_reservation(attempt.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reservation.used_tokens, 21);
+        assert_eq!(reservation.remaining_tokens, 0);
+        assert_eq!(reservation.overrun_tokens, 1);
+        let reconciled = store
+            .reconcile_model_reservation(attempt.id, attempt.updated_at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reconciled.used_tokens, 21);
+        assert_eq!(reconciled.overrun_tokens, 1);
     }
 
     #[tokio::test]

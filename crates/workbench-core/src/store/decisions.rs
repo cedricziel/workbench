@@ -811,6 +811,10 @@ impl PostgresStore {
             .map_err(db_err)?;
             if let Some(updated) = updated {
                 updated_attempt = Some(super::attempt_from_row(&updated)?);
+                if answer == "stop" {
+                    super::usage::release_attempt_reservations(&mut tx, &[attempt_id], Utc::now())
+                        .await?;
+                }
                 sqlx::query("SELECT pg_notify($1, '')")
                     .bind(super::NOTIFY_CHANNEL)
                     .execute(&mut *tx)
@@ -1966,6 +1970,20 @@ mod tests {
     #[tokio::test]
     async fn stopping_gate_keeps_decision_link_and_clears_checkpoint() {
         let fixture = fixture().await;
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO model_reservations
+             (attempt_id, org_id, project_id, month, reserved_tokens, remaining_tokens, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, 25, 25, $5, $5)",
+        )
+        .bind(fixture.attempt)
+        .bind(fixture.org)
+        .bind(fixture.project)
+        .bind(crate::domain::model_usage_month(now))
+        .bind(now)
+        .execute(&fixture.store.pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE attempts SET stage='specifying' WHERE id=$1")
             .bind(fixture.attempt)
             .execute(&fixture.store.pool)
@@ -2007,6 +2025,14 @@ mod tests {
         assert_eq!(stopped.gate_decision_id, Some(decision.id));
         assert!(stopped.gate_checkpoint.is_none());
         assert!(stopped.logs.last().unwrap().at.to_rfc3339().contains('T'));
+        let reservation = fixture
+            .store
+            .get_model_reservation(fixture.attempt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reservation.remaining_tokens, 0);
+        assert!(reservation.released_at.is_some());
     }
 
     #[tokio::test]

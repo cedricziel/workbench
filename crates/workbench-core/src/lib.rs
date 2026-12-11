@@ -48,9 +48,10 @@ pub use config::{
     MODEL_NAME_ENV, MODEL_TIMEOUT_ENV, RUN_TIMEOUT_ENV,
 };
 pub use config::{
-    DiscoveryLimits, DEFAULT_MAX_JOBS_PER_PROJECT, DEFAULT_MAX_PERSONAS_PER_ORG,
+    DiscoveryLimits, ModelBudgetLimits, DEFAULT_MAX_JOBS_PER_PROJECT, DEFAULT_MAX_PERSONAS_PER_ORG,
     DEFAULT_MAX_STORIES_PER_PROJECT, MAX_JOBS_PER_PROJECT_ENV, MAX_PERSONAS_PER_ORG_ENV,
-    MAX_STORIES_PER_PROJECT_ENV,
+    MAX_STORIES_PER_PROJECT_ENV, MODEL_MAX_TOKENS_PER_ATTEMPT_ENV,
+    MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV, MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV,
 };
 pub use domain::{
     allocate_slug, app_url, attempt_branch, default_board_stages, normalize_labels, slugify, Actor,
@@ -64,14 +65,14 @@ pub use domain::{
     DecisionAudience, DecisionBlockingLevel, DecisionEvidence, DecisionKind, DecisionOption,
     Deployment, DiscoveryRevision, DiscoveryRevisionId, DiscoveryWorkingSet, EffectiveGateSetting,
     GateCheckpoint, GateSetting, GeneratedProject, GenerationRequest, Invite, Job, JobId, LogLine,
-    Manifest, Membership, MessageStatus, NewPullRequest, NewThreadMessage, Org, OrgWithRole,
-    Origin, Overview, Persona, PersonaContent, PersonaId, PersonaVersion, Priority, Project,
-    ProjectId, ProjectOverview, ProjectWorkflowGatePatch, ProjectWorkflowOverrides,
-    PublishedWorkspace, PullRequest, RepoDiff, RepositoryOrigin, Role, RosterEntry, SnapshotDigest,
-    Stage, StageCount, StagePatch, Thread, ThreadDetail, ThreadId, ThreadMessage, ToolDefinition,
-    UserStory, UserStoryId, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch,
-    WorkflowGate, WorkflowPolicy, WorkflowPolicyPatch, WorkflowSettings, AGENT_RESULT_CONTRACT,
-    DEFAULT_BRANCH, MAX_SLUG_LEN,
+    Manifest, Membership, MessageStatus, ModelReservation, ModelUsage, NewPullRequest,
+    NewThreadMessage, Org, OrgWithRole, Origin, Overview, Persona, PersonaContent, PersonaId,
+    PersonaVersion, Priority, Project, ProjectId, ProjectOverview, ProjectWorkflowGatePatch,
+    ProjectWorkflowOverrides, PublishedWorkspace, PullRequest, RepoDiff, RepositoryOrigin, Role,
+    RosterEntry, SnapshotDigest, Stage, StageCount, StagePatch, Thread, ThreadDetail, ThreadId,
+    ThreadMessage, ToolDefinition, UserStory, UserStoryId, WorkItem, WorkItemDetail, WorkItemId,
+    WorkItemInput, WorkItemPatch, WorkflowGate, WorkflowPolicy, WorkflowPolicyPatch,
+    WorkflowSettings, AGENT_RESULT_CONTRACT, DEFAULT_BRANCH, MAX_SLUG_LEN,
 };
 pub use domain::{JobContent, UserStoryContent};
 pub use error::{DecisionBulkFailure, Error, Result};

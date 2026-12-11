@@ -2773,11 +2773,39 @@ mod tests {
     where
         F: FnOnce(Arc<PostgresStore>) -> Arc<dyn Store>,
     {
+        harness_full_with_budgets(
+            concurrency,
+            wrap,
+            pull_requests,
+            meter,
+            crate::config::ModelBudgetLimits::default(),
+        )
+        .await
+    }
+
+    async fn harness_full_with_budgets<F>(
+        concurrency: usize,
+        wrap: F,
+        pull_requests: Option<Arc<FakePullRequests>>,
+        meter: Option<&Meter>,
+        model_budgets: crate::config::ModelBudgetLimits,
+    ) -> Harness
+    where
+        F: FnOnce(Arc<PostgresStore>) -> Arc<dyn Store>,
+    {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("data"));
         paths.create_all().unwrap();
         let db = TestDatabase::start().await;
-        let store = Arc::new(PostgresStore::connect(db.url()).await.unwrap());
+        let store = Arc::new(
+            PostgresStore::connect_with_limits(
+                db.url(),
+                crate::config::DiscoveryLimits::default(),
+                model_budgets,
+            )
+            .await
+            .unwrap(),
+        );
         let repository = FakeRepository::new();
         let agent = FakeAgent::new();
         agent.observe_repository(repository.clone());
@@ -4761,6 +4789,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(blank, Error::InvalidRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn budget_rejection_does_not_create_an_attempt() {
+        let budgets = crate::config::ModelBudgetLimits::new(Some(100), None, Some(100)).unwrap();
+        let h = harness_full_with_budgets(
+            DEFAULT_CONCURRENCY,
+            |store| store,
+            Some(FakePullRequests::new()),
+            None,
+            budgets,
+        )
+        .await;
+        let project = h.create_project(Some("metered")).await.unwrap();
+        h.agent.hold_for(Duration::from_millis(500));
+        h.factory.submit_attempt(project.id, "first").await.unwrap();
+        let rejected = h
+            .factory
+            .submit_attempt(project.id, "second")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rejected, Error::Conflict(message) if message.contains("organization monthly limit"))
+        );
+        assert_eq!(h.store.counts().await.unwrap().attempts, 1);
+        let attempts = h.store.list_attempts(project.id).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert!(h
+            .store
+            .get_model_reservation(attempts[0].id)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]
