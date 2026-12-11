@@ -291,6 +291,10 @@ pub const OPERATIONS: &[Operation] = &[
         success_statuses: &[200],
         mcp: None,
     },
+    http_operation("list_workers", "List workers and token metadata.", "GET", "/api/operators/workers", None, "WorkerRecordList", &[200]),
+    http_operation("create_worker", "Create a worker.", "POST", "/api/operators/workers", Some("CreateWorker"), "WorkerIdentity", &[201]),
+    http_operation("issue_worker_token", "Issue a worker token.", "POST", "/api/operators/workers/{worker_id}/tokens", None, "CreatedWorkerToken", &[201]),
+    http_operation("revoke_worker_token", "Revoke a worker token.", "DELETE", "/api/operators/workers/{worker_id}/tokens/{token_id}", None, "Deleted", &[200]),
     Operation {
         id: "create_project",
         summary: "Create a project under an organization.",
@@ -1516,22 +1520,6 @@ pub fn openapi() -> Value {
             .or_insert_with(|| json!({}));
         entry[method.to_ascii_lowercase()] = operation_object(operation);
     }
-    document_paths.insert(
-        "/api/operators/workers".into(),
-        json!({
-            "get": {"summary":"List workers and token metadata.","responses":{"200":{"description":"Worker records.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/WorkerRecordList"}}}}}},
-            "post": {"summary":"Create a worker.","requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/CreateWorker"}}}},"responses":{"201":{"description":"Created worker.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/WorkerIdentity"}}}}}}
-        }),
-    );
-    document_paths.insert(
-        "/api/operators/workers/{worker_id}/tokens".into(),
-        json!({"parameters":[{"name":"worker_id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}],"post":{"summary":"Issue a worker token.","responses":{"201":{"description":"Token shown once.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/CreatedWorkerToken"}}}}}}}),
-    );
-    document_paths.insert(
-        "/api/operators/workers/{worker_id}/tokens/{token_id}".into(),
-        json!({"parameters":[{"name":"worker_id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}},{"name":"token_id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}],"delete":{"summary":"Revoke a worker token.","responses":{"200":{"description":"Revoked token.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Deleted"}}}}}}}),
-    );
-
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -2674,13 +2662,13 @@ fn component_schemas() -> Value {
             "additionalProperties": false
         }
     });
-    schemas["WorkerIdentity"] = json!({"type":"object","required":["id","name","created_at","disabled_at"],"properties":{"id":{"type":"string","format":"uuid"},"name":{"type":"string"},"created_at":{"type":"string","format":"date-time"},"disabled_at":{"type":["string","null"],"format":"date-time"}}});
-    schemas["WorkerToken"] = json!({"type":"object","required":["id","worker_id","created_at","revoked_at"],"properties":{"id":{"type":"string","format":"uuid"},"worker_id":{"type":"string","format":"uuid"},"created_at":{"type":"string","format":"date-time"},"revoked_at":{"type":["string","null"],"format":"date-time"}}});
-    schemas["WorkerRecord"] = json!({"type":"object","required":["worker","tokens"],"properties":{"worker":{"$ref":"#/components/schemas/WorkerIdentity"},"tokens":{"type":"array","items":{"$ref":"#/components/schemas/WorkerToken"}}}});
+    schemas["WorkerIdentity"] = json!({"type":"object","required":["id","name","created_at","disabled_at"],"properties":{"id":{"type":"string","format":"uuid"},"name":{"type":"string"},"created_at":{"type":"string","format":"date-time"},"disabled_at":{"type":["string","null"],"format":"date-time"}},"additionalProperties":false});
+    schemas["WorkerToken"] = json!({"type":"object","required":["id","worker_id","created_at","revoked_at"],"properties":{"id":{"type":"string","format":"uuid"},"worker_id":{"type":"string","format":"uuid"},"created_at":{"type":"string","format":"date-time"},"revoked_at":{"type":["string","null"],"format":"date-time"}},"additionalProperties":false});
+    schemas["WorkerRecord"] = json!({"type":"object","required":["worker","tokens"],"properties":{"worker":{"$ref":"#/components/schemas/WorkerIdentity"},"tokens":{"type":"array","items":{"$ref":"#/components/schemas/WorkerToken"}}},"additionalProperties":false});
     schemas["WorkerRecordList"] =
         json!({"type":"array","items":{"$ref":"#/components/schemas/WorkerRecord"}});
     schemas["CreateWorker"] = json!({"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}},"additionalProperties":false});
-    schemas["CreatedWorkerToken"] = json!({"type":"object","required":["token","value"],"properties":{"token":{"$ref":"#/components/schemas/WorkerToken"},"value":{"type":"string"}}});
+    schemas["CreatedWorkerToken"] = json!({"type":"object","required":["token","value"],"properties":{"token":{"$ref":"#/components/schemas/WorkerToken"},"value":{"type":"string"}},"additionalProperties":false});
     schemas
 }
 
@@ -2860,6 +2848,36 @@ mod tests {
                 ["201"]["content"]["application/json"]["schema"]["$ref"],
             "#/components/schemas/CreatedWorkerToken"
         );
+        for id in [
+            "list_workers",
+            "create_worker",
+            "issue_worker_token",
+            "revoke_worker_token",
+        ] {
+            let operation = OPERATIONS
+                .iter()
+                .find(|operation| operation.id == id)
+                .unwrap();
+            assert!(operation.mcp.is_none());
+            let path = operation.path.unwrap();
+            let method = operation.method.unwrap().to_ascii_lowercase();
+            assert_eq!(document["paths"][path][&method]["operationId"], id);
+            assert!(document["paths"][path][&method]["responses"]
+                .get("default")
+                .is_some());
+        }
+        for schema in [
+            "WorkerIdentity",
+            "WorkerToken",
+            "WorkerRecord",
+            "CreateWorker",
+            "CreatedWorkerToken",
+        ] {
+            assert_eq!(
+                document["components"]["schemas"][schema]["additionalProperties"], false,
+                "{schema} permits undeclared response fields"
+            );
+        }
 
         let schemas = document["components"]["schemas"]
             .as_object()

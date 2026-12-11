@@ -973,6 +973,11 @@ impl Config {
             }
             Some(value) => Some(value.trim().to_string()),
         };
+        if operator_group.is_some() && auth.is_none() {
+            return Err(Error::Config(format!(
+                "{OPERATOR_GROUP_ENV} requires authentication to be enabled"
+            )));
+        }
         let concurrency = match non_empty(CONCURRENCY_ENV) {
             None => DEFAULT_CONCURRENCY,
             Some(value) => {
@@ -2069,10 +2074,19 @@ mod tests {
     #[test]
     fn operator_group_is_optional_but_must_not_be_empty() {
         assert_eq!(config_with(&[]).unwrap().operator_group(), None);
+        let err = config_with(&[(OPERATOR_GROUP_ENV, "workbench-operators")]).unwrap_err();
+        assert!(err.to_string().contains("requires authentication"));
         assert_eq!(
-            config_with(&[(OPERATOR_GROUP_ENV, "workbench-operators")])
-                .unwrap()
-                .operator_group(),
+            config_with(&[
+                (AUTH_MODE_ENV, "oidc"),
+                (AUTH_ISSUER_ENV, "https://idm.example.test/oidc"),
+                (AUTH_CLIENT_ID_ENV, "workbench"),
+                (AUTH_CLIENT_SECRET_ENV, "secret"),
+                (AUTH_REDIRECT_URL_ENV, "https://workbench.test/callback"),
+                (OPERATOR_GROUP_ENV, " workbench-operators "),
+            ])
+            .unwrap()
+            .operator_group(),
             Some("workbench-operators")
         );
         for value in ["", "   "] {

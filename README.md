@@ -197,8 +197,11 @@ when created; create a replacement token if the value is lost.
 
 Worker credentials are managed by an OIDC group. Set
 `WORKBENCH_OPERATOR_GROUP` to the exact group name present in the provider's
-groups claim. If it is unset, no identity is an operator and worker management
-routes return `404`. An operator creates a worker with
+`groups` claim in the ID token. Surrounding whitespace is trimmed; an empty
+value fails startup. If it is unset, no identity is an operator and worker
+management routes return `404`; these routes also return `404` when auth is
+disabled. Removing a person from the group takes effect when their session
+expires. An operator creates a worker with
 `POST /api/operators/workers`, then issues its token with
 `POST /api/operators/workers/{worker_id}/tokens`. Save the returned `value`
 directly in that worker's secret store; it is returned once.

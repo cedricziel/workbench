@@ -50,7 +50,7 @@ impl PostgresStore {
         if !active {
             return Ok(None);
         }
-        let value = crate::auth::random_session_token();
+        let value = format!("wbw_{}", crate::auth::random_session_token());
         let token_hash = crate::auth::hash_session_token(&value);
         let token = WorkerToken {
             id: Uuid::new_v4(),
@@ -96,28 +96,28 @@ impl PostgresStore {
         &self,
         token: &str,
     ) -> Result<Option<crate::domain::WorkerIdentity>> {
+        if !token.starts_with("wbw_") {
+            return Ok(None);
+        }
         let hash = crate::auth::hash_session_token(token);
-        let rows = sqlx::query(
-            "SELECT w.id, w.name, w.created_at, w.disabled_at, t.token_hash
+        let row = sqlx::query(
+            "SELECT w.id, w.name, w.created_at, w.disabled_at
              FROM worker_tokens t JOIN workers w ON w.id=t.worker_id
-             WHERE t.revoked_at IS NULL AND w.disabled_at IS NULL ORDER BY t.token_hash",
+             WHERE t.token_hash=$1 AND t.revoked_at IS NULL AND w.disabled_at IS NULL",
         )
-        .fetch_all(&self.pool)
+        .bind(hash)
+        .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
-        let mut matched = None;
-        for row in rows {
-            let stored_hash: String = row.try_get("token_hash").map_err(db_err)?;
-            if constant_time_eq(hash.as_bytes(), stored_hash.as_bytes()) {
-                matched = Some(crate::domain::WorkerIdentity {
-                    id: row.try_get("id").map_err(db_err)?,
-                    name: row.try_get("name").map_err(db_err)?,
-                    created_at: row.try_get("created_at").map_err(db_err)?,
-                    disabled_at: row.try_get("disabled_at").map_err(db_err)?,
-                });
-            }
-        }
-        Ok(matched)
+        row.map(|row| {
+            Ok(crate::domain::WorkerIdentity {
+                id: row.try_get("id").map_err(db_err)?,
+                name: row.try_get("name").map_err(db_err)?,
+                created_at: row.try_get("created_at").map_err(db_err)?,
+                disabled_at: row.try_get("disabled_at").map_err(db_err)?,
+            })
+        })
+        .transpose()
     }
 
     pub(super) async fn actor_for_subject(&self, subject: &str, username: &str) -> Result<Actor> {
@@ -644,15 +644,6 @@ impl PostgresStore {
         tx.commit().await.map_err(db_err)?;
         Ok(deleted)
     }
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-            == 0
 }
 
 fn map_org(row: &PgRow) -> Result<Org> {
@@ -1258,7 +1249,8 @@ mod tests {
         };
         store.create_worker(worker.clone()).await.unwrap();
         let created = store.issue_worker_token(worker.id).await.unwrap().unwrap();
-        assert_eq!(created.value.len(), 64);
+        assert!(created.value.starts_with("wbw_"));
+        assert_eq!(created.value.len(), 68);
         assert_ne!(created.token.token_hash, created.value);
         assert!(!format!("{created:?}").contains(&created.value));
         assert!(!format!("{created:?}").contains(&created.token.token_hash));
@@ -1297,5 +1289,25 @@ mod tests {
             .revoke_worker_token(worker.id, created.token.id)
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn duplicate_worker_names_return_conflict() {
+        let (_db, store) = store().await;
+        let worker = crate::domain::WorkerIdentity {
+            id: Uuid::new_v4(),
+            name: "builder-duplicate".into(),
+            created_at: crate::domain::now(),
+            disabled_at: None,
+        };
+        store.create_worker(worker.clone()).await.unwrap();
+        let duplicate = crate::domain::WorkerIdentity {
+            id: Uuid::new_v4(),
+            ..worker
+        };
+        assert!(matches!(
+            store.create_worker(duplicate).await,
+            Err(Error::Conflict(_))
+        ));
     }
 }
