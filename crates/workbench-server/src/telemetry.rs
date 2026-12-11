@@ -460,6 +460,13 @@ mod tests {
     struct SpanFields(Arc<Mutex<Vec<String>>>);
 
     impl Visit for SpanFields {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}={value}", field.name()));
+        }
+
         fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
             self.0
                 .lock()
@@ -488,8 +495,8 @@ mod tests {
             );
         });
         let fields = captured.lock().unwrap().join(" ");
-        assert!(fields.contains("url.path=\"/customer/sheets/{token}\""));
-        assert!(fields.contains("otel.name=\"GET /customer/sheets/{token}\""));
+        assert!(fields.contains("url.path=/customer/sheets/{token}"));
+        assert!(fields.contains("otel.name=GET /customer/sheets/{token}"));
         assert!(!fields.contains("bearer-token-value"));
     }
 
