@@ -512,6 +512,7 @@ Each slice is one OpenSpec change, and main stays shippable after each one.
 | Decision inbox   | Agent questions and spec mismatches become board decisions with an org inbox and answer log. |
 | Workflow gates   | Spec, preview, promote and review gates follow org policy and project overrides and open as inbox decisions. |
 | Decision propagation | Answers become spec changes, code fixes and discovery writes; reconciliation files spec conflicts on its own. |
+| Customer loop | Signed customer question sheets with passthrough translation, and bounded CSV intake that files data gaps as decisions. |
 
 ### In flight
 
@@ -528,7 +529,6 @@ This change is planned and unapplied.
 | 1 | `sandboxed-coding-agent` | opencode generates code in a gVisor sandbox through a metered model gateway. Partly superseded by code change workspaces; the sandbox and metering remain. |
 | 2 | `worker-fleet`           | Workers lease attempts over a worker API. Sandboxes run on worker hosts. The control plane owns the queue.                                                 |
 | 3 | `oci-build-and-deploy`   | App spec, image builds in a sandbox, a registry, the first container `Deployer`, and the separate apps domain.                                             |
-| 6 | `customer-loop`          | Customer question sheets in the customer's language, and customer data intake that files gaps as decisions.                                               |
 | 7 | `managed-services`       | Postgres, object storage and secrets, provisioned from the app spec.                                                                                       |
 | 8 | `custom-domains`         | Customer domains with verification and TLS through the `Ingress` port.                                                                                    |
 
