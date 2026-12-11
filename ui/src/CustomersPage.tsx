@@ -193,6 +193,7 @@ export function CustomersPage({
     setError(null);
     try {
       await revokeCustomerSheet(projectId, sheet.id);
+      setLinkOnce((current) => current?.sheetId === sheet.id ? null : current);
       await refresh();
       setStatus("Customer sheet link revoked.");
     } catch (failure) {
@@ -253,7 +254,7 @@ export function CustomersPage({
         {linkOnce ? <div className="customer-once-link" role="alert">
           <strong>One-time customer link</strong>
           <p>Copy this link now. Reopening the sheet will never reveal it again.</p>
-          <label>Customer link<input readOnly value={`${window.location.origin}/customer/sheets/${linkOnce.token}`} onFocus={(event) => event.currentTarget.select()} /></label>
+          <label>Customer link<input readOnly value={`${window.location.origin}/customer/sheets/${encodeURIComponent(linkOnce.token)}`} onFocus={(event) => event.currentTarget.select()} /></label>
           <a href={`/customer/sheets/${encodeURIComponent(linkOnce.token)}`} target="_blank" rel="noreferrer">Open customer sheet</a>
           <p>Expires {displayDate(linkOnce.expiresAt)}</p>
         </div> : null}
@@ -277,9 +278,9 @@ export function CustomersPage({
         {intakes.length ? <ul className="customer-sheet-list">{intakes.map((intake) => <li key={intake.id}>
           <strong>Intake {intake.id}</strong><p>Submitted {displayDate(intake.submitted_at)} · {intake.row_count} rows</p>
           <p>Header: {intake.header.join(", ") || "none"}</p>
-          <p>Missing fields: {intake.missing_fields.join(", ") || "none"}</p>
+          <p>Missing fields: {intake.gaps.map((gap) => gap.field).join(", ") || "none"}</p>
           <p>Digest: <code>{intake.content_digest}</code></p>
-          {intake.decision_ids.map((id, index) => <button type="button" className="ghost" key={id} onClick={() => onOpenDecision?.(id)}>Review gap: {intake.missing_fields[index] ?? id}</button>)}
+          {intake.gaps.map((gap) => <button type="button" className="ghost" key={`${gap.field}-${gap.decision_id}`} onClick={() => onOpenDecision?.(gap.decision_id)}>Review gap: {gap.field}</button>)}
         </li>)}</ul> : <p className="muted">No customer intake submissions yet.</p>}
       </section>
     </div>

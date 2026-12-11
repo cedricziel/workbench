@@ -31,8 +31,18 @@ function showEvidence(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
-function missingField(question: string): string {
-  return question.split(":").at(-1)?.trim() || question;
+function missingField(evidence: DecisionHistory["decision"]["evidence"]): string | null {
+  for (const entry of evidence) {
+    if (
+      typeof entry.evidence === "object" &&
+      entry.evidence !== null &&
+      "field" in entry.evidence &&
+      typeof entry.evidence.field === "string"
+    ) {
+      return entry.evidence.field;
+    }
+  }
+  return null;
 }
 
 export function DecisionInboxPage({
@@ -629,7 +639,7 @@ function DecisionDetail({
         <p className="muted">No listed options.</p>
       )}
       <h3>Evidence and source attempts</h3>
-      {decision.kind === "data-gap" ? <p><strong>Missing required field:</strong> {missingField(decision.question)}</p> : null}
+      {decision.kind === "data-gap" ? <p><strong>Missing required field:</strong> {missingField(decision.evidence) ?? "Unknown"}</p> : null}
       {decision.evidence.map((entry, index) => (
         <section
           className="decision-evidence"

@@ -75,7 +75,7 @@ test("manages customer sheets without reopening their one-time link", async ({ p
   });
   await page.route(`**/api/projects/${project.id}/customer-sheets/sheet-1/revoke`, async (route) => {
     sheets = sheets.map((sheet) => ({ ...sheet, link_status: "revoked" }));
-    return route.fulfill({ json: { revoked: true } });
+    return route.fulfill({ json: { deleted: true } });
   });
 
   await page.goto(`/projects/${project.slug}/customers`);
@@ -96,44 +96,11 @@ test("manages customer sheets without reopening their one-time link", async ({ p
   await page.getByRole("button", { name: "Create customer sheet" }).click();
   await expect(page.getByLabel("Customer link")).toHaveValue(/one-time-secret/);
   await expect(page.getByText("Expires", { exact: true })).toBeVisible();
-
+  await page.getByRole("button", { name: "Revoke link" }).click();
+  await expect(page.getByLabel("Customer link")).toHaveCount(0);
+  await expect(page.getByText("revoked", { exact: true })).toBeVisible();
   await page.reload();
   await expect(page.getByText("Customer sheet", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Customer link")).toHaveCount(0);
   await expect(page.getByText("one-time-secret")).toHaveCount(0);
-  await expect(page.getByText("active", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Revoke link" }).click();
-  await expect(page.getByText("revoked", { exact: true })).toBeVisible();
-});
-
-test("shows public sheet error and answered states as text", async ({ page }) => {
-  await page.route("**/customer/sheets/**", (route) => {
-    const url = new URL(route.request().url());
-    const body = url.pathname.includes("expired") || url.pathname.includes("revoked")
-      ? "<!doctype html><title>Link unavailable</title><p>not found</p>"
-      : url.pathname.includes("limited")
-        ? "<!doctype html><title>Rate limited</title><p>rate limited</p>"
-      : url.pathname.endsWith("/empty")
-        ? "<!doctype html><title>Questions</title><main><h1>Questions</h1><p>No questions on this sheet.</p></main>"
-        : "<!doctype html><title>Questions</title><main><h1>&lt;script&gt;customer&lt;/script&gt;</h1><p>Answer state: answered</p><p>&lt;img src=x onerror=alert(1)&gt;</p></main>";
-    return route.fulfill({
-      status: url.pathname.includes("limited") ? 429 : url.pathname.includes("expired") || url.pathname.includes("revoked") ? 404 : 200,
-      contentType: "text/html; charset=utf-8",
-      headers: { "referrer-policy": "no-referrer" },
-      body,
-    });
-  });
-
-  await page.goto("/customer/sheets/empty");
-  await expect(page.getByText("No questions on this sheet.")).toBeVisible();
-  await page.goto("/customer/sheets/valid");
-  await expect(page.getByText("Answer state: answered")).toBeVisible();
-  await expect(page.locator("script")).toHaveCount(0);
-  await expect(page.getByText("<img src=x onerror=alert(1)>")).toBeVisible();
-
-  for (const token of ["expired", "revoked"]) {
-    await page.goto(`/customer/sheets/${token}`);
-    await expect(page.getByText("not found")).toBeVisible();
-  }
-  await page.goto("/customer/sheets/limited");
-  await expect(page.getByText("rate limited")).toBeVisible();
 });

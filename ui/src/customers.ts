@@ -45,8 +45,7 @@ export type CustomerIntakeResult = {
   content_digest: string;
   header: string[];
   row_count: number;
-  decision_ids: string[];
-  missing_fields: string[];
+  gaps: { field: string; decision_id: string }[];
 };
 
 const projectPath = (projectId: string) =>
@@ -88,7 +87,7 @@ export function createCustomerSheet(
   });
 }
 
-export function revokeCustomerSheet(projectId: string, sheetId: string): Promise<{ revoked: boolean }> {
+export function revokeCustomerSheet(projectId: string, sheetId: string): Promise<{ deleted: boolean }> {
   return request(`${projectPath(projectId)}/customer-sheets/${encodeURIComponent(sheetId)}/revoke`, {
     method: "POST",
   });

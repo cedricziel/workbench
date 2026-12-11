@@ -53,13 +53,13 @@ describe("decision inbox gates", () => {
     const customerHistory = {
       decision: {
         ...history("answered", null).decision,
-        title: "Please provide the missing field: email",
-        question: "Please provide the missing field: email",
+        title: "Please provide a missing field",
+        question: "Please provide a missing field",
         kind: "data-gap",
         audience: "customer",
         evidence: [{
           attempt_id: null,
-          evidence: { intake_id: "intake-1", content_digest: "sha256:test", header: ["name"], row_count: 2 },
+          evidence: { intake_id: "intake-1", content_digest: "sha256:test", header: ["name"], row_count: 2, field: "email" },
           created_at: "2026-01-02T00:00:00Z",
         }],
       },
