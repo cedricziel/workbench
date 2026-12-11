@@ -612,7 +612,40 @@ impl Factory {
         self.store
             .get_customer_contact(project_id, contact.id)
             .await?
-            .ok_or(Error::WorkItemNotFound(contact.id))
+            .ok_or(Error::CustomerContactNotFound(contact.id))
+    }
+
+    /// Lists contacts that belong to one project.
+    pub async fn list_customer_contacts(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Vec<crate::store::CustomerContact>> {
+        self.store.list_customer_contacts(project_id).await
+    }
+
+    /// Reads one project contact, returning `None` when it is outside the project.
+    pub async fn customer_contact(
+        &self,
+        project_id: ProjectId,
+        contact_id: Uuid,
+    ) -> Result<Option<crate::store::CustomerContact>> {
+        self.store
+            .get_customer_contact(project_id, contact_id)
+            .await
+    }
+
+    /// Updates a project contact and returns its not-found error when absent.
+    pub async fn update_customer_contact(
+        &self,
+        project_id: ProjectId,
+        contact_id: Uuid,
+        label: Option<String>,
+        language_tag: &str,
+    ) -> Result<crate::store::CustomerContact> {
+        self.store
+            .update_customer_contact(project_id, contact_id, label, language_tag.to_owned())
+            .await?
+            .ok_or(Error::CustomerContactNotFound(contact_id))
     }
 
     /// Creates a snapshot from open customer decisions and returns its one-time link token.
@@ -646,6 +679,7 @@ impl Factory {
                     question: String::new(),
                     options: Vec::new(),
                     default_applied: None,
+                    answer_state: None,
                 })
                 .collect(),
             intake_profile_id,
@@ -784,6 +818,14 @@ impl Factory {
             .ok_or_else(|| Error::Store("customer intake profile was not stored".into()))
     }
 
+    /// Reads the optional intake profile scoped to one project.
+    pub async fn customer_intake_profile(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Option<crate::store::CustomerIntakeProfile>> {
+        self.store.get_customer_intake_profile(project_id).await
+    }
+
     /// Reads an intake summary scoped to its project.
     pub async fn customer_intake_status(
         &self,
@@ -801,7 +843,28 @@ impl Factory {
         token: &str,
         bytes: &[u8],
     ) -> Result<crate::store::CustomerIntakeResult> {
-        let sheet = self.customer_sheet_for_link(token).await?;
+        let authorization = self.authorize_customer_intake(token).await?;
+        self.submit_customer_intake_authorized(authorization, bytes)
+            .await
+    }
+
+    /// Validates a customer link before the HTTP layer reads the CSV body.
+    pub async fn authorize_customer_intake(
+        &self,
+        token: &str,
+    ) -> Result<crate::customer::CustomerIntakeAuthorization> {
+        self.customer_sheet_for_link(token)
+            .await
+            .map(crate::customer::CustomerIntakeAuthorization)
+    }
+
+    /// Inspects CSV using a one-use authorization created by `authorize_customer_intake`.
+    pub async fn submit_customer_intake_authorized(
+        &self,
+        authorization: crate::customer::CustomerIntakeAuthorization,
+        bytes: &[u8],
+    ) -> Result<crate::store::CustomerIntakeResult> {
+        let sheet = &authorization.0;
         let profile_id = sheet
             .intake_profile_id
             .ok_or(Error::WorkItemNotFound(sheet.id))?;
@@ -828,7 +891,7 @@ impl Factory {
             .await?
             .into_iter()
             .min_by_key(|stage| stage.position)
-            .ok_or_else(|| Error::Store("project has no board stage for data gaps".into()))?;
+            .ok_or_else(|| Error::Conflict("project has no board stage for data gaps".into()))?;
         let intake = crate::store::CustomerIntakeSubmission {
             id: Uuid::new_v4(),
             project_id: sheet.project_id,
@@ -4054,6 +4117,7 @@ mod tests {
         assert!(translated.passthrough);
         let project = h.create_project(Some("Customer sheet")).await.unwrap();
         let decision = create_open_decision(&h, &project, "customer-question").await;
+        let gate_decision = create_open_decision(&h, &project, "direction").await;
         sqlx::query("UPDATE work_items SET audience='customer' WHERE id=$1")
             .bind(decision.id)
             .execute(h.store.pool())
@@ -4116,6 +4180,13 @@ mod tests {
             .answer_customer_decision(replacement.as_str(), decision.id, "<customer>")
             .await
             .unwrap();
+        let gate_state: String =
+            sqlx::query_scalar("SELECT answer_state FROM work_items WHERE id=$1")
+                .bind(gate_decision.id)
+                .fetch_one(h.store.pool())
+                .await
+                .unwrap();
+        assert_eq!(gate_state, "open");
         assert_eq!(answer.event.answer, "<customer>");
         assert_eq!(
             answer.event.action,

@@ -1344,6 +1344,19 @@ pub const OPERATIONS: &[Operation] = &[
             input_schema: r#"{"type":"object","properties":{"project_id":{"type":"string","format":"uuid"},"operations":{"type":"array","items":{"type":"object","properties":{"type":{"type":"string","enum":["create_persona","update_persona","archive_persona","attach_persona","detach_persona","create_story","update_story","archive_story","create_job","update_job","archive_job"]},"arguments":{"type":"object"}},"required":["type","arguments"],"additionalProperties":false}}},"required":["project_id","operations"],"additionalProperties":false}"#,
         },
     ),
+    http_operation("list_customer_contacts", "List project customer contacts.", "GET", "/api/projects/{id}/customer-contacts", None, "CustomerContactList", &[200]),
+    http_operation("create_customer_contact", "Create a project customer contact.", "POST", "/api/projects/{id}/customer-contacts", Some("CustomerContactInput"), "CustomerContact", &[201]),
+    http_operation("update_customer_contact", "Update a project customer contact.", "PATCH", "/api/projects/{id}/customer-contacts/{contact_id}", Some("CustomerContactInput"), "CustomerContact", &[200]),
+    http_operation("create_customer_sheet", "Create a customer sheet and issue its one-time link.", "POST", "/api/projects/{id}/customer-sheets", Some("CustomerSheetInput"), "CreatedCustomerSheet", &[201]),
+    http_operation("read_customer_sheet", "Read customer sheet metadata without its link token.", "GET", "/api/projects/{id}/customer-sheets/{sheet_id}", None, "CustomerSheet", &[200]),
+    http_operation("replace_customer_sheet_link", "Replace a customer sheet link.", "POST", "/api/projects/{id}/customer-sheets/{sheet_id}/link", None, "CustomerSheetLink", &[200]),
+    http_operation("revoke_customer_sheet_link", "Revoke a customer sheet link.", "POST", "/api/projects/{id}/customer-sheets/{sheet_id}/revoke", None, "Deleted", &[200]),
+    http_operation("get_customer_intake_profile", "Read the project customer intake profile.", "GET", "/api/projects/{id}/customer-intake/profile", None, "CustomerIntakeProfile", &[200]),
+    http_operation("set_customer_intake_profile", "Set the project customer intake profile.", "PUT", "/api/projects/{id}/customer-intake/profile", Some("CustomerIntakeProfileInput"), "CustomerIntakeProfile", &[200]),
+    http_operation("get_customer_intake", "Read a customer intake summary.", "GET", "/api/projects/{id}/customer-intakes/{intake_id}", None, "CustomerIntakeResult", &[200]),
+    http_operation("read_public_customer_sheet", "Read a customer sheet through its link.", "GET", "/customer/sheets/{token}", None, "CustomerSheet", &[200]),
+    http_operation("answer_public_customer_decision", "Answer a decision on a customer sheet.", "POST", "/customer/sheets/{token}/decisions/{decision_id}/answer", Some("CustomerAnswer"), "CustomerSheet", &[200]),
+    http_operation("submit_public_customer_intake", "Submit CSV intake through a customer link.", "POST", "/customer/sheets/{token}/intake", None, "CustomerIntakeResult", &[200]),
 ];
 
 fn schema(raw: &str) -> Value {
@@ -1406,17 +1419,37 @@ fn operation_object(operation: &Operation) -> Value {
 
     let mut responses = Map::new();
     for status in operation.success_statuses {
+        let is_customer_page = operation.id.starts_with("read_public_customer_")
+            || operation.id.starts_with("answer_public_customer_")
+            || operation.id.starts_with("submit_public_customer_");
+        let content = if is_customer_page {
+            json!({ "text/html": { "schema": { "type": "string" } } })
+        } else {
+            json!({ "application/json": { "schema": response_schema(operation.response) } })
+        };
+        let headers = if is_customer_page {
+            json!({ "Referrer-Policy": { "schema": { "type": "string", "const": "no-referrer" } } })
+        } else {
+            json!({})
+        };
         responses.insert(
             status.to_string(),
             json!({
                 "description": "Successful response.",
-                "content": {
-                    "application/json": {
-                        "schema": response_schema(operation.response),
-                    }
-                }
+                "headers": headers,
+                "content": content,
             }),
         );
+    }
+    if operation
+        .path
+        .is_some_and(|path| path.starts_with("/customer/sheets/"))
+    {
+        responses.insert("429".into(), json!({
+            "description": "Customer link request limit exceeded.",
+            "headers": {"Retry-After": {"required": true, "schema": {"type": "integer", "minimum": 1}}},
+            "content": {"application/json": {"schema": response_schema("Error")}}
+        }));
     }
     responses.insert(
         "default".into(),
@@ -1442,7 +1475,20 @@ fn operation_object(operation: &Operation) -> Value {
         "responses": Value::Object(responses),
     });
 
-    if let Some(request) = operation.request {
+    if operation.id == "submit_public_customer_intake" {
+        object["requestBody"] = json!({
+            "required": true,
+            "content": { "text/csv": { "schema": { "type": "string", "format": "binary", "maxLength": 2097152 } } }
+        });
+    } else if operation.id == "answer_public_customer_decision" {
+        object["requestBody"] = json!({
+            "required": true,
+            "content": {
+                "application/json": { "schema": response_schema("CustomerAnswer") },
+                "application/x-www-form-urlencoded": { "schema": response_schema("CustomerAnswer") }
+            }
+        });
+    } else if let Some(request) = operation.request {
         object["requestBody"] = json!({
             "required": true,
             "content": {
@@ -1895,7 +1941,7 @@ fn component_schemas() -> Value {
                 "options": { "type": "array", "items": response_schema("DecisionResultOption") },
                 "default_applied": { "type": ["string", "null"] },
                 "blocking": { "type": "string", "enum": ["blocks-work", "blocks-release", "informational"] },
-                "audience": { "type": "string", "enum": ["member", "end-customer", "operator"] },
+                "audience": { "type": "string", "enum": ["member", "customer", "operator"] },
                 "scenario_id": { "type": ["string", "null"] },
                 "discovery_record_id": { "type": ["string", "null"] },
                 "affected_work_item_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } }
@@ -1909,7 +1955,7 @@ fn component_schemas() -> Value {
                 "question": { "type": "string" },
                 "evidence": { "type": "array", "items": response_schema("DecisionResultEvidence") },
                 "blocking": { "type": "string", "enum": ["blocks-work", "blocks-release", "informational"] },
-                "audience": { "type": "string", "enum": ["member", "end-customer", "operator"] },
+                "audience": { "type": "string", "enum": ["member", "customer", "operator"] },
                 "scenario_id": { "type": ["string", "null"] },
                 "discovery_record_id": { "type": ["string", "null"] },
                 "affected_work_item_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } }
@@ -2001,7 +2047,7 @@ fn component_schemas() -> Value {
                 "options": { "type": "array", "items": { "type": "object" } },
                 "default_applied": { "type": ["string", "null"] },
                 "blocking": { "type": "string", "enum": ["blocks-work", "blocks-release", "informational"] },
-                "audience": { "type": "string", "enum": ["member", "end-customer", "operator"] },
+                "audience": { "type": "string", "enum": ["member", "customer", "operator"] },
                 "answer_state": { "type": "string", "enum": ["open", "answered"] },
                 "answer": { "type": ["string", "null"] },
                 "answered_by": { "type": ["string", "null"] },
@@ -2573,6 +2619,17 @@ fn component_schemas() -> Value {
             "additionalProperties": false
         },
         "DiscoveryBatchResult": { "type": "object", "required": ["applied", "digest", "working_set"], "properties": { "applied": { "type": "integer", "minimum": 0 }, "digest": { "type": "string" }, "working_set": response_schema("DiscoveryView") } },
+        "CustomerContact": { "type":"object", "required":["id","project_id","label","language_tag","created_at","updated_at"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"label":{"type":["string","null"]},"language_tag":{"type":"string"},"created_at":{"type":"string","format":"date-time"},"updated_at":{"type":"string","format":"date-time"}} },
+        "CustomerContactList": { "type":"array", "items":response_schema("CustomerContact") },
+        "CustomerContactInput": { "type":"object", "additionalProperties":false, "properties":{"label":{"type":["string","null"]},"language_tag":{"type":"string","minLength":2,"maxLength":35}} },
+        "CustomerSheet": { "type":"object", "required":["id","project_id","contact_id","language_tag","decisions","intake_profile_id","created_at","expires_at"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"contact_id":{"type":"string","format":"uuid"},"language_tag":{"type":"string"},"decisions":{"type":"array","items":{"type":"object","required":["decision_id","question","options","default_applied","answer_state"],"properties":{"decision_id":{"type":"string","format":"uuid"},"question":{"type":"string"},"options":{"type":"array","items":{"type":"object"}},"default_applied":{"type":["string","null"]},"answer_state":{"type":["string","null"],"enum":["open","answered",null]}}}},"intake_profile_id":{"type":["string","null"],"format":"uuid"},"created_at":{"type":"string","format":"date-time"},"expires_at":{"type":"string","format":"date-time"}} },
+        "CustomerSheetInput": { "type":"object", "required":["contact_id","decision_ids"], "additionalProperties":false, "properties":{"contact_id":{"type":"string","format":"uuid"},"decision_ids":{"type":"array","maxItems":50,"items":{"type":"string","format":"uuid"}},"intake_profile_id":{"type":["string","null"],"format":"uuid"}} },
+        "CreatedCustomerSheet": { "type":"object", "required":["sheet","token"], "properties":{"sheet":response_schema("CustomerSheet"),"token":{"type":"string"}} },
+        "CustomerSheetLink": { "type":"object", "required":["token"], "properties":{"token":{"type":"string"}} },
+        "CustomerIntakeProfile": { "type":"object", "required":["id","project_id","required_fields","updated_at"], "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"required_fields":{"type":"array","items":{"type":"string"}},"updated_at":{"type":"string","format":"date-time"}} },
+        "CustomerIntakeProfileInput": { "type":"object", "required":["required_fields"], "additionalProperties":false, "properties":{"required_fields":{"type":"array","maxItems":100,"items":{"type":"string"}}} },
+        "CustomerIntakeResult": { "type":"object", "properties":{"id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"sheet_id":{"type":["string","null"],"format":"uuid"},"profile_id":{"type":"string","format":"uuid"},"submitted_at":{"type":"string","format":"date-time"},"content_digest":{"type":"string"},"header":{"type":"array","items":{"type":"string"}},"row_count":{"type":"integer"},"decision_ids":{"type":"array","items":{"type":"string","format":"uuid"}},"missing_fields":{"type":"array","items":{"type":"string"}}} },
+        "CustomerAnswer": { "type":"object", "required":["answer"], "additionalProperties":false, "properties":{"answer":{"type":"string","minLength":1,"maxLength":4000}} },
         "CreateProject": {
             "type": "object",
             "required": ["name"],
@@ -2646,7 +2703,16 @@ mod tests {
                     method,
                     "GET" | "POST" | "PATCH" | "PUT" | "DELETE"
                 ));
-                assert!(path.starts_with("/api/"));
+                if matches!(
+                    operation.id,
+                    "read_public_customer_sheet"
+                        | "answer_public_customer_decision"
+                        | "submit_public_customer_intake"
+                ) {
+                    assert!(path.starts_with("/customer/sheets/"));
+                } else {
+                    assert!(path.starts_with("/api/"));
+                }
                 assert!(!operation.success_statuses.is_empty());
                 assert!(operation
                     .success_statuses

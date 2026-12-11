@@ -386,25 +386,7 @@ pub async fn instrument_request(
         .extensions()
         .get::<MatchedPath>()
         .map(|path| path.as_str().to_string());
-    // Invite paths carry a bearer secret; record only their route template.
-    let path = match &route {
-        Some(route) if route.starts_with("/api/invites/") => route.clone(),
-        _ => request.uri().path().to_string(),
-    };
-    let name = match &route {
-        Some(route) => format!("{method} {route}"),
-        None => method.clone(),
-    };
-    let span = tracing::info_span!(
-        "http.request",
-        otel.name = %name,
-        otel.kind = "server",
-        otel.status_code = tracing::field::Empty,
-        http.request.method = %method,
-        http.route = route.as_deref(),
-        url.path = %path,
-        http.response.status_code = tracing::field::Empty,
-    );
+    let span = request_span(&method, route.as_deref(), request.uri().path());
     let parent = global::get_text_map_propagator(|propagator| {
         propagator.extract(&HeaderExtractor(request.headers()))
     });
@@ -431,6 +413,30 @@ pub async fn instrument_request(
     response
 }
 
+fn request_span(method: &str, route: Option<&str>, raw_path: &str) -> tracing::Span {
+    // Invite and customer sheet paths carry bearer secrets; record templates only.
+    let path = match route {
+        Some(route)
+            if route.starts_with("/api/invites/") || route.starts_with("/customer/sheets/") =>
+        {
+            route.to_owned()
+        }
+        _ if raw_path.starts_with("/customer/sheets/") => "/customer/sheets/{token}".to_owned(),
+        _ => raw_path.to_owned(),
+    };
+    let name = route.map_or_else(|| method.to_owned(), |route| format!("{method} {route}"));
+    tracing::info_span!(
+        "http.request",
+        otel.name = %name,
+        otel.kind = "server",
+        otel.status_code = tracing::field::Empty,
+        http.request.method = %method,
+        http.route = route,
+        url.path = %path,
+        http.response.status_code = tracing::field::Empty,
+    )
+}
+
 struct HeaderExtractor<'a>(&'a axum::http::HeaderMap);
 
 impl Extractor for HeaderExtractor<'_> {
@@ -446,6 +452,53 @@ impl Extractor for HeaderExtractor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id};
+    use tracing_subscriber::layer::Context;
+
+    struct SpanFields(Arc<Mutex<Vec<String>>>);
+
+    impl Visit for SpanFields {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}={value}", field.name()));
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    struct CaptureSpanFields(Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureSpanFields {
+        fn on_new_span(&self, attrs: &Attributes<'_>, _: &Id, _: Context<'_, S>) {
+            attrs.record(&mut SpanFields(self.0.clone()));
+        }
+    }
+
+    #[test]
+    fn customer_tokens_are_redacted_from_span_name_and_path() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(CaptureSpanFields(captured.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            let _span = request_span(
+                "GET",
+                Some("/customer/sheets/{token}"),
+                "/customer/sheets/bearer-token-value",
+            );
+        });
+        let fields = captured.lock().unwrap().join(" ");
+        assert!(fields.contains("url.path=/customer/sheets/{token}"));
+        assert!(fields.contains("otel.name=GET /customer/sheets/{token}"));
+        assert!(!fields.contains("bearer-token-value"));
+    }
 
     fn config(vars: &[(&str, &str)]) -> anyhow::Result<TelemetryConfig> {
         let vars: HashMap<String, String> = vars

@@ -1029,6 +1029,7 @@ never sent. A `text/plain` body must return `415`.
 
 ## What this covers
 
+- Customer HTTP contracts: contact and profile setup, one-time link replacement, public sheet rendering, scoped answers, CSV gap questions, intake summaries, rate limiting, and the 2 MiB body cap (`customer_http_routes_scope_and_redact_links_and_answers`).
 - Pipeline transitions, per-project ordering, and terminal state (unit tests).
 - Decision propagation answers, recorded outputs, discovery retries, and reconciliation (HTTP and integration tests).
 - Postgres persistence and restart recovery (unit tests).

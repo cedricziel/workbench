@@ -539,6 +539,23 @@ pub trait Repository: Send + Sync {
 /// Persistence boundary for projects and attempts.
 #[async_trait]
 pub trait Store: Send + Sync {
+    /// Lists customer contacts scoped to a project.
+    async fn list_customer_contacts(
+        &self,
+        _: ProjectId,
+    ) -> Result<Vec<crate::store::CustomerContact>> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
+    /// Replaces a contact's label and language when it belongs to the project.
+    async fn update_customer_contact(
+        &self,
+        _: ProjectId,
+        _: Uuid,
+        _: Option<String>,
+        _: String,
+    ) -> Result<Option<crate::store::CustomerContact>> {
+        Err(crate::Error::Store("customer storage unavailable".into()))
+    }
     async fn create_customer_contact(&self, _: crate::store::CustomerContact) -> Result<()> {
         Err(crate::Error::Store("customer storage unavailable".into()))
     }

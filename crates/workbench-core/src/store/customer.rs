@@ -23,6 +23,8 @@ pub struct CustomerSheetDecision {
     pub question: String,
     pub options: Vec<DecisionOption>,
     pub default_applied: Option<String>,
+    #[serde(default)]
+    pub answer_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +64,7 @@ pub struct CustomerIntakeResult {
     #[serde(flatten)]
     pub submission: CustomerIntakeSubmission,
     pub decision_ids: Vec<Uuid>,
+    pub missing_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +81,34 @@ pub struct CustomerDataGapDraft {
 }
 
 impl PostgresStore {
+    pub async fn list_customer_contacts(&self, project: ProjectId) -> Result<Vec<CustomerContact>> {
+        sqlx::query("SELECT * FROM customer_contacts WHERE project_id=$1 ORDER BY created_at,id")
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .map(map_contact)
+            .collect()
+    }
+
+    pub async fn update_customer_contact(
+        &self,
+        project: ProjectId,
+        id: Uuid,
+        label: Option<String>,
+        language_tag: String,
+    ) -> Result<Option<CustomerContact>> {
+        validate_language_tag(&language_tag)?;
+        let result = sqlx::query("UPDATE customer_contacts SET label=$3,language_tag=$4,updated_at=now() WHERE project_id=$1 AND id=$2")
+            .bind(project).bind(id).bind(label).bind(language_tag.to_ascii_lowercase())
+            .execute(&self.pool).await.map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_customer_contact(project, id).await
+    }
+
     pub async fn create_customer_contact(&self, contact: CustomerContact) -> Result<()> {
         validate_language_tag(&contact.language_tag)?;
         sqlx::query("INSERT INTO customer_contacts (id, project_id, label, language_tag, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6)")
@@ -158,6 +189,7 @@ impl PostgresStore {
                     .map_err(db_err)?
                     .0,
                 default_applied: row.try_get("default_applied").map_err(db_err)?,
+                answer_state: Some("open".into()),
             });
         }
         sqlx::query("INSERT INTO customer_sheets (id,project_id,contact_id,language_tag,decisions,intake_profile_id,created_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
@@ -172,14 +204,43 @@ impl PostgresStore {
         project: ProjectId,
         id: Uuid,
     ) -> Result<Option<CustomerSheet>> {
-        sqlx::query("SELECT * FROM customer_sheets WHERE project_id=$1 AND id=$2")
+        let row = sqlx::query("SELECT * FROM customer_sheets WHERE project_id=$1 AND id=$2")
             .bind(project)
             .bind(id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(db_err)?
-            .map(map_sheet)
-            .transpose()
+            .map_err(db_err)?;
+        match row {
+            Some(row) => {
+                let mut sheet = map_sheet(row)?;
+                self.populate_sheet_answer_states(&mut sheet).await?;
+                Ok(Some(sheet))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn populate_sheet_answer_states(&self, sheet: &mut CustomerSheet) -> Result<()> {
+        let ids = sheet
+            .decisions
+            .iter()
+            .map(|decision| decision.decision_id)
+            .collect::<Vec<_>>();
+        let states: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, answer_state FROM work_items WHERE project_id=$1 AND id=ANY($2) AND kind='decision'",
+        )
+        .bind(sheet.project_id)
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let states = states
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
+        for decision in &mut sheet.decisions {
+            decision.answer_state = states.get(&decision.decision_id).cloned();
+        }
+        Ok(())
     }
 
     pub async fn issue_customer_sheet_link(
@@ -232,6 +293,10 @@ impl PostgresStore {
                         .map_err(db_err)?
                         .map(map_sheet)
                         .transpose()?;
+                let mut sheet = sheet;
+                if let Some(sheet) = &mut sheet {
+                    self.populate_sheet_answer_states(sheet).await?;
+                }
                 Ok(sheet
                     .map(CustomerSheetLinkLookup::Found)
                     .unwrap_or(CustomerSheetLinkLookup::NotFound))
@@ -341,6 +406,7 @@ impl PostgresStore {
         Ok(CustomerIntakeResult {
             submission: intake.clone(),
             decision_ids,
+            missing_fields: gaps.iter().map(|gap| gap.field.clone()).collect(),
         })
     }
 
@@ -372,11 +438,25 @@ impl PostgresStore {
         };
         let decision_ids = sqlx::query_scalar("SELECT DISTINCT decision_id FROM customer_intake_gaps WHERE project_id=$1 AND intake_id=$2 ORDER BY decision_id")
             .bind(project).bind(id).fetch_all(&self.pool).await.map_err(db_err)?;
+        let missing_fields = sqlx::query_scalar("SELECT field FROM customer_intake_gaps WHERE project_id=$1 AND intake_id=$2 ORDER BY field")
+            .bind(project).bind(id).fetch_all(&self.pool).await.map_err(db_err)?;
         Ok(Some(CustomerIntakeResult {
             submission,
             decision_ids,
+            missing_fields,
         }))
     }
+}
+
+fn map_contact(r: sqlx::postgres::PgRow) -> Result<CustomerContact> {
+    Ok(CustomerContact {
+        id: r.try_get("id").map_err(db_err)?,
+        project_id: r.try_get("project_id").map_err(db_err)?,
+        label: r.try_get("label").map_err(db_err)?,
+        language_tag: r.try_get("language_tag").map_err(db_err)?,
+        created_at: r.try_get("created_at").map_err(db_err)?,
+        updated_at: r.try_get("updated_at").map_err(db_err)?,
+    })
 }
 
 fn map_sheet(r: sqlx::postgres::PgRow) -> Result<CustomerSheet> {
