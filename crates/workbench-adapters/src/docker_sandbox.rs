@@ -31,6 +31,7 @@ pub struct DockerSandboxConfig {
     runtime: SandboxRuntimeConfig,
     image: String,
     network_name: String,
+    instance_id: String,
     allowed_destinations: Vec<String>,
 }
 
@@ -101,8 +102,26 @@ impl DockerSandboxConfig {
             runtime,
             image: image.into(),
             network_name,
+            instance_id: Uuid::new_v4().to_string(),
             allowed_destinations,
         })
+    }
+
+    /// Sets the factory instance id used to scope container labels and cleanup.
+    pub fn with_instance_id(mut self, instance_id: impl Into<String>) -> SandboxResult<Self> {
+        let instance_id = instance_id.into();
+        if instance_id.is_empty()
+            || instance_id.len() > 128
+            || !instance_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(SandboxError::InvalidConfiguration(
+                "sandbox instance id must use 1 to 128 ASCII letters, numbers, dots, underscores, or hyphens".into(),
+            ));
+        }
+        self.instance_id = instance_id;
+        Ok(self)
     }
 
     /// Reads the Docker endpoint, runtime, image, network, and host allowlist
@@ -122,14 +141,18 @@ impl DockerSandboxConfig {
             }
         };
         let destinations = value(SANDBOX_ALLOWED_DESTINATIONS_ENV)?;
-        Self::new(
+        let config = Self::new(
             &value(DOCKER_API_URL_ENV)?,
             &value(SANDBOX_RUNTIME_ENV)?,
             mode,
             &value(SANDBOX_IMAGE_ENV)?,
             &value(SANDBOX_NETWORK_ENV)?,
             destinations.split(',').map(str::trim).map(str::to_owned),
-        )
+        )?;
+        match std::env::var("WORKBENCH_INSTANCE_ID") {
+            Ok(instance_id) => config.with_instance_id(instance_id),
+            Err(_) => Ok(config),
+        }
     }
 
     pub fn allowed_destinations(&self) -> &[String] {
@@ -209,16 +232,23 @@ impl DockerSandbox {
 
     /// Removes containers left behind by a factory crash.
     pub async fn reap_leftovers(&self) {
-        match self.api.list_sandboxes().await {
-            Ok(containers) => {
-                for id in containers {
-                    if let Err(error) = self.api.remove(&id).await {
-                        warn!(target: "workbench::sandbox", container_id = %id, error = %error, "failed to remove leftover sandbox");
+        for result in [
+            self.api
+                .list_running_sandboxes(&self.config.instance_id)
+                .await,
+            self.api.list_exited_sandboxes().await,
+        ] {
+            match result {
+                Ok(containers) => {
+                    for id in containers {
+                        if let Err(error) = self.api.remove(&id).await {
+                            warn!(target: "workbench::sandbox", container_id = %id, error = %error, "failed to remove leftover sandbox");
+                        }
                     }
                 }
-            }
-            Err(error) => {
-                warn!(target: "workbench::sandbox", error = %error, "failed to list leftover sandboxes")
+                Err(error) => {
+                    warn!(target: "workbench::sandbox", error = %error, "failed to list leftover sandboxes")
+                }
             }
         }
     }
@@ -348,7 +378,8 @@ impl Sandbox for DockerSandbox {
 #[async_trait]
 trait DockerApi: Send + Sync {
     async fn runtimes(&self) -> SandboxResult<Vec<String>>;
-    async fn list_sandboxes(&self) -> SandboxResult<Vec<String>>;
+    async fn list_running_sandboxes(&self, instance_id: &str) -> SandboxResult<Vec<String>>;
+    async fn list_exited_sandboxes(&self) -> SandboxResult<Vec<String>>;
     async fn network_is_user_defined(&self, name: &str) -> SandboxResult<bool>;
     async fn create(
         &self,
@@ -398,6 +429,28 @@ impl HttpDockerApi {
     }
 }
 
+impl HttpDockerApi {
+    async fn list_sandboxes(
+        &self,
+        filters: Value,
+        instance_id: Option<&str>,
+    ) -> SandboxResult<Vec<String>> {
+        let filters = url_encode(&filters.to_string());
+        let value = self
+            .request(
+                Method::GET,
+                &format!("/containers/json?all=1&filters={filters}"),
+                None,
+                "",
+            )
+            .await?
+            .json::<Value>()
+            .await
+            .map_err(unavailable)?;
+        Ok(sandbox_container_ids(&value, instance_id))
+    }
+}
+
 #[async_trait]
 impl DockerApi for HttpDockerApi {
     async fn runtimes(&self) -> SandboxResult<Vec<String>> {
@@ -412,36 +465,19 @@ impl DockerApi for HttpDockerApi {
             .map(|runtimes| runtimes.keys().cloned().collect())
             .unwrap_or_default())
     }
-    async fn list_sandboxes(&self) -> SandboxResult<Vec<String>> {
-        let filters = url_encode(r#"{"label":["workbench.sandbox=true"]}"#);
-        let value = self
-            .request(
-                Method::GET,
-                &format!("/containers/json?all=1&filters={filters}"),
-                None,
-                "",
-            )
-            .await?
-            .json::<Value>()
-            .await
-            .map_err(unavailable)?;
-        Ok(value
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|container| {
-                container
-                    .pointer("/Labels/workbench.sandbox")
-                    .and_then(Value::as_str)
-                    == Some("true")
-            })
-            .filter_map(|container| {
-                container
-                    .get("Id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect())
+    async fn list_running_sandboxes(&self, instance_id: &str) -> SandboxResult<Vec<String>> {
+        let filters = json!({
+            "label": ["workbench.sandbox=true", format!("workbench.instance={instance_id}")],
+            "status": ["running"]
+        });
+        self.list_sandboxes(filters, Some(instance_id)).await
+    }
+    async fn list_exited_sandboxes(&self) -> SandboxResult<Vec<String>> {
+        let filters = json!({
+            "label": ["workbench.sandbox=true"],
+            "status": ["exited"]
+        });
+        self.list_sandboxes(filters, None).await
     }
     async fn network_is_user_defined(&self, name: &str) -> SandboxResult<bool> {
         let value = self
@@ -648,6 +684,32 @@ fn exec_exit_code(state: &Value) -> SandboxResult<Option<i32>> {
         .ok_or_else(|| SandboxError::Unavailable("Docker exec response omitted ExitCode".into()))
 }
 
+fn sandbox_container_ids(value: &Value, instance_id: Option<&str>) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|container| {
+            container
+                .pointer("/Labels/workbench.sandbox")
+                .and_then(Value::as_str)
+                == Some("true")
+                && instance_id.is_none_or(|instance_id| {
+                    container
+                        .pointer("/Labels/workbench.instance")
+                        .and_then(Value::as_str)
+                        == Some(instance_id)
+                })
+        })
+        .filter_map(|container| {
+            container
+                .get("Id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 fn url_encode(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -700,7 +762,10 @@ fn create_body(
         "Entrypoint": ["/bin/sleep"],
         "Cmd": [deadline.to_string()],
         "User": CONTAINER_USER,
-        "Labels": {"workbench.sandbox": "true"},
+        "Labels": {
+            "workbench.sandbox": "true",
+            "workbench.instance": config.instance_id.clone()
+        },
         "Env": env,
         "WorkingDir": WORKSPACE,
         "HostConfig": {
@@ -797,7 +862,10 @@ mod tests {
         fail_start: bool,
         fail_remove: bool,
         fail_stop: bool,
-        leftovers: Vec<String>,
+        running_leftovers: Vec<String>,
+        exited_leftovers: Vec<String>,
+        reaped_instance: Mutex<Option<String>>,
+        removed: Mutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -805,8 +873,16 @@ mod tests {
         async fn runtimes(&self) -> SandboxResult<Vec<String>> {
             Ok(self.runtimes.clone())
         }
-        async fn list_sandboxes(&self) -> SandboxResult<Vec<String>> {
-            Ok(self.leftovers.clone())
+        async fn list_running_sandboxes(&self, instance_id: &str) -> SandboxResult<Vec<String>> {
+            *self.reaped_instance.lock().await = Some(instance_id.to_owned());
+            Ok(if instance_id == "test-instance" {
+                self.running_leftovers.clone()
+            } else {
+                Vec::new()
+            })
+        }
+        async fn list_exited_sandboxes(&self) -> SandboxResult<Vec<String>> {
+            Ok(self.exited_leftovers.clone())
         }
         async fn network_is_user_defined(&self, _: &str) -> SandboxResult<bool> {
             Ok(true)
@@ -849,8 +925,9 @@ mod tests {
                 Ok(())
             }
         }
-        async fn remove(&self, _: &str) -> SandboxResult<()> {
+        async fn remove(&self, id: &str) -> SandboxResult<()> {
             self.actions.lock().await.push("remove".into());
+            self.removed.lock().await.push(id.to_owned());
             if self.fail_remove {
                 Err(SandboxError::Unavailable("remove failed".into()))
             } else {
@@ -886,12 +963,14 @@ mod tests {
             ["gateway.internal", "code.example.org"],
         )
         .unwrap()
+        .with_instance_id("test-instance")
+        .unwrap()
     }
 
     #[tokio::test]
-    async fn startup_reaps_labeled_leftover_containers() {
+    async fn startup_reaps_running_containers_for_this_instance() {
         let api = Arc::new(FakeDockerApi {
-            leftovers: vec!["stale-container".into()],
+            running_leftovers: vec!["running-container".into()],
             ..FakeDockerApi::default()
         });
         let sandbox = DockerSandbox {
@@ -900,7 +979,29 @@ mod tests {
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
         };
         sandbox.reap_leftovers().await;
-        assert_eq!(api.actions.lock().await.as_slice(), ["remove"]);
+        assert_eq!(api.removed.lock().await.as_slice(), ["running-container"]);
+        assert_eq!(
+            api.reaped_instance.lock().await.as_deref(),
+            Some("test-instance")
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_reaps_exited_containers_from_any_instance() {
+        let api = Arc::new(FakeDockerApi {
+            exited_leftovers: vec!["expired-other-instance".into()],
+            ..FakeDockerApi::default()
+        });
+        let sandbox = DockerSandbox {
+            api: api.clone(),
+            config: config(),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        sandbox.reap_leftovers().await;
+        assert_eq!(
+            api.removed.lock().await.as_slice(),
+            ["expired-other-instance"]
+        );
     }
 
     fn request(timeout: Duration) -> SandboxRequest {
@@ -987,6 +1088,43 @@ mod tests {
             body["HostConfig"]["Memory"]
         );
         assert_eq!(body["Labels"]["workbench.sandbox"], "true");
+        assert_eq!(body["Labels"]["workbench.instance"], "test-instance");
+    }
+
+    #[test]
+    fn leftover_filter_keeps_other_factory_instances_running() {
+        let containers = json!([
+            {
+                "Id": "same-instance",
+                "Labels": {
+                    "workbench.sandbox": "true",
+                    "workbench.instance": "factory-a"
+                }
+            },
+            {
+                "Id": "other-instance",
+                "Labels": {
+                    "workbench.sandbox": "true",
+                    "workbench.instance": "factory-b"
+                }
+            },
+            {
+                "Id": "unscoped-sandbox",
+                "Labels": {"workbench.sandbox": "true"}
+            },
+            {
+                "Id": "not-a-sandbox",
+                "Labels": {"workbench.instance": "factory-a"}
+            }
+        ]);
+        assert_eq!(
+            sandbox_container_ids(&containers, Some("factory-a")),
+            ["same-instance"]
+        );
+        assert_eq!(
+            sandbox_container_ids(&containers, None),
+            ["same-instance", "other-instance", "unscoped-sandbox"]
+        );
     }
 
     #[test]

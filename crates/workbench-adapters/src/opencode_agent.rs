@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tracing::Instrument;
 use workbench_core::{
     Agent, AgentResult, AppKind, AttemptCredentialClaims, AttemptCredentialVerifier, AttemptScope,
     Error, GeneratedProject, GenerationRequest, Manifest, Sandbox, SandboxCommand, SandboxError,
@@ -75,12 +76,25 @@ impl OpencodeAgent {
         })
     }
 
+    #[tracing::instrument(
+        name = "opencode.execution",
+        skip_all,
+        fields(
+            workbench.attempt.id = %scope.attempt_id,
+            workbench.project.id = %scope.project_id,
+            workbench.org.id = %scope.org_id,
+            workbench.model.provider = %self.provider,
+            workbench.model.name = %self.model,
+            workbench.outcome = tracing::field::Empty,
+        )
+    )]
     async fn run(
         &self,
         request: &GenerationRequest,
         dir: &Path,
         scope: AttemptScope,
     ) -> workbench_core::Result<GeneratedProject> {
+        let agent_span = tracing::Span::current();
         let now = Utc::now().timestamp();
         let token = self.verifier.issue(
             AttemptCredentialClaims::new(
@@ -94,11 +108,31 @@ impl OpencodeAgent {
         environment.insert("OPENAI_BASE_URL".into(), self.gateway_url.clone());
         let sandbox_request =
             SandboxRequest::new(self.limits.clone(), environment).map_err(sandbox_error)?;
-        let session = self
+        let start_span = tracing::info_span!(
+            "sandbox.start",
+            workbench.attempt.id = %scope.attempt_id,
+            workbench.project.id = %scope.project_id,
+            workbench.org.id = %scope.org_id,
+            workbench.outcome = tracing::field::Empty,
+        );
+        let session = match self
             .sandbox
             .start(sandbox_request)
+            .instrument(start_span.clone())
             .await
-            .map_err(sandbox_error)?;
+        {
+            Ok(session) => {
+                start_span.record("workbench.outcome", "success");
+                session
+            }
+            Err(error) => {
+                start_span.record("workbench.outcome", "failed");
+                agent_span.record("workbench.outcome", "failed");
+                start_span.record("otel.status_code", "error");
+                agent_span.record("otel.status_code", "error");
+                return Err(sandbox_error(error));
+            }
+        };
         let mut session = SandboxSessionGuard::new(Arc::clone(&self.sandbox), session);
         let sandbox_session = session.session().clone();
         let outcome = async {
@@ -148,10 +182,33 @@ impl OpencodeAgent {
                 ],
             )
             .map_err(sandbox_error)?;
-            let execution = self.sandbox.execute(&sandbox_session, command).await.map_err(sandbox_error)?;
+            let execution_span = tracing::info_span!(
+                "opencode.run",
+                workbench.attempt.id = %scope.attempt_id,
+                workbench.project.id = %scope.project_id,
+                workbench.org.id = %scope.org_id,
+                workbench.model.provider = %self.provider,
+                workbench.model.name = %self.model,
+                workbench.exit_code = tracing::field::Empty,
+                workbench.outcome = tracing::field::Empty,
+            );
+            let execution = self
+                .sandbox
+                .execute(&sandbox_session, command)
+                .instrument(execution_span.clone())
+                .await
+                .map_err(|error| {
+                    execution_span.record("workbench.outcome", "failed");
+                    execution_span.record("otel.status_code", "error");
+                    sandbox_error(error)
+                })?;
+            execution_span.record("workbench.exit_code", execution.exit_code);
             if execution.exit_code != 0 {
+                execution_span.record("workbench.outcome", "failed");
+                execution_span.record("otel.status_code", "error");
                 return Err(Error::Agent(format!("opencode exited with code {}", execution.exit_code)));
             }
+            execution_span.record("workbench.outcome", "success");
             let output = self.sandbox.collect(&sandbox_session).await.map_err(sandbox_error)?;
             if contains_credential(&output.files, &token) {
                 return Err(Error::Agent("sandbox output contains the gateway credential".into()));
@@ -159,8 +216,30 @@ impl OpencodeAgent {
             install_output(dir, output.files, &self.limits)
         }
         .await;
-        let cleanup = session.destroy().await;
-        outcome.and_then(|project| cleanup.map(|()| project))
+        let cleanup_span = tracing::info_span!(
+            "sandbox.cleanup",
+            workbench.attempt.id = %scope.attempt_id,
+            workbench.project.id = %scope.project_id,
+            workbench.org.id = %scope.org_id,
+            workbench.outcome = tracing::field::Empty,
+        );
+        let cleanup = session.destroy().instrument(cleanup_span.clone()).await;
+        cleanup_span.record(
+            "workbench.outcome",
+            if cleanup.is_ok() { "success" } else { "failed" },
+        );
+        if cleanup.is_err() {
+            cleanup_span.record("otel.status_code", "error");
+        }
+        let outcome = outcome.and_then(|project| cleanup.map(|()| project));
+        agent_span.record(
+            "workbench.outcome",
+            if outcome.is_ok() { "success" } else { "failed" },
+        );
+        if outcome.is_err() {
+            agent_span.record("otel.status_code", "error");
+        }
+        outcome
     }
 }
 
@@ -458,8 +537,9 @@ mod tests {
     use std::{path::Path, sync::Arc, time::Duration};
     use uuid::Uuid;
     use workbench_core::{
-        testing::FakeSandbox, Agent, AgentResult, AppKind, AttemptScope, GenerationRequest,
-        HmacAttemptCredentialVerifier, SandboxError, SandboxFile, SandboxLimits,
+        testing::FakeSandbox, Agent, AgentResult, AppKind, AttemptCredentialClaims,
+        AttemptCredentialVerifier, AttemptScope, GenerationRequest, HmacAttemptCredentialVerifier,
+        SandboxError, SandboxFile, SandboxLimits,
     };
 
     fn limits() -> SandboxLimits {
@@ -526,9 +606,16 @@ mod tests {
     }
 
     fn agent(sandbox: Arc<FakeSandbox>) -> OpencodeAgent {
+        agent_with_verifier(sandbox, verifier())
+    }
+
+    fn agent_with_verifier(
+        sandbox: Arc<FakeSandbox>,
+        verifier: Arc<dyn AttemptCredentialVerifier>,
+    ) -> OpencodeAgent {
         OpencodeAgent::new(
             sandbox,
-            verifier(),
+            verifier,
             "http://workbench:8787/model-gateway/v1",
             "provider",
             "openai/test-model",
@@ -548,6 +635,57 @@ mod tests {
             prompt: "create a green page; $(touch /tmp/pwned)".into(),
             name: Some("demo".into()),
             result_contract: "Return both arrays".into(),
+        }
+    }
+
+    struct MarkerVerifier;
+
+    impl AttemptCredentialVerifier for MarkerVerifier {
+        fn max_lifetime(&self) -> Duration {
+            Duration::from_secs(workbench_core::SANDBOX_CREDENTIAL_LIFETIME_SECS)
+        }
+
+        fn issue(&self, _: AttemptCredentialClaims, _: i64) -> workbench_core::Result<String> {
+            Ok("gateway token marker".into())
+        }
+
+        fn verify(&self, _: &str, _: i64) -> workbench_core::Result<AttemptCredentialClaims> {
+            Err(workbench_core::Error::Config(
+                "unused verifier method".into(),
+            ))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sandbox_and_opencode_spans_omit_prompt_and_gateway_token() {
+        let telemetry = crate::model_gateway::tests::span_telemetry();
+        let sandbox = sandbox_with_files(output_files());
+        let root = tempfile::tempdir().unwrap();
+        let request = GenerationRequest {
+            prompt: "private prompt marker".into(),
+            name: Some("demo".into()),
+            result_contract: "Return both arrays".into(),
+        };
+        agent_with_verifier(sandbox, Arc::new(MarkerVerifier))
+            .generate(&request, root.path(), scope())
+            .await
+            .unwrap();
+
+        telemetry.provider.force_flush().unwrap();
+        let spans = telemetry.exporter.get_finished_spans().unwrap();
+        let expected = [
+            "opencode.execution",
+            "sandbox.start",
+            "opencode.run",
+            "sandbox.cleanup",
+        ];
+        for name in expected {
+            let span = spans
+                .iter()
+                .find(|span| span.name == name)
+                .unwrap_or_else(|| panic!("missing span {name}"));
+            crate::model_gateway::tests::assert_safe_attributes(span);
+            crate::model_gateway::tests::assert_safe_events(span);
         }
     }
 
