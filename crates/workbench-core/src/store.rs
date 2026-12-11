@@ -147,7 +147,7 @@ CREATE TABLE IF NOT EXISTS work_items (
   assignee       text,
   position       integer NOT NULL,
   retry_count    integer NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
-  decision_kind  text CHECK (decision_kind IN ('direction', 'wording-drift', 'default-applied', 'spec-mismatch')),
+  decision_kind  text,
   question       text,
   options        jsonb,
   default_applied text,
@@ -193,6 +193,11 @@ ALTER TABLE work_items
   ADD COLUMN IF NOT EXISTS answered_at timestamptz,
   ADD COLUMN IF NOT EXISTS dedupe_key text,
   ADD COLUMN IF NOT EXISTS previous_decision_id uuid;
+
+ALTER TABLE work_items DROP CONSTRAINT IF EXISTS work_items_decision_kind_check;
+ALTER TABLE work_items ADD CONSTRAINT work_items_decision_kind_check
+  CHECK (decision_kind IS NULL OR decision_kind IN
+    ('direction', 'wording-drift', 'default-applied', 'spec-mismatch', 'spec-conflict'));
 
 DO $$ BEGIN
   IF NOT EXISTS (
@@ -3953,6 +3958,7 @@ mod tests {
         waiting.gate_checkpoint = Some(crate::domain::GateCheckpoint {
             resume_stage: Stage::AwaitingPromote,
             deployment: Some(deployment()),
+            spec_snapshot: None,
         });
         store.insert_attempt(waiting.clone()).await.unwrap();
         let queued = Attempt::new(&waiting_project, "must wait behind review");
@@ -4332,6 +4338,7 @@ mod tests {
             let checkpoint = crate::domain::GateCheckpoint {
                 resume_stage: Stage::Building,
                 deployment: Some(deployment()),
+                spec_snapshot: None,
             };
             attempt.gate_checkpoint = Some(checkpoint.clone());
             awaiting.push((attempt, checkpoint));

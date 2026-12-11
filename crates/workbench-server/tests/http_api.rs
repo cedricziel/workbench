@@ -1869,6 +1869,7 @@ async fn gate_answer_returns_attempt_and_rejects_invalid_verdicts() {
             workbench_core::GateCheckpoint {
                 resume_stage: workbench_core::Stage::Generating,
                 deployment: None,
+                spec_snapshot: None,
             },
         )
         .await

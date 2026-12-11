@@ -91,6 +91,30 @@ The system SHALL compare available specification and implementation signals and 
 - **THEN** it appends evidence to the existing open decision
 - **AND** it does not create a second open decision for the same subject
 
+#### Scenario: A fixed required file does not create a conflict
+
+- **WHEN** a later attempt includes a file required by the specification
+- **THEN** reconciliation files no conflict for that requirement
+- **AND** it leaves any earlier open conflict unchanged
+
+#### Scenario: A member accepts a spec conflict
+
+- **WHEN** a member answers a `spec-conflict` with `none`
+- **AND** a later attempt still lacks the required file
+- **THEN** reconciliation files no new decision for that subject in the project
+
+#### Scenario: A member requests a spec change
+
+- **WHEN** a member answers a `spec-conflict` with `spec_change`
+- **AND** a later attempt still lacks the required file
+- **THEN** reconciliation files a new linked decision for that subject
+
+#### Scenario: Reconciliation does not close an open conflict
+
+- **WHEN** a later attempt includes a file from an existing open conflict
+- **THEN** reconciliation does not file another conflict
+- **AND** it leaves the existing decision open
+
 #### Scenario: Semantic comparison needs an agent
 
 - **WHEN** reconciliation cannot determine whether two signals conflict with deterministic rules

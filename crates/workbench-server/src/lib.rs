@@ -12,10 +12,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use workbench_adapters::{
-    write_askpass_script, CargoChecker, ForgejoClient, ForgejoPullRequests, ForgejoRepository,
-    ForgejoWebhook, GitWorkspace, GithubClient, GithubWebhook, LocalDeployer, LocalRepository,
-    ModelSpecWriter, OidcProvider, OpenAiChatModel, OpenAiCompatibleGateway, StaticBuilder,
-    TemplateAgent, TemplateSpecWriter, DEFAULT_CHECK_TIMEOUT,
+    write_askpass_script, CargoChecker, DeterministicReconciler, ForgejoClient,
+    ForgejoPullRequests, ForgejoRepository, ForgejoWebhook, GitWorkspace, GithubClient,
+    GithubWebhook, LocalDeployer, LocalRepository, ModelSpecWriter, OidcProvider, OpenAiChatModel,
+    OpenAiCompatibleGateway, StaticBuilder, TemplateAgent, TemplateSpecWriter,
+    DEFAULT_CHECK_TIMEOUT,
 };
 use workbench_core::{
     Actor, AgentRunner, AuthService, BoardStore, ChatModel, Config, ConversationStore, EventStore,
@@ -203,6 +204,7 @@ impl Server {
             pull_requests,
             paths,
         )
+        .with_reconciler(Arc::new(DeterministicReconciler))
         .with_events(event_store, runner);
         if let (Some(gateway), Some(verifier)) =
             (model_gateway.clone(), model_gateway_verifier.clone())

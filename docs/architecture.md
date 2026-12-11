@@ -293,6 +293,16 @@ pub trait SpecWriter: Send + Sync {
 }
 
 #[async_trait]
+pub trait Reconciler: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn reconcile(
+        &self,
+        specification: &[SpecSignal],
+        implementation: &[ImplementationSignal],
+    ) -> Result<Vec<ReconciliationConflict>>;
+}
+
+#[async_trait]
 pub trait Builder {
     fn name(&self) -> &'static str;
     async fn build(&self, project: &GeneratedProject) -> Result<Artifact>;
@@ -331,6 +341,7 @@ Current adapters:
 | `Agent`           | `TemplateAgent`                   | Writes a static page from the prompt. Deterministic, no API key.           |
 | `SpecWriter`      | `ModelSpecWriter`                  | Uses the configured chat model to write requirements after Product intent. |
 | `SpecWriter`      | `TemplateSpecWriter`               | Writes the request as requirements when no model is configured.            |
+| `Reconciler`      | `DeterministicReconciler`          | Compares `workbench:required-file <relative-path>` markers in `SPEC.md` with the generated file inventory; semantic signal pairs are unsupported. |
 | `Builder`         | `StaticBuilder`                   | Copies to a clean artifact tree, validates `app.json` + entry.             |
 | `Deployer`        | `LocalDeployer`                   | Stages `$DATA/deployments/<project-id>/<attempt-id>/`, switches `current`. |
 | `ChatModel`       | `OpenAiChatModel`                 | OpenAI-compatible streaming chat completions with tool calls.              |
