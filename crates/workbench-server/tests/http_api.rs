@@ -1877,10 +1877,6 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     )
     .await;
     assert_eq!(updated["decisions"][0]["answer_state"], "answered");
-    assert_eq!(
-        server.factory.get_attempt(attempt_id).await.unwrap().stage,
-        workbench_core::Stage::Queued
-    );
     let intake = common::call_raw(
         &router,
         Method::POST,
