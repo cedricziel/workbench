@@ -10,8 +10,9 @@
 //! Set `WORKBENCH_TEST_POSTGRES_URL` to a database URL on a running server,
 //! such as `postgres://workbench@127.0.0.1:5432/postgres`, to skip the
 //! container. Tests create their databases on that server, so the role needs
-//! `CREATEDB`. A server outlives the test processes, so each session drops the
-//! test databases that earlier sessions left behind once they are an hour old.
+//! `CREATEDB`. A server outlives the test processes, so each test drops its
+//! database when it finishes, and each session drops leftovers from crashed or
+//! killed runs once they are fifteen minutes old.
 
 use sqlx::Connection;
 use std::sync::{Arc, LazyLock, Weak};
@@ -32,7 +33,7 @@ const EXTERNAL_URL: &str = "WORKBENCH_TEST_POSTGRES_URL";
 
 /// Test databases on an external server older than this are leftovers from
 /// finished sessions. The margin keeps a concurrent session's fresh databases.
-const STALE_AFTER_SECS: u64 = 3600;
+const STALE_AFTER_SECS: u64 = 900;
 
 /// The container every test in this process shares. The strong reference lives
 /// in the `TestDatabase`s, so the last one to drop takes the container with it
@@ -98,6 +99,7 @@ impl Session {
 pub struct TestDatabase {
     /// Held so the container outlives every test using it.
     _session: Arc<Session>,
+    name: String,
     url: String,
 }
 
@@ -126,12 +128,46 @@ impl TestDatabase {
         let url = format!("{}/{}", session.base_url, name);
         Self {
             _session: session,
+            name,
             url,
         }
     }
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+}
+
+impl Drop for TestDatabase {
+    /// A container takes its databases along when it stops; an external server
+    /// keeps them, so each test drops its own. The drop runs on a thread with its
+    /// own runtime because `Drop` cannot await and the test's runtime may be
+    /// shutting down. Failures are ignored: the session sweep catches leftovers.
+    fn drop(&mut self) {
+        if self._session._container.is_some() {
+            return;
+        }
+        let maintenance = self._session.maintenance.clone();
+        let name = std::mem::take(&mut self.name);
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async {
+                if let Ok(mut admin) = sqlx::PgConnection::connect(&maintenance).await {
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+                    )))
+                    .execute(&mut admin)
+                    .await;
+                    let _ = admin.close().await;
+                }
+            });
+        })
+        .join();
     }
 }
 
@@ -265,6 +301,37 @@ mod tests {
                 .expect("each database is reachable");
             let _ = connection.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_external_server_loses_the_database_when_the_test_ends() {
+        if std::env::var(EXTERNAL_URL).is_err() {
+            return;
+        }
+        let database = TestDatabase::start().await;
+        let name = database
+            .url()
+            .rsplit_once('/')
+            .expect("a path")
+            .1
+            .to_string();
+        let maintenance = database._session.maintenance.clone();
+        drop(database);
+
+        let mut admin = sqlx::PgConnection::connect(&maintenance)
+            .await
+            .expect("the server accepts connections");
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pg_database WHERE datname = $1")
+                .bind(&name)
+                .fetch_one(&mut admin)
+                .await
+                .expect("pg_database is readable");
+        let _ = admin.close().await;
+        assert_eq!(
+            remaining, 0,
+            "{name} should be dropped with its TestDatabase"
+        );
     }
 
     fn server_of(url: &str) -> &str {
