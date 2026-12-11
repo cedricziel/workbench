@@ -37,6 +37,8 @@ pub struct CustomerSheet {
     pub intake_profile_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    #[serde(default)]
+    pub link_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,7 +206,7 @@ impl PostgresStore {
         project: ProjectId,
         id: Uuid,
     ) -> Result<Option<CustomerSheet>> {
-        let row = sqlx::query("SELECT * FROM customer_sheets WHERE project_id=$1 AND id=$2")
+        let row = sqlx::query("SELECT s.*, CASE WHEN s.expires_at <= now() OR l.expires_at <= now() THEN 'expired' WHEN l.sheet_id IS NULL THEN 'unissued' WHEN l.revoked_at IS NOT NULL THEN 'revoked' ELSE 'active' END AS link_status FROM customer_sheets s LEFT JOIN LATERAL (SELECT sheet_id, revoked_at, expires_at FROM customer_sheet_links WHERE sheet_id=s.id ORDER BY created_at DESC LIMIT 1) l ON TRUE WHERE s.project_id=$1 AND s.id=$2")
             .bind(project)
             .bind(id)
             .fetch_optional(&self.pool)
@@ -218,6 +220,22 @@ impl PostgresStore {
             }
             None => Ok(None),
         }
+    }
+
+    pub async fn list_customer_sheets(&self, project: ProjectId) -> Result<Vec<CustomerSheet>> {
+        let rows = sqlx::query("SELECT s.*, CASE WHEN s.expires_at <= now() OR l.expires_at <= now() THEN 'expired' WHEN l.sheet_id IS NULL THEN 'unissued' WHEN l.revoked_at IS NOT NULL THEN 'revoked' ELSE 'active' END AS link_status FROM customer_sheets s LEFT JOIN LATERAL (SELECT sheet_id, revoked_at, expires_at FROM customer_sheet_links WHERE sheet_id=s.id ORDER BY created_at DESC LIMIT 1) l ON TRUE WHERE s.project_id=$1 ORDER BY s.created_at DESC, s.id")
+            .bind(project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let mut sheets = rows
+            .into_iter()
+            .map(map_sheet)
+            .collect::<Result<Vec<_>>>()?;
+        for sheet in &mut sheets {
+            self.populate_sheet_answer_states(sheet).await?;
+        }
+        Ok(sheets)
     }
 
     async fn populate_sheet_answer_states(&self, sheet: &mut CustomerSheet) -> Result<()> {
@@ -285,7 +303,7 @@ impl PostgresStore {
         match id {
             Some(id) => {
                 let sheet =
-                    sqlx::query("SELECT * FROM customer_sheets WHERE id=$1 AND expires_at>$2")
+                    sqlx::query("SELECT *, 'active' AS link_status FROM customer_sheets WHERE id=$1 AND expires_at>$2")
                         .bind(id)
                         .bind(now)
                         .fetch_optional(&self.pool)
@@ -446,6 +464,26 @@ impl PostgresStore {
             missing_fields,
         }))
     }
+
+    pub async fn list_customer_intake_summaries(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<CustomerIntakeResult>> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM customer_intake_summaries WHERE project_id=$1 ORDER BY submitted_at DESC, id",
+        )
+        .bind(project)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut results = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(result) = self.get_customer_intake_summary(project, id).await? {
+                results.push(result);
+            }
+        }
+        Ok(results)
+    }
 }
 
 fn map_contact(r: sqlx::postgres::PgRow) -> Result<CustomerContact> {
@@ -472,6 +510,7 @@ fn map_sheet(r: sqlx::postgres::PgRow) -> Result<CustomerSheet> {
         intake_profile_id: r.try_get("intake_profile_id").map_err(db_err)?,
         created_at: r.try_get("created_at").map_err(db_err)?,
         expires_at: r.try_get("expires_at").map_err(db_err)?,
+        link_status: r.try_get("link_status").map_err(db_err)?,
     })
 }
 

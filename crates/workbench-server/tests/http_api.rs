@@ -6,9 +6,41 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use uuid::Uuid;
 use workbench_core::{
-    api, Attempt, Counts, PostgresStore, Priority, Project, RepositoryOrigin, Store, WorkItemInput,
+    api, Attempt, Config, Counts, PostgresStore, Priority, Project, RepositoryOrigin, Store,
+    WorkItemInput,
 };
 use workbench_server::build_info::BuildInfo;
+
+async fn customer_oidc_server() -> (
+    workbench_server::Server,
+    tempfile::TempDir,
+    workbench_core::test_support::TestDatabase,
+) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = workbench_core::test_support::TestDatabase::start().await;
+    let values = std::collections::HashMap::from([
+        ("WORKBENCH_DATA_DIR", dir.path().to_str().unwrap()),
+        ("WORKBENCH_DATABASE_URL", db.url()),
+        ("WORKBENCH_AUTH", "oidc"),
+        ("WORKBENCH_AUTH_ISSUER", "http://127.0.0.1:9/issuer"),
+        ("WORKBENCH_AUTH_CLIENT_ID", "workbench-test"),
+        ("WORKBENCH_AUTH_CLIENT_SECRET", "workbench-secret"),
+        (
+            "WORKBENCH_AUTH_REDIRECT_URL",
+            "http://127.0.0.1/auth/callback",
+        ),
+        (
+            "WORKBENCH_CUSTOMER_LINK_SECRET",
+            "customer-link-secret-for-oidc-path-tests-32-bytes",
+        ),
+    ]);
+    let config = Config::from_lookup(|key| values.get(key).map(|value| value.to_string()))
+        .expect("OIDC config");
+    let server = workbench_server::Server::build_with_config(config)
+        .await
+        .expect("server with OIDC configuration");
+    (server, dir, db)
+}
 
 async fn add_decision(
     server: &workbench_server::Server,
@@ -1445,6 +1477,14 @@ async fn openapi_describes_every_registered_operation() {
             .get("token")
             .is_none()
     );
+    assert_eq!(
+        api::component_schema("CustomerSheet").unwrap()["properties"]["link_status"]["enum"],
+        json!(["active", "revoked", "expired", "unissued"])
+    );
+    assert_eq!(
+        document["paths"]["/api/projects/{id}/customer-sheets"]["get"]["operationId"],
+        "list_customer_sheets"
+    );
     assert!(
         api::component_schema("CustomerSheetLink").unwrap()["properties"]
             .get("token")
@@ -1802,6 +1842,20 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     .await;
     assert!(metadata.get("token").is_none());
     assert_eq!(metadata["decisions"][0]["answer_state"], "open");
+    assert_eq!(metadata["link_status"], "active");
+    let listed = json(
+        common::call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/customer-sheets"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["link_status"], "active");
+    assert!(!listed.to_string().contains(original_token));
     let replacement = json(
         common::call(
             &router,
@@ -1848,8 +1902,9 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     assert!(html.contains(&format!(
         "/customer/sheets/{token}/decisions/{decision_id}/answer"
     )));
+    let (oidc_server, _oidc_dir, _oidc_db) = customer_oidc_server().await;
     let trailing_slash = common::call(
-        &router,
+        &oidc_server.router(),
         Method::GET,
         &format!("/customer/sheets/{token}/"),
         None,
@@ -1881,6 +1936,22 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     )
     .await;
     assert_eq!(updated["decisions"][0]["answer_state"], "answered");
+    let org_id = common::default_org_id(&router).await;
+    let history = json(
+        common::call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/decisions/{decision_id}/history"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(history["events"][0]["actor_context"]["sheet_id"], sheet_id);
+    assert_eq!(
+        history["events"][0]["actor_context"]["contact_id"],
+        contact_id
+    );
     let intake = common::call_raw(
         &router,
         Method::POST,
@@ -1914,9 +1985,36 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
     assert_eq!(intake_status["header"], json!(["name"]));
     assert_eq!(intake_status["missing_fields"], json!(["email"]));
     assert!(!intake_status.to_string().contains("Ada"));
+    let intakes = json(
+        common::call(
+            &router,
+            Method::GET,
+            &format!("/api/projects/{project_id}/customer-intakes"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(intakes.as_array().unwrap().len(), 1);
+    assert_eq!(intakes[0]["missing_fields"], json!(["email"]));
+    let gap_id = intakes[0]["decision_ids"][0].as_str().unwrap();
+    let gap_history = json(
+        common::call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/decisions/{gap_id}/history"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(gap_history["decision"]["kind"], "data-gap");
+    assert_eq!(
+        gap_history["decision"]["evidence"][0]["evidence"]["header"],
+        json!(["name"])
+    );
     pool.close().await;
-    let mut rate_limited = false;
-    for _ in 0..60 {
+    for request_number in 4..=60 {
         let response = common::call(
             &router,
             Method::GET,
@@ -1924,13 +2022,30 @@ async fn customer_http_routes_scope_and_redact_links_and_answers() {
             None,
         )
         .await;
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            rate_limited = true;
-            break;
-        }
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "request {request_number}"
+        );
     }
-    assert!(rate_limited);
+    let limited = common::call(
+        &router,
+        Method::GET,
+        &format!("/customer/sheets/{token}"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        limited.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "request 61"
+    );
+    let retry_after = limited.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!((1..=3600).contains(&retry_after));
     let other_sheet = json(common::call(
         &router,
         Method::POST,

@@ -685,6 +685,7 @@ impl Factory {
             intake_profile_id,
             created_at: now,
             expires_at,
+            link_status: "unissued".into(),
         };
         self.store.create_customer_sheet(sheet.clone()).await?;
         let token = service.issue(sheet.id, expires_at);
@@ -740,6 +741,14 @@ impl Factory {
         sheet_id: Uuid,
     ) -> Result<Option<crate::store::CustomerSheet>> {
         self.store.get_customer_sheet(project_id, sheet_id).await
+    }
+
+    /// Lists customer sheet metadata, including link status, without returning credentials.
+    pub async fn list_customer_sheets(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Vec<crate::store::CustomerSheet>> {
+        self.store.list_customer_sheets(project_id).await
     }
 
     /// Answers one captured decision after consuming the link's request allowance.
@@ -835,6 +844,14 @@ impl Factory {
         self.store
             .get_customer_intake_summary(project_id, intake_id)
             .await
+    }
+
+    /// Lists customer intake summaries for members to review without file contents.
+    pub async fn list_customer_intakes(
+        &self,
+        project_id: ProjectId,
+    ) -> Result<Vec<crate::store::CustomerIntakeResult>> {
+        self.store.list_customer_intake_summaries(project_id).await
     }
 
     /// Inspects one CSV header and files deterministic decisions for missing fields.

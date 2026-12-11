@@ -1006,6 +1006,10 @@ impl Store for PostgresStore {
     ) -> Result<Option<CustomerSheet>> {
         PostgresStore::get_customer_sheet(self, project, id).await
     }
+
+    async fn list_customer_sheets(&self, project: ProjectId) -> Result<Vec<CustomerSheet>> {
+        PostgresStore::list_customer_sheets(self, project).await
+    }
     async fn issue_customer_sheet_link(
         &self,
         project: ProjectId,
@@ -1062,6 +1066,13 @@ impl Store for PostgresStore {
         id: Uuid,
     ) -> Result<Option<CustomerIntakeResult>> {
         PostgresStore::get_customer_intake_summary(self, project, id).await
+    }
+
+    async fn list_customer_intake_summaries(
+        &self,
+        project: ProjectId,
+    ) -> Result<Vec<CustomerIntakeResult>> {
+        PostgresStore::list_customer_intake_summaries(self, project).await
     }
     async fn create_org(
         &self,
@@ -3592,6 +3603,7 @@ mod tests {
             intake_profile_id: None,
             created_at: now,
             expires_at: now + chrono::Duration::days(7),
+            link_status: "unissued".into(),
         };
         store.create_customer_sheet(sheet.clone()).await.unwrap();
         assert!(store
@@ -3936,6 +3948,7 @@ mod tests {
             intake_profile_id: Some(profile.id),
             created_at: crate::domain::now(),
             expires_at: crate::domain::now() + chrono::Duration::days(7),
+            link_status: "unissued".into(),
         };
         assert!(store
             .create_customer_sheet(foreign_profile_sheet)
