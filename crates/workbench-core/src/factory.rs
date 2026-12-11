@@ -9,9 +9,9 @@ use crate::domain::{
     CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
     CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts, CreatedApiToken, CreatedInvite,
     DecisionAudience, DecisionEvidence, DecisionKind, DecisionOption, Deployment, GateCheckpoint,
-    GenerationRequest, ImplementationSignal, Invite, Membership, NewPullRequest, Org, Project,
-    ProjectId, PublishedWorkspace, ReconciliationConflict, RepositoryOrigin, Role, SpecSignal,
-    Stage, StagePatch, ThreadId, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
+    GenerationRequest, ImplementationSignal, Invite, Manifest, Membership, NewPullRequest, Org,
+    Project, ProjectId, PublishedWorkspace, ReconciliationConflict, RepositoryOrigin, Role,
+    SpecSignal, Stage, StagePatch, ThreadId, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
     WorkItemPatch, WorkflowGate, AGENT_RESULT_CONTRACT,
 };
 use crate::event::{Event, PublishedEvent};
@@ -274,6 +274,68 @@ fn parse_required_file_markers(specification: &str) -> (Vec<String>, Vec<String>
         }
     }
     (paths, rejected)
+}
+
+fn validate_generated_project(
+    generated: &crate::domain::GeneratedProject,
+    worktree: &Path,
+) -> Result<()> {
+    if generated.dir != worktree {
+        return Err(Error::Agent(
+            "agent output directory does not match the attempt checkout".into(),
+        ));
+    }
+    let root = worktree.canonicalize()?;
+    let manifest_path = worktree.join("app.json");
+    if !manifest_path.is_file()
+        || std::fs::symlink_metadata(&manifest_path)?
+            .file_type()
+            .is_symlink()
+    {
+        return Err(Error::Agent(
+            "agent output is missing a regular app.json manifest".into(),
+        ));
+    }
+    let manifest: Manifest = serde_json::from_slice(&std::fs::read(&manifest_path)?)
+        .map_err(|error| Error::Agent(format!("agent output app.json is invalid: {error}")))?;
+    if manifest.name != generated.manifest.name
+        || manifest.kind != generated.manifest.kind
+        || manifest.entry != generated.manifest.entry
+        || manifest.description != generated.manifest.description
+    {
+        return Err(Error::Agent(
+            "agent output app.json does not match its returned manifest".into(),
+        ));
+    }
+    let entry = Path::new(&manifest.entry);
+    if entry.as_os_str().is_empty()
+        || entry.is_absolute()
+        || entry
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(Error::Agent(
+            "agent output app.json entry must be a safe relative path".into(),
+        ));
+    }
+    let entry_path = worktree.join(entry);
+    if std::fs::symlink_metadata(&entry_path)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(Error::Agent(
+            "agent output entry must not be a symlink".into(),
+        ));
+    }
+    let canonical_entry = entry_path
+        .canonicalize()
+        .map_err(|_| Error::Agent(format!("agent output entry {} is missing", manifest.entry)))?;
+    if !canonical_entry.starts_with(&root) || !canonical_entry.is_file() {
+        return Err(Error::Agent(
+            "agent output entry must be a file inside the attempt checkout".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn reconciliation_draft(
@@ -2947,7 +3009,19 @@ impl Factory {
                 format!("generating with `{}` agent", self.agent.name()),
             )
             .await?;
-            let generated = self.agent.generate(&request, &worktree).await?;
+            let generated = self
+                .agent
+                .generate(
+                    &request,
+                    &worktree,
+                    crate::AttemptScope {
+                        attempt_id: attempt.id,
+                        project_id: project.id,
+                        org_id: project.org_id,
+                    },
+                )
+                .await?;
+            validate_generated_project(&generated, &worktree)?;
             attempt.agent_result = Some(generated.result.clone());
             self.persist_attempt(attempt).await?;
             for error in self
@@ -4776,6 +4850,48 @@ mod tests {
         assert_eq!(first.slug, "notes");
         assert_eq!(second.slug, "notes-2");
         assert_ne!(first.id, second.id);
+    }
+
+    #[tokio::test]
+    async fn attempt_checkout_scope_and_repository_publication_remain_factory_owned() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        let queued = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let finished = wait_terminal(h.store.as_ref(), queued.id).await;
+
+        assert_eq!(finished.stage, Stage::Deployed);
+        assert_eq!(
+            h.agent.scopes(),
+            [crate::AttemptScope {
+                attempt_id: queued.id,
+                project_id: project.id,
+                org_id: project.org_id,
+            }]
+        );
+        assert_eq!(h.agent.commits_at_generate(), [1]);
+        assert_eq!(h.repository.commits(), 2);
+        assert_eq!(h.builder.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_generated_manifest_fails_before_commit_or_build() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        h.agent.omit_manifest();
+        let queued = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let finished = wait_terminal(h.store.as_ref(), queued.id).await;
+
+        assert_eq!(finished.stage, Stage::Failed);
+        assert_eq!(h.repository.commits(), 1);
+        assert_eq!(h.builder.calls(), 0);
     }
 
     #[tokio::test]

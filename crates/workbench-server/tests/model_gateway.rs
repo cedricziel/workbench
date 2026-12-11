@@ -29,7 +29,7 @@ impl Write for CaptureWriter {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn gateway_authenticates_generating_attempts_without_logging_secrets() {
+async fn template_mode_gateway_has_no_attempt_reservation() {
     let upstream = Router::new().route(
         "/v1/chat/completions",
         post(|Json(request): Json<Value>| async move {
@@ -206,9 +206,9 @@ async fn gateway_authenticates_generating_attempts_without_logging_secrets() {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
     let response = text(response).await;
-    assert!(response.contains("private-prompt-marker"));
+    assert!(!response.contains("private-prompt-marker"));
     assert!(!response.contains(&token));
 
     let logs = String::from_utf8(log_output.lock().unwrap().clone()).unwrap();

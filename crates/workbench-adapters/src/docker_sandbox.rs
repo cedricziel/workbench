@@ -10,6 +10,10 @@ use workbench_core::ports::{
     SandboxOutput, SandboxRequest, SandboxResult, SandboxRuntimeConfig, SandboxRuntimeMode,
     SandboxSession,
 };
+use workbench_core::{
+    DOCKER_API_URL_ENV, SANDBOX_ALLOWED_DESTINATIONS_ENV, SANDBOX_IMAGE_ENV, SANDBOX_MODE_ENV,
+    SANDBOX_NETWORK_ENV, SANDBOX_RUNTIME_ENV,
+};
 
 const API_VERSION: &str = "v1.45";
 const ENTRYPOINT: &str = "/usr/local/bin/opencode";
@@ -108,22 +112,22 @@ impl DockerSandboxConfig {
             std::env::var(name)
                 .map_err(|_| SandboxError::InvalidConfiguration(format!("{name} is required")))
         };
-        let mode = match std::env::var("WORKBENCH_SANDBOX_MODE").as_deref() {
+        let mode = match std::env::var(SANDBOX_MODE_ENV).as_deref() {
             Ok("production") | Err(_) => SandboxRuntimeMode::Production,
             Ok("development") | Ok("test") => SandboxRuntimeMode::Development,
             Ok(_) => {
-                return Err(SandboxError::InvalidConfiguration(
-                    "WORKBENCH_SANDBOX_MODE must be production, development, or test".into(),
-                ))
+                return Err(SandboxError::InvalidConfiguration(format!(
+                    "{SANDBOX_MODE_ENV} must be production, development, or test"
+                )))
             }
         };
-        let destinations = value("WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS")?;
+        let destinations = value(SANDBOX_ALLOWED_DESTINATIONS_ENV)?;
         Self::new(
-            &value("WORKBENCH_DOCKER_API_URL")?,
-            &value("WORKBENCH_SANDBOX_RUNTIME")?,
+            &value(DOCKER_API_URL_ENV)?,
+            &value(SANDBOX_RUNTIME_ENV)?,
             mode,
-            &value("WORKBENCH_SANDBOX_IMAGE")?,
-            &value("WORKBENCH_SANDBOX_NETWORK")?,
+            &value(SANDBOX_IMAGE_ENV)?,
+            &value(SANDBOX_NETWORK_ENV)?,
             destinations.split(',').map(str::trim).map(str::to_owned),
         )
     }
@@ -200,6 +204,22 @@ impl DockerSandbox {
             Err(SandboxError::RuntimeUnavailable {
                 name: name.to_owned(),
             })
+        }
+    }
+
+    /// Removes containers left behind by a factory crash.
+    pub async fn reap_leftovers(&self) {
+        match self.api.list_sandboxes().await {
+            Ok(containers) => {
+                for id in containers {
+                    if let Err(error) = self.api.remove(&id).await {
+                        warn!(target: "workbench::sandbox", container_id = %id, error = %error, "failed to remove leftover sandbox");
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(target: "workbench::sandbox", error = %error, "failed to list leftover sandboxes")
+            }
         }
     }
 
@@ -328,6 +348,7 @@ impl Sandbox for DockerSandbox {
 #[async_trait]
 trait DockerApi: Send + Sync {
     async fn runtimes(&self) -> SandboxResult<Vec<String>>;
+    async fn list_sandboxes(&self) -> SandboxResult<Vec<String>>;
     async fn network_is_user_defined(&self, name: &str) -> SandboxResult<bool>;
     async fn create(
         &self,
@@ -390,6 +411,37 @@ impl DockerApi for HttpDockerApi {
             .as_object()
             .map(|runtimes| runtimes.keys().cloned().collect())
             .unwrap_or_default())
+    }
+    async fn list_sandboxes(&self) -> SandboxResult<Vec<String>> {
+        let filters = url_encode(r#"{"label":["workbench.sandbox=true"]}"#);
+        let value = self
+            .request(
+                Method::GET,
+                &format!("/containers/json?all=1&filters={filters}"),
+                None,
+                "",
+            )
+            .await?
+            .json::<Value>()
+            .await
+            .map_err(unavailable)?;
+        Ok(value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|container| {
+                container
+                    .pointer("/Labels/workbench.sandbox")
+                    .and_then(Value::as_str)
+                    == Some("true")
+            })
+            .filter_map(|container| {
+                container
+                    .get("Id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect())
     }
     async fn network_is_user_defined(&self, name: &str) -> SandboxResult<bool> {
         let value = self
@@ -673,7 +725,7 @@ fn pack(files: &[SandboxFile]) -> SandboxResult<Vec<u8>> {
     for file in files {
         let mut header = tar::Header::new_gnu();
         header.set_size(file.contents().len() as u64);
-        header.set_mode(0o644);
+        header.set_mode(file.mode());
         header.set_uid(1000);
         header.set_gid(1000);
         header.set_cksum();
@@ -716,7 +768,10 @@ fn unpack(bytes: Vec<u8>, limits: &SandboxLimits) -> SandboxResult<Vec<SandboxFi
         }
         let mut contents = Vec::new();
         std::io::Read::read_to_end(&mut entry, &mut contents).map_err(unavailable)?;
-        files.push(SandboxFile::new(relative, contents)?);
+        files.push(
+            SandboxFile::new(relative, contents)?
+                .with_mode(entry.header().mode().map_err(unavailable)? & 0o777),
+        );
     }
     limits.validate_tree(&files)?;
     Ok(files)
@@ -742,12 +797,16 @@ mod tests {
         fail_start: bool,
         fail_remove: bool,
         fail_stop: bool,
+        leftovers: Vec<String>,
     }
 
     #[async_trait]
     impl DockerApi for FakeDockerApi {
         async fn runtimes(&self) -> SandboxResult<Vec<String>> {
             Ok(self.runtimes.clone())
+        }
+        async fn list_sandboxes(&self) -> SandboxResult<Vec<String>> {
+            Ok(self.leftovers.clone())
         }
         async fn network_is_user_defined(&self, _: &str) -> SandboxResult<bool> {
             Ok(true)
@@ -827,6 +886,21 @@ mod tests {
             ["gateway.internal", "code.example.org"],
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn startup_reaps_labeled_leftover_containers() {
+        let api = Arc::new(FakeDockerApi {
+            leftovers: vec!["stale-container".into()],
+            ..FakeDockerApi::default()
+        });
+        let sandbox = DockerSandbox {
+            api: api.clone(),
+            config: config(),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        sandbox.reap_leftovers().await;
+        assert_eq!(api.actions.lock().await.as_slice(), ["remove"]);
     }
 
     fn request(timeout: Duration) -> SandboxRequest {

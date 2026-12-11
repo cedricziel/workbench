@@ -9,6 +9,7 @@ use crate::domain::{
     Role, RosterEntry, SpecSignal, Thread, ThreadDetail, ThreadId, ToolDefinition, UserStory,
     UserStoryContent, UserStoryId, WorkItem, WorkItemDetail, WorkItemId,
 };
+use crate::gateway::AttemptScope;
 use crate::gateway::VerifiedScope;
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
@@ -206,6 +207,7 @@ impl SandboxRuntimeConfig {
 pub struct SandboxFile {
     path: PathBuf,
     contents: Vec<u8>,
+    mode: u32,
 }
 
 impl SandboxFile {
@@ -213,9 +215,16 @@ impl SandboxFile {
         let file = Self {
             path: path.into(),
             contents,
+            mode: 0o644,
         };
         file.validate()?;
         Ok(file)
+    }
+
+    /// Sets the Unix permission bits used when transferring this file.
+    pub fn with_mode(mut self, mode: u32) -> Self {
+        self.mode = mode & 0o777;
+        self
     }
 
     pub fn validate(&self) -> SandboxResult<()> {
@@ -249,12 +258,24 @@ impl SandboxFile {
     pub fn contents(&self) -> &[u8] {
         &self.contents
     }
+    pub fn mode(&self) -> u32 {
+        self.mode
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SandboxRequest {
     limits: SandboxLimits,
     environment: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for SandboxRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxRequest")
+            .field("limits", &self.limits)
+            .field("environment", &"<redacted>")
+            .finish()
+    }
 }
 
 impl SandboxRequest {
@@ -402,7 +423,12 @@ pub trait Sandbox: Send + Sync {
 pub trait Agent: Send + Sync {
     fn name(&self) -> &'static str;
     /// Generates app files and a structured result that follows the supplied contract.
-    async fn generate(&self, request: &GenerationRequest, dir: &Path) -> Result<GeneratedProject>;
+    async fn generate(
+        &self,
+        request: &GenerationRequest,
+        dir: &Path,
+        scope: AttemptScope,
+    ) -> Result<GeneratedProject>;
 }
 
 /// Writes the requirements that follow the deterministic product-intent block
@@ -1064,4 +1090,22 @@ pub trait CheckRunner: Send + Sync {
     /// `target_dir` lives outside the checkout so build output never becomes a
     /// diff or a commit.
     async fn run(&self, dir: &Path, check: CheckKind, target_dir: &Path) -> Result<CheckResult>;
+}
+
+#[cfg(test)]
+mod sandbox_request_tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_request_debug_redacts_environment_values() {
+        let limits = SandboxLimits::new(1, 1, 1, 1, Duration::from_secs(1), 1, 1).unwrap();
+        let request = SandboxRequest::new(
+            limits,
+            BTreeMap::from([("OPENAI_API_KEY".into(), "secret-token".into())]),
+        )
+        .unwrap();
+        let debug = format!("{request:?}");
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("secret-token"));
+    }
 }
