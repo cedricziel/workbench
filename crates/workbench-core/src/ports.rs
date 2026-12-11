@@ -480,8 +480,11 @@ pub trait Builder: Send + Sync {
 #[async_trait]
 pub trait Registry: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Uploads the OCI layout and verifies the registry's manifest digest.
     async fn push(&self, layout: &Path, image: &crate::OciImageDescriptor) -> Result<()>;
+    /// Checks whether the immutable manifest digest exists in the repository.
     async fn lookup(&self, repository: &str, digest: &crate::OciDigest) -> Result<bool>;
+    /// Deletes the manifest only when no active, preview, or retained deployment uses it.
     async fn delete(
         &self,
         repository: &str,
@@ -493,12 +496,16 @@ pub trait Registry: Send + Sync {
 /// Deployments that still need an image prevent registry deletion.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ImageReferences {
+    /// The digest currently serving production traffic.
     pub active: bool,
+    /// The digest belongs to a preview whose expiry has not passed.
     pub preview: bool,
+    /// The digest is within the project's successful deployment retention window.
     pub retained: bool,
 }
 
 impl ImageReferences {
+    /// Returns true only when every deployment reference has expired or been released.
     pub fn may_delete(self) -> bool {
         !self.active && !self.preview && !self.retained
     }
