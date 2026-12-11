@@ -476,6 +476,34 @@ pub trait Builder: Send + Sync {
     async fn build(&self, project: &GeneratedProject, app_spec: &AppSpec) -> Result<Artifact>;
 }
 
+/// Keeps OCI image publication and lookup in the control plane.
+#[async_trait]
+pub trait Registry: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn push(&self, layout: &Path, image: &crate::OciImageDescriptor) -> Result<()>;
+    async fn lookup(&self, repository: &str, digest: &crate::OciDigest) -> Result<bool>;
+    async fn delete(
+        &self,
+        repository: &str,
+        digest: &crate::OciDigest,
+        references: ImageReferences,
+    ) -> Result<bool>;
+}
+
+/// Deployments that still need an image prevent registry deletion.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImageReferences {
+    pub active: bool,
+    pub preview: bool,
+    pub retained: bool,
+}
+
+impl ImageReferences {
+    pub fn may_delete(self) -> bool {
+        !self.active && !self.preview && !self.retained
+    }
+}
+
 /// Publishes artifacts in two phases: `stage` materializes an immutable version,
 /// `activate` makes it the project's current content. Nothing staged is served
 /// before `activate` (see the factory's deploy ordering).
@@ -994,6 +1022,25 @@ pub trait Store: Send + Sync {
     ) -> Result<Attempt>;
     /// Records a provider-reported response once per provider request id.
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool>;
+    async fn record_registry_image(&self, _: crate::store::RegistryImageRecord) -> Result<()> {
+        Err(crate::Error::Store(
+            "registry image storage unavailable".into(),
+        ))
+    }
+    async fn registry_cleanup_candidates(
+        &self,
+        _: chrono::DateTime<chrono::Utc>,
+        _: usize,
+    ) -> Result<Vec<(String, crate::OciDigest)>> {
+        Err(crate::Error::Store(
+            "registry image storage unavailable".into(),
+        ))
+    }
+    async fn forget_registry_image(&self, _: &str, _: &crate::OciDigest) -> Result<()> {
+        Err(crate::Error::Store(
+            "registry image storage unavailable".into(),
+        ))
+    }
     async fn reserve_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool>;
     async fn release_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool>;
     async fn model_usage_totals(
