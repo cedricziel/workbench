@@ -2134,6 +2134,11 @@ impl Store for PostgresStore {
     }
 
     async fn create_worker(&self, worker: WorkerIdentity) -> Result<()> {
+        if worker.name.trim().is_empty() {
+            return Err(Error::InvalidRequest(
+                "worker name must not be empty".into(),
+            ));
+        }
         sqlx::query(
             "INSERT INTO workers (id, name, created_at, disabled_at) VALUES ($1, $2, $3, $4)",
         )
@@ -2145,6 +2150,25 @@ impl Store for PostgresStore {
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn list_workers(&self) -> Result<Vec<crate::domain::WorkerRecord>> {
+        PostgresStore::list_workers(self).await
+    }
+
+    async fn issue_worker_token(
+        &self,
+        worker_id: WorkerId,
+    ) -> Result<Option<crate::domain::CreatedWorkerToken>> {
+        PostgresStore::issue_worker_token(self, worker_id).await
+    }
+
+    async fn revoke_worker_token(&self, worker_id: WorkerId, token_id: Uuid) -> Result<bool> {
+        PostgresStore::revoke_worker_token(self, worker_id, token_id).await
+    }
+
+    async fn authenticate_worker_token(&self, token: &str) -> Result<Option<WorkerIdentity>> {
+        PostgresStore::authenticate_worker_token(self, token).await
     }
 
     async fn lease_next_attempt(

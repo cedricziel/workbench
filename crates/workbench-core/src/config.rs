@@ -30,6 +30,7 @@ pub const AUTH_POST_LOGOUT_REDIRECT_URL_ENV: &str = "WORKBENCH_AUTH_POST_LOGOUT_
 pub const AUTH_SCOPES_ENV: &str = "WORKBENCH_AUTH_SCOPES";
 pub const AUTH_SESSION_TTL_ENV: &str = "WORKBENCH_AUTH_SESSION_TTL";
 pub const AUTH_COOKIE_SECURE_ENV: &str = "WORKBENCH_AUTH_COOKIE_SECURE";
+pub const OPERATOR_GROUP_ENV: &str = "WORKBENCH_OPERATOR_GROUP";
 pub const DEFAULT_AUTH_SCOPES: &str = "openid profile email groups";
 pub const DEFAULT_AUTH_SESSION_TTL_SECS: u64 = 8 * 60 * 60;
 pub const FORGEJO_WEBHOOK_SECRET_ENV: &str = "WORKBENCH_FORGEJO_WEBHOOK_SECRET";
@@ -427,6 +428,7 @@ pub struct Config {
     forgejo: Option<ForgejoConfig>,
     model: Option<ModelConfig>,
     auth: Option<AuthConfig>,
+    operator_group: Option<String>,
     webhooks: Option<WebhooksConfig>,
     factory_repository: Option<String>,
     run_timeout: Duration,
@@ -962,6 +964,15 @@ impl Config {
             non_empty(FORGEJO_PREFIX_ENV).unwrap_or_else(|| DEFAULT_REPO_PREFIX.to_string());
         let model = model_config(&non_empty)?;
         let auth = auth_config(&non_empty)?;
+        let operator_group = match lookup(OPERATOR_GROUP_ENV) {
+            None => None,
+            Some(value) if value.trim().is_empty() => {
+                return Err(Error::Config(format!(
+                    "{OPERATOR_GROUP_ENV} must not be empty"
+                )))
+            }
+            Some(value) => Some(value.trim().to_string()),
+        };
         let concurrency = match non_empty(CONCURRENCY_ENV) {
             None => DEFAULT_CONCURRENCY,
             Some(value) => {
@@ -1107,6 +1118,7 @@ impl Config {
                 forgejo: None,
                 model,
                 auth,
+                operator_group,
                 webhooks,
                 factory_repository,
                 run_timeout,
@@ -1145,6 +1157,7 @@ impl Config {
             forgejo: Some(forgejo),
             model,
             auth,
+            operator_group,
             webhooks,
             factory_repository,
             run_timeout,
@@ -1168,6 +1181,7 @@ impl Config {
             forgejo: None,
             model: None,
             auth: None,
+            operator_group: None,
             webhooks: None,
             factory_repository: None,
             run_timeout: Duration::from_secs(DEFAULT_RUN_TIMEOUT_SECS),
@@ -1230,6 +1244,10 @@ impl Config {
 
     pub fn auth(&self) -> Option<&AuthConfig> {
         self.auth.as_ref()
+    }
+
+    pub fn operator_group(&self) -> Option<&str> {
+        self.operator_group.as_deref()
     }
 
     pub fn webhooks(&self) -> Option<&WebhooksConfig> {
@@ -2046,6 +2064,21 @@ mod tests {
         let err = config_with(&[(AUTH_MODE_ENV, "saml")]).unwrap_err();
         assert!(matches!(err, Error::Config(_)));
         assert!(err.to_string().contains("disabled` or `oidc"));
+    }
+
+    #[test]
+    fn operator_group_is_optional_but_must_not_be_empty() {
+        assert_eq!(config_with(&[]).unwrap().operator_group(), None);
+        assert_eq!(
+            config_with(&[(OPERATOR_GROUP_ENV, "workbench-operators")])
+                .unwrap()
+                .operator_group(),
+            Some("workbench-operators")
+        );
+        for value in ["", "   "] {
+            let err = config_with(&[(OPERATOR_GROUP_ENV, value)]).unwrap_err();
+            assert!(err.to_string().contains(OPERATOR_GROUP_ENV));
+        }
     }
 
     #[test]

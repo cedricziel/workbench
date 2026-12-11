@@ -1756,6 +1756,38 @@ impl Factory {
         self.store.revoke_api_token(subject, id).await
     }
 
+    pub async fn list_workers(&self) -> Result<Vec<crate::domain::WorkerRecord>> {
+        self.store.list_workers().await
+    }
+
+    pub async fn create_worker(&self, name: &str) -> Result<crate::domain::WorkerIdentity> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::InvalidRequest(
+                "worker name must not be empty".into(),
+            ));
+        }
+        let worker = crate::domain::WorkerIdentity {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            created_at: crate::domain::now(),
+            disabled_at: None,
+        };
+        self.store.create_worker(worker.clone()).await?;
+        Ok(worker)
+    }
+
+    pub async fn issue_worker_token(
+        &self,
+        worker_id: Uuid,
+    ) -> Result<Option<crate::domain::CreatedWorkerToken>> {
+        self.store.issue_worker_token(worker_id).await
+    }
+
+    pub async fn revoke_worker_token(&self, worker_id: Uuid, token_id: Uuid) -> Result<bool> {
+        self.store.revoke_worker_token(worker_id, token_id).await
+    }
+
     /// Marks in-flight attempts failed and repairs deployment pointers. Startup
     /// calls this once before serving traffic.
     pub async fn recover(self: &Arc<Self>) -> Result<usize> {
