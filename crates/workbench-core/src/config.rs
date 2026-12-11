@@ -8,6 +8,7 @@ pub const DEFAULT_DATA_DIR: &str = ".workbench";
 pub const DEFAULT_REPO_PREFIX: &str = "workbench-";
 pub const DATA_DIR_ENV: &str = "WORKBENCH_DATA_DIR";
 pub const DATABASE_URL_ENV: &str = "WORKBENCH_DATABASE_URL";
+pub const CUSTOMER_LINK_SECRET_ENV: &str = "WORKBENCH_CUSTOMER_LINK_SECRET";
 pub const CONCURRENCY_ENV: &str = "WORKBENCH_CONCURRENCY";
 pub const DEFAULT_CONCURRENCY: usize = 4;
 pub const FORGEJO_HOST_ENV: &str = "WORKBENCH_FORGEJO_HOST";
@@ -435,6 +436,16 @@ pub struct Config {
     model_gateway_timeout: Duration,
     sandboxed_agent: bool,
     model_gateway_agent_url: Option<String>,
+    customer_link_secret: Option<SecretValue>,
+}
+
+#[derive(Clone)]
+struct SecretValue(String);
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 #[derive(Clone)]
@@ -937,6 +948,16 @@ impl Config {
         };
 
         let data_dir = non_empty(DATA_DIR_ENV).unwrap_or_else(|| DEFAULT_DATA_DIR.to_string());
+        let customer_link_secret = non_empty(CUSTOMER_LINK_SECRET_ENV);
+        if customer_link_secret
+            .as_ref()
+            .is_some_and(|secret| secret.len() < 32)
+        {
+            return Err(Error::Config(format!(
+                "{CUSTOMER_LINK_SECRET_ENV} must contain at least 32 bytes"
+            )));
+        }
+        let customer_link_secret = customer_link_secret.map(SecretValue);
         let repo_prefix =
             non_empty(FORGEJO_PREFIX_ENV).unwrap_or_else(|| DEFAULT_REPO_PREFIX.to_string());
         let model = model_config(&non_empty)?;
@@ -1095,6 +1116,7 @@ impl Config {
                 model_gateway_timeout,
                 sandboxed_agent,
                 model_gateway_agent_url,
+                customer_link_secret,
             });
         };
         let public_host = non_empty(FORGEJO_PUBLIC_HOST_ENV)
@@ -1132,6 +1154,7 @@ impl Config {
             model_gateway_timeout,
             sandboxed_agent,
             model_gateway_agent_url,
+            customer_link_secret,
         })
     }
 
@@ -1154,6 +1177,7 @@ impl Config {
             model_gateway_timeout: Duration::from_secs(DEFAULT_MODEL_GATEWAY_TIMEOUT_SECS),
             sandboxed_agent: false,
             model_gateway_agent_url: None,
+            customer_link_secret: None,
         }
     }
 
@@ -1170,6 +1194,25 @@ impl Config {
 
     pub fn database_url(&self) -> &str {
         &self.database_url
+    }
+
+    /// Returns the optional HMAC key for customer sheet links.
+    pub fn customer_link_secret(&self) -> Option<&str> {
+        self.customer_link_secret
+            .as_ref()
+            .map(|secret| secret.0.as_str())
+    }
+
+    /// Enables customer sheet links after validating a 32-byte minimum key.
+    pub fn with_customer_link_secret(mut self, secret: impl Into<String>) -> Result<Self> {
+        let secret = secret.into();
+        if secret.len() < 32 {
+            return Err(Error::Config(format!(
+                "{CUSTOMER_LINK_SECRET_ENV} must contain at least 32 bytes"
+            )));
+        }
+        self.customer_link_secret = Some(SecretValue(secret));
+        Ok(self)
     }
 
     /// How many attempts may run at once.
@@ -1461,6 +1504,24 @@ mod tests {
         let err = Config::from_lookup(|_| None).unwrap_err();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
         assert!(err.to_string().contains(DATABASE_URL_ENV), "{err}");
+    }
+
+    #[test]
+    fn customer_link_secret_is_optional_but_must_be_at_least_32_bytes() {
+        assert_eq!(config_with(&[]).unwrap().customer_link_secret(), None);
+        assert_eq!(
+            config_with(&[(CUSTOMER_LINK_SECRET_ENV, &"x".repeat(32))])
+                .unwrap()
+                .customer_link_secret(),
+            Some("x".repeat(32).as_str())
+        );
+        let error = config_with(&[(CUSTOMER_LINK_SECRET_ENV, &"x".repeat(31))]).unwrap_err();
+        assert!(error.to_string().contains(CUSTOMER_LINK_SECRET_ENV));
+        assert!(!format!(
+            "{:?}",
+            config_with(&[(CUSTOMER_LINK_SECRET_ENV, &"x".repeat(32))]).unwrap()
+        )
+        .contains(&"x".repeat(32)));
     }
 
     #[test]

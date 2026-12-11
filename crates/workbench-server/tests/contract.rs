@@ -259,6 +259,41 @@ async fn discovery_routes_hide_foreign_orgs_and_projects() {
 }
 
 #[tokio::test]
+async fn customer_management_routes_hide_foreign_projects() {
+    let (server, _dir, db) = test_server().await;
+    let (router, _store, tokens) =
+        authenticated_router(&server, db.url(), &["member-a", "member-b"]).await;
+    let org = server
+        .factory
+        .create_org(Some("Customer owner org"), "member-b", "member-b")
+        .await
+        .unwrap();
+    let project = server
+        .factory
+        .create_project(org.id, "member-b", Some("Customer project"))
+        .await
+        .unwrap();
+    let foreign = authenticated_call(
+        &router,
+        Method::GET,
+        &format!("/api/projects/{}/customer-contacts", project.id),
+        None,
+        &tokens["member-a"],
+    )
+    .await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    let member = authenticated_call(
+        &router,
+        Method::GET,
+        &format!("/api/projects/{}/customer-contacts", project.id),
+        None,
+        &tokens["member-b"],
+    )
+    .await;
+    assert_eq!(member.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn org_and_member_http_routes_enforce_membership_and_roles() {
     let (server, _dir, db) = test_server().await;
     let (router, store, tokens) =

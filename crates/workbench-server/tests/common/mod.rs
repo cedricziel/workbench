@@ -28,6 +28,18 @@ pub async fn test_server() -> (Server, tempfile::TempDir, TestDatabase) {
     test_server_with(workbench_core::testing::FakePullRequests::new()).await
 }
 
+pub async fn customer_server() -> (Server, tempfile::TempDir, TestDatabase) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = TestDatabase::start().await;
+    let config = Config::local(dir.path(), db.url())
+        .with_customer_link_secret("customer-link-secret-for-http-contract-tests-32-bytes")
+        .expect("customer link secret");
+    let server = Server::build_with_config(config)
+        .await
+        .expect("server should build with customer link secret");
+    (server, dir, db)
+}
+
 /// Like `test_server`, with the given pull request adapter.
 pub async fn test_server_with(
     pull_requests: std::sync::Arc<dyn workbench_core::PullRequests>,

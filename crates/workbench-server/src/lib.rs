@@ -252,6 +252,9 @@ impl Server {
         )
         .with_reconciler(Arc::new(DeterministicReconciler))
         .with_events(event_store, runner);
+        if let Some(secret) = config.customer_link_secret() {
+            factory = factory.with_customer_link_secret(secret)?;
+        }
         if let (Some(gateway), Some(verifier)) =
             (model_gateway.clone(), model_gateway_verifier.clone())
         {

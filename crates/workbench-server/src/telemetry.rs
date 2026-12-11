@@ -386,9 +386,16 @@ pub async fn instrument_request(
         .extensions()
         .get::<MatchedPath>()
         .map(|path| path.as_str().to_string());
-    // Invite paths carry a bearer secret; record only their route template.
+    // Invite and customer sheet paths carry bearer secrets; record templates only.
     let path = match &route {
-        Some(route) if route.starts_with("/api/invites/") => route.clone(),
+        Some(route)
+            if route.starts_with("/api/invites/") || route.starts_with("/customer/sheets/") =>
+        {
+            route.clone()
+        }
+        _ if request.uri().path().starts_with("/customer/sheets/") => {
+            "/customer/sheets/{token}".to_string()
+        }
         _ => request.uri().path().to_string(),
     };
     let name = match &route {

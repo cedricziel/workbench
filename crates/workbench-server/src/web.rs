@@ -40,6 +40,7 @@ const REVALIDATE: &str = "no-cache";
 const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 const MAX_WEBHOOK_BODY: usize = 1024 * 1024;
 const MAX_MODEL_GATEWAY_BODY: usize = 1024 * 1024;
+const MAX_CUSTOMER_INTAKE_BODY: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -157,6 +158,47 @@ pub fn router(state: AppState) -> Router {
             get(get_project_workflow_gates).patch(update_project_workflow_gates),
         )
         .route("/api/projects/{id}/board", get(get_board))
+        .route(
+            "/api/projects/{id}/customer-contacts",
+            get(list_customer_contacts).post(create_customer_contact),
+        )
+        .route(
+            "/api/projects/{id}/customer-contacts/{contact_id}",
+            patch(update_customer_contact),
+        )
+        .route(
+            "/api/projects/{id}/customer-sheets",
+            post(create_customer_sheet),
+        )
+        .route(
+            "/api/projects/{id}/customer-sheets/{sheet_id}",
+            get(read_customer_sheet),
+        )
+        .route(
+            "/api/projects/{id}/customer-sheets/{sheet_id}/link",
+            post(replace_customer_sheet_link),
+        )
+        .route(
+            "/api/projects/{id}/customer-sheets/{sheet_id}/revoke",
+            post(revoke_customer_sheet_link),
+        )
+        .route(
+            "/api/projects/{id}/customer-intake/profile",
+            get(get_customer_intake_profile).put(set_customer_intake_profile),
+        )
+        .route(
+            "/api/projects/{id}/customer-intakes/{intake_id}",
+            get(get_customer_intake),
+        )
+        .route("/customer/sheets/{token}", get(read_public_customer_sheet))
+        .route(
+            "/customer/sheets/{token}/decisions/{decision_id}/answer",
+            post(answer_public_customer_decision),
+        )
+        .route(
+            "/customer/sheets/{token}/intake",
+            post(submit_public_customer_intake),
+        )
         .route(
             "/api/projects/{id}/roster",
             get(get_roster).post(attach_persona),
@@ -718,6 +760,347 @@ fn sse_frame(frame: ChatFrame) -> Result<Bytes, Infallible> {
 
 async fn openapi() -> Json<Value> {
     Json(workbench_core::api::openapi())
+}
+
+async fn list_customer_contacts(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    Ok(Json(json!(
+        state.factory.list_customer_contacts(project).await?
+    )))
+}
+
+async fn create_customer_contact(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let object = body_object(extract_body(body)?)?;
+    reject_unknown(&object, &["label", "language_tag"])?;
+    let label = optional_text(&object, "label")?;
+    let language = optional_string(&object, "language_tag")?;
+    let contact = state
+        .factory
+        .create_customer_contact(project, label, language.as_deref())
+        .await?;
+    Ok((StatusCode::CREATED, Json(json!(contact))))
+}
+
+async fn update_customer_contact(
+    State(state): State<AppState>,
+    AxumPath((id, contact_id)): AxumPath<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let contact = parse_uuid(&contact_id, "customer contact")?;
+    let object = body_object(extract_body(body)?)?;
+    reject_unknown(&object, &["label", "language_tag"])?;
+    let existing = state
+        .factory
+        .customer_contact(project, contact)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("customer contact not found".into()))?;
+    let label = if object.contains_key("label") {
+        optional_text(&object, "label")?
+    } else {
+        existing.label
+    };
+    let language = optional_string(&object, "language_tag")?.unwrap_or(existing.language_tag);
+    Ok(Json(json!(
+        state
+            .factory
+            .update_customer_contact(project, contact, label, &language)
+            .await?
+    )))
+}
+
+async fn create_customer_sheet(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let object = body_object(extract_body(body)?)?;
+    reject_unknown(
+        &object,
+        &["contact_id", "decision_ids", "intake_profile_id"],
+    )?;
+    let contact = required_uuid(&object, "contact_id")?;
+    let decisions = object
+        .get("decision_ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::BadRequest("`decision_ids` must be an array".into()))?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| ApiError::BadRequest("decision ids must be UUID strings".into()))
+                .and_then(|value| parse_uuid(value, "decision"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let profile = optional_uuid(&object, "intake_profile_id")?;
+    let (sheet, token) = state
+        .factory
+        .create_customer_sheet(project, contact, &decisions, profile)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"sheet":sheet,"token":token.as_str()})),
+    ))
+}
+
+async fn read_customer_sheet(
+    State(state): State<AppState>,
+    AxumPath((id, sheet_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let sheet = parse_uuid(&sheet_id, "customer sheet")?;
+    state
+        .factory
+        .read_customer_sheet(project, sheet)
+        .await?
+        .map(|sheet| Json(json!(sheet)))
+        .ok_or_else(|| ApiError::NotFound("customer sheet not found".into()))
+}
+
+async fn replace_customer_sheet_link(
+    State(state): State<AppState>,
+    AxumPath((id, sheet_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let sheet = parse_uuid(&sheet_id, "customer sheet")?;
+    let token = state
+        .factory
+        .replace_customer_sheet_link(project, sheet)
+        .await?;
+    Ok(Json(json!({"token":token.as_str()})))
+}
+
+async fn revoke_customer_sheet_link(
+    State(state): State<AppState>,
+    AxumPath((id, sheet_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let sheet = parse_uuid(&sheet_id, "customer sheet")?;
+    if !state
+        .factory
+        .revoke_customer_sheet_link(project, sheet)
+        .await?
+    {
+        return Err(ApiError::NotFound("customer sheet link not found".into()));
+    }
+    Ok(Json(json!({"deleted":true})))
+}
+
+async fn get_customer_intake_profile(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    state
+        .factory
+        .customer_intake_profile(project)
+        .await?
+        .map(|profile| Json(json!(profile)))
+        .ok_or_else(|| ApiError::NotFound("customer intake profile not found".into()))
+}
+
+async fn set_customer_intake_profile(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let object = body_object(extract_body(body)?)?;
+    reject_unknown(&object, &["required_fields"])?;
+    let fields = object
+        .get("required_fields")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::BadRequest("`required_fields` must be an array".into()))?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| ApiError::BadRequest("required fields must be strings".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(json!(
+        state
+            .factory
+            .set_customer_intake_profile(project, fields)
+            .await?
+    )))
+}
+
+async fn get_customer_intake(
+    State(state): State<AppState>,
+    AxumPath((id, intake_id)): AxumPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let project = parse_uuid(&id, "project")?;
+    let intake = parse_uuid(&intake_id, "intake")?;
+    state
+        .factory
+        .customer_intake_status(project, intake)
+        .await?
+        .map(|result| Json(json!(result)))
+        .ok_or_else(|| ApiError::NotFound("customer intake not found".into()))
+}
+
+async fn read_public_customer_sheet(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+) -> Response {
+    match state.factory.customer_sheet_for_link(&token).await {
+        Ok(sheet) => public_html(render_customer_sheet(&sheet)),
+        Err(error) => public_customer_error(error),
+    }
+}
+
+async fn answer_public_customer_decision(
+    State(state): State<AppState>,
+    AxumPath((token, decision_id)): AxumPath<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    let decision = match parse_uuid(&decision_id, "decision") {
+        Ok(id) => id,
+        Err(error) => return public_api_error(error),
+    };
+    let value = match extract_body(body) {
+        Ok(value) => value,
+        Err(error) => return public_api_error(error),
+    };
+    let object = match body_object(value) {
+        Ok(object) => object,
+        Err(error) => return public_api_error(error),
+    };
+    if let Err(error) = reject_unknown(&object, &["answer"]) {
+        return public_api_error(error);
+    }
+    let Some(answer) = object.get("answer").and_then(Value::as_str) else {
+        return public_api_error(ApiError::BadRequest("`answer` must be a string".into()));
+    };
+    match state.factory.answer_customer_decision(&token, decision, answer).await {
+        Ok(_) => public_html("<!doctype html><meta charset=utf-8><title>Answer received</title><p>Thank you. Your answer was received.</p>".into()),
+        Err(error) => public_customer_error(error),
+    }
+}
+
+async fn submit_public_customer_intake(
+    State(state): State<AppState>,
+    AxumPath(token): AxumPath<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let authorization = match state.factory.authorize_customer_intake(&token).await {
+        Ok(authorization) => authorization,
+        Err(error) => return public_customer_error(error),
+    };
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !content_type.eq_ignore_ascii_case("text/csv")
+        && !content_type.to_ascii_lowercase().starts_with("text/csv;")
+    {
+        return public_status(StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected text/csv");
+    }
+    let bytes = match to_bytes(request.into_body(), MAX_CUSTOMER_INTAKE_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return public_status(StatusCode::PAYLOAD_TOO_LARGE, "customer CSV exceeds 2 MiB")
+        }
+    };
+    match state
+        .factory
+        .submit_customer_intake_authorized(authorization, &bytes)
+        .await
+    {
+        Ok(result) => {
+            let profile = match state
+                .factory
+                .customer_intake_profile(result.submission.project_id)
+                .await
+            {
+                Ok(Some(profile)) if profile.id == result.submission.profile_id => profile,
+                Ok(_) => return public_status(StatusCode::NOT_FOUND, "not found"),
+                Err(error) => return public_customer_error(error),
+            };
+            let headers = result
+                .submission
+                .header
+                .iter()
+                .collect::<std::collections::HashSet<_>>();
+            let missing = profile
+                .required_fields
+                .iter()
+                .filter(|field| !headers.contains(field))
+                .map(|field| format!("<li>{}</li>", escape_html(field)))
+                .collect::<String>();
+            public_html(format!("<!doctype html><meta charset=utf-8><title>File received</title><p>File received. {} missing fields recorded.</p><ul>{missing}</ul>", result.decision_ids.len()))
+        }
+        Err(error) => public_customer_error(error),
+    }
+}
+
+fn render_customer_sheet(sheet: &workbench_core::store::CustomerSheet) -> String {
+    let questions = sheet
+        .decisions
+        .iter()
+        .map(|decision| format!("<li>{}</li>", escape_html(&decision.question)))
+        .collect::<String>();
+    format!("<!doctype html><meta charset=utf-8><title>Questions</title><main lang=\"{}\"><h1>Questions</h1><ol>{questions}</ol></main>", escape_html(&sheet.language_tag))
+}
+
+fn public_html(body: String) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(body),
+    )
+        .into_response()
+}
+
+fn public_status(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        [(header::REFERRER_POLICY, "no-referrer")],
+        message.to_owned(),
+    )
+        .into_response()
+}
+
+fn public_api_error(error: ApiError) -> Response {
+    let response = error.into_response();
+    let (mut parts, body) = response.into_parts();
+    parts.headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    Response::from_parts(parts, body)
+}
+
+fn public_customer_error(error: workbench_core::Error) -> Response {
+    if let workbench_core::Error::RateLimited { retry_after } = error {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [
+                (header::RETRY_AFTER, retry_after.to_string()),
+                (header::REFERRER_POLICY, "no-referrer".into()),
+            ],
+            Json(json!({"error":"rate limited"})),
+        )
+            .into_response();
+    }
+    if matches!(error, workbench_core::Error::Config(_)) {
+        return public_status(StatusCode::NOT_FOUND, "not found");
+    }
+    public_api_error(ApiError::from(error))
 }
 
 async fn create_org(
@@ -2956,6 +3339,24 @@ fn optional_text(
     }
 }
 
+fn optional_string(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, ApiError> {
+    optional_text(object, key)
+}
+
+fn optional_uuid(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<Uuid>, ApiError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => parse_uuid(value, key).map(Some),
+        Some(_) => Err(ApiError::BadRequest(format!("`{key}` must be a UUID"))),
+    }
+}
+
 fn optional_bool(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -3372,6 +3773,33 @@ mod tests {
     use include_dir::{DirEntry, File};
     use tokio::sync::broadcast;
     use workbench_core::Event;
+
+    #[test]
+    fn public_rate_limit_preserves_retry_after_and_customer_markup_is_escaped() {
+        let response = public_customer_error(Error::RateLimited { retry_after: 19 });
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "19");
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+        let sheet = workbench_core::store::CustomerSheet {
+            id: Uuid::nil(),
+            project_id: Uuid::nil(),
+            contact_id: Uuid::nil(),
+            language_tag: "en".into(),
+            decisions: vec![workbench_core::store::CustomerSheetDecision {
+                decision_id: Uuid::nil(),
+                question: "<script>alert(1)</script>".into(),
+                options: vec![],
+                default_applied: None,
+                answer_state: Some("open".into()),
+            }],
+            intake_profile_id: None,
+            created_at: workbench_core::domain::now(),
+            expires_at: workbench_core::domain::now(),
+        };
+        let html = render_customer_sheet(&sheet);
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+    }
 
     static FIXTURE: Dir<'static> = Dir::new(
         "",
