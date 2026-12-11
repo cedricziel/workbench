@@ -4,6 +4,122 @@ use crate::domain::{
 };
 
 impl PostgresStore {
+    pub(super) async fn list_workers(&self) -> Result<Vec<crate::domain::WorkerRecord>> {
+        use crate::domain::{WorkerIdentity, WorkerRecord, WorkerToken};
+        use sqlx::types::Json;
+        let workers = sqlx::query(
+            "SELECT w.id, w.name, w.created_at, w.disabled_at,
+             COALESCE(jsonb_agg(jsonb_build_object('id',t.id,'worker_id',t.worker_id,
+               'created_at',t.created_at,'revoked_at',t.revoked_at)
+               ORDER BY t.created_at DESC,t.id) FILTER (WHERE t.id IS NOT NULL), '[]'::jsonb) AS tokens
+             FROM workers w LEFT JOIN worker_tokens t ON t.worker_id=w.id
+             GROUP BY w.id ORDER BY w.created_at,w.id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        workers
+            .iter()
+            .map(|row| {
+                let tokens: Json<Vec<WorkerToken>> = row.try_get("tokens").map_err(db_err)?;
+                Ok(WorkerRecord {
+                    worker: WorkerIdentity {
+                        id: row.try_get("id").map_err(db_err)?,
+                        name: row.try_get("name").map_err(db_err)?,
+                        created_at: row.try_get("created_at").map_err(db_err)?,
+                        disabled_at: row.try_get("disabled_at").map_err(db_err)?,
+                    },
+                    tokens: tokens.0,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) async fn issue_worker_token(
+        &self,
+        worker_id: Uuid,
+    ) -> Result<Option<crate::domain::CreatedWorkerToken>> {
+        use crate::domain::{CreatedWorkerToken, WorkerToken};
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM workers WHERE id=$1 AND disabled_at IS NULL)",
+        )
+        .bind(worker_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if !active {
+            return Ok(None);
+        }
+        let value = format!("wbw_{}", crate::auth::random_session_token());
+        let token_hash = crate::auth::hash_session_token(&value);
+        let token = WorkerToken {
+            id: Uuid::new_v4(),
+            worker_id,
+            token_hash: token_hash.clone(),
+            created_at: crate::domain::now(),
+            revoked_at: None,
+        };
+        sqlx::query(
+            "INSERT INTO worker_tokens (id, worker_id, token_hash, created_at)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(token.id)
+        .bind(token.worker_id)
+        .bind(token_hash)
+        .bind(token.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| Error::Conflict("worker token could not be stored".into()))?;
+        Ok(Some(CreatedWorkerToken { token, value }))
+    }
+
+    pub(super) async fn revoke_worker_token(
+        &self,
+        worker_id: Uuid,
+        token_id: Uuid,
+    ) -> Result<bool> {
+        let changed = sqlx::query(
+            "UPDATE worker_tokens SET revoked_at=$1 WHERE worker_id=$2 AND id=$3 AND revoked_at IS NULL",
+        )
+        .bind(crate::domain::now())
+        .bind(worker_id)
+        .bind(token_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?
+        .rows_affected()
+            > 0;
+        Ok(changed)
+    }
+
+    pub(super) async fn authenticate_worker_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<crate::domain::WorkerIdentity>> {
+        if !token.starts_with("wbw_") {
+            return Ok(None);
+        }
+        let hash = crate::auth::hash_session_token(token);
+        let row = sqlx::query(
+            "SELECT w.id, w.name, w.created_at, w.disabled_at
+             FROM worker_tokens t JOIN workers w ON w.id=t.worker_id
+             WHERE t.token_hash=$1 AND t.revoked_at IS NULL AND w.disabled_at IS NULL",
+        )
+        .bind(hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.map(|row| {
+            Ok(crate::domain::WorkerIdentity {
+                id: row.try_get("id").map_err(db_err)?,
+                name: row.try_get("name").map_err(db_err)?,
+                created_at: row.try_get("created_at").map_err(db_err)?,
+                disabled_at: row.try_get("disabled_at").map_err(db_err)?,
+            })
+        })
+        .transpose()
+    }
+
     pub(super) async fn actor_for_subject(&self, subject: &str, username: &str) -> Result<Actor> {
         let rows = sqlx::query(
             "SELECT m.org_id, m.subject, m.username, m.role, m.created_at
@@ -1120,5 +1236,58 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn worker_tokens_store_only_hashes_and_revoke_authentication() {
+        let (_db, store) = store().await;
+        let worker = crate::domain::WorkerIdentity {
+            id: Uuid::new_v4(),
+            name: "builder-1".into(),
+            created_at: crate::domain::now(),
+            disabled_at: None,
+        };
+        store.create_worker(worker.clone()).await.unwrap();
+        let created = store.issue_worker_token(worker.id).await.unwrap().unwrap();
+        assert!(created.value.starts_with("wbw_"));
+        assert_eq!(created.value.len(), 68);
+        assert_ne!(created.token.token_hash, created.value);
+        assert!(!format!("{created:?}").contains(&created.value));
+        assert!(!format!("{created:?}").contains(&created.token.token_hash));
+        let stored_hash: String =
+            sqlx::query_scalar("SELECT token_hash FROM worker_tokens WHERE id=$1")
+                .bind(created.token.id)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored_hash, crate::auth::hash_session_token(&created.value));
+        assert_eq!(
+            store
+                .authenticate_worker_token(&created.value)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            worker.id
+        );
+        let records = store.list_workers().await.unwrap();
+        let json = serde_json::to_string(&records).unwrap();
+        assert!(json.contains(&created.token.id.to_string()));
+        assert!(!json.contains(&created.value));
+        assert!(!json.contains(&created.token.token_hash));
+
+        assert!(store
+            .revoke_worker_token(worker.id, created.token.id)
+            .await
+            .unwrap());
+        assert!(store
+            .authenticate_worker_token(&created.value)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!store
+            .revoke_worker_token(worker.id, created.token.id)
+            .await
+            .unwrap());
     }
 }

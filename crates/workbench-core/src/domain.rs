@@ -71,6 +71,49 @@ pub struct WorkerIdentity {
     pub disabled_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerToken {
+    pub id: Uuid,
+    pub worker_id: WorkerId,
+    #[serde(skip)]
+    pub token_hash: String,
+    pub created_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl fmt::Debug for WorkerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerToken")
+            .field("id", &self.id)
+            .field("worker_id", &self.worker_id)
+            .field("token_hash", &"<redacted>")
+            .field("created_at", &self.created_at)
+            .field("revoked_at", &self.revoked_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedWorkerToken {
+    pub token: WorkerToken,
+    pub value: String,
+}
+
+impl fmt::Debug for CreatedWorkerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedWorkerToken")
+            .field("token", &self.token)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRecord {
+    pub worker: WorkerIdentity,
+    pub tokens: Vec<WorkerToken>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptLease {
     pub id: LeaseId,
