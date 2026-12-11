@@ -2442,6 +2442,12 @@ mod tests {
         let mut customer = draft(&fixture, "scenario:customer-question");
         customer.kind = "customer-question".into();
         customer.audience = "customer".into();
+        customer.dedupe_key = crate::domain::decision_dedupe_key(
+            crate::domain::DecisionKind::CustomerQuestion,
+            Some("customer-question"),
+            None,
+            "",
+        );
         validate_draft(&customer).unwrap();
         let mut invalid_kind = customer.clone();
         invalid_kind.kind = "not-a-kind".into();
