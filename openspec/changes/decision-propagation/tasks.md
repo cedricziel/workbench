@@ -18,10 +18,10 @@ Each group is one reviewable PR and must stay below 500 changed lines. Land each
 
 ## 3. Atomic discovery propagation (PR 3)
 
-- [ ] 3.1 Add failing store tests for typed persona, story, and job operations plus invalid-batch rollback; verify no discovery row changes before implementation.
-- [ ] 3.2 Extract the private transaction-aware discovery batch helper and invoke it from answer propagation; verify existing discovery batch tests still pass.
-- [ ] 3.3 Record the authenticated subject and produced discovery ids in the answer event; verify one transaction, expected actor, revision state, and returned references.
-- [ ] 3.4 Document that answer writes do not approve discovery revisions; verify the existing approval route remains required.
+- [x] 3.1 Add failing store tests for typed persona, story, and job operations plus invalid-batch rollback; verify no discovery row changes before implementation.
+- [x] 3.2 Extract the private transaction-aware discovery batch helper and invoke it from answer propagation; verify existing discovery batch tests still pass.
+- [x] 3.3 Record the authenticated subject and produced discovery ids in the answer event; verify one transaction, expected actor, revision state, and returned references.
+- [x] 3.4 Document that answer writes do not approve discovery revisions; verify the existing approval route remains required.
 
 ## 4. Deterministic reconciliation (PR 4)
 

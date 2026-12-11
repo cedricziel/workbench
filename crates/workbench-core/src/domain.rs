@@ -259,6 +259,154 @@ pub struct JobContent {
     pub workaround: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum DiscoveryBatchOperation {
+    CreatePersona(Persona),
+    UpdatePersona {
+        org_id: Uuid,
+        persona_id: PersonaId,
+        base_version: i32,
+        content: PersonaContent,
+        updated_by: String,
+    },
+    ArchivePersona {
+        org_id: Uuid,
+        persona_id: PersonaId,
+        archived_by: String,
+    },
+    AttachPersona {
+        project_id: ProjectId,
+        persona_id: PersonaId,
+        version: Option<i32>,
+    },
+    DetachPersona {
+        project_id: ProjectId,
+        persona_id: PersonaId,
+    },
+    CreateStory {
+        project_id: ProjectId,
+        content: UserStoryContent,
+        created_by: String,
+    },
+    UpdateStory {
+        project_id: ProjectId,
+        story_id: UserStoryId,
+        content: UserStoryContent,
+        updated_by: String,
+    },
+    ArchiveStory {
+        project_id: ProjectId,
+        story_id: UserStoryId,
+        archived_by: String,
+    },
+    CreateJob {
+        project_id: ProjectId,
+        content: JobContent,
+        created_by: String,
+    },
+    UpdateJob {
+        project_id: ProjectId,
+        job_id: JobId,
+        content: JobContent,
+        updated_by: String,
+    },
+    ArchiveJob {
+        project_id: ProjectId,
+        job_id: JobId,
+        archived_by: String,
+    },
+}
+
+impl DiscoveryBatchOperation {
+    pub(crate) fn normalized_input(&self) -> serde_json::Value {
+        use DiscoveryBatchOperation as Operation;
+        match self {
+            Operation::CreatePersona(persona) => serde_json::json!({
+                "type": "create_persona",
+                "org_id": persona.org_id,
+                "name": persona.name,
+                "role": persona.role,
+                "goals": persona.goals,
+                "pains": persona.pains,
+                "constraints": persona.constraints,
+            }),
+            Operation::UpdatePersona {
+                org_id,
+                persona_id,
+                base_version,
+                content,
+                ..
+            } => serde_json::json!({
+                "type": "update_persona", "org_id": org_id, "persona_id": persona_id,
+                "base_version": base_version, "content": content,
+            }),
+            Operation::ArchivePersona {
+                org_id, persona_id, ..
+            } => serde_json::json!({
+                "type": "archive_persona", "org_id": org_id, "persona_id": persona_id,
+            }),
+            Operation::AttachPersona {
+                project_id,
+                persona_id,
+                version,
+            } => serde_json::json!({
+                "type": "attach_persona", "project_id": project_id, "persona_id": persona_id,
+                "version": version,
+            }),
+            Operation::DetachPersona {
+                project_id,
+                persona_id,
+            } => serde_json::json!({
+                "type": "detach_persona", "project_id": project_id, "persona_id": persona_id,
+            }),
+            Operation::CreateStory {
+                project_id,
+                content,
+                ..
+            } => serde_json::json!({
+                "type": "create_story", "project_id": project_id, "content": content,
+            }),
+            Operation::UpdateStory {
+                project_id,
+                story_id,
+                content,
+                ..
+            } => serde_json::json!({
+                "type": "update_story", "project_id": project_id, "story_id": story_id,
+                "content": content,
+            }),
+            Operation::ArchiveStory {
+                project_id,
+                story_id,
+                ..
+            } => serde_json::json!({
+                "type": "archive_story", "project_id": project_id, "story_id": story_id,
+            }),
+            Operation::CreateJob {
+                project_id,
+                content,
+                ..
+            } => serde_json::json!({
+                "type": "create_job", "project_id": project_id, "content": content,
+            }),
+            Operation::UpdateJob {
+                project_id,
+                job_id,
+                content,
+                ..
+            } => serde_json::json!({
+                "type": "update_job", "project_id": project_id, "job_id": job_id,
+                "content": content,
+            }),
+            Operation::ArchiveJob {
+                project_id, job_id, ..
+            } => serde_json::json!({
+                "type": "archive_job", "project_id": project_id, "job_id": job_id,
+            }),
+        }
+    }
+}
+
 /// A project's current roster, live stories and live jobs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryWorkingSet {
@@ -1389,6 +1537,7 @@ pub struct DecisionAnswerCommand {
     pub normalized_input: serde_json::Value,
     pub work_items: Vec<DecisionWorkItemDraft>,
     pub discovery_references: Vec<DecisionProducedReference>,
+    pub discovery_operations: Vec<DiscoveryBatchOperation>,
 }
 
 impl DecisionAnswerCommand {
@@ -1406,11 +1555,34 @@ impl DecisionAnswerCommand {
             normalized_input: serde_json::to_value(work_items).unwrap_or(serde_json::Value::Null),
             work_items: work_items.to_vec(),
             discovery_references: Vec::new(),
+            discovery_operations: Vec::new(),
         }
     }
 
     pub fn no_action(answer: impl Into<String>) -> Self {
         Self::from_board_items(answer, &[])
+    }
+
+    pub fn discovery(
+        answer: impl Into<String>,
+        discovery_operations: Vec<DiscoveryBatchOperation>,
+    ) -> Self {
+        let normalized_input = serde_json::json!({
+            "action": DecisionAnswerAction::DiscoveryBatch,
+            "work_items": [],
+            "discovery_operations": discovery_operations
+                .iter()
+                .map(DiscoveryBatchOperation::normalized_input)
+                .collect::<Vec<_>>(),
+        });
+        Self {
+            answer: answer.into(),
+            action: DecisionAnswerAction::DiscoveryBatch,
+            normalized_input,
+            work_items: Vec::new(),
+            discovery_references: Vec::new(),
+            discovery_operations,
+        }
     }
 }
 
@@ -1547,6 +1719,7 @@ pub struct ModelReservation {
     pub month: NaiveDate,
     pub reserved_tokens: i64,
     pub used_tokens: i64,
+    pub inflight_tokens: i64,
     pub overrun_tokens: i64,
     pub remaining_tokens: i64,
     pub released_at: Option<DateTime<Utc>>,

@@ -100,6 +100,48 @@ impl PostgresStore {
         Ok(true)
     }
 
+    pub async fn reserve_model_tokens(&self, attempt_id: Uuid, tokens: i64) -> Result<bool> {
+        if tokens <= 0 {
+            return Err(Error::InvalidRequest(
+                "model token reservation must be positive".into(),
+            ));
+        }
+        let changed = sqlx::query(
+            "UPDATE model_reservations
+             SET inflight_tokens = inflight_tokens + $1,
+                 remaining_tokens = remaining_tokens - $1, updated_at = now()
+             WHERE attempt_id = $2 AND released_at IS NULL
+               AND remaining_tokens >= $1",
+        )
+        .bind(tokens)
+        .bind(attempt_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(changed.rows_affected() == 1)
+    }
+
+    pub async fn release_model_tokens(&self, attempt_id: Uuid, tokens: i64) -> Result<bool> {
+        if tokens <= 0 {
+            return Err(Error::InvalidRequest(
+                "model token reservation must be positive".into(),
+            ));
+        }
+        let changed = sqlx::query(
+            "UPDATE model_reservations
+             SET inflight_tokens = inflight_tokens - $1,
+                 remaining_tokens = GREATEST(reserved_tokens - used_tokens - (inflight_tokens - $1), 0),
+                 updated_at = now()
+             WHERE attempt_id = $2 AND released_at IS NULL AND inflight_tokens >= $1",
+        )
+        .bind(tokens)
+        .bind(attempt_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(changed.rows_affected() == 1)
+    }
+
     pub async fn model_usage_totals(
         &self,
         org_id: Uuid,
@@ -116,9 +158,9 @@ impl PostgresStore {
                 "SELECT
                    COALESCE((SELECT SUM(input_tokens + output_tokens) FROM model_usage
                              WHERE org_id = $1 AND project_id = $2 AND month = $3), 0)::bigint,
-                   COALESCE((SELECT SUM(remaining_tokens) FROM model_reservations
+                   COALESCE((SELECT SUM(remaining_tokens + inflight_tokens) FROM model_reservations
                              WHERE org_id = $1 AND project_id = $2 AND month = $3
-                               AND remaining_tokens > 0), 0)::bigint",
+                               AND released_at IS NULL), 0)::bigint",
             )
             .bind(org_id)
             .bind(project_id)
@@ -130,8 +172,8 @@ impl PostgresStore {
                 "SELECT
                    COALESCE((SELECT SUM(input_tokens + output_tokens) FROM model_usage
                              WHERE org_id = $1 AND month = $2), 0)::bigint,
-                   COALESCE((SELECT SUM(remaining_tokens) FROM model_reservations
-                             WHERE org_id = $1 AND month = $2 AND remaining_tokens > 0), 0)::bigint",
+                   COALESCE((SELECT SUM(remaining_tokens + inflight_tokens) FROM model_reservations
+                             WHERE org_id = $1 AND month = $2 AND released_at IS NULL), 0)::bigint",
             )
             .bind(org_id)
             .bind(month)
@@ -150,7 +192,7 @@ impl PostgresStore {
         attempt_id: Uuid,
     ) -> Result<Option<ModelReservation>> {
         let row = sqlx::query(
-            "SELECT org_id, project_id, attempt_id, month, reserved_tokens, used_tokens, overrun_tokens,
+            "SELECT org_id, project_id, attempt_id, month, reserved_tokens, used_tokens, inflight_tokens, overrun_tokens,
                     remaining_tokens, released_at, created_at, updated_at
              FROM model_reservations WHERE attempt_id = $1",
         )
@@ -188,7 +230,8 @@ impl PostgresStore {
         .map_err(db_err)?;
         sqlx::query(
             "UPDATE model_reservations
-             SET used_tokens = $1, overrun_tokens = GREATEST($1 - reserved_tokens, 0),
+             SET used_tokens = $1, inflight_tokens = 0,
+                 overrun_tokens = GREATEST($1 - reserved_tokens, 0),
                  remaining_tokens = 0, released_at = COALESCE(released_at, $2), updated_at = $2
              WHERE attempt_id = $3",
         )
@@ -199,7 +242,7 @@ impl PostgresStore {
         .await
         .map_err(db_err)?;
         let result = sqlx::query(
-            "SELECT org_id, project_id, attempt_id, month, reserved_tokens, used_tokens, overrun_tokens,
+            "SELECT org_id, project_id, attempt_id, month, reserved_tokens, used_tokens, inflight_tokens, overrun_tokens,
                     remaining_tokens, released_at, created_at, updated_at
              FROM model_reservations WHERE attempt_id = $1",
         )
@@ -218,8 +261,9 @@ impl PostgresStore {
     ) -> Result<bool> {
         let changed = sqlx::query(
             "UPDATE model_reservations
-             SET remaining_tokens = 0, released_at = COALESCE(released_at, $1), updated_at = $1
-             WHERE attempt_id = $2 AND remaining_tokens > 0",
+             SET remaining_tokens = 0, inflight_tokens = 0,
+                 released_at = COALESCE(released_at, $1), updated_at = $1
+             WHERE attempt_id = $2 AND released_at IS NULL",
         )
         .bind(at)
         .bind(attempt_id)
@@ -311,9 +355,9 @@ pub(super) async fn release_attempt_reservations(
         return Ok(());
     }
     sqlx::query(
-        "UPDATE model_reservations SET remaining_tokens = 0,
+        "UPDATE model_reservations SET remaining_tokens = 0, inflight_tokens = 0,
          released_at = COALESCE(released_at, $1), updated_at = $1
-         WHERE attempt_id = ANY($2) AND remaining_tokens > 0",
+         WHERE attempt_id = ANY($2) AND released_at IS NULL",
     )
     .bind(at)
     .bind(attempt_ids)
@@ -334,9 +378,9 @@ async fn totals_in_transaction(
             "SELECT
                COALESCE((SELECT SUM(input_tokens + output_tokens) FROM model_usage
                          WHERE org_id = $1 AND project_id = $2 AND month = $3), 0)::bigint,
-               COALESCE((SELECT SUM(remaining_tokens) FROM model_reservations
+               COALESCE((SELECT SUM(remaining_tokens + inflight_tokens) FROM model_reservations
                          WHERE org_id = $1 AND project_id = $2 AND month = $3
-                           AND remaining_tokens > 0), 0)::bigint",
+                           AND released_at IS NULL), 0)::bigint",
         )
         .bind(org_id)
         .bind(project_id)
@@ -348,8 +392,8 @@ async fn totals_in_transaction(
             "SELECT
                COALESCE((SELECT SUM(input_tokens + output_tokens) FROM model_usage
                          WHERE org_id = $1 AND month = $2), 0)::bigint,
-               COALESCE((SELECT SUM(remaining_tokens) FROM model_reservations
-                         WHERE org_id = $1 AND month = $2 AND remaining_tokens > 0), 0)::bigint",
+               COALESCE((SELECT SUM(remaining_tokens + inflight_tokens) FROM model_reservations
+                         WHERE org_id = $1 AND month = $2 AND released_at IS NULL), 0)::bigint",
         )
         .bind(org_id)
         .bind(month)
@@ -389,7 +433,7 @@ async fn update_reservation_usage(
         "UPDATE model_reservations
          SET used_tokens = $1, overrun_tokens = GREATEST($1 - reserved_tokens, 0),
              remaining_tokens = CASE WHEN released_at IS NULL
-                 THEN GREATEST(reserved_tokens - $1, 0) ELSE 0 END,
+                 THEN GREATEST(reserved_tokens - $1 - inflight_tokens, 0) ELSE 0 END,
              updated_at = $2
          WHERE attempt_id = $3",
     )
@@ -427,6 +471,7 @@ fn reservation_from_row(row: &PgRow) -> Result<ModelReservation> {
         month: row.try_get("month").map_err(db_err)?,
         reserved_tokens: row.try_get("reserved_tokens").map_err(db_err)?,
         used_tokens: row.try_get("used_tokens").map_err(db_err)?,
+        inflight_tokens: row.try_get("inflight_tokens").map_err(db_err)?,
         overrun_tokens: row.try_get("overrun_tokens").map_err(db_err)?,
         remaining_tokens: row.try_get("remaining_tokens").map_err(db_err)?,
         released_at: row.try_get("released_at").map_err(db_err)?,

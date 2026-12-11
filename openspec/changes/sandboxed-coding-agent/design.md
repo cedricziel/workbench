@@ -48,7 +48,9 @@ Enforce CPU, memory, disk, process, and wall-clock bounds when creating the cont
 
 Add a model-gateway service path for coding attempts. It accepts only scoped attempt tokens and forwards to one configured OpenAI-compatible upstream. The gateway's provider and model come from configuration; there is no hardcoded default. When sandboxed generation is enabled, startup fails unless provider, model, base URL, and upstream credential are configured.
 
-The server mints a random short-lived token scoped to one org, project, and attempt. Store only a verifier or hash. Revoke it when the sandbox session ends. The sandbox sees the gateway URL and that token, not the upstream key. Do not reuse the console's `ChatModel` credentials or auth path.
+The server mints a short-lived stateless HMAC token scoped to one org, project, and attempt. The MAC input is domain-separated with `wb-gw-v1.`. The gateway verifies the MAC, loads the claimed attempt and its project, and accepts the token only while the stored attempt is generating. There is no token row or token hash to maintain. Attempt state provides revocation when generation ends, and the five-minute maximum lifetime bounds any credential that outlives that transition. The sandbox sees the gateway URL and token, not the upstream key. Do not reuse the console's `ChatModel` credentials or auth path.
+
+The gateway accepts request bodies up to 1 MiB and reserves `ceil(serialized request bytes / 3)` prompt tokens plus the requested output ceiling. It forwards only the supported chat-completion fields, forces `n` to one, and rejects streaming requests. Successful responses are limited to 1 MiB, checked against `Content-Length` when present, and read in bounded chunks.
 
 **Rejected:** Let opencode call the provider directly. This leaks provider credentials and bypasses factory budgets. Reuse the existing `ChatModel` endpoint. That path authenticates the factory's conversational model and has no per-attempt usage ledger.
 

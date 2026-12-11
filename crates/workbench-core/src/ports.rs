@@ -9,9 +9,11 @@ use crate::domain::{
     Role, RosterEntry, SpecSignal, Thread, ThreadDetail, ThreadId, ToolDefinition, UserStory,
     UserStoryContent, UserStoryId, WorkItem, WorkItemDetail, WorkItemId,
 };
+use crate::gateway::VerifiedScope;
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
 use async_trait::async_trait;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
@@ -30,6 +32,17 @@ pub trait Reconciler: Send + Sync {
         specification: &[SpecSignal],
         implementation: &[ImplementationSignal],
     ) -> Result<Vec<ReconciliationConflict>>;
+}
+
+#[async_trait]
+pub trait ModelGateway: Send + Sync {
+    /// Completes one non-streaming request for a scope produced by credential authorization.
+    async fn complete(
+        &self,
+        scope: VerifiedScope,
+        max_tokens: i64,
+        request: Value,
+    ) -> Result<Value>;
 }
 
 pub type SandboxResult<T> = std::result::Result<T, SandboxError>;
@@ -831,6 +844,8 @@ pub trait Store: Send + Sync {
     ) -> Result<Attempt>;
     /// Records a provider-reported response once per provider request id.
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool>;
+    async fn reserve_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool>;
+    async fn release_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool>;
     async fn model_usage_totals(
         &self,
         _: OrgId,

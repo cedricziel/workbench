@@ -341,6 +341,13 @@ The three `WORKBENCH_MODEL_*` credentials must be set together or not at all. Wi
 no model configured, the console still loads but `POST /api/chat` returns `503`.
 The model must implement OpenAI-compatible chat completions with tool calls.
 
+The model-gateway core port and OpenAI-compatible adapter have no default
+provider or model. They accept an explicitly configured upstream, a scoped
+HMAC attempt credential that expires within five minutes, and the existing
+per-attempt reservation. Terminal attempt state revokes the credential. HTTP
+route and environment-based startup wiring are not part of this implementation
+slice.
+
 Model usage is stored in `model_usage` with the org, project, attempt, provider,
 model, request id, input and output token counts, event time, and UTC month.
 `model_reservations` stores each attempt's ceiling, recorded use, remaining
