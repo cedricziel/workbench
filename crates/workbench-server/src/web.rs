@@ -1434,6 +1434,8 @@ struct AnswerDecisionRequest {
     action: Option<workbench_core::domain::DecisionAnswerAction>,
     #[serde(default)]
     work_items: Vec<workbench_core::domain::DecisionWorkItemDraft>,
+    #[serde(default)]
+    operations: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -1499,17 +1501,50 @@ async fn answer_decision(
     let decision_id = parse_uuid(&decision_id, "decision")?;
     let request: AnswerDecisionRequest = serde_json::from_value(extract_body(body)?)
         .map_err(|error| ApiError::BadRequest(format!("invalid answer body: {error}")))?;
-    let result = state
-        .factory
-        .answer_decision(
-            org_id,
-            &actor.subject,
-            decision_id,
-            &request.answer,
-            request.action,
-            &request.work_items,
-        )
-        .await?;
+    let result =
+        if request.action == Some(workbench_core::domain::DecisionAnswerAction::DiscoveryBatch) {
+            let project_id = state
+                .factory
+                .decision_project_id(org_id, &actor.subject, decision_id)
+                .await?;
+            let operations = crate::discovery::parse_discovery_batch(
+                &state.factory,
+                &actor,
+                project_id,
+                json!({"operations": request.operations}),
+                true,
+            )
+            .await?;
+            state
+                .factory
+                .answer_decision_with_discovery_operations(
+                    org_id,
+                    &actor.subject,
+                    decision_id,
+                    &request.answer,
+                    request.action,
+                    &request.work_items,
+                    &operations,
+                )
+                .await?
+        } else {
+            if !request.operations.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "`operations` require the discovery_batch action".into(),
+                ));
+            }
+            state
+                .factory
+                .answer_decision(
+                    org_id,
+                    &actor.subject,
+                    decision_id,
+                    &request.answer,
+                    request.action,
+                    &request.work_items,
+                )
+                .await?
+        };
     Ok(Json(DecisionAnswerResponse {
         event: result.event,
         attempt: result.attempt,

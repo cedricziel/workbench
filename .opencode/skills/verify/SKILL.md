@@ -177,6 +177,8 @@ done
 DIRECTION_ID=00000000-0000-4000-8000-000000000101
 WORDING_ONE_ID=00000000-0000-4000-8000-000000000102
 WORDING_TWO_ID=00000000-0000-4000-8000-000000000103
+CODE_FIX_ID=00000000-0000-4000-8000-000000000104
+DISCOVERY_ID=00000000-0000-4000-8000-000000000105
 MEMBER_TWO=verify-member-two
 DIRECTION_KEY=$(python3 -c 'import hashlib; print("question:direction:" + hashlib.sha256(b"direction:question:which menu layout? ".strip().lower()).hexdigest())')
 WORDING_ONE_KEY=$(python3 -c 'import hashlib; print("question:wording-drift:" + hashlib.sha256(b"wording-drift:question:use the shorter title?").hexdigest())')
@@ -186,6 +188,7 @@ psql "$DATABASE_URL" \
   -v direction_id="$DIRECTION_ID" -v wording_one_id="$WORDING_ONE_ID" \
   -v wording_two_id="$WORDING_TWO_ID" -v direction_key="$DIRECTION_KEY" \
   -v wording_one_key="$WORDING_ONE_KEY" -v wording_two_key="$WORDING_TWO_KEY" \
+  -v code_fix_id="$CODE_FIX_ID" -v discovery_id="$DISCOVERY_ID" \
   -v member_two="$MEMBER_TWO" <<'SQL'
 INSERT INTO memberships (org_id, subject, username, role, created_at)
 VALUES (:'org_id', :'member_two', 'verify-member-two', 'member', now());
@@ -199,7 +202,11 @@ WITH stage AS (
     (:'wording_one_id'::uuid, 'Short title', 'Use the shorter title?', 'wording-drift',
      '[]'::jsonb, 'informational', 'member', :'wording_one_key'),
     (:'wording_two_id'::uuid, 'Original heading', 'Keep the original heading?', 'wording-drift',
-     '[]'::jsonb, 'informational', 'member', :'wording_two_key')
+     '[]'::jsonb, 'informational', 'member', :'wording_two_key'),
+    (:'code_fix_id'::uuid, 'Code fix', 'Restore the expected file?', 'spec-conflict',
+     '[]'::jsonb, 'informational', 'member', 'verify-code-fix'),
+    (:'discovery_id'::uuid, 'Discovery update', 'Record this customer?', 'spec-mismatch',
+     '[]'::jsonb, 'informational', 'member', 'verify-discovery')
 )
 INSERT INTO work_items
   (id, project_id, board_stage_id, title, kind, position, decision_kind, question,
@@ -236,8 +243,20 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
 curl -fsS "$INBOX_URL" | python3 -c 'import json,sys; d=json.load(sys.stdin); xs=[x for g in d["groups"] for x in g["decisions"]]; assert next(x for x in xs if x["id"] == sys.argv[1])["changed"]' "$DIRECTION_ID"
 
 curl -fsS -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decisions/$DIRECTION_ID/answer" \
-  -H 'content-type: application/json' -d '{"answer":"compact"}' \
-  | python3 -c 'import json,sys; assert json.load(sys.stdin)["decision_id"] == sys.argv[1]' "$DIRECTION_ID"
+  -H 'content-type: application/json' -d '{"answer":"compact","action":"none"}' \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["decision_id"] == sys.argv[1] and d["action"] == "none" and d["produced"] == [{"type":"no_action"}], d' "$DIRECTION_ID"
+curl -fsS -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decisions/$CODE_FIX_ID/answer" \
+  -H 'content-type: application/json' \
+  -d '{"answer":"Restore the expected file","action":"code_fix","work_items":[{"title":"Restore file","description":"Add the missing file."}]}' \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["produced"][0]["type"] == "board_item", d'
+CLIENT_PERSONA_ID=00000000-0000-4000-8000-000000000199
+curl -fsS -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decisions/$DISCOVERY_ID/answer" \
+  -H 'content-type: application/json' \
+  -d "{\"answer\":\"Record this customer\",\"action\":\"discovery_batch\",\"operations\":[{\"type\":\"create_persona\",\"arguments\":{\"id\":\"$CLIENT_PERSONA_ID\",\"name\":\"Verify customer\",\"role\":\"Uses the app\"}}]}" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["produced"][0]["kind"] == "persona" and d["produced"][0]["id"] != sys.argv[1], d' "$CLIENT_PERSONA_ID"
+[ "$(curl -sS -o "$DATA/invalid-answer.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decisions/$DISCOVERY_ID/answer" \
+  -H 'content-type: application/json' \
+  -d '{"answer":"No action","action":"none","operations":[{"type":"create_persona","arguments":{"name":"Invalid","role":"Invalid"}}]}')" = "400" ]
 curl -fsS "$INBOX_URL" \
   | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(x["id"] == sys.argv[1] for x in d["answered_since_last_look"]), d' "$DIRECTION_ID"
 python3 - "$DATA" "$DATABASE_URL" "$MEMBER_TWO" "$ORG_ID" "$DIRECTION_ID" <<'PY'
@@ -278,7 +297,7 @@ process.stdin.close()
 process.wait(timeout=10)
 PY
 curl -fsS "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decisions/$DIRECTION_ID/history" \
-  | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h["decision"]["answer"] == "compact" and len(h["events"]) == 1, h'
+  | python3 -c 'import json,sys; h=json.load(sys.stdin); assert h["decision"]["answer"] == "compact" and len(h["events"]) == 1 and h["events"][0]["produced"] == [{"type":"no_action"}], h'
 curl -fsS -X POST "http://127.0.0.1:$PORT/api/orgs/$ORG_ID/decision-answers" \
   -H 'content-type: application/json' \
   -d "{\"decision_ids\":[\"$WORDING_ONE_ID\",\"$WORDING_TWO_ID\"],\"kind\":\"wording-drift\"}" \
@@ -1011,6 +1030,7 @@ never sent. A `text/plain` body must return `415`.
 ## What this covers
 
 - Pipeline transitions, per-project ordering, and terminal state (unit tests).
+- Decision propagation answers, recorded outputs, discovery retries, and reconciliation (HTTP and integration tests).
 - Postgres persistence and restart recovery (unit tests).
 - Repository commit/push and deployment pointer behavior (unit tests).
 - Artifact validation and HTML escaping (unit tests).

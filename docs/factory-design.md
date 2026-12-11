@@ -319,8 +319,32 @@ about the work.
     verdict and attempt continuation.
   - Answer responses and history return the typed references stored on the
     append-only answer event.
+  - A correction on a linked decision records the latest prior answer event id
+    and its produced references in `supersedes`.
   - Every answer lands in a decision log that later agents read through a tool,
     so a settled question stays settled.
+
+A discovery answer uses the same typed operation items as the discovery batch
+route:
+
+```json
+{
+  "answer": "Add this customer profile",
+  "action": "discovery_batch",
+  "operations": [
+    {
+      "type": "create_persona",
+      "arguments": {
+        "name": "Café owner",
+        "role": "Runs a neighborhood café",
+        "goals": ["Publish today's menu"],
+        "pains": [],
+        "constraints": []
+      }
+    }
+  ]
+}
+```
 - **Customer sheet.** Decisions with audience `end-customer` export as a
   shareable document in the customer's language: context, the current default,
   and the options. Answers come back into the same records.

@@ -1834,6 +1834,15 @@ impl Store for PostgresStore {
         PostgresStore::decision_history(self, org_id, subject, decision_id).await
     }
 
+    async fn decision_project_id(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+    ) -> Result<Uuid> {
+        PostgresStore::decision_project_id(self, org_id, subject, decision_id).await
+    }
+
     async fn decision_kind(
         &self,
         org_id: Uuid,

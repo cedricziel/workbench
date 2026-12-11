@@ -1599,7 +1599,15 @@ pub struct DecisionAnswerEvent {
     pub action: DecisionAnswerAction,
     pub normalized_input: serde_json::Value,
     pub produced: Vec<DecisionProducedReference>,
+    pub supersedes: Option<DecisionAnswerSupersedes>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionAnswerSupersedes {
+    pub event_id: Uuid,
+    pub produced: Vec<DecisionProducedReference>,
 }
 
 pub fn decision_dedupe_key(
