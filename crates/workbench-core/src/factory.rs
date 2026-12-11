@@ -4303,7 +4303,7 @@ mod tests {
         .unwrap();
         assert!(question.contains("email"));
         let evidence: serde_json::Value = sqlx::query_scalar(
-            "SELECT evidence FROM work_items WHERE id=$1 AND kind='decision' AND audience='customer'",
+            "SELECT evidence FROM decision_evidence WHERE decision_id=$1 ORDER BY seq LIMIT 1",
         )
         .bind(result.gaps[0].decision_id)
         .fetch_one(h.store.pool())
