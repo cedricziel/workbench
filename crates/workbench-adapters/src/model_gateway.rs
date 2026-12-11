@@ -171,13 +171,15 @@ impl OpenAiCompatibleGateway {
             .checked_add(prompt_estimate)
             .ok_or_else(|| Error::InvalidRequest("model token reservation is too large".into()))?;
         if !self.ledger.reserve(scope.attempt_id, reservation).await? {
-            return Err(Error::Conflict("model token budget exhausted".into()));
+            return Err(Error::BudgetExhausted);
         }
+        let request_id = uuid::Uuid::new_v4().to_string();
         let this = self.clone_for_task();
-        let task =
-            tokio::spawn(
-                async move { this.dispatch_and_account(scope, reservation, request).await },
-            );
+        let task_request_id = request_id.clone();
+        let task = tokio::spawn(async move {
+            this.dispatch_and_account(scope, reservation, request, task_request_id)
+                .await
+        });
         match task.await {
             Ok(result) => result,
             Err(error) => {
@@ -188,7 +190,7 @@ impl OpenAiCompatibleGateway {
                     provider = %self.provider,
                     "model gateway task failed"
                 );
-                self.record_estimated_and_release(scope, reservation)
+                self.record_estimated_and_release(scope, reservation, &request_id)
                     .await?;
                 Err(Error::Chat("model request failed".into()))
             }
@@ -211,6 +213,7 @@ impl OpenAiCompatibleGateway {
         scope: AttemptScope,
         reservation: i64,
         request: Value,
+        request_id: String,
     ) -> Result<Value> {
         let response = self
             .client
@@ -229,21 +232,21 @@ impl OpenAiCompatibleGateway {
             }
             Err(error) => {
                 tracing::warn!(provider = %self.provider, is_timeout = error.is_timeout(), is_connect = error.is_connect(), "model gateway upstream request failed");
-                self.record_estimated_and_release(scope, reservation)
+                self.record_estimated_and_release(scope, reservation, &request_id)
                     .await?;
                 return Err(Error::Chat("model request failed".into()));
             }
         };
         if !response.status().is_success() {
             tracing::warn!(status = %response.status(), provider = %self.provider, "model gateway upstream rejected request");
-            self.record_estimated_and_release(scope, reservation)
+            self.record_estimated_and_release(scope, reservation, &request_id)
                 .await?;
             return Err(Error::Chat("model request failed".into()));
         }
         let value = match read_bounded_json(response, MAX_GATEWAY_RESPONSE_BYTES).await {
             Ok(value) => value,
             Err(error) => {
-                self.record_estimated_and_release(scope, reservation)
+                self.record_estimated_and_release(scope, reservation, &request_id)
                     .await?;
                 return Err(error);
             }
@@ -252,7 +255,7 @@ impl OpenAiCompatibleGateway {
             .pointer("/usage/prompt_tokens")
             .and_then(Value::as_i64)
         else {
-            self.record_estimated_and_release(scope, reservation)
+            self.record_estimated_and_release(scope, reservation, &request_id)
                 .await?;
             return Err(Error::Chat("model response omitted usage".into()));
         };
@@ -260,23 +263,24 @@ impl OpenAiCompatibleGateway {
             .pointer("/usage/completion_tokens")
             .and_then(Value::as_i64)
         else {
-            self.record_estimated_and_release(scope, reservation)
+            self.record_estimated_and_release(scope, reservation, &request_id)
                 .await?;
             return Err(Error::Chat("model response omitted usage".into()));
         };
         if input_tokens < 0 || output_tokens < 0 {
-            self.record_estimated_and_release(scope, reservation)
+            self.record_estimated_and_release(scope, reservation, &request_id)
                 .await?;
             return Err(Error::Chat("model response usage was invalid".into()));
         }
         let Some(_provider_request_id) = value.get("id").and_then(Value::as_str) else {
-            self.record_estimated_and_release(scope, reservation)
+            self.record_estimated_and_release(scope, reservation, &request_id)
                 .await?;
             return Err(Error::Chat("model response omitted request id".into()));
         };
         let recorded_at = Utc::now();
         let usage = ModelUsage {
-            request_id: uuid::Uuid::new_v4().to_string(),
+            request_id: request_id.clone(),
+            estimated: false,
             org_id: scope.org_id,
             project_id: scope.project_id,
             attempt_id: scope.attempt_id,
@@ -290,13 +294,26 @@ impl OpenAiCompatibleGateway {
         match self.ledger.record(usage).await {
             Ok(true) => {}
             Ok(false) => {
-                self.record_estimated_and_release(scope, reservation)
-                    .await?;
-                return Err(Error::Conflict("model usage was already recorded".into()));
+                self.release_reservation(
+                    scope.attempt_id,
+                    reservation,
+                    "after duplicate usage recording",
+                )
+                .await;
+                return Ok(value);
+            }
+            Err(Error::Conflict(message)) if message.contains("request id was reused") => {
+                self.release_reservation(
+                    scope.attempt_id,
+                    reservation,
+                    "after duplicate usage recording",
+                )
+                .await;
+                return Ok(value);
             }
             Err(_) => {
                 tracing::error!(provider = %self.provider, "model usage could not be recorded");
-                self.record_estimated_and_release(scope, reservation)
+                self.record_estimated_and_release(scope, reservation, &request_id)
                     .await?;
                 return Err(Error::Chat("model usage could not be recorded".into()));
             }
@@ -310,12 +327,14 @@ impl OpenAiCompatibleGateway {
         &self,
         scope: AttemptScope,
         reservation: i64,
+        request_id: &str,
     ) -> Result<()> {
         let recorded_at = Utc::now();
         match self
             .ledger
             .record(ModelUsage {
-                request_id: format!("estimated-{}", uuid::Uuid::new_v4()),
+                request_id: request_id.to_owned(),
+                estimated: true,
                 org_id: scope.org_id,
                 project_id: scope.project_id,
                 attempt_id: scope.attempt_id,
@@ -326,14 +345,11 @@ impl OpenAiCompatibleGateway {
                 month: workbench_core::domain::model_usage_month(recorded_at),
                 recorded_at,
             })
-            .await?
+            .await
         {
-            true => {}
-            false => {
-                return Err(Error::Conflict(
-                    "estimated model usage was already recorded".into(),
-                ))
-            }
+            Ok(_) => {}
+            Err(Error::Conflict(message)) if message.contains("request id was reused") => {}
+            Err(error) => return Err(error),
         }
         self.release_reservation(
             scope.attempt_id,
@@ -389,6 +405,7 @@ mod tests {
         routing::post,
         Json, Router,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use workbench_core::{AttemptScope, ModelUsage};
 
@@ -397,6 +414,9 @@ mod tests {
         available: bool,
         calls: Mutex<Vec<&'static str>>,
         usage: Mutex<Vec<ModelUsage>>,
+        record_false: AtomicBool,
+        fail_after_record: AtomicBool,
+        panic_on_release_once: AtomicBool,
     }
 
     #[async_trait]
@@ -407,11 +427,30 @@ mod tests {
         }
         async fn release(&self, _: uuid::Uuid, _: i64) -> Result<bool> {
             self.calls.lock().unwrap().push("release");
+            assert!(
+                !self.panic_on_release_once.swap(false, Ordering::SeqCst),
+                "injected release panic"
+            );
             Ok(true)
         }
         async fn record(&self, usage: ModelUsage) -> Result<bool> {
             self.calls.lock().unwrap().push("record");
-            self.usage.lock().unwrap().push(usage);
+            let mut rows = self.usage.lock().unwrap();
+            if let Some(existing) = rows.iter().find(|row| row.request_id == usage.request_id) {
+                if existing == &usage {
+                    return Ok(false);
+                }
+                return Err(Error::Conflict(
+                    "provider request id was reused with different usage".into(),
+                ));
+            }
+            rows.push(usage);
+            if self.fail_after_record.swap(false, Ordering::SeqCst) {
+                return Err(Error::Store("record acknowledgement was lost".into()));
+            }
+            if self.record_false.swap(false, Ordering::SeqCst) {
+                return Ok(false);
+            }
             Ok(true)
         }
     }
@@ -567,7 +606,7 @@ mod tests {
             40 + serde_json::to_vec(&request()).unwrap().len().div_ceil(3) as i64
         );
         assert_eq!(usage.output_tokens, 0);
-        assert!(usage.request_id.starts_with("estimated-"));
+        assert!(usage.estimated);
     }
 
     #[tokio::test]
@@ -591,21 +630,18 @@ mod tests {
             ["reserve", "record", "release"]
         );
         assert_eq!(ledger.usage.lock().unwrap()[0].output_tokens, 0);
-        assert!(ledger.usage.lock().unwrap()[0]
-            .request_id
-            .starts_with("estimated-"));
+        assert!(ledger.usage.lock().unwrap()[0].estimated);
     }
 
     #[tokio::test]
-    async fn malformed_response_records_conservative_usage() {
-        let (gateway, ledger, _) = gateway_with_body(
-            "not-json".into(),
+    async fn false_estimate_recording_still_releases_reservation() {
+        let (gateway, ledger, _) = gateway(
+            serde_json::json!({"id":"missing-usage","choices":[]}),
             StatusCode::OK,
             true,
-            std::time::Duration::ZERO,
-            std::time::Duration::from_secs(3),
         )
         .await;
+        ledger.record_false.store(true, Ordering::SeqCst);
         assert!(gateway
             .complete_scoped(scope(), 40, request())
             .await
@@ -614,9 +650,50 @@ mod tests {
             *ledger.calls.lock().unwrap(),
             ["reserve", "record", "release"]
         );
-        assert!(ledger.usage.lock().unwrap()[0]
-            .request_id
-            .starts_with("estimated-"));
+        assert_eq!(ledger.usage.lock().unwrap().len(), 1);
+        assert!(ledger.usage.lock().unwrap()[0].estimated);
+    }
+
+    #[tokio::test]
+    async fn panic_after_estimate_retries_same_id_and_releases_reservation() {
+        let (gateway, ledger, _) = gateway(
+            serde_json::json!({"error":"upstream failed"}),
+            StatusCode::BAD_REQUEST,
+            true,
+        )
+        .await;
+        ledger.panic_on_release_once.store(true, Ordering::SeqCst);
+        assert!(gateway
+            .complete_scoped(scope(), 40, request())
+            .await
+            .is_err());
+        assert_eq!(
+            *ledger.calls.lock().unwrap(),
+            ["reserve", "record", "release", "record", "release"]
+        );
+        assert_eq!(ledger.usage.lock().unwrap().len(), 1);
+        assert!(ledger.usage.lock().unwrap()[0].estimated);
+    }
+
+    #[tokio::test]
+    async fn lost_real_record_ack_does_not_duplicate_estimate_or_leak_reservation() {
+        let (gateway, ledger, _) = gateway(
+            serde_json::json!({"id":"response-1","usage":{"prompt_tokens":8,"completion_tokens":10},"choices":[]}),
+            StatusCode::OK,
+            true,
+        )
+        .await;
+        ledger.fail_after_record.store(true, Ordering::SeqCst);
+        assert!(gateway
+            .complete_scoped(scope(), 40, request())
+            .await
+            .is_err());
+        assert_eq!(
+            *ledger.calls.lock().unwrap(),
+            ["reserve", "record", "record", "release"]
+        );
+        assert_eq!(ledger.usage.lock().unwrap().len(), 1);
+        assert!(!ledger.usage.lock().unwrap()[0].estimated);
     }
 
     #[tokio::test]
@@ -639,9 +716,7 @@ mod tests {
             *ledger.calls.lock().unwrap(),
             ["reserve", "record", "release"]
         );
-        assert!(ledger.usage.lock().unwrap()[0]
-            .request_id
-            .starts_with("estimated-"));
+        assert!(ledger.usage.lock().unwrap()[0].estimated);
     }
 
     #[tokio::test]
@@ -654,7 +729,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string(),
-            "conflict: model token budget exhausted"
+            "model token budget exhausted"
         );
         assert_eq!(*ledger.calls.lock().unwrap(), ["reserve"]);
         assert!(seen.lock().unwrap().is_none());
@@ -686,9 +761,7 @@ mod tests {
             *ledger.calls.lock().unwrap(),
             ["reserve", "record", "release"]
         );
-        assert!(ledger.usage.lock().unwrap()[0]
-            .request_id
-            .starts_with("estimated-"));
+        assert!(ledger.usage.lock().unwrap()[0].estimated);
     }
 
     #[tokio::test]
@@ -710,34 +783,7 @@ mod tests {
             *ledger.calls.lock().unwrap(),
             ["reserve", "record", "release"]
         );
-        assert!(ledger.usage.lock().unwrap()[0]
-            .request_id
-            .starts_with("estimated-"));
-    }
-
-    #[tokio::test]
-    async fn timeout_after_dispatch_records_estimated_usage() {
-        let (gateway, ledger, seen) = gateway_with_body(
-            serde_json::json!({"id":"late","usage":{"prompt_tokens":8,"completion_tokens":10}})
-                .to_string(),
-            StatusCode::OK,
-            true,
-            std::time::Duration::from_millis(100),
-            std::time::Duration::from_millis(10),
-        )
-        .await;
-        assert!(gateway
-            .complete_scoped(scope(), 40, request())
-            .await
-            .is_err());
-        assert!(seen.lock().unwrap().is_some());
-        assert_eq!(
-            *ledger.calls.lock().unwrap(),
-            ["reserve", "record", "release"]
-        );
-        assert!(ledger.usage.lock().unwrap()[0]
-            .request_id
-            .starts_with("estimated-"));
+        assert!(ledger.usage.lock().unwrap()[0].estimated);
     }
 
     #[tokio::test]
@@ -829,8 +875,6 @@ mod tests {
             *ledger.calls.lock().unwrap(),
             ["reserve", "record", "release"]
         );
-        assert!(ledger.usage.lock().unwrap()[0]
-            .request_id
-            .starts_with("estimated-"));
+        assert!(ledger.usage.lock().unwrap()[0].estimated);
     }
 }

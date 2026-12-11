@@ -14,9 +14,10 @@ use crate::domain::{
     WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, WorkflowGate, AGENT_RESULT_CONTRACT,
 };
 use crate::event::{Event, PublishedEvent};
+use crate::gateway::HmacAttemptCredentialVerifier;
 use crate::ports::{
-    Agent, BoardStore, Builder, CheckRunner, ConversationStore, Deployer, EventStore, PullRequests,
-    Repository, SpecWriter, Store,
+    Agent, BoardStore, Builder, CheckRunner, ConversationStore, Deployer, EventStore, ModelGateway,
+    PullRequests, Repository, SpecWriter, Store,
 };
 use crate::public_view::PublicView;
 use crate::runner::{AgentRunner, RunInput};
@@ -167,6 +168,8 @@ pub struct Factory {
     spec_writer: Arc<dyn SpecWriter>,
     builder: Arc<dyn Builder>,
     deployer: Arc<dyn Deployer>,
+    model_gateway: Option<Arc<dyn ModelGateway>>,
+    model_gateway_verifier: Option<Arc<HmacAttemptCredentialVerifier>>,
     checker: Arc<dyn CheckRunner>,
     pull_requests: Option<Arc<dyn PullRequests>>,
     paths: Paths,
@@ -358,6 +361,8 @@ impl Factory {
             spec_writer,
             builder,
             deployer,
+            model_gateway: None,
+            model_gateway_verifier: None,
             checker,
             pull_requests,
             paths,
@@ -407,6 +412,50 @@ impl Factory {
 
     pub fn store(&self) -> Arc<dyn Store> {
         Arc::clone(&self.store)
+    }
+
+    /// Configures the model gateway and attempt-credential verifier used by HTTP.
+    pub fn with_model_gateway(
+        mut self,
+        gateway: Arc<dyn ModelGateway>,
+        verifier: Arc<HmacAttemptCredentialVerifier>,
+    ) -> Self {
+        self.model_gateway = Some(gateway);
+        self.model_gateway_verifier = Some(verifier);
+        self
+    }
+
+    /// Reports whether the gateway and its verifier are both configured.
+    pub fn model_gateway_enabled(&self) -> bool {
+        self.model_gateway.is_some() && self.model_gateway_verifier.is_some()
+    }
+
+    /// Authenticates an attempt token and forwards a non-streaming model request.
+    ///
+    /// `now` is the current Unix timestamp in seconds. Invalid credentials return
+    /// an authentication error; malformed request limits return an invalid-request
+    /// error. Gateway and storage failures are returned unchanged.
+    pub async fn complete_model_request(
+        &self,
+        token: &str,
+        now: i64,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let verifier = self
+            .model_gateway_verifier
+            .as_ref()
+            .ok_or_else(|| Error::Config("model gateway is disabled".into()))?;
+        let gateway = self
+            .model_gateway
+            .as_ref()
+            .ok_or_else(|| Error::Config("model gateway is disabled".into()))?;
+        let scope = verifier.authorize(token, now, self.store.as_ref()).await?;
+        let max_tokens = request
+            .get("max_tokens")
+            .or_else(|| request.get("max_completion_tokens"))
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| Error::InvalidRequest("max_tokens is required".into()))?;
+        gateway.complete(scope, max_tokens, request).await
     }
 
     fn event_store(&self) -> Result<&Arc<dyn EventStore>> {

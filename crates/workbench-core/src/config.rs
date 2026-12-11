@@ -57,6 +57,8 @@ pub const MODEL_GATEWAY_MODEL_ENV: &str = "WORKBENCH_MODEL_GATEWAY_MODEL";
 pub const MODEL_GATEWAY_BASE_URL_ENV: &str = "WORKBENCH_MODEL_GATEWAY_BASE_URL";
 pub const MODEL_GATEWAY_API_KEY_ENV: &str = "WORKBENCH_MODEL_GATEWAY_API_KEY";
 pub const MODEL_GATEWAY_SIGNING_SECRET_ENV: &str = "WORKBENCH_MODEL_GATEWAY_SIGNING_SECRET";
+pub const MODEL_GATEWAY_TIMEOUT_SECS_ENV: &str = "WORKBENCH_MODEL_GATEWAY_TIMEOUT_SECS";
+pub const DEFAULT_MODEL_GATEWAY_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_MAX_PERSONAS_PER_ORG: usize = 50;
 pub const DEFAULT_MAX_STORIES_PER_PROJECT: usize = 100;
 pub const DEFAULT_MAX_JOBS_PER_PROJECT: usize = 40;
@@ -418,6 +420,7 @@ pub struct Config {
     discovery_limits: DiscoveryLimits,
     model_budgets: ModelBudgetLimits,
     model_gateway: Option<ModelGatewayConfig>,
+    model_gateway_timeout: Duration,
 }
 
 #[derive(Clone)]
@@ -941,6 +944,11 @@ impl Config {
         let webhooks = webhooks_config(&non_empty)?;
         let factory_repository = factory_repository(&non_empty)?;
         let run_timeout = positive_seconds(&non_empty, RUN_TIMEOUT_ENV, DEFAULT_RUN_TIMEOUT_SECS)?;
+        let model_gateway_timeout = positive_seconds(
+            &non_empty,
+            MODEL_GATEWAY_TIMEOUT_SECS_ENV,
+            DEFAULT_MODEL_GATEWAY_TIMEOUT_SECS,
+        )?;
         let discovery_limits = DiscoveryLimits::new(
             positive_usize(
                 &non_empty,
@@ -966,39 +974,32 @@ impl Config {
         let model_gateway = match non_empty(MODEL_GATEWAY_ENABLED_ENV).as_deref() {
             None | Some("false") => None,
             Some("true") => {
-                for (variable, value) in [
-                    (
-                        MODEL_MAX_TOKENS_PER_ATTEMPT_ENV,
-                        model_budgets.max_attempt_tokens,
-                    ),
-                    (
-                        MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV,
-                        model_budgets.max_project_month_tokens,
-                    ),
-                    (
-                        MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV,
-                        model_budgets.max_org_month_tokens,
-                    ),
-                ] {
-                    if value.is_none() {
-                        return Err(Error::Config(format!(
-                            "{variable} must be set when {MODEL_GATEWAY_ENABLED_ENV} is true"
-                        )));
-                    }
+                let mut missing = [
+                    MODEL_MAX_TOKENS_PER_ATTEMPT_ENV,
+                    MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV,
+                    MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV,
+                    MODEL_GATEWAY_PROVIDER_ENV,
+                    MODEL_GATEWAY_MODEL_ENV,
+                    MODEL_GATEWAY_BASE_URL_ENV,
+                    MODEL_GATEWAY_API_KEY_ENV,
+                    MODEL_GATEWAY_SIGNING_SECRET_ENV,
+                ]
+                .into_iter()
+                .filter(|key| non_empty(key).is_none())
+                .collect::<Vec<_>>();
+                if !missing.is_empty() {
+                    missing.sort_unstable();
+                    return Err(Error::Config(format!(
+                        "{MODEL_GATEWAY_ENABLED_ENV} requires these settings: {}",
+                        missing.join(", ")
+                    )));
                 }
-                let required = |key: &str| {
-                    non_empty(key).ok_or_else(|| {
-                        Error::Config(format!(
-                            "{key} must be set when {MODEL_GATEWAY_ENABLED_ENV} is true"
-                        ))
-                    })
-                };
                 Some(ModelGatewayConfig::new(
-                    required(MODEL_GATEWAY_PROVIDER_ENV)?,
-                    required(MODEL_GATEWAY_MODEL_ENV)?,
-                    required(MODEL_GATEWAY_BASE_URL_ENV)?,
-                    required(MODEL_GATEWAY_API_KEY_ENV)?,
-                    required(MODEL_GATEWAY_SIGNING_SECRET_ENV)?,
+                    non_empty(MODEL_GATEWAY_PROVIDER_ENV).expect("validated above"),
+                    non_empty(MODEL_GATEWAY_MODEL_ENV).expect("validated above"),
+                    non_empty(MODEL_GATEWAY_BASE_URL_ENV).expect("validated above"),
+                    non_empty(MODEL_GATEWAY_API_KEY_ENV).expect("validated above"),
+                    non_empty(MODEL_GATEWAY_SIGNING_SECRET_ENV).expect("validated above"),
                 )?)
             }
             Some(_) => {
@@ -1028,6 +1029,7 @@ impl Config {
                 discovery_limits,
                 model_budgets,
                 model_gateway,
+                model_gateway_timeout,
             });
         };
         let public_host = non_empty(FORGEJO_PUBLIC_HOST_ENV)
@@ -1062,6 +1064,7 @@ impl Config {
             discovery_limits,
             model_budgets,
             model_gateway,
+            model_gateway_timeout,
         })
     }
 
@@ -1081,6 +1084,7 @@ impl Config {
             discovery_limits: DiscoveryLimits::default(),
             model_budgets: ModelBudgetLimits::default(),
             model_gateway: None,
+            model_gateway_timeout: Duration::from_secs(DEFAULT_MODEL_GATEWAY_TIMEOUT_SECS),
         }
     }
 
@@ -1142,30 +1146,8 @@ impl Config {
         self.model_gateway.as_ref()
     }
 
-    pub fn validate_model_gateway(&self) -> Result<()> {
-        if self.model_gateway.is_some() {
-            for (variable, value) in [
-                (
-                    MODEL_MAX_TOKENS_PER_ATTEMPT_ENV,
-                    self.model_budgets.max_attempt_tokens,
-                ),
-                (
-                    MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV,
-                    self.model_budgets.max_project_month_tokens,
-                ),
-                (
-                    MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV,
-                    self.model_budgets.max_org_month_tokens,
-                ),
-            ] {
-                if value.is_none() {
-                    return Err(Error::Config(format!(
-                        "{variable} must be set when {MODEL_GATEWAY_ENABLED_ENV} is true"
-                    )));
-                }
-            }
-        }
-        Ok(())
+    pub fn model_gateway_timeout(&self) -> Duration {
+        self.model_gateway_timeout
     }
 
     pub fn with_model_gateway(
@@ -1502,6 +1484,50 @@ mod tests {
             let error = config_with(&values).unwrap_err();
             assert!(error.to_string().contains(missing), "{missing}: {error}");
         }
+    }
+
+    #[test]
+    fn model_gateway_reports_all_missing_settings_together() {
+        let error = config_with(&[(MODEL_GATEWAY_ENABLED_ENV, "true")]).unwrap_err();
+        for variable in [
+            MODEL_MAX_TOKENS_PER_ATTEMPT_ENV,
+            MODEL_MAX_TOKENS_PER_PROJECT_MONTH_ENV,
+            MODEL_MAX_TOKENS_PER_ORG_MONTH_ENV,
+            MODEL_GATEWAY_PROVIDER_ENV,
+            MODEL_GATEWAY_MODEL_ENV,
+            MODEL_GATEWAY_BASE_URL_ENV,
+            MODEL_GATEWAY_API_KEY_ENV,
+            MODEL_GATEWAY_SIGNING_SECRET_ENV,
+        ] {
+            assert!(error.to_string().contains(variable), "{variable}: {error}");
+        }
+    }
+
+    #[test]
+    fn model_gateway_rejects_a_31_byte_signing_secret() {
+        let error = ModelGatewayConfig::new(
+            "provider",
+            "model",
+            "https://models.example/v1",
+            "upstream-key",
+            "0123456789012345678901234567890",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("at least 32 bytes"));
+    }
+
+    #[test]
+    fn model_gateway_timeout_defaults_and_parses_seconds() {
+        assert_eq!(
+            config_with(&[]).unwrap().model_gateway_timeout(),
+            Duration::from_secs(DEFAULT_MODEL_GATEWAY_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            config_with(&[(MODEL_GATEWAY_TIMEOUT_SECS_ENV, "45")])
+                .unwrap()
+                .model_gateway_timeout(),
+            Duration::from_secs(45)
+        );
     }
 
     #[test]

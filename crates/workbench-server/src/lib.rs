@@ -39,8 +39,6 @@ pub struct Server {
     tasks: rmcp::task_manager::TaskManager,
     relay: Arc<relay::Relay>,
     console_html: Arc<str>,
-    model_gateway: Option<Arc<dyn ModelGateway>>,
-    model_gateway_verifier: Option<Arc<HmacAttemptCredentialVerifier>>,
 }
 
 impl Server {
@@ -62,7 +60,6 @@ impl Server {
         config: Config,
         pull_requests: Option<Arc<dyn PullRequests>>,
     ) -> anyhow::Result<Self> {
-        config.validate_model_gateway()?;
         workbench_core::skills::validate_builtin_catalog()
             .context("the embedded built-in skills are invalid; refusing to serve")?;
         let paths = config.paths();
@@ -92,7 +89,7 @@ impl Server {
                     gateway.provider(),
                     gateway.model(),
                     gateway.api_key(),
-                    std::time::Duration::from_secs(60),
+                    config.model_gateway_timeout(),
                     Arc::clone(&store),
                 )?) as Arc<dyn ModelGateway>),
                 Some(Arc::new(HmacAttemptCredentialVerifier::new(
@@ -207,6 +204,11 @@ impl Server {
             paths,
         )
         .with_events(event_store, runner);
+        if let (Some(gateway), Some(verifier)) =
+            (model_gateway.clone(), model_gateway_verifier.clone())
+        {
+            factory = factory.with_model_gateway(gateway, verifier);
+        }
         factory.set_public_view(PublicView::new(config.forgejo()));
         factory.set_concurrency(config.concurrency());
         let factory = Arc::new(factory);
@@ -241,8 +243,6 @@ impl Server {
             tasks: rmcp::task_manager::TaskManager::new(),
             relay: Arc::new(relay::Relay::default()),
             console_html: web::console_html(&telemetry::TelemetryConfig::default()).into(),
-            model_gateway,
-            model_gateway_verifier,
         })
     }
 
@@ -275,8 +275,6 @@ impl Server {
             tasks: self.tasks.clone(),
             relay: Arc::clone(&self.relay),
             console_html: Arc::clone(&self.console_html),
-            model_gateway: self.model_gateway.clone(),
-            model_gateway_verifier: self.model_gateway_verifier.clone(),
         }
     }
 

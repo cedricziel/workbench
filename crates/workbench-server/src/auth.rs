@@ -201,7 +201,7 @@ pub async fn require_auth(
     }
 }
 
-fn bearer_value(header: &str) -> Option<&str> {
+pub(super) fn bearer_value(header: &str) -> Option<&str> {
     let (scheme, value) = header.split_once(' ')?;
     (scheme.eq_ignore_ascii_case(BEARER_SCHEME) && !value.trim().is_empty()).then(|| value.trim())
 }
@@ -325,6 +325,7 @@ mod tests {
     fn only_health_and_auth_routes_are_public() {
         for path in [
             "/api/health",
+            "/model-gateway/v1/chat/completions",
             "/auth/login",
             "/auth/callback",
             "/auth/logout",
@@ -340,6 +341,7 @@ mod tests {
         for path in [
             "/",
             "/api/projects",
+            "/model-gateway/v1/other",
             "/mcp",
             "/apps/projects/x/",
             "/auth/me",

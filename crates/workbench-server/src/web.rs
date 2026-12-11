@@ -1,10 +1,10 @@
 use crate::auth;
 use crate::build_info::BuildInfo;
 use crate::chat::{ChatFrame, ChatRequest, ChatService};
-use axum::body::{Body, Bytes};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Json, Router};
@@ -25,12 +25,11 @@ use workbench_core::{
     Actor, AgentDefinition, AgentPatch, AuthService, ChatRole, CheckResult, CodeWorkspace,
     CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
     CodeWorkspaceWriteResult, ConversationStore, CreatedApiToken, CreatedInvite, Delivery,
-    DiscoveryRevision, Error, Factory, Forge, HmacAttemptCredentialVerifier, Job, JobContent,
-    Manifest, ModelGateway, Origin, Persona, PersonaContent, PersonaVersion, Priority, PublicView,
-    PublishedEvent, PublishedWorkspace, RepoDiff, Role, RosterEntry, Run, Skill, SkillFileContent,
-    SkillPatch, StagePatch, Store, Thread, ThreadDetail, ThreadId, Trigger, TriggerPatch,
-    UserStory, UserStoryContent, WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput,
-    WorkItemPatch,
+    DiscoveryRevision, Error, Factory, Forge, Job, JobContent, Manifest, Origin, Persona,
+    PersonaContent, PersonaVersion, Priority, PublicView, PublishedEvent, PublishedWorkspace,
+    RepoDiff, Role, RosterEntry, Run, Skill, SkillFileContent, SkillPatch, StagePatch, Store,
+    Thread, ThreadDetail, ThreadId, Trigger, TriggerPatch, UserStory, UserStoryContent,
+    WebhookEventKind, WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -56,14 +55,13 @@ pub struct AppState {
     pub relay: Arc<crate::relay::Relay>,
     /// The console page, with the browser telemetry settings when active.
     pub console_html: Arc<str>,
-    pub model_gateway: Option<Arc<dyn ModelGateway>>,
-    pub model_gateway_verifier: Option<Arc<HmacAttemptCredentialVerifier>>,
 }
 
 pub fn router(state: AppState) -> Router {
     let middleware_state = state.clone();
     let public = state.factory.public().clone();
-    Router::new()
+    let gateway_enabled = state.factory.model_gateway_enabled();
+    let mut router = Router::new()
         .route("/", get(index))
         .route("/projects/{slug}", get(index))
         .route("/projects/{slug}/board", get(index))
@@ -130,10 +128,6 @@ pub fn router(state: AppState) -> Router {
         .route("/otlp/v1/logs", post(crate::relay::logs))
         .route("/api/events", get(events))
         .route("/api/chat", post(chat_turn))
-        .route(
-            "/model-gateway/v1/chat/completions",
-            post(model_gateway_completion).layer(DefaultBodyLimit::max(MAX_MODEL_GATEWAY_BODY)),
-        )
         .route(
             "/api/orgs/{org_id}/projects",
             post(create_project).get(list_projects),
@@ -268,7 +262,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/apps/{org_slug}/{project_slug}/{*path}",
             get(serve_app_file),
-        )
+        );
+    if gateway_enabled {
+        router = router.route(
+            "/model-gateway/v1/chat/completions",
+            post(model_gateway_completion),
+        );
+    }
+    router
         .layer(axum::middleware::from_fn(mcp_guard))
         .layer(axum::middleware::from_fn_with_state(
             middleware_state.clone(),
@@ -291,48 +292,48 @@ pub fn router(state: AppState) -> Router {
 
 async fn model_gateway_completion(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: axum::extract::Request,
 ) -> Response {
-    let (Some(gateway), Some(verifier)) = (
-        state.model_gateway.as_ref(),
-        state.model_gateway_verifier.as_ref(),
-    ) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let token = headers
+    let token = request
+        .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
+        .and_then(auth::bearer_value)
+        .map(str::to_owned);
     let Some(token) = token else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return unauthorized_gateway_response();
+    };
+    let body = match to_bytes(request.into_body(), MAX_MODEL_GATEWAY_BODY).await {
+        Ok(body) => body,
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let scope = match verifier.authorize(token, now, state.store.as_ref()).await {
-        Ok(scope) => scope,
-        Err(Error::Auth(_)) => return StatusCode::UNAUTHORIZED.into_response(),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
     let request: Value = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let Some(max_tokens) = request
-        .get("max_tokens")
-        .or_else(|| request.get("max_completion_tokens"))
-        .and_then(Value::as_i64)
-    else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    match gateway.complete(scope, max_tokens, request).await {
+    match state
+        .factory
+        .complete_model_request(&token, now, request)
+        .await
+    {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(Error::InvalidRequest(_)) => StatusCode::BAD_REQUEST.into_response(),
-        Err(Error::Conflict(_)) => StatusCode::TOO_MANY_REQUESTS.into_response(),
+        Err(Error::BudgetExhausted) => StatusCode::TOO_MANY_REQUESTS.into_response(),
+        Err(Error::Auth(_)) => unauthorized_gateway_response(),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
+}
+
+fn unauthorized_gateway_response() -> Response {
+    let mut response = StatusCode::UNAUTHORIZED.into_response();
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
 }
 
 async fn authorize_project_access(

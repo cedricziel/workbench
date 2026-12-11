@@ -37,6 +37,7 @@ mod model_usage_tests {
             .with_timezone(&Utc);
         let usage = ModelUsage {
             request_id: "response-1".into(),
+            estimated: false,
             org_id: Uuid::nil(),
             project_id: Uuid::nil(),
             attempt_id: Uuid::nil(),
@@ -1660,6 +1661,7 @@ pub struct Attempt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelUsage {
     pub request_id: String,
+    pub estimated: bool,
     pub org_id: Uuid,
     pub project_id: ProjectId,
     pub attempt_id: AttemptId,

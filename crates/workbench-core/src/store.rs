@@ -41,7 +41,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 16;
+const SCHEMA_VERSION: i32 = 18;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -259,6 +259,9 @@ CREATE TABLE IF NOT EXISTS model_usage (
   UNIQUE (provider, request_id),
   FOREIGN KEY (project_id, attempt_id) REFERENCES attempts(project_id, id) ON DELETE RESTRICT
 );
+
+ALTER TABLE model_usage
+  ADD COLUMN IF NOT EXISTS estimated boolean NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS model_reservations (
   attempt_id      uuid PRIMARY KEY,
@@ -3406,6 +3409,7 @@ mod tests {
         assert!(!store.reserve_model_tokens(attempt.id, 61).await.unwrap());
         let usage = crate::domain::ModelUsage {
             request_id: "provider-response-1".into(),
+            estimated: false,
             org_id: project.org_id,
             project_id: project.id,
             attempt_id: attempt.id,
@@ -3421,6 +3425,7 @@ mod tests {
         assert!(!store.record_model_usage(usage).await.unwrap());
         let conflicting = crate::domain::ModelUsage {
             request_id: "provider-response-1".into(),
+            estimated: false,
             org_id: project.org_id,
             project_id: project.id,
             attempt_id: attempt.id,
@@ -3487,6 +3492,7 @@ mod tests {
         assert_eq!(reservation.used_tokens, 0);
         let usage = crate::domain::ModelUsage {
             request_id: "late-usage-after-release".into(),
+            estimated: false,
             org_id: project.org_id,
             project_id: project.id,
             attempt_id: attempt.id,
@@ -3742,6 +3748,7 @@ mod tests {
             .unwrap();
         let usage = crate::domain::ModelUsage {
             request_id: "too-many-tokens".into(),
+            estimated: false,
             org_id: project.org_id,
             project_id: project.id,
             attempt_id: attempt.id,

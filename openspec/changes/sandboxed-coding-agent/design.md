@@ -60,9 +60,9 @@ Store usage events keyed by org, project, attempt, provider, model, and time, wi
 
 Make budget ceilings explicit operator configuration for the per-attempt, per-project-month, and per-org-month limits. Do not invent numeric limits in this plan. Tests use small deterministic values. Provider usage is authoritative for completed calls; when a successful provider response omits usage, fail the model call rather than accepting a guessed completed usage record.
 
-When a request has been dispatched but fails before a complete provider usage record is available, record the full request reservation as conservative estimated input usage before releasing it. The existing `model_usage.request_id` field marks these rows with the `estimated-` prefix, so no schema version change is needed. This keeps monthly totals from losing tokens after timeout, non-success status, malformed or oversized response, missing usage, or a spawned-task failure. A connection failure classified before dispatch releases the reservation without an estimate.
+When a request has been dispatched but fails before a complete provider usage record is available, record the full request reservation as conservative estimated input usage before releasing it. Mark those rows with an `estimated` flag. This keeps monthly totals from losing tokens after timeout, non-success status, malformed or oversized response, missing usage, or a spawned-task failure. A connection failure classified before dispatch releases the reservation without an estimate.
 
-**Rejected:** Update counters after the response only. Concurrent attempts could spend the same remaining budget. Estimate usage from prompt length. Tokenization varies by model and would undercount. Store one running total without event records. That prevents auditing an attempt's usage and rebuilding totals.
+**Rejected:** Update counters after the response only. Concurrent attempts could spend the same remaining budget. Treat prompt-size estimates as provider-reported usage. Tokenization varies by model and an estimate could undercount. Store one running total without event records. That prevents auditing an attempt's usage and rebuilding totals.
 
 ### Keep the control plane and generated app stages unchanged
 

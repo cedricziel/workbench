@@ -319,6 +319,7 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 | `WORKBENCH_MODEL_GATEWAY_BASE_URL`          | —                             | Absolute HTTP(S) OpenAI-compatible base URL, such as `https://api.example.com/v1`.                            |
 | `WORKBENCH_MODEL_GATEWAY_API_KEY`           | —                             | Upstream credential; held by the gateway and never returned or logged.                                        |
 | `WORKBENCH_MODEL_GATEWAY_SIGNING_SECRET`    | —                             | HMAC key for attempt credentials; at least 32 bytes, held by the factory and never returned or logged.       |
+| `WORKBENCH_MODEL_GATEWAY_TIMEOUT_SECS`     | `300`                         | Maximum duration of one upstream gateway request, in seconds.                                                 |
 | `WORKBENCH_DOCKER_API_URL`               | unset                         | Docker API endpoint for coding-agent sandboxes. Required when sandboxed generation is enabled.                |
 | `WORKBENCH_SANDBOX_RUNTIME`              | unset                         | Docker runtime name, normally `runsc`. Production requires `runsc`.                                           |
 | `WORKBENCH_SANDBOX_MODE`                 | `production`                  | `production`, `development`, or `test`. Only development and test modes permit `runc`.                        |
@@ -350,26 +351,31 @@ The model must implement OpenAI-compatible chat completions with tool calls.
 The gateway is disabled unless `WORKBENCH_MODEL_GATEWAY_ENABLED=true`. When it
 is enabled, startup requires the provider, model, base URL, upstream key,
 signing secret, and all three `WORKBENCH_MODEL_MAX_TOKENS_*` ceilings above;
-each missing setting is named in the startup error. There is no default
+all missing settings are listed in one startup error. There is no default
 provider or model. The route accepts a scoped HMAC attempt credential that
 expires within five minutes. It caps request bodies at 1 MiB and rejects
-streaming. Before dispatch, it estimates input tokens as the ceiling of the
+streaming. Upstream calls time out after 300 seconds by default; set
+`WORKBENCH_MODEL_GATEWAY_TIMEOUT_SECS` to change that limit. Before dispatch,
+it estimates input tokens as the ceiling of the
 serialized request JSON byte length divided by three, then reserves that
 estimate plus the requested maximum output tokens. This estimate is a budget
 guard, not provider-reported usage; completed responses use the provider's
 reported counts. Dispatched calls that fail before usage is available record
-the full reservation as estimated input usage with a `request_id` prefix of
-`estimated-`, keeping monthly totals intact without changing the ledger schema.
+the full reservation as estimated input usage, marked by the `estimated`
+column, keeping monthly totals intact.
 
 Model usage is stored in `model_usage` with the org, project, attempt, provider,
-model, request id, input and output token counts, event time, and UTC month.
+model, request id, estimated flag, input and output token counts, event time,
+and UTC month.
 `model_reservations` stores each attempt's ceiling, recorded use, remaining
 reservation, overrun, and release time. The UTC month starts at midnight on
 the first calendar day of the attempt's creation time; provider usage is charged
 to that reservation month even when a response arrives in a later month. Unset
-token ceilings are unlimited when the gateway is disabled. Set the attempt
-ceiling when either monthly ceiling is set; queue admission reserves that
-amount against both configured monthly ceilings before it creates the attempt.
+token ceilings are unlimited when the gateway is disabled. Whenever
+`WORKBENCH_MODEL_MAX_TOKENS_PER_ATTEMPT` is set, queue admission reserves that
+amount before it creates the attempt. Set the attempt ceiling when either
+monthly ceiling is set; queue admission reserves that amount against both
+configured monthly ceilings too.
 
 The sandbox adapter reads these settings when sandboxed generation is selected. Configure the
 dedicated Linux Docker host and its network firewall as described in the
