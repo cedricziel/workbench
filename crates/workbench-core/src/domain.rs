@@ -60,6 +60,93 @@ mod model_usage_tests {
 }
 pub type ThreadId = Uuid;
 pub type CodeWorkspaceId = Uuid;
+pub type WorkerId = Uuid;
+pub type LeaseId = Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerIdentity {
+    pub id: WorkerId,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub disabled_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptLease {
+    pub id: LeaseId,
+    pub attempt_id: AttemptId,
+    pub worker_id: WorkerId,
+    pub fencing_value: i64,
+    pub expires_at: DateTime<Utc>,
+    pub released_at: Option<DateTime<Utc>>,
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::{AttemptLease, LeaseClaim};
+    use chrono::{TimeZone, Utc};
+    use uuid::Uuid;
+
+    #[test]
+    fn lease_authorization_checks_owner_expiry_fence_and_release() {
+        let at = Utc.timestamp_opt(100, 0).unwrap();
+        let lease = AttemptLease {
+            id: Uuid::from_u128(1),
+            attempt_id: Uuid::from_u128(2),
+            worker_id: Uuid::from_u128(3),
+            fencing_value: 7,
+            expires_at: at + chrono::Duration::seconds(10),
+            released_at: None,
+        };
+        let claim = LeaseClaim {
+            id: lease.id,
+            attempt_id: lease.attempt_id,
+            worker_id: lease.worker_id,
+            fencing_value: lease.fencing_value,
+        };
+
+        assert!(lease.authorizes(&claim, at));
+        assert!(!lease.authorizes(&claim, lease.expires_at));
+        assert!(!lease.authorizes(
+            &LeaseClaim {
+                worker_id: Uuid::from_u128(4),
+                ..claim.clone()
+            },
+            at
+        ));
+        assert!(!lease.authorizes(
+            &LeaseClaim {
+                fencing_value: 6,
+                ..claim.clone()
+            },
+            at
+        ));
+        assert!(!AttemptLease {
+            released_at: Some(at),
+            ..lease
+        }
+        .authorizes(&claim, at));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseClaim {
+    pub id: LeaseId,
+    pub attempt_id: AttemptId,
+    pub worker_id: WorkerId,
+    pub fencing_value: i64,
+}
+
+impl AttemptLease {
+    pub fn authorizes(&self, claim: &LeaseClaim, at: DateTime<Utc>) -> bool {
+        self.id == claim.id
+            && self.attempt_id == claim.attempt_id
+            && self.worker_id == claim.worker_id
+            && self.fencing_value == claim.fencing_value
+            && self.released_at.is_none()
+            && self.expires_at > at
+    }
+}
 
 /// How a persona version entered the org library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

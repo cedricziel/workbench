@@ -4,9 +4,9 @@ Each group is one reviewable PR and must stay below 500 changed lines. If a grou
 
 ## 1. Lease persistence and recovery (PR 1)
 
-- [ ] 1.1 Add lease and worker identity domain types plus Store operations; verify unit tests cover lease ownership, expiry, fencing values, and release.
-- [ ] 1.2 Add fresh-schema worker, token-hash, lease, and artifact metadata tables and indexes; verify schema creation and rerun tests.
-- [ ] 1.3 Implement atomic lease acquisition, heartbeat, report authorization, release, and expiry recovery in PostgresStore; verify concurrent claims produce one lease and stale fencing values fail.
+- [x] 1.1 Add lease and worker identity domain types plus Store operations; verify unit tests cover lease ownership, expiry, fencing values, and release.
+- [x] 1.2 Add fresh-schema worker, token-hash, lease, and artifact metadata tables and indexes; verify schema creation and rerun tests.
+- [x] 1.3 Implement atomic lease acquisition, heartbeat, report authorization, release, and expiry recovery in PostgresStore; verify concurrent claims produce one lease and stale fencing values fail.
 - [ ] 1.4 Preserve per-project FIFO, one active attempt per project, global concurrency, and gate reservations in lease queries; verify multi-worker and gate-wait store tests.
 
 ## 2. Worker token management (PR 2)
