@@ -387,3 +387,231 @@ fn default_processes() -> u32 {
 fn default_storage_mib() -> u32 {
     1_024
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID: &str = r#"
+version = 1
+kind = "web"
+port = 8080
+
+[health_check]
+kind = "http"
+path = "/health"
+
+[[env]]
+name = "DATABASE_URL"
+type = "secret"
+required = true
+"#;
+
+    #[test]
+    fn parses_versioned_spec_and_applies_resource_defaults() {
+        let spec = AppSpec::parse(VALID).unwrap();
+        assert_eq!(spec.version, 1);
+        assert_eq!(spec.kind, RuntimeKind::Web);
+        assert_eq!(spec.port, 8080);
+        assert_eq!(spec.env[0].value_type, EnvValueType::Secret);
+        assert_eq!(spec.resources.requests.cpu_millis, 1_000);
+        assert_eq!(spec.resources.limits.storage_mib, 1_024);
+    }
+
+    #[test]
+    fn applies_lower_limits_to_omitted_requests() {
+        let spec = AppSpec::parse(&format!(
+            "{VALID}\n[resources.limits]\ncpu_millis = 500\nmemory_mib = 256\nprocesses = 20\nstorage_mib = 64\n"
+        ))
+        .unwrap();
+        assert_eq!(spec.resources.requests.cpu_millis, 500);
+        assert_eq!(spec.resources.requests.memory_mib, 256);
+        assert_eq!(spec.resources.requests.processes, 20);
+        assert_eq!(spec.resources.requests.storage_mib, 64);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_invalid_contract_values() {
+        for (source, message) in [
+            (
+                VALID.replace("port = 8080", "port = 8080\nextra = true"),
+                "unknown field `extra`",
+            ),
+            (
+                VALID.replace("kind = \"http\"", "kind = \"http\"\nextra = true"),
+                "unknown field `extra`",
+            ),
+            (
+                VALID.replace("type = \"secret\"", "type = \"secret\"\nextra = true"),
+                "unknown field `extra`",
+            ),
+            (
+                format!("{VALID}\n[resources]\nextra = true\n"),
+                "unknown field `extra`",
+            ),
+            (
+                format!("{VALID}\n[resources.requests]\nextra = true\n"),
+                "unknown field `extra`",
+            ),
+            (
+                format!("{VALID}\n[resources.limits]\nextra = true\n"),
+                "unknown field `extra`",
+            ),
+        ] {
+            assert_error(&source, message);
+        }
+        assert_error(
+            &VALID.replace("version = 1", "version = 2"),
+            "version must be 1",
+        );
+        assert_error(
+            &VALID.replace("/health", "/../secret"),
+            "safe absolute path",
+        );
+        assert_error(
+            &VALID.replace("/health", "/health?x=1"),
+            "safe absolute path",
+        );
+        assert_error(
+            &VALID.replace("kind = \"http\"", "kind = \"tcp\""),
+            "TCP health check must not include a path",
+        );
+        for name in [
+            "PATH",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "HOME",
+            "PORT",
+            "HOSTNAME",
+            "WORKBENCH_TOKEN",
+        ] {
+            assert_error(
+                &VALID.replace("DATABASE_URL", name),
+                &format!("environment variable `{name}` is reserved"),
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_only_bounded_ascii_rfc3986_health_paths() {
+        let valid = VALID.replace("/health", "/health/v1;ready=yes");
+        assert!(AppSpec::parse(&valid).is_ok());
+        assert!(AppSpec::parse(&with_path("/health%20check")).is_ok());
+        for path in ["/h with space", "/h\ttab", "/h\nline", "/h\révil", "/café"] {
+            assert_error(
+                &with_path(path),
+                "HTTP health check requires a safe absolute path",
+            );
+        }
+        assert_error(&with_path("/bad%GG"), "safe absolute path");
+        assert_error(
+            &VALID.replace(
+                "/health",
+                &format!("/{}", "a".repeat(MAX_HEALTH_PATH_BYTES)),
+            ),
+            "HTTP health check requires a safe absolute path",
+        );
+        assert!(safe_health_path(&format!(
+            "/{}",
+            "a".repeat(MAX_HEALTH_PATH_BYTES - 1)
+        )));
+    }
+
+    #[test]
+    fn rejects_privileged_ports_bad_env_names_and_requests_above_limits() {
+        assert_error(
+            &VALID.replace("port = 8080", "port = 1023"),
+            "port must be between 1024",
+        );
+        assert!(AppSpec::parse(&VALID.replace("port = 8080", "port = 1024")).is_ok());
+        assert!(AppSpec::parse(&VALID.replace("port = 8080", "port = 65535")).is_ok());
+        assert!(AppSpec::parse(&VALID.replace("port = 8080", "port = 65536")).is_err());
+        let duplicate = format!("{VALID}\n[[env]]\nname = \"DATABASE_URL\"\ntype = \"string\"\n");
+        assert_error(&duplicate, "duplicate environment variable `DATABASE_URL`");
+        assert_error(
+            &VALID.replace("name = \"DATABASE_URL\"", "name = \"lowercase\""),
+            "invalid environment variable name `lowercase`",
+        );
+        assert_error(
+            &format!(
+                "{VALID}\n[resources.requests]\ncpu_millis = 501\n[resources.limits]\ncpu_millis = 500\n"
+            ),
+            "CPU request exceeds limit",
+        );
+    }
+
+    #[test]
+    fn accepts_each_hard_cap_and_rejects_the_next_value() {
+        for (field, cap, request) in [
+            ("cpu_millis", MAX_CPU_MILLIS, default_cpu_millis()),
+            ("memory_mib", MAX_MEMORY_MIB, default_memory_mib()),
+            ("processes", MAX_PROCESSES, default_processes()),
+            ("storage_mib", MAX_STORAGE_MIB, default_storage_mib()),
+        ] {
+            let at_cap = format!("{VALID}\n[resources.limits]\n{field} = {cap}\n");
+            let spec = AppSpec::parse(&at_cap).unwrap();
+            assert_eq!(
+                resource_value(&spec.resources.requests, field),
+                request.min(cap)
+            );
+            let over = format!("{VALID}\n[resources.limits]\n{field} = {}\n", cap + 1);
+            assert_error(&over, &format!("limit exceeds hard cap of {cap}"));
+        }
+    }
+
+    #[test]
+    fn rejects_environment_count_and_name_boundaries() {
+        let exactly_at_cap = format!("{VALID}\n{}", extra_envs(MAX_ENV_VARS - 1));
+        assert!(AppSpec::parse(&exactly_at_cap).is_ok());
+        let over_cap = format!("{VALID}\n{}", extra_envs(MAX_ENV_VARS));
+        assert_error(&over_cap, "environment variable count exceeds 64");
+        let at_name_cap = "A".repeat(MAX_ENV_NAME_BYTES);
+        assert!(AppSpec::parse(&VALID.replace("DATABASE_URL", &at_name_cap)).is_ok());
+        let over_name_cap = "A".repeat(MAX_ENV_NAME_BYTES + 1);
+        assert_error(
+            &VALID.replace("DATABASE_URL", &over_name_cap),
+            "invalid environment variable name",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_from_rejects_symlinked_spec_files() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target.toml");
+        std::fs::write(&target, VALID).unwrap();
+        std::os::unix::fs::symlink(&target, root.path().join("workbench.app.toml")).unwrap();
+        assert_error_result(AppSpec::read_from(root.path()), "regular file");
+    }
+
+    fn assert_error(source: &str, message: &str) {
+        assert_error_result(AppSpec::parse(source), message);
+    }
+
+    fn with_path(path: &str) -> String {
+        VALID.replace(
+            "path = \"/health\"",
+            &format!("path = {}", toml::Value::String(path.to_owned())),
+        )
+    }
+
+    fn extra_envs(count: usize) -> String {
+        (0..count)
+            .map(|index| format!("[[env]]\nname = \"APP_{index}\"\ntype = \"string\"\n"))
+            .collect()
+    }
+
+    fn assert_error_result(result: crate::Result<AppSpec>, message: &str) {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(message), "expected `{message}` in `{error}`");
+    }
+
+    fn resource_value(resources: &ResourceRequests, field: &str) -> u32 {
+        match field {
+            "cpu_millis" => resources.cpu_millis,
+            "memory_mib" => resources.memory_mib,
+            "processes" => resources.processes,
+            "storage_mib" => resources.storage_mib,
+            _ => unreachable!(),
+        }
+    }
+}
