@@ -139,6 +139,7 @@ async fn local_org_list_uses_the_stored_membership_role() {
     let router = server.router();
     let org_id = Uuid::parse_str(&default_org_id(&router).await).unwrap();
     let store = PostgresStore::connect(db.url()).await.unwrap();
+    // The following inbox read must not rely on owner privileges to mark seen.
     sqlx::query("UPDATE memberships SET role='member' WHERE org_id=$1 AND subject='local'")
         .bind(org_id)
         .execute(store.pool())
@@ -1474,6 +1475,15 @@ async fn openapi_describes_every_registered_operation() {
         "array"
     );
     assert_eq!(
+        api::component_schema("AnswerDecision").unwrap()["properties"]["operations"]["maxItems"],
+        50
+    );
+    assert_eq!(
+        api::component_schema("AnswerDecision").unwrap()["properties"]["operations"]["items"]
+            ["$ref"],
+        "#/components/schemas/DiscoveryBatchOperation"
+    );
+    assert_eq!(
         api::component_schema("AnswerDecision").unwrap()["properties"]["operations"]["items"]
             ["properties"]["type"]["enum"],
         api::component_schema("DiscoveryBatch").unwrap()["properties"]["operations"]["items"]
@@ -2341,30 +2351,79 @@ async fn decision_answers_accept_typed_actions_and_reject_invalid_payloads_atomi
     )
     .await;
     let persona_id = persona["id"].as_str().unwrap();
+    let client_persona_id = Uuid::new_v4();
+    let discovery_payload = json!({
+        "answer": "Record the product facts",
+        "action": "discovery_batch",
+        "operations": [
+            {"type":"create_persona", "arguments":{"id":client_persona_id,"name":"Created by answer","role":"Uses reports"}},
+            {"type":"attach_persona", "arguments":{"persona_id":persona_id}},
+            {"type":"create_story", "arguments":{"persona_id":persona_id, "title":"Find a report", "as_a":"customer", "i_want":"a report", "so_that":"I can act", "acceptance_criteria":["Report is listed"]}},
+            {"type":"create_job", "arguments":{"persona_id":persona_id, "situation":"At work", "motivation":"Save time", "outcome":"Finish sooner"}}
+        ]
+    });
     let response = call(
-            &router,
-            Method::POST,
-            &answer_url(discovery_id),
-            Some(json!({
-                "answer": "Record the product facts",
-                "action": "discovery_batch",
-                "operations": [
-                    {"type":"attach_persona", "arguments":{"persona_id":persona_id}},
-                    {"type":"create_story", "arguments":{"persona_id":persona_id, "title":"Find a report", "as_a":"customer", "i_want":"a report", "so_that":"I can act", "acceptance_criteria":["Report is listed"]}},
-                    {"type":"create_job", "arguments":{"persona_id":persona_id, "situation":"At work", "motivation":"Save time", "outcome":"Finish sooner"}}
-                ]
-            })),
-        )
-        .await;
+        &router,
+        Method::POST,
+        &answer_url(discovery_id),
+        Some(discovery_payload.clone()),
+    )
+    .await;
     let status = response.status();
     let discovery = json(response).await;
     assert_eq!(status, StatusCode::OK, "{discovery}");
     assert_eq!(discovery["action"], "discovery_batch");
-    assert_eq!(discovery["produced"].as_array().unwrap().len(), 3);
+    assert_eq!(discovery["produced"].as_array().unwrap().len(), 4);
     assert_eq!(discovery["produced"][0]["kind"], "persona");
-    assert_eq!(discovery["produced"][1]["kind"], "story");
-    assert_eq!(discovery["produced"][2]["kind"], "job");
-    assert_schema_keys_match_payload("DecisionAnswerResult", &discovery);
+    assert_ne!(
+        discovery["produced"][0]["id"],
+        client_persona_id.to_string()
+    );
+    assert_eq!(discovery["produced"][2]["kind"], "story");
+    let retry = json(
+        call(
+            &router,
+            Method::POST,
+            &answer_url(discovery_id),
+            Some(discovery_payload.clone()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(retry["id"], discovery["id"]);
+    assert_eq!(retry["produced"], discovery["produced"]);
+    let answer_subject = "local";
+    let answer_persona_id =
+        Uuid::parse_str(discovery["produced"][0]["id"].as_str().unwrap()).unwrap();
+    let created_by: String = sqlx::query_scalar("SELECT created_by FROM personas WHERE id=$1")
+        .bind(answer_persona_id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(created_by, answer_subject);
+    let story_id = Uuid::parse_str(discovery["produced"][2]["id"].as_str().unwrap()).unwrap();
+    let story_created_by: String =
+        sqlx::query_scalar("SELECT created_by FROM user_stories WHERE id=$1")
+            .bind(story_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(story_created_by, answer_subject);
+    let job_id = Uuid::parse_str(discovery["produced"][3]["id"].as_str().unwrap()).unwrap();
+    let job_created_by: String = sqlx::query_scalar("SELECT created_by FROM jobs WHERE id=$1")
+        .bind(job_id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(job_created_by, answer_subject);
+    let approved_by: Option<String> = sqlx::query_scalar(
+        "SELECT approved_by FROM discovery_revisions WHERE project_id=$1 ORDER BY counter DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(approved_by, None);
     let (_, discovery_history) = api_json(
         &router,
         Method::GET,
@@ -2376,6 +2435,55 @@ async fn decision_answers_accept_typed_actions_and_reject_invalid_payloads_atomi
         discovery_history["events"][0]["produced"],
         discovery["produced"]
     );
+
+    let rollback_id = add_decision(
+        &server,
+        &store,
+        project_id,
+        "spec-mismatch",
+        "store-rejects-discovery",
+    )
+    .await;
+    let rejected_persona = "Should roll back";
+    let store_rejection = call(
+        &router,
+        Method::POST,
+        &answer_url(rollback_id),
+        Some(json!({
+            "answer":"Try the invalid discovery batch",
+            "action":"discovery_batch",
+            "operations":[
+                {"type":"create_persona", "arguments":{"name":rejected_persona,"role":"Temporary"}},
+                {"type":"create_story", "arguments":{"persona_id":Uuid::new_v4(),"title":"Unrostered story","as_a":"customer","i_want":"a story","so_that":"it fails","acceptance_criteria":["Never stored"]}}
+            ]
+        })),
+    )
+    .await;
+    assert!(matches!(
+        store_rejection.status(),
+        StatusCode::BAD_REQUEST | StatusCode::CONFLICT
+    ));
+    let persona_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM personas WHERE org_id=$1 AND name=$2")
+            .bind(org_id)
+            .bind(rejected_persona)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    let story_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM user_stories WHERE project_id=$1 AND title='Unrostered story'",
+    )
+    .bind(project_id)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    let answer_events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM decision_answer_events WHERE decision_id=$1")
+            .bind(rollback_id)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+    assert_eq!((persona_rows, story_rows, answer_events), (0, 0, 0));
 
     let none_id = add_decision(&server, &store, project_id, "wording-drift", "none").await;
     let none = json(
@@ -2426,6 +2534,123 @@ async fn decision_answers_accept_typed_actions_and_reject_invalid_payloads_atomi
         assert_eq!(history["decision"]["answer_state"], "open", "{suffix}");
         assert_eq!(history["events"], json!([]), "{suffix}");
     }
+}
+
+#[tokio::test]
+async fn reconciled_conflict_answers_supersede_prior_outputs_over_http() {
+    let (server, _dir, db) = test_server().await;
+    let router = server.router();
+    let org_id = Uuid::parse_str(&default_org_id(&router).await).unwrap();
+    let project_payload = create_project(&router, "Reconciled decision correction").await;
+    let project_id = Uuid::parse_str(project_payload["id"].as_str().unwrap()).unwrap();
+    let project = server.factory.get_project(project_id).await.unwrap();
+    let store = PostgresStore::connect(db.url()).await.unwrap();
+    let answer_url = |id: Uuid| format!("/api/orgs/{org_id}/decisions/{id}/answer");
+    let reconcile_missing_file = |project: &Project, path: &str, attempt_name: &str| {
+        let project = project.clone();
+        let path = path.to_owned();
+        let attempt_name = attempt_name.to_owned();
+        let store = &store;
+        let factory = &server.factory;
+        async move {
+            let mut attempt = Attempt::new(&project, attempt_name);
+            attempt.stage = workbench_core::Stage::Deployed;
+            store.insert_attempt(attempt.clone()).await.unwrap();
+            factory
+                .reconcile_signals(
+                    &attempt,
+                    &project,
+                    &[workbench_core::domain::SpecSignal::RequiredFile { path }],
+                    &[],
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    let first = reconcile_missing_file(&project, "README.md", "first missing requirement").await;
+    assert_eq!(first.len(), 1);
+    let first_decision_id = first[0].decision.id;
+    let first_answer = json(
+        call(
+            &router,
+            Method::POST,
+            &answer_url(first_decision_id),
+            Some(json!({"answer":"Update the specification", "action":"spec_change"})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(first_answer["produced"][0]["type"], "board_item");
+    let first_history = json(
+        call(
+            &router,
+            Method::GET,
+            &format!("/api/orgs/{org_id}/decisions/{first_decision_id}/history"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        first_history["events"][0]["produced"],
+        first_answer["produced"]
+    );
+
+    let correction =
+        reconcile_missing_file(&project, "README.md", "second missing requirement").await;
+    assert_eq!(correction.len(), 1);
+    let correction_id = correction[0].decision.id;
+    let correction_history_url = format!("/api/orgs/{org_id}/decisions/{correction_id}/history");
+    let correction_before =
+        json(call(&router, Method::GET, &correction_history_url, None).await).await;
+    assert_eq!(
+        correction_before["decision"]["previous_decision_id"],
+        first_decision_id.to_string()
+    );
+    let correction_answer = json(
+        call(
+            &router,
+            Method::POST,
+            &answer_url(correction_id),
+            Some(json!({
+                "answer":"Fix the implementation",
+                "action":"code_fix",
+                "work_items":[{"title":"Restore README", "description":"Add the required file."}]
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(correction_answer["produced"][0]["type"], "board_item");
+    assert_eq!(
+        correction_answer["supersedes"]["event_id"],
+        first_answer["id"]
+    );
+    assert_eq!(
+        correction_answer["supersedes"]["produced"],
+        first_answer["produced"]
+    );
+    let correction_history =
+        json(call(&router, Method::GET, &correction_history_url, None).await).await;
+    assert_eq!(
+        correction_history["events"][0]["supersedes"],
+        correction_answer["supersedes"]
+    );
+
+    let accepted = reconcile_missing_file(&project, "accepted.md", "accepted conflict").await;
+    assert_eq!(accepted.len(), 1);
+    let accepted_id = accepted[0].decision.id;
+    call(
+        &router,
+        Method::POST,
+        &answer_url(accepted_id),
+        Some(json!({"answer":"Keep the current result", "action":"none"})),
+    )
+    .await;
+    let suppressed =
+        reconcile_missing_file(&project, "accepted.md", "repeated accepted conflict").await;
+    assert!(suppressed.is_empty());
 }
 
 #[tokio::test]
