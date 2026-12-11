@@ -21,6 +21,7 @@ tokio.workspace = true
 url.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
+thiserror.workspace = true
 tar.workspace = true
 uuid.workspace = true
 workbench-core = { path = "../workbench-core" }
