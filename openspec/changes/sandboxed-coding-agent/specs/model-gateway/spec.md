@@ -41,6 +41,18 @@ For each completed upstream response, the gateway SHALL record provider-reported
 - **THEN** project totals include only that project's records
 - **AND** org totals include records for its projects
 
+### Requirement: Dispatched failures record conservative estimated usage
+When a request is dispatched but no complete provider usage record is available, the gateway SHALL record the full request reservation as estimated input usage before releasing it. A failure classified before dispatch SHALL release the reservation without recording usage.
+
+#### Scenario: Dispatched request fails before usage is available
+- **WHEN** a dispatched request times out, returns an unsuccessful or malformed response, omits usage, or its accounting task fails
+- **THEN** the gateway records the reserved token amount as estimated input usage under the request id
+- **AND** releases the reservation
+
+#### Scenario: Connection fails before dispatch
+- **WHEN** the upstream connection fails before the request is dispatched
+- **THEN** the gateway releases the reservation without recording estimated usage
+
 ### Requirement: Gateway enforces configured token budgets
 The gateway SHALL enforce configured per-attempt, per-project, and per-org token budgets. It SHALL reserve the requested maximum before forwarding and reconcile the reservation against reported usage after the response. A request that cannot be reserved SHALL be rejected without contacting the provider.
 

@@ -15,12 +15,14 @@ use workbench_adapters::{
     write_askpass_script, CargoChecker, DeterministicReconciler, ForgejoClient,
     ForgejoPullRequests, ForgejoRepository, ForgejoWebhook, GitWorkspace, GithubClient,
     GithubWebhook, LocalDeployer, LocalRepository, ModelSpecWriter, OidcProvider, OpenAiChatModel,
-    StaticBuilder, TemplateAgent, TemplateSpecWriter, DEFAULT_CHECK_TIMEOUT,
+    OpenAiCompatibleGateway, StaticBuilder, TemplateAgent, TemplateSpecWriter,
+    DEFAULT_CHECK_TIMEOUT,
 };
 use workbench_core::{
     Actor, AgentRunner, AuthService, BoardStore, ChatModel, Config, ConversationStore, EventStore,
-    Factory, Forge, ForgeClient, PostgresStore, PublicView, PullRequests, Repository,
-    SessionAuthenticator, SessionStore, SpecWriter, Store, WebhookProvider,
+    Factory, Forge, ForgeClient, HmacAttemptCredentialVerifier, ModelGateway, PostgresStore,
+    PublicView, PullRequests, Repository, SessionAuthenticator, SessionStore, SpecWriter, Store,
+    WebhookProvider,
 };
 
 /// Composition root: everything the surfaces need, built once at startup.
@@ -81,6 +83,22 @@ impl Server {
         let conversations: Arc<dyn ConversationStore> = store.clone();
         let event_store: Arc<dyn EventStore> = store.clone();
         let store: Arc<dyn Store> = store;
+        let (model_gateway, model_gateway_verifier) = match config.model_gateway() {
+            Some(gateway) => (
+                Some(Arc::new(OpenAiCompatibleGateway::new(
+                    gateway.base_url(),
+                    gateway.provider(),
+                    gateway.model(),
+                    gateway.api_key(),
+                    config.model_gateway_timeout(),
+                    Arc::clone(&store),
+                )?) as Arc<dyn ModelGateway>),
+                Some(Arc::new(HmacAttemptCredentialVerifier::new(
+                    gateway.signing_secret().as_bytes().to_vec(),
+                )?)),
+            ),
+            None => (None, None),
+        };
         write_askpass_script(&paths.askpass_path())?;
 
         let auth = match config.auth() {
@@ -188,6 +206,11 @@ impl Server {
         )
         .with_reconciler(Arc::new(DeterministicReconciler))
         .with_events(event_store, runner);
+        if let (Some(gateway), Some(verifier)) =
+            (model_gateway.clone(), model_gateway_verifier.clone())
+        {
+            factory = factory.with_model_gateway(gateway, verifier);
+        }
         factory.set_public_view(PublicView::new(config.forgejo()));
         factory.set_concurrency(config.concurrency());
         let factory = Arc::new(factory);

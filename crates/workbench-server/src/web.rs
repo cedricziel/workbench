@@ -1,10 +1,10 @@
 use crate::auth;
 use crate::build_info::BuildInfo;
 use crate::chat::{ChatFrame, ChatRequest, ChatService};
-use axum::body::{Body, Bytes};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Json, Router};
@@ -39,6 +39,7 @@ const REVALIDATE: &str = "no-cache";
 /// Vite content-hashes everything under `assets/`; `private` because it sits behind auth.
 const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 const MAX_WEBHOOK_BODY: usize = 1024 * 1024;
+const MAX_MODEL_GATEWAY_BODY: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -59,7 +60,8 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     let middleware_state = state.clone();
     let public = state.factory.public().clone();
-    Router::new()
+    let gateway_enabled = state.factory.model_gateway_enabled();
+    let mut router = Router::new()
         .route("/", get(index))
         .route("/projects/{slug}", get(index))
         .route("/projects/{slug}/board", get(index))
@@ -260,7 +262,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/apps/{org_slug}/{project_slug}/{*path}",
             get(serve_app_file),
-        )
+        );
+    if gateway_enabled {
+        router = router.route(
+            "/model-gateway/v1/chat/completions",
+            post(model_gateway_completion),
+        );
+    }
+    router
         .layer(axum::middleware::from_fn(mcp_guard))
         .layer(axum::middleware::from_fn_with_state(
             middleware_state.clone(),
@@ -279,6 +288,52 @@ pub fn router(state: AppState) -> Router {
             crate::telemetry::HttpMetrics::global(),
             crate::telemetry::instrument_request,
         ))
+}
+
+async fn model_gateway_completion(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+) -> Response {
+    let token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(auth::bearer_value)
+        .map(str::to_owned);
+    let Some(token) = token else {
+        return unauthorized_gateway_response();
+    };
+    let body = match to_bytes(request.into_body(), MAX_MODEL_GATEWAY_BODY).await {
+        Ok(body) => body,
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    match state
+        .factory
+        .complete_model_request(&token, now, request)
+        .await
+    {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(Error::InvalidRequest(_)) => StatusCode::BAD_REQUEST.into_response(),
+        Err(Error::BudgetExhausted) => StatusCode::TOO_MANY_REQUESTS.into_response(),
+        Err(Error::Auth(_)) => unauthorized_gateway_response(),
+        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}
+
+fn unauthorized_gateway_response() -> Response {
+    let mut response = StatusCode::UNAUTHORIZED.into_response();
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
 }
 
 async fn authorize_project_access(

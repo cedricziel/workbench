@@ -58,9 +58,11 @@ The gateway accepts request bodies up to 1 MiB and reserves `ceil(serialized req
 
 Store usage events keyed by org, project, attempt, provider, model, and time, with input and output token counts. Store or derive current-month totals in UTC. Admission reserves each attempt's configured token ceiling against both its project and org monthly budgets in the same transaction that queues the attempt. Gateway calls reserve against the attempt ceiling before forwarding. Reconcile from provider-reported usage after a completed response, release unused tokens, and release the remaining reservation when an attempt ends. Keep usage from failed attempts.
 
-Make budget ceilings explicit operator configuration for the per-attempt, per-project-month, and per-org-month limits. Do not invent numeric limits in this plan. Tests use small deterministic values. Provider usage is authoritative; when a successful provider response omits usage, fail the model call rather than recording a guessed amount. A provider error records no completed usage.
+Make budget ceilings explicit operator configuration for the per-attempt, per-project-month, and per-org-month limits. Do not invent numeric limits in this plan. Tests use small deterministic values. Provider usage is authoritative for completed calls; when a successful provider response omits usage, fail the model call rather than accepting a guessed completed usage record.
 
-**Rejected:** Update counters after the response only. Concurrent attempts could spend the same remaining budget. Estimate usage from prompt length. Tokenization varies by model and would undercount. Store one running total without event records. That prevents auditing an attempt's usage and rebuilding totals.
+When a request has been dispatched but fails before a complete provider usage record is available, record the full request reservation as conservative estimated input usage before releasing it. Mark those rows with an `estimated` flag. This keeps monthly totals from losing tokens after timeout, non-success status, malformed or oversized response, missing usage, or a spawned-task failure. A connection failure classified before dispatch releases the reservation without an estimate.
+
+**Rejected:** Update counters after the response only. Concurrent attempts could spend the same remaining budget. Treat prompt-size estimates as provider-reported usage. Tokenization varies by model and an estimate could undercount. Store one running total without event records. That prevents auditing an attempt's usage and rebuilding totals.
 
 ### Keep the control plane and generated app stages unchanged
 
