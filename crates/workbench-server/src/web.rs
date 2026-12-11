@@ -1653,7 +1653,7 @@ async fn worker_report(
     body: Result<Json<WorkerReport>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let report = extract_typed_body(body)?;
-    if report.message.trim().is_empty() || report.message.len() > 4000 {
+    if report.message.trim().is_empty() || report.message.chars().count() > 4000 {
         return Err(ApiError::BadRequest(
             "message must contain 1 to 4000 characters".into(),
         ));
