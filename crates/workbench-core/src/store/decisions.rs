@@ -1150,7 +1150,7 @@ fn decision_gate_from_row(row: &sqlx::postgres::PgRow) -> Result<Option<Decision
 fn validate_draft(draft: &DecisionDraft) -> Result<()> {
     if !matches!(
         draft.kind.as_str(),
-        "direction" | "wording-drift" | "default-applied" | "spec-mismatch"
+        "direction" | "wording-drift" | "default-applied" | "spec-mismatch" | "spec-conflict"
     ) {
         return Err(Error::InvalidRequest("unsupported decision kind".into()));
     }

@@ -328,6 +328,12 @@ about the work.
   exercises but cannot claim, because the test asserts different behavior. It
   files that scenario as a `spec-conflict` on its own. In the run above, this
   was the largest source of real questions.
+
+The current deterministic check supports one signal pair: a
+`workbench:required-file <relative-path>` marker in `SPEC.md` and the generated
+file inventory. It reports a conflict when the required path is absent.
+Semantic specification and implementation signals remain unsupported without
+an assessor.
 - **Customer data intake.** "The customer sent a file" is a standard job. The
   factory makes a fixture from the file, runs an import against it, and records
   a column-to-field mapping and the gaps ranked by go-live impact. It files each

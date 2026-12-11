@@ -41,7 +41,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 15;
+const SCHEMA_VERSION: i32 = 17;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -147,7 +147,8 @@ CREATE TABLE IF NOT EXISTS work_items (
   assignee       text,
   position       integer NOT NULL,
   retry_count    integer NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
-  decision_kind  text CHECK (decision_kind IN ('direction', 'wording-drift', 'default-applied', 'spec-mismatch')),
+  decision_kind  text CONSTRAINT work_items_decision_kind_check
+                 CHECK (decision_kind IN ('direction', 'wording-drift', 'default-applied', 'spec-mismatch', 'spec-conflict')),
   question       text,
   options        jsonb,
   default_applied text,
@@ -193,6 +194,11 @@ ALTER TABLE work_items
   ADD COLUMN IF NOT EXISTS answered_at timestamptz,
   ADD COLUMN IF NOT EXISTS dedupe_key text,
   ADD COLUMN IF NOT EXISTS previous_decision_id uuid;
+
+ALTER TABLE work_items DROP CONSTRAINT IF EXISTS work_items_decision_kind_check;
+ALTER TABLE work_items ADD CONSTRAINT work_items_decision_kind_check
+  CHECK (decision_kind IS NULL OR decision_kind IN
+    ('direction', 'wording-drift', 'default-applied', 'spec-mismatch', 'spec-conflict'));
 
 DO $$ BEGIN
   IF NOT EXISTS (

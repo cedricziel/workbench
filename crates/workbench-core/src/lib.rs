@@ -64,15 +64,16 @@ pub use domain::{
     CreatedApiToken, CreatedInvite, DecisionAnswer, DecisionAnswerEvent, DecisionAnswerState,
     DecisionAudience, DecisionBlockingLevel, DecisionEvidence, DecisionKind, DecisionOption,
     Deployment, DiscoveryRevision, DiscoveryRevisionId, DiscoveryWorkingSet, EffectiveGateSetting,
-    GateCheckpoint, GateSetting, GeneratedProject, GenerationRequest, Invite, Job, JobId, LogLine,
-    Manifest, Membership, MessageStatus, ModelReservation, ModelUsage, NewPullRequest,
-    NewThreadMessage, Org, OrgWithRole, Origin, Overview, Persona, PersonaContent, PersonaId,
-    PersonaVersion, Priority, Project, ProjectId, ProjectOverview, ProjectWorkflowGatePatch,
-    ProjectWorkflowOverrides, PublishedWorkspace, PullRequest, RepoDiff, RepositoryOrigin, Role,
-    RosterEntry, SnapshotDigest, Stage, StageCount, StagePatch, Thread, ThreadDetail, ThreadId,
-    ThreadMessage, ToolDefinition, UserStory, UserStoryId, WorkItem, WorkItemDetail, WorkItemId,
-    WorkItemInput, WorkItemPatch, WorkflowGate, WorkflowPolicy, WorkflowPolicyPatch,
-    WorkflowSettings, AGENT_RESULT_CONTRACT, DEFAULT_BRANCH, MAX_SLUG_LEN,
+    GateCheckpoint, GateSetting, GeneratedProject, GenerationRequest, ImplementationSignal, Invite,
+    Job, JobId, LogLine, Manifest, Membership, MessageStatus, ModelReservation, ModelUsage,
+    NewPullRequest, NewThreadMessage, Org, OrgWithRole, Origin, Overview, Persona, PersonaContent,
+    PersonaId, PersonaVersion, Priority, Project, ProjectId, ProjectOverview,
+    ProjectWorkflowGatePatch, ProjectWorkflowOverrides, PublishedWorkspace, PullRequest,
+    ReconciliationConflict, RepoDiff, RepositoryOrigin, Role, RosterEntry, SnapshotDigest,
+    SpecSignal, Stage, StageCount, StagePatch, Thread, ThreadDetail, ThreadId, ThreadMessage,
+    ToolDefinition, UserStory, UserStoryId, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
+    WorkItemPatch, WorkflowGate, WorkflowPolicy, WorkflowPolicyPatch, WorkflowSettings,
+    AGENT_RESULT_CONTRACT, DEFAULT_BRANCH, MAX_SLUG_LEN,
 };
 pub use domain::{JobContent, UserStoryContent};
 pub use error::{DecisionBulkFailure, Error, Result};
@@ -80,8 +81,8 @@ pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
 pub use ports::{
     Agent, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
-    ConversationStore, Deployer, EventStore, ForgeClient, PullRequests, Repository, Sandbox,
-    SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimitKind,
+    ConversationStore, Deployer, EventStore, ForgeClient, PullRequests, Reconciler, Repository,
+    Sandbox, SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimitKind,
     SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult, SandboxRuntimeConfig,
     SandboxRuntimeMode, SandboxSession, SpecWriter, Store, Workspace,
 };

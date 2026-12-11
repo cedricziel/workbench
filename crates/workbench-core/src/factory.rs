@@ -9,14 +9,15 @@ use crate::domain::{
     CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId, CodeWorkspaceListing,
     CodeWorkspaceStatus, CodeWorkspaceWriteResult, Counts, CreatedApiToken, CreatedInvite,
     DecisionAudience, DecisionEvidence, DecisionKind, DecisionOption, Deployment, GateCheckpoint,
-    GenerationRequest, Invite, Membership, NewPullRequest, Org, Project, ProjectId,
-    PublishedWorkspace, RepositoryOrigin, Role, Stage, StagePatch, ThreadId, WorkItem,
-    WorkItemDetail, WorkItemId, WorkItemInput, WorkItemPatch, WorkflowGate, AGENT_RESULT_CONTRACT,
+    GenerationRequest, ImplementationSignal, Invite, Membership, NewPullRequest, Org, Project,
+    ProjectId, PublishedWorkspace, ReconciliationConflict, RepositoryOrigin, Role, SpecSignal,
+    Stage, StagePatch, ThreadId, WorkItem, WorkItemDetail, WorkItemId, WorkItemInput,
+    WorkItemPatch, WorkflowGate, AGENT_RESULT_CONTRACT,
 };
 use crate::event::{Event, PublishedEvent};
 use crate::ports::{
     Agent, BoardStore, Builder, CheckRunner, ConversationStore, Deployer, EventStore, PullRequests,
-    Repository, SpecWriter, Store,
+    Reconciler, Repository, SpecWriter, Store,
 };
 use crate::public_view::PublicView;
 use crate::runner::{AgentRunner, RunInput};
@@ -28,7 +29,7 @@ use crate::{Actor, Error, Result};
 use opentelemetry::metrics::{Histogram, Meter};
 use opentelemetry::KeyValue;
 use std::collections::{HashMap, HashSet};
-use std::path::Component;
+use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -48,6 +49,7 @@ pub struct Factory {
     repository: Arc<dyn Repository>,
     agent: Arc<dyn Agent>,
     spec_writer: Arc<dyn SpecWriter>,
+    reconciler: Option<Arc<dyn Reconciler>>,
     builder: Arc<dyn Builder>,
     deployer: Arc<dyn Deployer>,
     checker: Arc<dyn CheckRunner>,
@@ -81,6 +83,65 @@ fn render_spec_document(intent: &str, remainder: &str) -> String {
     }
     spec.push('\n');
     spec
+}
+
+fn reconciliation_draft(
+    attempt: &Attempt,
+    project: &Project,
+    stage: &BoardStage,
+    conflict: ReconciliationConflict,
+) -> Result<crate::store::DecisionDraft> {
+    let evidence = serde_json::to_value(conflict.evidence).map_err(|error| {
+        Error::Store(format!("could not encode reconciliation evidence: {error}"))
+    })?;
+    Ok(crate::store::DecisionDraft {
+        id: Uuid::new_v4(),
+        project_id: project.id,
+        board_stage_id: stage.id,
+        question: conflict.question.clone(),
+        kind: DecisionKind::SpecConflict.as_str().into(),
+        evidence,
+        attempt_id: attempt.id,
+        options: Vec::new(),
+        default_applied: None,
+        blocking: "informational".into(),
+        audience: DecisionAudience::Member.as_str().into(),
+        dedupe_key: decision_dedupe_key(
+            DecisionKind::SpecConflict,
+            Some(&conflict.subject),
+            None,
+            &conflict.question,
+        ),
+        affected_work_item_ids: Vec::new(),
+        created_at: crate::domain::now(),
+    })
+}
+
+async fn collect_generated_files(
+    root: &Path,
+    current: &Path,
+    files: &mut Vec<String>,
+) -> Result<()> {
+    let mut entries = tokio::fs::read_dir(current).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let file_name = entry.file_name();
+        if current == root && file_name == ".git" {
+            continue;
+        }
+        let file_type = entry.file_type().await?;
+        if file_type.is_dir() {
+            Box::pin(collect_generated_files(root, &path, files)).await?;
+        } else if file_type.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|error| Error::Store(error.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push(relative);
+        }
+    }
+    Ok(())
 }
 
 struct DecisionDraftInput<'a> {
@@ -149,7 +210,9 @@ fn classify_answer_action(
         Some(Action::SpecChange)
             if matches!(
                 kind,
-                DecisionKind::WordingDrift | DecisionKind::SpecMismatch
+                DecisionKind::WordingDrift
+                    | DecisionKind::SpecMismatch
+                    | DecisionKind::SpecConflict
             ) =>
         {
             Ok(Action::SpecChange)
@@ -241,6 +304,7 @@ impl Factory {
             repository,
             agent,
             spec_writer,
+            reconciler: None,
             builder,
             deployer,
             checker,
@@ -276,6 +340,84 @@ impl Factory {
         self.event_store = Some(event_store);
         self.agent_runner = runner;
         self
+    }
+
+    /// Sets the reconciliation adapter used after successful attempts.
+    pub fn with_reconciler(mut self, reconciler: Arc<dyn Reconciler>) -> Self {
+        self.reconciler = Some(reconciler);
+        self
+    }
+
+    /// Files deterministic conflicts through the project's open-decision dedupe key.
+    pub async fn reconcile_signals(
+        &self,
+        attempt: &Attempt,
+        project: &Project,
+        specification: &[SpecSignal],
+        implementation: &[ImplementationSignal],
+    ) -> Result<Vec<crate::store::FileDecisionResult>> {
+        if attempt.project_id != project.id || attempt.stage != Stage::Deployed {
+            return Err(Error::InvalidRequest(
+                "reconciliation requires a deployed attempt in the project".into(),
+            ));
+        }
+        let Some(reconciler) = &self.reconciler else {
+            return Ok(Vec::new());
+        };
+        let conflicts = reconciler.reconcile(specification, implementation).await?;
+        if conflicts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stage = self
+            .board
+            .list_stages(project.id)
+            .await?
+            .into_iter()
+            .find(|stage| !stage.auto_start)
+            .ok_or_else(|| Error::Store("project has no decision stage".into()))?;
+        let drafts = conflicts
+            .into_iter()
+            .map(|conflict| reconciliation_draft(attempt, project, &stage, conflict))
+            .collect::<Result<Vec<_>>>()?;
+        self.store.file_decisions(&drafts).await
+    }
+
+    async fn reconcile_generated_worktree(
+        &self,
+        attempt: &Attempt,
+        project: &Project,
+    ) -> Result<()> {
+        if self.reconciler.is_none() {
+            return Ok(());
+        }
+        let worktree = self.paths.worktrees_dir().join(attempt.id.to_string());
+        let specification = tokio::fs::read_to_string(worktree.join("SPEC.md")).await?;
+        let mut specification_signals = Vec::new();
+        for line in specification.lines() {
+            let Some(path) = line.trim().strip_prefix("workbench:required-file ") else {
+                continue;
+            };
+            let path = path.trim();
+            if !path.is_empty() {
+                specification_signals.push(SpecSignal::RequiredFile { path: path.into() });
+            }
+        }
+        let mut files = Vec::new();
+        collect_generated_files(&worktree, &worktree, &mut files).await?;
+        files.sort();
+        files.dedup();
+        let implementation_signals = files
+            .into_iter()
+            .map(|path| ImplementationSignal::File { path })
+            .collect::<Vec<_>>();
+        self.reconcile_signals(
+            attempt,
+            project,
+            &specification_signals,
+            &implementation_signals,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Sets how repositories are shown to clients. The default shows stored
@@ -2146,6 +2288,13 @@ impl Factory {
         match result {
             Ok(true) => {
                 self.touch_project(project.id).await?;
+                if let Err(error) = self.reconcile_generated_worktree(&attempt, &project).await {
+                    tracing::warn!(
+                        attempt = %attempt.id,
+                        error = %error,
+                        "reconciliation failed after successful attempt"
+                    );
+                }
                 if let Err(err) = self.settle_attempt(&attempt).await {
                     tracing::error!(
                         attempt = %attempt.id,
@@ -2815,6 +2964,53 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
+    struct TestReconciler {
+        fail: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ports::Reconciler for TestReconciler {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+
+        async fn reconcile(
+            &self,
+            specification: &[SpecSignal],
+            implementation: &[ImplementationSignal],
+        ) -> Result<Vec<ReconciliationConflict>> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(Error::Store("test reconciliation failure".into()));
+            }
+            let files = implementation
+                .iter()
+                .filter_map(|signal| match signal {
+                    ImplementationSignal::File { path } => Some(path.as_str()),
+                    ImplementationSignal::Semantic { .. } => None,
+                })
+                .collect::<HashSet<_>>();
+            Ok(specification
+                .iter()
+                .filter_map(|signal| match signal {
+                    SpecSignal::RequiredFile { path } if !files.contains(path.as_str()) => {
+                        Some(ReconciliationConflict {
+                            subject: format!("required-file:{path}"),
+                            question: format!(
+                                "The specification requires `{path}`, but it is missing."
+                            ),
+                            evidence: vec![DecisionEvidence {
+                                source: "specification".into(),
+                                detail: format!("workbench:required-file {path}"),
+                                location: Some("SPEC.md".into()),
+                            }],
+                        })
+                    }
+                    _ => None,
+                })
+                .collect())
+        }
+    }
+
     struct Harness {
         _dir: tempfile::TempDir,
         _db: TestDatabase,
@@ -2825,6 +3021,7 @@ mod tests {
         builder: Arc<FakeBuilder>,
         deployer: Arc<FakeDeployer>,
         pull_requests: Arc<FakePullRequests>,
+        reconciler_failure: Arc<AtomicBool>,
         factory: Arc<Factory>,
         project_org_id: Uuid,
     }
@@ -2930,6 +3127,7 @@ mod tests {
         let pull_requests_for_factory = pull_requests.clone();
         let pull_requests = pull_requests.unwrap_or_default();
         let board: Arc<dyn BoardStore> = store.clone();
+        let reconciler_failure = Arc::new(AtomicBool::new(false));
         let mut factory = Factory::new(
             wrap(Arc::clone(&store)),
             board,
@@ -2942,7 +3140,10 @@ mod tests {
             Arc::new(FakeCheckRunner),
             pull_requests_for_factory.map(|pull_requests| pull_requests as Arc<dyn PullRequests>),
             paths,
-        );
+        )
+        .with_reconciler(Arc::new(TestReconciler {
+            fail: Arc::clone(&reconciler_failure),
+        }));
         factory.set_concurrency(concurrency);
         if let Some(meter) = meter {
             factory.set_meter(meter);
@@ -2963,6 +3164,7 @@ mod tests {
             builder,
             deployer,
             pull_requests,
+            reconciler_failure,
             factory,
             project_org_id,
         }
@@ -3010,6 +3212,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_reconciliation_appends_evidence_to_one_open_conflict() {
+        let h = harness().await;
+        let project = h.create_project(Some("Reconciliation")).await.unwrap();
+        let mut attempt = Attempt::new(&project, "reconcile spec");
+        attempt.stage = Stage::Deployed;
+        h.store.insert_attempt(attempt.clone()).await.unwrap();
+        let spec_signals = [crate::domain::SpecSignal::RequiredFile {
+            path: "privacy.html".into(),
+        }];
+        let implementation_signals = [crate::domain::ImplementationSignal::File {
+            path: "index.html".into(),
+        }];
+
+        let first = h
+            .factory
+            .reconcile_signals(&attempt, &project, &spec_signals, &implementation_signals)
+            .await
+            .unwrap();
+        let second = h
+            .factory
+            .reconcile_signals(&attempt, &project, &spec_signals, &implementation_signals)
+            .await
+            .unwrap();
+
+        assert_eq!(first.len(), 1);
+        assert!(first[0].created);
+        assert_eq!(second.len(), 1);
+        assert!(!second[0].created);
+        assert_eq!(first[0].decision.id, second[0].decision.id);
+        let inbox = h
+            .store
+            .decision_inbox(project.org_id, "owner", false)
+            .await
+            .unwrap();
+        let decision = &inbox.groups[0].decisions[0];
+        assert_eq!(decision.kind, "spec-conflict");
+        assert_eq!(decision.evidence.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn successful_attempt_reconciles_required_files_from_its_spec() {
+        let h = harness().await;
+        let project = h
+            .create_project(Some("Automatic reconciliation"))
+            .await
+            .unwrap();
+        h.spec_writer
+            .set_output("workbench:required-file privacy.html");
+        let attempt = h
+            .factory
+            .submit_attempt(project.id, "generate the page")
+            .await
+            .unwrap();
+
+        h.factory.run_attempt(attempt.id).await.unwrap();
+
+        let stored = h.store.get_attempt(attempt.id).await.unwrap().unwrap();
+        assert_eq!(stored.stage, Stage::Deployed);
+        let inbox = h
+            .store
+            .decision_inbox(project.org_id, "owner", false)
+            .await
+            .unwrap();
+        let decision = inbox
+            .groups
+            .iter()
+            .flat_map(|group| &group.decisions)
+            .find(|decision| decision.kind == "spec-conflict")
+            .expect("the missing required file is filed after deployment");
+        assert!(decision.evidence[0][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("workbench:required-file privacy.html"));
+    }
+
+    #[tokio::test]
     async fn answer_classification_creates_reviewable_work_or_clarification() {
         let h = harness().await;
         let project = h
@@ -3019,6 +3297,12 @@ mod tests {
         for (kind, action, expected_action, title_prefix) in [
             (
                 "spec-mismatch",
+                Some(crate::domain::DecisionAnswerAction::SpecChange),
+                crate::domain::DecisionAnswerAction::SpecChange,
+                "Spec change:",
+            ),
+            (
+                "spec-conflict",
                 Some(crate::domain::DecisionAnswerAction::SpecChange),
                 crate::domain::DecisionAnswerAction::SpecChange,
                 "Spec change:",
@@ -4315,6 +4599,25 @@ mod tests {
             h.repository.committed_specs()[0].as_deref(),
             Some(spec.as_str())
         );
+        assert_eq!(h.deployer.activated(), vec![attempt.id]);
+    }
+
+    #[tokio::test]
+    async fn reconciliation_error_does_not_change_successful_deployed_state() {
+        let h = harness().await;
+        let project = h
+            .create_project(Some("reconciliation failure"))
+            .await
+            .unwrap();
+        let attempt = Attempt::new(&project, "add a page");
+        h.store.insert_attempt(attempt.clone()).await.unwrap();
+        h.reconciler_failure.store(true, Ordering::SeqCst);
+
+        h.factory.run_attempt(attempt.id).await.unwrap();
+
+        let stored = h.store.get_attempt(attempt.id).await.unwrap().unwrap();
+        assert_eq!(stored.stage, Stage::Deployed);
+        assert!(stored.error.is_none());
         assert_eq!(h.deployer.activated(), vec![attempt.id]);
     }
 

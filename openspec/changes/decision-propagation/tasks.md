@@ -25,10 +25,10 @@ Each group is one reviewable PR and must stay below 500 changed lines. Land each
 
 ## 4. Deterministic reconciliation (PR 4)
 
-- [ ] 4.1 Add failing tests for matching and conflicting structured signals, unsupported semantic signals, and deduped repeated findings; verify they fail before implementation.
-- [ ] 4.2 Define the `Reconciler` port, typed signal records, and deterministic adapter for `workbench:required-file` markers versus the generated file inventory; verify it runs with no model configuration.
-- [ ] 4.3 Add a Factory reconciliation operation that files evidence-bearing `spec-conflict` decisions through existing decision deduplication; verify repeated findings append evidence to one open decision.
-- [ ] 4.4 Invoke reconciliation after successful attempts and keep reconciliation errors from changing deployed state; verify attempt lifecycle tests and document supported signal pairs.
+- [x] 4.1 Add failing tests for matching and conflicting structured signals, unsupported semantic signals, and deduped repeated findings; verify they fail before implementation.
+- [x] 4.2 Define the `Reconciler` port, typed signal records, and deterministic adapter for `workbench:required-file` markers versus the generated file inventory; verify it runs with no model configuration.
+- [x] 4.3 Add a Factory reconciliation operation that files evidence-bearing `spec-conflict` decisions through existing decision deduplication; verify repeated findings append evidence to one open decision.
+- [x] 4.4 Invoke reconciliation after successful attempts and keep reconciliation errors from changing deployed state; verify attempt lifecycle tests and document supported signal pairs.
 
 ## 5. Surface contract and integration (PR 5)
 
