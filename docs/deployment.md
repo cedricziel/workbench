@@ -1,41 +1,5 @@
 # Deployment
 
-## Deploying sandbox workers
-
-Run coding-agent sandboxes on a dedicated Linux host with Docker Engine and
-the configured `runsc` runtime. This host is independent of the factory host;
-it does not need hive or TrueNAS. The factory connects to it through
-`WORKBENCH_DOCKER_API_URL`. Use HTTPS or an authenticated private API proxy.
-Never expose an unauthenticated Docker API endpoint.
-
-Install gVisor and register its runtime with Docker. Set
-`WORKBENCH_SANDBOX_RUNTIME=runsc`. Use a digest-pinned opencode image in
-`WORKBENCH_SANDBOX_IMAGE`. The adapter fixes the image entrypoint to
-`/usr/local/bin/opencode` and never mounts host paths or the Docker socket.
-
-Create a dedicated Docker network and set its name in
-`WORKBENCH_SANDBOX_NETWORK`. Set
-`WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS` to the model gateway and configured
-Forge hosts. Apply a host firewall or egress proxy rule to that network that
-allows only those destinations and denies the factory control plane, upstream
-provider, and other hosts. Docker network isolation by itself does not filter
-egress by destination. Keep the allowed-destination list in
-`WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS` aligned with the firewall rules.
-
-The Docker storage driver must honor per-container `StorageOpt.size` for the
-configured disk limit. The adapter fails container creation if the host cannot
-apply that limit. The adapter also sets CPU, memory, process, and wall-clock
-limits for each session.
-
-Set `WORKBENCH_SANDBOX_MODE=development` or `test` only on a development or
-test worker to permit `WORKBENCH_SANDBOX_RUNTIME=runc`. The adapter emits a
-warning that gVisor isolation is disabled. Production mode accepts only
-`runsc`; the adapter never silently falls back.
-
-The Docker integration test is skipped unless
-`WORKBENCH_DOCKER_INTEGRATION=1`. Set the Docker API URL, digest-pinned image,
-network name, and allowed destination list before opting in.
-
 Workbench deploys itself to **hive**, a TrueNAS SCALE box, on every push to
 `main`. Hive runs TrueNAS 27, which no longer exposes the REST API, so the
 deploy script drives the **hive MCP server** (JSON-RPC 2.0 over HTTPS) instead.
@@ -64,6 +28,52 @@ push to main
 
 All deploys use the same script, locally or in CI:
 [`scripts/deploy-truenas.sh`](../scripts/deploy-truenas.sh).
+
+## Deploying sandbox workers
+
+Run coding-agent sandboxes on a dedicated Linux host with Docker Engine and
+the configured `runsc` runtime. This host is independent of the factory host;
+it does not need hive or TrueNAS. The factory connects to it through
+`WORKBENCH_DOCKER_API_URL`. Docker API v1.45 requires Docker Engine 26 or newer.
+Production endpoints must use HTTPS unless the endpoint is loopback. This adapter
+does not attach Docker bearer credentials or a client TLS identity, so protect
+remote API access with network-level controls and never expose the Docker API
+publicly.
+
+Install gVisor and register its runtime with Docker. Set
+`WORKBENCH_SANDBOX_RUNTIME=runsc`. Use a digest-pinned opencode image in
+`WORKBENCH_SANDBOX_IMAGE`. Pre-pull that exact digest-pinned image on the Docker
+host; the adapter does not pull images. Containers run as `1000:1000`. Archive
+files are assigned to that uid and gid with mode `0644`; the current sandbox
+file port does not carry executable mode bits. Execs still use the fixed
+`/usr/local/bin/opencode` entrypoint. No host paths or Docker socket are mounted.
+
+Create a dedicated Docker network and set its name in
+`WORKBENCH_SANDBOX_NETWORK`. Set
+`WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS` to the model gateway and configured
+Forge hosts. Apply a host firewall or egress proxy rule to that network that
+allows only those destinations and denies the factory control plane, upstream
+provider, and other hosts. Docker network isolation by itself does not filter
+egress by destination. Keep the allowed-destination list in
+`WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS` aligned with the firewall rules.
+
+The Docker storage driver must honor per-container `StorageOpt.size` for the
+configured disk limit. The adapter fails container creation if the host cannot
+apply that limit. The adapter also sets CPU, memory, process, and disk limits
+for each session.
+Each `execute` call has a wall-clock timeout. A container-level `sleep` process
+ends the session at the session deadline, set to the configured wall-clock limit
+plus a 15-second cleanup margin.
+
+Set `WORKBENCH_SANDBOX_MODE=development` or `test` only on a development or
+test worker to permit `WORKBENCH_SANDBOX_RUNTIME=runc`. The adapter emits a
+warning that gVisor isolation is disabled. Production mode accepts only
+`runsc`; the adapter never silently falls back.
+
+The Docker integration test is ignored by default. Set
+`WORKBENCH_DOCKER_INTEGRATION=1`, configure the Docker API URL, digest-pinned
+image, network name, and allowed destination list, then run it with
+`cargo test -p workbench-adapters --test docker_sandbox -- --ignored`.
 
 ## Requirements
 
