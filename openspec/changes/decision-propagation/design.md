@@ -26,7 +26,7 @@ The `workflow-gates` change adds `direction` decisions whose answers resume or s
 
 ### 1. Make propagation a typed answer command in `Factory`
 
-Extend the member answer input with an explicit action: `spec_change`, `code_fix`, `discovery_batch`, or `none`. `Factory` validates the action against the decision kind and its project, constructs the output draft, and invokes one store command. A missing or malformed action becomes a `clarification` board work item, not an inferred write. `direction` always uses `none`, based on the decision kind; the workflow-gates answer path retains its existing `proceed` or `stop` verdict and owns resumption.
+Extend the member answer input with an explicit action: `spec_change`, `code_fix`, `discovery_batch`, or `none`. `clarification` remains a stored answer outcome for internal classification when the member omits an action, but members cannot submit it. `Factory` validates the action against the decision kind and its project, constructs the output draft, and invokes one store command. A missing action becomes a `clarification` board work item, not an inferred write; for `default-applied`, this also creates clarification work. Explicit `none` records a no-action outcome for every decision kind. `direction` still only accepts `none`, based on the decision kind; the workflow-gates answer path retains its existing `proceed` or `stop` verdict and owns resumption.
 
 This keeps classification deterministic and auditable. A model may suggest a typed action before a member answers, but the member's submitted action is the authority. Rejected alternative: infer action and discovery fields from answer prose. That would make retries and outcomes depend on unstable interpretation and could turn an answer into an unintended product change.
 
@@ -40,7 +40,7 @@ The repository uses one schema batch and the existing `SCHEMA_VERSION` marker. A
 
 ### 3. Reuse board items and discovery batch operations
 
-Create spec-change, code-fix, and clarification outputs as ordinary work items in the project's non-auto-start stage. They include the source decision and answer ids in their structured provenance and clear instructions. No answer writes project repository files, starts an attempt, or deploys an app.
+Create spec-change, code-fix, and internally classified clarification outputs as ordinary work items in the project's non-auto-start stage. They include the source decision and answer ids in their structured provenance and clear instructions. Member-submitted `clarification` and `discovery_batch` actions are rejected in this group. No answer writes project repository files, starts an attempt, or deploys an app.
 
 Discovery actions carry validated `DiscoveryBatchOperation` values. Refactor the existing batch validator so the answer transaction can apply those operations within its transaction, then return the created or updated discovery record ids. Actor attribution comes from the authenticated answer subject. The resulting revision remains unapproved until a member uses the existing approval action.
 

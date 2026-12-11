@@ -129,6 +129,96 @@ fn decision_draft(
     })
 }
 
+fn classify_answer_action(
+    kind: DecisionKind,
+    requested: Option<crate::domain::DecisionAnswerAction>,
+) -> Result<crate::domain::DecisionAnswerAction> {
+    use crate::domain::DecisionAnswerAction as Action;
+
+    if kind == DecisionKind::Direction {
+        return match requested {
+            None | Some(Action::None) => Ok(Action::None),
+            _ => Err(Error::InvalidRequest(
+                "direction decisions do not accept propagation actions".into(),
+            )),
+        };
+    }
+    match requested {
+        None => Ok(Action::Clarification),
+        Some(Action::None) => Ok(Action::None),
+        Some(Action::SpecChange)
+            if matches!(
+                kind,
+                DecisionKind::WordingDrift | DecisionKind::SpecMismatch
+            ) =>
+        {
+            Ok(Action::SpecChange)
+        }
+        Some(Action::CodeFix) => Ok(Action::CodeFix),
+        Some(Action::Clarification | Action::DiscoveryBatch | Action::SpecChange) => Err(
+            Error::InvalidRequest("answer action is not valid for this decision kind".into()),
+        ),
+    }
+}
+
+fn validate_answer_action_input(
+    requested: Option<crate::domain::DecisionAnswerAction>,
+    work_items: &[crate::domain::DecisionWorkItemDraft],
+) -> Result<()> {
+    use crate::domain::DecisionAnswerAction as Action;
+
+    if matches!(
+        requested,
+        Some(Action::Clarification | Action::DiscoveryBatch)
+    ) {
+        return Err(Error::InvalidRequest(
+            "answer action is not supported for member submissions".into(),
+        ));
+    }
+    if !work_items.is_empty() && requested != Some(Action::CodeFix) {
+        return Err(Error::InvalidRequest(
+            "custom work items require the code_fix action".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn decision_output_draft(
+    kind: DecisionKind,
+    decision_id: Uuid,
+    answer: &str,
+    action: crate::domain::DecisionAnswerAction,
+) -> Result<crate::domain::DecisionWorkItemDraft> {
+    let (label, instruction) = match action {
+        crate::domain::DecisionAnswerAction::SpecChange => (
+            "Spec change",
+            "Review the requested specification correction and propose a spec delta.",
+        ),
+        crate::domain::DecisionAnswerAction::CodeFix => (
+            "Code fix",
+            "Review the decision and implement the requested code correction.",
+        ),
+        crate::domain::DecisionAnswerAction::Clarification => (
+            "Clarify",
+            "Clarify the intended product change before writing a specification or code.",
+        ),
+        crate::domain::DecisionAnswerAction::DiscoveryBatch
+        | crate::domain::DecisionAnswerAction::None => {
+            return Err(Error::InvalidRequest(
+                "answer action does not produce a board item".into(),
+            ));
+        }
+    };
+    Ok(crate::domain::DecisionWorkItemDraft {
+        title: format!("{label}: {} decision", kind.as_str()),
+        description: format!(
+            "{instruction}\n\nDecision id: {decision_id}\nDecision kind: {}\nMember answer: {}",
+            kind.as_str(),
+            answer.trim()
+        ),
+    })
+}
+
 impl Factory {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -306,9 +396,34 @@ impl Factory {
         subject: &str,
         decision_id: Uuid,
         answer: &str,
+        action: Option<crate::domain::DecisionAnswerAction>,
         work_items: &[crate::domain::DecisionWorkItemDraft],
     ) -> Result<crate::store::DecisionAnswerResult> {
-        let command = crate::domain::DecisionAnswerCommand::from_board_items(answer, work_items);
+        validate_answer_action_input(action, work_items)?;
+        let supplied_work_items = work_items;
+        let kind = self
+            .store
+            .decision_kind(org_id, subject, decision_id)
+            .await?;
+        let kind = DecisionKind::parse(&kind)
+            .ok_or_else(|| Error::InvalidRequest("unsupported decision kind".into()))?;
+        let action = classify_answer_action(kind, action)?;
+        let work_items = if action == crate::domain::DecisionAnswerAction::None {
+            Vec::new()
+        } else if work_items.is_empty() {
+            vec![decision_output_draft(kind, decision_id, answer, action)?]
+        } else {
+            work_items.to_vec()
+        };
+        let normalized_input =
+            serde_json::json!({"action": action, "work_items": supplied_work_items});
+        let command = crate::domain::DecisionAnswerCommand {
+            answer: answer.to_owned(),
+            action,
+            normalized_input,
+            work_items,
+            discovery_references: Vec::new(),
+        };
         let result = self
             .store
             .answer_decision(org_id, subject, decision_id, &command, crate::domain::now())
@@ -2853,6 +2968,324 @@ mod tests {
         }
     }
 
+    async fn create_open_decision(
+        h: &Harness,
+        project: &Project,
+        kind: &str,
+    ) -> crate::store::StoredDecision {
+        let board = h.factory.board(project.id).await.unwrap();
+        let stage = board
+            .stages
+            .iter()
+            .map(|column| &column.stage)
+            .find(|stage| !stage.auto_start)
+            .unwrap();
+        let attempt = Attempt::new(project, "decision source");
+        h.store.insert_attempt(attempt.clone()).await.unwrap();
+        let id = Uuid::new_v4();
+        let decision = DecisionDraft {
+            id,
+            project_id: project.id,
+            board_stage_id: stage.id,
+            question: "The signup flow needs a clearer validation rule".into(),
+            kind: kind.into(),
+            evidence: json!([{"source":"spec", "detail":"The rule is unclear"}]),
+            attempt_id: attempt.id,
+            options: if matches!(kind, "direction" | "default-applied") {
+                vec![json!({"value":"proceed", "label":"Proceed"})]
+            } else {
+                Vec::new()
+            },
+            default_applied: (kind == "default-applied").then(|| "proceed".into()),
+            blocking: "informational".into(),
+            audience: "member".into(),
+            dedupe_key: format!(
+                "scenario:{kind}:{}",
+                crate::webhook::sha256_hex(format!("{kind}:scenario:{id}").as_bytes())
+            ),
+            affected_work_item_ids: Vec::new(),
+            created_at: crate::domain::now(),
+        };
+        h.store.file_decision(&decision).await.unwrap().decision
+    }
+
+    #[tokio::test]
+    async fn answer_classification_creates_reviewable_work_or_clarification() {
+        let h = harness().await;
+        let project = h
+            .create_project(Some("Answer classification"))
+            .await
+            .unwrap();
+        for (kind, action, expected_action, title_prefix) in [
+            (
+                "spec-mismatch",
+                Some(crate::domain::DecisionAnswerAction::SpecChange),
+                crate::domain::DecisionAnswerAction::SpecChange,
+                "Spec change:",
+            ),
+            (
+                "wording-drift",
+                Some(crate::domain::DecisionAnswerAction::CodeFix),
+                crate::domain::DecisionAnswerAction::CodeFix,
+                "Code fix:",
+            ),
+            (
+                "wording-drift",
+                None,
+                crate::domain::DecisionAnswerAction::Clarification,
+                "Clarify:",
+            ),
+            (
+                "default-applied",
+                None,
+                crate::domain::DecisionAnswerAction::Clarification,
+                "Clarify:",
+            ),
+        ] {
+            let decision = create_open_decision(&h, &project, kind).await;
+            let attempts_before_answer = h.store.list_attempts(project.id).await.unwrap().len();
+            let result = h
+                .factory
+                .answer_decision(
+                    h.project_org_id,
+                    "owner",
+                    decision.id,
+                    "Please resolve the ambiguity",
+                    action,
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.event.action, expected_action);
+            assert_eq!(result.event.produced.len(), 1);
+            let crate::domain::DecisionProducedReference::BoardItem { id } =
+                result.event.produced[0]
+            else {
+                panic!("expected a board item reference");
+            };
+            let board = h.factory.board(project.id).await.unwrap();
+            let item = board
+                .stages
+                .iter()
+                .find_map(|column| column.items.iter().find(|item| item.item.id == id))
+                .expect("propagated item is on the board");
+            assert!(item.item.title.starts_with(title_prefix));
+            assert!(
+                !board
+                    .stages
+                    .iter()
+                    .find(|column| column.items.iter().any(|item| item.item.id == id))
+                    .unwrap()
+                    .stage
+                    .auto_start
+            );
+            assert!(item
+                .item
+                .description
+                .contains(&format!("Source decision: {}", decision.id)));
+            assert!(item
+                .item
+                .description
+                .contains(&format!("Answer event: {}", result.event.id)));
+            assert!(item.latest_attempt.is_none());
+            assert_eq!(
+                h.store.list_attempts(project.id).await.unwrap().len(),
+                attempts_before_answer
+            );
+            let history = h
+                .factory
+                .decision_history(h.project_org_id, "owner", decision.id)
+                .await
+                .unwrap();
+            assert_eq!(history.events[0].produced, result.event.produced);
+        }
+
+        let decision = create_open_decision(&h, &project, "wording-drift").await;
+        let supplied = vec![crate::domain::DecisionWorkItemDraft {
+            title: "Review custom correction".into(),
+            description: "Use the member's specific correction.".into(),
+        }];
+        let result = h
+            .factory
+            .answer_decision(
+                h.project_org_id,
+                "owner",
+                decision.id,
+                "Please make this correction",
+                Some(crate::domain::DecisionAnswerAction::CodeFix),
+                &supplied,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.event.normalized_input,
+            json!({"action":"code_fix", "work_items":supplied})
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_classification_rejects_direction_propagation_before_answer_write() {
+        let h = harness().await;
+        let project = h.create_project(Some("Direction decision")).await.unwrap();
+        let decision = create_open_decision(&h, &project, "direction").await;
+        let error = h
+            .factory
+            .answer_decision(
+                h.project_org_id,
+                "owner",
+                decision.id,
+                "Change the code",
+                Some(crate::domain::DecisionAnswerAction::CodeFix),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidRequest(_)), "{error:?}");
+        let history = h
+            .factory
+            .decision_history(h.project_org_id, "owner", decision.id)
+            .await
+            .unwrap();
+        assert_eq!(history.decision.answer_state, "open");
+        assert!(history.events.is_empty());
+
+        let result = h
+            .factory
+            .answer_decision(h.project_org_id, "owner", decision.id, "proceed", None, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            result.event.action,
+            crate::domain::DecisionAnswerAction::None
+        );
+        assert_eq!(
+            result.event.produced,
+            [crate::domain::DecisionProducedReference::NoAction]
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_answer_actions_do_not_write_and_early_invalid_inputs_do_not_read() {
+        let decision_kind_calls = Arc::new(AtomicUsize::new(0));
+        let decision_answer_calls = Arc::new(AtomicUsize::new(0));
+        let store_kind_calls = Arc::clone(&decision_kind_calls);
+        let store_answer_calls = Arc::clone(&decision_answer_calls);
+        let h = harness_with_store(move |store| {
+            Arc::new(NoWakeupStore {
+                inner: store,
+                answer_after_open: None,
+                decision_kind_calls: Some(store_kind_calls),
+                decision_answer_calls: Some(store_answer_calls),
+            })
+        })
+        .await;
+        let project = h.create_project(Some("Invalid actions")).await.unwrap();
+        let custom = [crate::domain::DecisionWorkItemDraft {
+            title: "Custom item".into(),
+            description: "Custom description".into(),
+        }];
+        let cases = [
+            (
+                "direction",
+                Some(crate::domain::DecisionAnswerAction::CodeFix),
+                false,
+            ),
+            (
+                "default-applied",
+                Some(crate::domain::DecisionAnswerAction::SpecChange),
+                false,
+            ),
+            (
+                "wording-drift",
+                Some(crate::domain::DecisionAnswerAction::DiscoveryBatch),
+                false,
+            ),
+            (
+                "wording-drift",
+                Some(crate::domain::DecisionAnswerAction::Clarification),
+                false,
+            ),
+            (
+                "wording-drift",
+                Some(crate::domain::DecisionAnswerAction::SpecChange),
+                true,
+            ),
+        ];
+        for (kind, action, custom_items) in cases {
+            let decision = create_open_decision(&h, &project, kind).await;
+            let reads_before = decision_kind_calls.load(Ordering::SeqCst);
+            let writes_before = decision_answer_calls.load(Ordering::SeqCst);
+            let supplied_items = if custom_items { &custom[..] } else { &[] };
+            let error = h
+                .factory
+                .answer_decision(
+                    h.project_org_id,
+                    "owner",
+                    decision.id,
+                    "Answer",
+                    action,
+                    supplied_items,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidRequest(_)), "{error:?}");
+            let expected_reads = if matches!(kind, "direction" | "default-applied") {
+                1
+            } else {
+                0
+            };
+            assert_eq!(
+                decision_kind_calls.load(Ordering::SeqCst) - reads_before,
+                expected_reads
+            );
+            assert_eq!(decision_answer_calls.load(Ordering::SeqCst), writes_before);
+            let history = h
+                .store
+                .decision_history(h.project_org_id, "owner", decision.id)
+                .await
+                .unwrap();
+            assert_eq!(history.decision.answer_state, "open");
+            assert!(history.events.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn default_applied_single_none_matches_bulk_no_action() {
+        let h = harness().await;
+        let project = h.create_project(Some("No action answers")).await.unwrap();
+        let single = create_open_decision(&h, &project, "default-applied").await;
+        let bulk = create_open_decision(&h, &project, "default-applied").await;
+
+        let single_result = h
+            .factory
+            .answer_decision(
+                h.project_org_id,
+                "owner",
+                single.id,
+                "No change needed",
+                Some(crate::domain::DecisionAnswerAction::None),
+                &[],
+            )
+            .await
+            .unwrap();
+        let bulk_result = h
+            .factory
+            .answer_decisions(h.project_org_id, "owner", &[bulk.id], "default-applied")
+            .await
+            .unwrap();
+
+        assert_eq!(single_result.event.action, bulk_result[0].action);
+        assert_eq!(single_result.event.produced, bulk_result[0].produced);
+        assert_eq!(
+            single_result.event.action,
+            crate::domain::DecisionAnswerAction::None
+        );
+        assert_eq!(
+            single_result.event.produced,
+            [crate::domain::DecisionProducedReference::NoAction]
+        );
+    }
+
     async fn wait_terminal(store: &dyn Store, id: AttemptId) -> Attempt {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -4302,7 +4735,7 @@ mod tests {
 
         let mut events = h.factory.subscribe();
         h.factory
-            .answer_decision(h.project_org_id, "owner", decision.id, "proceed", &[])
+            .answer_decision(h.project_org_id, "owner", decision.id, "proceed", None, &[])
             .await
             .unwrap();
         let mut saw_attempt = false;
@@ -4334,6 +4767,8 @@ mod tests {
             Arc::new(NoWakeupStore {
                 inner: store,
                 answer_after_open: Some("stop".into()),
+                decision_kind_calls: None,
+                decision_answer_calls: None,
             })
         })
         .await;
@@ -4387,7 +4822,7 @@ mod tests {
             let decision = gate_decision(&h, stage).await;
             assert_eq!(decision.audience, audience);
             h.factory
-                .answer_decision(h.project_org_id, "owner", decision.id, "proceed", &[])
+                .answer_decision(h.project_org_id, "owner", decision.id, "proceed", None, &[])
                 .await
                 .unwrap();
         }
@@ -4445,7 +4880,7 @@ mod tests {
 
         let decision = gate_decision(&h, Stage::AwaitingPreview).await;
         h.factory
-            .answer_decision(h.project_org_id, "owner", decision.id, "stop", &[])
+            .answer_decision(h.project_org_id, "owner", decision.id, "stop", None, &[])
             .await
             .unwrap();
         let failed = wait_terminal(h.store.as_ref(), submitted.id).await;
@@ -4515,7 +4950,7 @@ mod tests {
         let decision = gate_decision(&h, Stage::AwaitingPreview).await;
 
         h.factory
-            .answer_decision(h.project_org_id, "owner", decision.id, "stop", &[])
+            .answer_decision(h.project_org_id, "owner", decision.id, "stop", None, &[])
             .await
             .unwrap();
         let stopped = wait_terminal(h.store.as_ref(), waiting.attempts[0].id).await;
@@ -4548,7 +4983,7 @@ mod tests {
 
         let decision = gate_decision(&h, Stage::AwaitingSpec).await;
         h.factory
-            .answer_decision(h.project_org_id, "owner", decision.id, "proceed", &[])
+            .answer_decision(h.project_org_id, "owner", decision.id, "proceed", None, &[])
             .await
             .unwrap();
         let failed = wait_terminal(h.store.as_ref(), submitted.id).await;
@@ -4585,7 +5020,14 @@ mod tests {
         );
         let first_decision = gate_decision(&h, Stage::AwaitingPreview).await;
         h.factory
-            .answer_decision(h.project_org_id, "owner", first_decision.id, "proceed", &[])
+            .answer_decision(
+                h.project_org_id,
+                "owner",
+                first_decision.id,
+                "proceed",
+                None,
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -4603,6 +5045,7 @@ mod tests {
                 "owner",
                 second_decision.id,
                 "proceed",
+                None,
                 &[],
             )
             .await
@@ -5180,6 +5623,8 @@ mod tests {
             Arc::new(NoWakeupStore {
                 inner: store,
                 answer_after_open: None,
+                decision_kind_calls: None,
+                decision_answer_calls: None,
             })
         })
         .await;

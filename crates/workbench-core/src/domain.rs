@@ -1057,6 +1057,16 @@ impl DecisionKind {
             Self::SpecMismatch => "spec-mismatch",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "direction" => Self::Direction,
+            "wording-drift" => Self::WordingDrift,
+            "default-applied" => Self::DefaultApplied,
+            "spec-mismatch" => Self::SpecMismatch,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1310,6 +1320,7 @@ pub struct DecisionAnswer {
 pub enum DecisionAnswerAction {
     SpecChange,
     CodeFix,
+    Clarification,
     DiscoveryBatch,
     None,
 }
@@ -2997,6 +3008,16 @@ mod tenancy_domain_tests {
             .len()
                 < 100
         );
+    }
+
+    #[test]
+    fn decision_kind_parses_only_supported_kinds() {
+        assert_eq!(
+            DecisionKind::parse("direction"),
+            Some(DecisionKind::Direction)
+        );
+        assert_eq!(DecisionKind::parse("spec-conflict"), None,);
+        assert_eq!(DecisionKind::parse("unknown"), None);
     }
 
     #[test]

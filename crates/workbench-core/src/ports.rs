@@ -808,6 +808,9 @@ pub trait Store: Send + Sync {
         subject: &str,
         decision_id: Uuid,
     ) -> Result<crate::store::DecisionHistory>;
+    /// Returns only the decision kind, or not-found when the member cannot read it.
+    async fn decision_kind(&self, org_id: Uuid, subject: &str, decision_id: Uuid)
+        -> Result<String>;
     /// Pins the current discovery snapshot and inserts the attempt atomically.
     async fn insert_attempt_with_revision(
         &self,

@@ -286,14 +286,14 @@ is and can block the items that depend on it.
 
 | Field           | Meaning                                                                             |
 | --------------- | ----------------------------------------------------------------------------------- |
-| question, kind  | What is asked, and which of the six kinds it is                                     |
+| question, kind  | What is asked and the decision category                                            |
 | evidence        | Links to a spec scenario, a test, a code line, a PR, a discovery record, an attempt |
-| options         | Each with a trade-off; one marked recommended                                       |
-| default_applied | What the agent already did, if anything                                             |
-| blocking        | `blocks`, `default-applied`, or `info`                                              |
-| audience        | `member` (the org's product owner), `end-customer`, or `operator`                   |
-| affects         | Scenarios, stories, work items and attempts that wait on the answer                 |
-| answer          | Chosen option or text, who answered, when, and what it produced                     |
+| options         | Each with a trade-off; one marked recommended                                      |
+| default_applied | What the agent already did, if anything                                            |
+| blocking        | `blocks`, `default-applied`, or `info`                                             |
+| audience        | `member` (the org's product owner), `end-customer`, or `operator`                  |
+| affects         | Scenarios, stories, work items and attempts that wait on the answer                |
+| answer          | Chosen option or text, who answered, when, and what it produced                    |
 
 Gates become decisions too. An attempt at `awaiting_spec` or `awaiting_promote`
 opens a `direction` decision with audience `member` and `blocks`, and the gate
@@ -309,11 +309,16 @@ about the work.
   `default-applied` items acknowledged in bulk. A digest shows only what changed
   since the member last looked, so nothing is asked twice.
 - **Propagation.** An answer produces work instead of only text.
-  - A `spec-conflict` or `wording-drift` answer produces a spec delta or a
-    code-fix work item, and re-runs the parked scenario.
-  - A `customer-question` answer becomes a discovery write, because it usually
-    sharpens a persona or a story.
-  - A `direction` answer unblocks the dependent work items.
+  - A `spec_change` answer on a `spec-mismatch` or `wording-drift` decision
+    creates a spec-change work item.
+  - A `code_fix` answer creates a code-fix work item.
+  - An answer without an action creates an internal clarification work item;
+    members cannot submit the `clarification` action.
+  - Explicit `none` records no propagation output for every decision kind.
+  - A `direction` answer records no propagation output. Workflow gates own its
+    verdict and attempt continuation.
+  - Answer responses and history return the typed references stored on the
+    append-only answer event.
   - Every answer lands in a decision log that later agents read through a tool,
     so a settled question stays settled.
 - **Customer sheet.** Decisions with audience `end-customer` export as a

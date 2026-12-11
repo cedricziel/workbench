@@ -381,7 +381,7 @@ CREATE TABLE IF NOT EXISTS decision_answer_events (
   CONSTRAINT decision_answer_events_answer_check CHECK (length(btrim(answer)) > 0),
   CONSTRAINT decision_answer_events_action_check CHECK (
     action IS NULL OR (jsonb_typeof(action) = 'string'
-      AND action #>> '{}' IN ('spec_change', 'code_fix', 'discovery_batch', 'none'))
+      AND action #>> '{}' IN ('spec_change', 'code_fix', 'clarification', 'discovery_batch', 'none'))
   ),
   CONSTRAINT decision_answer_events_produced_check CHECK (
     produced IS NULL OR jsonb_typeof(produced) = 'array'
@@ -408,12 +408,10 @@ DO $$ BEGIN
     ALTER TABLE decision_answer_events ADD CONSTRAINT decision_answer_events_answer_check
       CHECK (length(btrim(answer)) > 0);
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='decision_answer_events_action_check'
-                 AND conrelid='decision_answer_events'::regclass) THEN
-    ALTER TABLE decision_answer_events ADD CONSTRAINT decision_answer_events_action_check
-      CHECK (action IS NULL OR (jsonb_typeof(action) = 'string'
-        AND action #>> '{}' IN ('spec_change', 'code_fix', 'discovery_batch', 'none')));
-  END IF;
+  ALTER TABLE decision_answer_events DROP CONSTRAINT IF EXISTS decision_answer_events_action_check;
+  ALTER TABLE decision_answer_events ADD CONSTRAINT decision_answer_events_action_check
+    CHECK (action IS NULL OR (jsonb_typeof(action) = 'string'
+      AND action #>> '{}' IN ('spec_change', 'code_fix', 'clarification', 'discovery_batch', 'none')));
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='decision_answer_events_produced_check'
                  AND conrelid='decision_answer_events'::regclass) THEN
     ALTER TABLE decision_answer_events ADD CONSTRAINT decision_answer_events_produced_check
@@ -1811,6 +1809,15 @@ impl Store for PostgresStore {
         decision_id: Uuid,
     ) -> Result<DecisionHistory> {
         PostgresStore::decision_history(self, org_id, subject, decision_id).await
+    }
+
+    async fn decision_kind(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+    ) -> Result<String> {
+        PostgresStore::decision_kind(self, org_id, subject, decision_id).await
     }
 
     async fn insert_attempt_with_revision(
