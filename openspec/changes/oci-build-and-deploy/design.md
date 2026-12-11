@@ -108,6 +108,10 @@ These are initial operator defaults for this slice. Operators may tighten them. 
 | Failed push retention | Unreferenced blobs eligible for cleanup after 24 hours |
 | App egress | Deny by default; package registries only during build through a proxy |
 
+## Open questions
+
+- Should startup derive the default registry URL and image namespace from `WORKBENCH_FORGEJO_HOST` and `WORKBENCH_FORGEJO_OWNER`, or require explicit registry settings? The adapter currently accepts an explicit endpoint and control-plane credential; startup wiring remains in task group 7.
+
 ## User questions
 
 - Which reverse proxy should the first `Ingress` adapter target, and which route-management API or configuration interface should it use?

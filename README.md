@@ -314,6 +314,10 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 | `WORKBENCH_FORGEJO_OWNER`                 | —                             | Organization that owns generated repositories; it must already exist. Required with host.                       |
 | `WORKBENCH_FORGEJO_REPO_PREFIX`           | `workbench-`                  | Repository name prefix; the final name is `<prefix><slug>`.                                                     |
 | `WORKBENCH_FORGEJO_TOKEN`                 | —                             | Forgejo API and push token. Required with host; never logged.                                                   |
+| `WORKBENCH_REGISTRY_URL`                  | —                             | OCI registry base URL used by the Forgejo registry adapter, such as `https://forgejo.example`.                 |
+| `WORKBENCH_REGISTRY_USERNAME`             | —                             | Control-plane username for registry authentication. Required with registry URL and token.                      |
+| `WORKBENCH_REGISTRY_TOKEN`                | —                             | Control-plane OCI registry credential; never sent to builders or included in errors.                           |
+| `WORKBENCH_REGISTRY_INTEGRATION_TESTS`     | unset                         | Set to `1` to opt in to the real Forgejo registry round-trip test.                                             |
 | `WORKBENCH_FORGEJO_WEBHOOK_SECRET`        | unset                         | Enables `/webhooks/forgejo`; requires the Forgejo host, owner, and token. Never logged.                         |
 | `WORKBENCH_GITHUB_WEBHOOK_SECRET`         | unset                         | Enables `/webhooks/github`; requires `WORKBENCH_GITHUB_OWNER` and `WORKBENCH_GITHUB_TOKEN`.                     |
 | `WORKBENCH_GITHUB_OWNER`                  | —                             | GitHub owner or organization whose deliveries are accepted.                                                     |
@@ -366,6 +370,14 @@ When `WORKBENCH_MODEL_GATEWAY_ENABLED=true` while
 `WORKBENCH_CODING_AGENT_MODE=template` (the default), the template agent makes
 no gateway calls and receives no gateway credentials. Token ceilings reserve
 budget at queue admission only in `sandboxed` mode; template mode ignores them.
+
+The Forgejo registry adapter receives its URL, username, and token from the
+control plane. Its integration test is ignored by default with a message that
+names the required settings. Run it with
+`WORKBENCH_REGISTRY_INTEGRATION_TESTS=1`, all three registry settings, and
+`cargo test -p workbench-adapters --test forgejo_registry_integration -- --ignored`.
+If the opt-in flag or credentials are missing, it prints a skip reason and
+returns without contacting a registry.
 
 ### Sandboxed coding agent and gateway settings
 
