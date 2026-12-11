@@ -5604,6 +5604,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_app_spec_fails_before_build_or_deployment() {
+        let h = harness().await;
+        let project = h.create_project(Some("invalid app spec")).await.unwrap();
+        for (source, reason) in [
+            (
+                "version = 1\nkind = \"web\"\nport = 8080\nextra = true\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
+                "extra",
+            ),
+            (
+                "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/../secret\"\n",
+                "safe absolute path",
+            ),
+            (
+                "version = 1\nkind = \"web\"\nport = 1023\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
+                "port must be between 1024 and 65535",
+            ),
+            (
+                "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"secret\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"string\"\n",
+                "duplicate environment variable `TOKEN`",
+            ),
+            (
+                "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n\n[resources.limits]\ncpu_millis = 4001\n",
+                "CPU limit exceeds hard cap of 4000",
+            ),
+        ] {
+            h.agent.set_app_spec_source(source);
+            let queued = h
+                .factory
+                .submit_attempt(project.id, "generate an app")
+                .await
+                .unwrap();
+            let finished = wait_terminal(h.store.as_ref(), queued.id).await;
+            assert_eq!(finished.stage, Stage::Failed);
+            assert!(
+                finished.error.as_deref().unwrap_or_default().contains(reason),
+                "expected `{reason}` in {:?}",
+                finished.error
+            );
+        }
+        assert_eq!(h.builder.calls(), 0);
+        assert!(h.deployer.staged().is_empty());
+    }
+
+    #[tokio::test]
     async fn failed_insert_rolls_back_the_repository() {
         let h = harness_with_store(|store| {
             Arc::new(InsertFailingStore {
