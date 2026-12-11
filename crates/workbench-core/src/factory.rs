@@ -1083,6 +1083,7 @@ fn attempt_duration(meter: &Meter) -> Histogram<f64> {
 const MAX_CUSTOMER_CSV_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CUSTOMER_CSV_ROWS: usize = 10_000;
 const MAX_CUSTOMER_CSV_COLUMNS: usize = 128;
+const MAX_CUSTOMER_CSV_HEADER_BYTES: usize = 100;
 
 struct CustomerCsvInspection {
     header: Vec<String>,
@@ -1095,11 +1096,7 @@ fn inspect_customer_csv(bytes: &[u8]) -> Result<CustomerCsvInspection> {
             "customer CSV must contain 1 to 2097152 bytes".into(),
         ));
     }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| Error::InvalidRequest("customer CSV must be UTF-8".into()))?;
-    let mut reader = csv::ReaderBuilder::new()
-        .flexible(false)
-        .from_reader(text.as_bytes());
+    let mut reader = csv::ReaderBuilder::new().flexible(false).from_reader(bytes);
     let header = reader
         .headers()
         .map_err(|_| Error::InvalidRequest("malformed customer CSV".into()))?
@@ -1111,6 +1108,14 @@ fn inspect_customer_csv(bytes: &[u8]) -> Result<CustomerCsvInspection> {
             "customer CSV must have 1 to 128 columns".into(),
         ));
     }
+    if header
+        .iter()
+        .any(|name| name.is_empty() || name.len() > MAX_CUSTOMER_CSV_HEADER_BYTES)
+    {
+        return Err(Error::InvalidRequest(
+            "customer CSV header names must contain 1 to 100 bytes".into(),
+        ));
+    }
     if header.iter().collect::<HashSet<_>>().len() != header.len() {
         return Err(Error::InvalidRequest(
             "customer CSV header names must be unique after normalization".into(),
@@ -1118,12 +1123,7 @@ fn inspect_customer_csv(bytes: &[u8]) -> Result<CustomerCsvInspection> {
     }
     let mut row_count = 0;
     for record in reader.records() {
-        let record = record.map_err(|_| Error::InvalidRequest("malformed customer CSV".into()))?;
-        if record.len() > MAX_CUSTOMER_CSV_COLUMNS {
-            return Err(Error::InvalidRequest(
-                "customer CSV must have at most 128 columns".into(),
-            ));
-        }
+        record.map_err(|_| Error::InvalidRequest("malformed customer CSV".into()))?;
         row_count += 1;
         if row_count > MAX_CUSTOMER_CSV_ROWS {
             return Err(Error::InvalidRequest(
@@ -1142,6 +1142,11 @@ mod customer_csv_tests {
     fn csv_header_inspection_rejects_invalid_and_unbounded_uploads() {
         assert!(inspect_customer_csv(b"").is_err());
         assert!(inspect_customer_csv(&[0xff]).is_err());
+        assert!(inspect_customer_csv(b"name\n\xff\n").is_err());
+        let longest = "a".repeat(100);
+        assert!(inspect_customer_csv(longest.as_bytes()).is_ok());
+        assert!(inspect_customer_csv("a".repeat(101).as_bytes()).is_err());
+        assert!(inspect_customer_csv(b"name,,email\n").is_err());
         assert!(inspect_customer_csv(b"name,email\n\"unterminated").is_err());
         assert!(inspect_customer_csv(b"Name,name\nAda,other\n").is_err());
         assert!(inspect_customer_csv(&vec![b'a'; 2 * 1024 * 1024 + 1]).is_err());
