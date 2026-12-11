@@ -331,3 +331,41 @@ fn worker_api_request_examples_match_openapi_component_fields() {
         }
     }
 }
+
+#[tokio::test]
+async fn worker_client_leases_reports_and_releases_through_axum() {
+    workbench_adapters::install_crypto_provider();
+    let (server, _dir, db) = test_server().await;
+    let state = server.state();
+    let token = worker_token(&state, "worker-client-integration").await;
+    let queued = queued_attempt(&server, &db, "worker-client-integration").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = server.router();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let api = workbench_adapters::WorkerApiClient::new(format!("http://{address}"), token).unwrap();
+
+    let (attempt, lease) = api.lease().await.unwrap().unwrap();
+    assert_eq!(attempt.id, queued.id);
+    let claim = workbench_core::LeaseClaim {
+        id: lease.id,
+        attempt_id: lease.attempt_id,
+        worker_id: lease.worker_id,
+        fencing_value: lease.fencing_value,
+    };
+    let reported = api
+        .report(
+            &claim,
+            workbench_core::Stage::Generating,
+            "generation started",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reported.stage, workbench_core::Stage::Generating);
+    assert!(api.release(&claim).await.unwrap());
+    server_task.abort();
+}
