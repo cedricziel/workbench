@@ -9,9 +9,11 @@ use crate::domain::{
     ThreadDetail, ThreadId, ToolDefinition, UserStory, UserStoryContent, UserStoryId, WorkItem,
     WorkItemDetail, WorkItemId,
 };
+use crate::gateway::VerifiedScope;
 use crate::webhook::{Delivery, DeliveryStatus, Forge, RepoRef, WebhookEventKind};
 use crate::Result;
 use async_trait::async_trait;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
@@ -19,6 +21,17 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+#[async_trait]
+pub trait ModelGateway: Send + Sync {
+    /// Completes one non-streaming request for a scope produced by credential authorization.
+    async fn complete(
+        &self,
+        scope: VerifiedScope,
+        max_tokens: i64,
+        request: Value,
+    ) -> Result<Value>;
+}
 
 pub type SandboxResult<T> = std::result::Result<T, SandboxError>;
 

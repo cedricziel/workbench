@@ -267,7 +267,7 @@ CREATE TABLE IF NOT EXISTS model_reservations (
   month           date NOT NULL CHECK (EXTRACT(DAY FROM month) = 1),
   reserved_tokens bigint NOT NULL CHECK (reserved_tokens > 0),
   used_tokens     bigint NOT NULL DEFAULT 0 CHECK (used_tokens >= 0),
-  inflight_tokens bigint NOT NULL DEFAULT 0 CHECK (inflight_tokens >= 0),
+  inflight_tokens bigint NOT NULL DEFAULT 0,
   overrun_tokens  bigint NOT NULL DEFAULT 0 CHECK (overrun_tokens >= 0),
   remaining_tokens bigint NOT NULL CHECK (remaining_tokens >= 0),
   CHECK (remaining_tokens <= GREATEST(reserved_tokens - used_tokens, 0)),
@@ -277,13 +277,28 @@ CREATE TABLE IF NOT EXISTS model_reservations (
   FOREIGN KEY (project_id, attempt_id) REFERENCES attempts(project_id, id) ON DELETE CASCADE
 );
 
+ALTER TABLE model_reservations
+  ADD COLUMN IF NOT EXISTS inflight_tokens bigint NOT NULL DEFAULT 0;
+
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'model_reservations_inflight_tokens_nonnegative'
+      AND conrelid = 'model_reservations'::regclass
+  ) THEN
+    ALTER TABLE model_reservations
+      ADD CONSTRAINT model_reservations_inflight_tokens_nonnegative
+      CHECK (inflight_tokens >= 0);
+  END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS model_usage_by_org_month ON model_usage(org_id, month);
 CREATE INDEX IF NOT EXISTS model_usage_by_project_month ON model_usage(project_id, month);
 CREATE INDEX IF NOT EXISTS model_usage_by_attempt ON model_usage(attempt_id);
 CREATE INDEX IF NOT EXISTS model_reservations_by_org_month ON model_reservations(org_id, month)
-  WHERE remaining_tokens > 0;
+  WHERE released_at IS NULL;
 CREATE INDEX IF NOT EXISTS model_reservations_by_project_month ON model_reservations(project_id, month)
-  WHERE remaining_tokens > 0;
+  WHERE released_at IS NULL;
 
 ALTER TABLE attempts
   ADD COLUMN IF NOT EXISTS agent_result jsonb,
@@ -3292,6 +3307,7 @@ mod tests {
     use super::*;
     use crate::domain::{AppKind, Manifest};
     use crate::test_support::TestDatabase;
+    use crate::AttemptCredentialVerifier;
     use sqlx::Connection;
     use std::time::Duration;
     use uuid::Uuid;
@@ -3489,6 +3505,134 @@ mod tests {
             .unwrap();
         assert_eq!(reservation.used_tokens, 5);
         assert_eq!(reservation.remaining_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn terminal_release_closes_a_fully_inflight_reservation() {
+        let limits = crate::config::ModelBudgetLimits::new(Some(100), None, None).unwrap();
+        let (_db, store) = store_with_model_budgets(limits).await;
+        let project = new_project("usage-inflight-terminal");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = store
+            .insert_attempt_with_revision(Attempt::new(&project, "release in flight"), "test")
+            .await
+            .unwrap();
+        assert!(store.reserve_model_tokens(attempt.id, 100).await.unwrap());
+        let reservation = store
+            .get_model_reservation(attempt.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reservation.remaining_tokens, 0);
+        assert_eq!(reservation.inflight_tokens, 100);
+
+        let mut attempt = attempt;
+        attempt.stage = Stage::Failed;
+        store.update_attempt(attempt.clone()).await.unwrap();
+        let terminal = store
+            .get_model_reservation(attempt.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal.inflight_tokens, 0);
+        assert!(terminal.released_at.is_some());
+        assert!(!store
+            .release_model_reservation(attempt.id, attempt.updated_at)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn gateway_authorization_binds_claims_to_generating_attempt_scope() {
+        let (_db, store) = store().await;
+        let project = new_project("gateway-authorize");
+        store.insert_project(project.clone()).await.unwrap();
+        let mut attempt = store
+            .insert_attempt_with_revision(Attempt::new(&project, "authorize this"), "test")
+            .await
+            .unwrap();
+        attempt.stage = Stage::Generating;
+        store.update_attempt(attempt.clone()).await.unwrap();
+        let scope = crate::AttemptScope {
+            attempt_id: attempt.id,
+            project_id: project.id,
+            org_id: project.org_id,
+        };
+        let verifier = crate::HmacAttemptCredentialVerifier::new(vec![9; 32]).unwrap();
+        let now = 1_000;
+        let valid = verifier
+            .issue(crate::AttemptCredentialClaims::new(scope, now + 60), now)
+            .unwrap();
+        assert_eq!(
+            verifier
+                .authorize(&valid, now, &store)
+                .await
+                .unwrap()
+                .scope(),
+            scope
+        );
+        let missing_attempt = crate::AttemptScope {
+            attempt_id: Uuid::from_u128(79),
+            ..scope
+        };
+        let token = verifier
+            .issue(
+                crate::AttemptCredentialClaims::new(missing_attempt, now + 60),
+                now,
+            )
+            .unwrap();
+        assert!(verifier.authorize(&token, now, &store).await.is_err());
+
+        for invalid_scope in [
+            crate::AttemptScope {
+                project_id: Uuid::from_u128(77),
+                ..scope
+            },
+            crate::AttemptScope {
+                org_id: Uuid::from_u128(78),
+                ..scope
+            },
+        ] {
+            let token = verifier
+                .issue(
+                    crate::AttemptCredentialClaims::new(invalid_scope, now + 60),
+                    now,
+                )
+                .unwrap();
+            assert!(verifier.authorize(&token, now, &store).await.is_err());
+        }
+
+        attempt.stage = Stage::Building;
+        store.update_attempt(attempt).await.unwrap();
+        assert!(verifier.authorize(&valid, now, &store).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn concurrent_model_token_reservations_cannot_oversubscribe() {
+        let limits = crate::config::ModelBudgetLimits::new(Some(100), None, None).unwrap();
+        let (_db, store) = store_with_model_budgets(limits).await;
+        let project = new_project("usage-concurrent-reserve");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = store
+            .insert_attempt_with_revision(Attempt::new(&project, "reserve concurrently"), "test")
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(
+            store.reserve_model_tokens(attempt.id, 60),
+            store.reserve_model_tokens(attempt.id, 60),
+        );
+        let accepted = [first.unwrap(), second.unwrap()]
+            .into_iter()
+            .filter(|reserved| *reserved)
+            .count();
+        assert_eq!(accepted, 1);
+        let reservation = store
+            .get_model_reservation(attempt.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reservation.inflight_tokens, 60);
+        assert_eq!(reservation.remaining_tokens, 40);
     }
 
     #[tokio::test]
@@ -4982,6 +5126,38 @@ mod tests {
         .await
         .unwrap();
         assert!(index_count >= 3);
+    }
+
+    #[tokio::test]
+    async fn stale_schema_marker_restores_gateway_inflight_tokens() {
+        let (db, store) = store().await;
+        sqlx::query("ALTER TABLE model_reservations DROP COLUMN inflight_tokens CASCADE")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workbench_schema SET version = version - 1")
+            .execute(store.pool())
+            .await
+            .unwrap();
+
+        let upgraded = PostgresStore::connect(db.url()).await.unwrap();
+        let column_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_name = 'model_reservations' AND column_name = 'inflight_tokens')",
+        )
+        .fetch_one(upgraded.pool())
+        .await
+        .unwrap();
+        let constraint_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_constraint
+             WHERE conname = 'model_reservations_inflight_tokens_nonnegative')",
+        )
+        .fetch_one(upgraded.pool())
+        .await
+        .unwrap();
+        assert!(column_exists);
+        assert!(constraint_exists);
+        assert_eq!(marker_versions(upgraded.pool()).await, vec![SCHEMA_VERSION]);
     }
 
     #[tokio::test]

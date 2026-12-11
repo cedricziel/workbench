@@ -81,12 +81,12 @@ pub use event::{Event, PublishedEvent};
 pub use factory::Factory;
 pub use gateway::{
     AttemptCredentialClaims, AttemptCredentialVerifier, AttemptScope,
-    HmacAttemptCredentialVerifier, ModelGateway,
+    HmacAttemptCredentialVerifier, VerifiedScope,
 };
 pub use ports::{
     Agent, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
-    ConversationStore, Deployer, EventStore, ForgeClient, PullRequests, Repository, Sandbox,
-    SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimitKind,
+    ConversationStore, Deployer, EventStore, ForgeClient, ModelGateway, PullRequests, Repository,
+    Sandbox, SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimitKind,
     SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult, SandboxRuntimeConfig,
     SandboxRuntimeMode, SandboxSession, SpecWriter, Store, Workspace,
 };
