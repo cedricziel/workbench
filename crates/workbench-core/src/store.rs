@@ -39,7 +39,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 13;
+const SCHEMA_VERSION: i32 = 15;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -145,7 +145,7 @@ CREATE TABLE IF NOT EXISTS work_items (
   assignee       text,
   position       integer NOT NULL,
   retry_count    integer NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
-  decision_kind  text CHECK (decision_kind IN ('direction', 'wording-drift', 'default-applied', 'spec-mismatch')),
+  decision_kind  text CHECK (decision_kind IN ('direction', 'wording-drift', 'default-applied', 'spec-mismatch', 'spec-conflict')),
   question       text,
   options        jsonb,
   default_applied text,
@@ -191,6 +191,12 @@ ALTER TABLE work_items
   ADD COLUMN IF NOT EXISTS answered_at timestamptz,
   ADD COLUMN IF NOT EXISTS dedupe_key text,
   ADD COLUMN IF NOT EXISTS previous_decision_id uuid;
+
+ALTER TABLE work_items DROP CONSTRAINT IF EXISTS work_items_decision_kind_check;
+ALTER TABLE work_items ADD CONSTRAINT work_items_decision_kind_check
+  CHECK (decision_kind IS NULL OR decision_kind IN (
+    'direction', 'wording-drift', 'default-applied', 'spec-mismatch', 'spec-conflict'
+  ));
 
 DO $$ BEGIN
   IF NOT EXISTS (
@@ -338,7 +344,7 @@ CREATE TABLE IF NOT EXISTS decision_answer_events (
   CONSTRAINT decision_answer_events_answer_check CHECK (length(btrim(answer)) > 0),
   CONSTRAINT decision_answer_events_action_check CHECK (
     action IS NULL OR (jsonb_typeof(action) = 'string'
-      AND action #>> '{}' IN ('spec_change', 'code_fix', 'discovery_batch', 'none'))
+      AND action #>> '{}' IN ('spec_change', 'code_fix', 'clarification', 'discovery_batch', 'none'))
   ),
   CONSTRAINT decision_answer_events_produced_check CHECK (
     produced IS NULL OR jsonb_typeof(produced) = 'array'
@@ -365,12 +371,10 @@ DO $$ BEGIN
     ALTER TABLE decision_answer_events ADD CONSTRAINT decision_answer_events_answer_check
       CHECK (length(btrim(answer)) > 0);
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='decision_answer_events_action_check'
-                 AND conrelid='decision_answer_events'::regclass) THEN
-    ALTER TABLE decision_answer_events ADD CONSTRAINT decision_answer_events_action_check
-      CHECK (action IS NULL OR (jsonb_typeof(action) = 'string'
-        AND action #>> '{}' IN ('spec_change', 'code_fix', 'discovery_batch', 'none')));
-  END IF;
+  ALTER TABLE decision_answer_events DROP CONSTRAINT IF EXISTS decision_answer_events_action_check;
+  ALTER TABLE decision_answer_events ADD CONSTRAINT decision_answer_events_action_check
+    CHECK (action IS NULL OR (jsonb_typeof(action) = 'string'
+      AND action #>> '{}' IN ('spec_change', 'code_fix', 'clarification', 'discovery_batch', 'none')));
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='decision_answer_events_produced_check'
                  AND conrelid='decision_answer_events'::regclass) THEN
     ALTER TABLE decision_answer_events ADD CONSTRAINT decision_answer_events_produced_check

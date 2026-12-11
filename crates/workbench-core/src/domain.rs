@@ -1011,6 +1011,7 @@ pub enum DecisionKind {
     WordingDrift,
     DefaultApplied,
     SpecMismatch,
+    SpecConflict,
 }
 
 impl DecisionKind {
@@ -1020,6 +1021,7 @@ impl DecisionKind {
             Self::WordingDrift => "wording-drift",
             Self::DefaultApplied => "default-applied",
             Self::SpecMismatch => "spec-mismatch",
+            Self::SpecConflict => "spec-conflict",
         }
     }
 }
@@ -1148,6 +1150,12 @@ impl AgentResult {
                 ));
                 continue;
             }
+            if decision.kind == DecisionKind::SpecConflict {
+                errors.push(format!(
+                    "decisions[{index}]: spec conflicts must come from reconciliation"
+                ));
+                continue;
+            }
             if let Err(error) = validate_agent_entry(AgentEntryValidation {
                 kind: decision.kind,
                 question: &decision.question,
@@ -1232,7 +1240,9 @@ fn validate_agent_entry(entry: AgentEntryValidation<'_>) -> crate::Result<()> {
     let valid_kind_fields = match kind {
         DecisionKind::Direction => !options.is_empty(),
         DecisionKind::DefaultApplied => default_applied.is_some(),
-        DecisionKind::WordingDrift | DecisionKind::SpecMismatch => true,
+        DecisionKind::WordingDrift | DecisionKind::SpecMismatch | DecisionKind::SpecConflict => {
+            true
+        }
     };
     if question.trim().is_empty()
         || question.len() > MAX_DECISION_QUESTION_LENGTH
@@ -1275,6 +1285,7 @@ pub struct DecisionAnswer {
 pub enum DecisionAnswerAction {
     SpecChange,
     CodeFix,
+    Clarification,
     DiscoveryBatch,
     None,
 }
@@ -2925,6 +2936,9 @@ mod tenancy_domain_tests {
             ),
             format!(
                 r#"[{{"kind":"wording-drift","question":"Choose","evidence":{valid_evidence},"options":[{{"value":"a","label":"A"}},{{"value":" a ","label":"Duplicate"}}],"blocking":"blocks-work","audience":"member"}}]"#
+            ),
+            format!(
+                r#"[{{"kind":"spec-conflict","question":"Choose","evidence":{valid_evidence},"options":[],"blocking":"blocks-work","audience":"member"}}]"#
             ),
             format!(
                 r#"[{{"kind":"direction","question":"{}","evidence":{valid_evidence},"options":[{{"value":"a","label":"A"}}],"blocking":"blocks-work","audience":"member"}}]"#,

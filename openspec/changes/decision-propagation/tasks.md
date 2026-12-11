@@ -11,10 +11,10 @@ Each group is one reviewable PR and must stay below 500 changed lines. Land each
 
 ## 2. Factory answer classification and board outputs (PR 2)
 
-- [ ] 2.1 Add failing Factory tests for `spec_change`, `code_fix`, missing-action clarification, and direction exclusion; verify each fails before implementation.
-- [ ] 2.2 Classify answer actions against decision kind and map valid actions to ordinary non-auto-start work-item drafts; verify invalid action-kind pairs make no store call.
-- [ ] 2.3 Return typed produced item references from the answer response and history; verify HTTP route and OpenAPI tests report the same stored result.
-- [ ] 2.4 Add work-board tests for source decision and answer provenance, non-auto-start placement, and no attempt creation; update the board contract docs.
+- [x] 2.1 Add failing Factory tests for `spec_change`, `code_fix`, missing-action clarification, and direction exclusion; verify each fails before implementation.
+- [x] 2.2 Classify answer actions against decision kind and map valid actions to ordinary non-auto-start work-item drafts; verify invalid action-kind pairs make no store call.
+- [x] 2.3 Return typed produced item references from the answer response and history; verify HTTP route and OpenAPI tests report the same stored result.
+- [x] 2.4 Add work-board tests for source decision and answer provenance, non-auto-start placement, and no attempt creation; update the board contract docs.
 
 ## 3. Atomic discovery propagation (PR 3)
 

@@ -129,6 +129,80 @@ fn decision_draft(
     })
 }
 
+fn classify_answer_action(
+    kind: DecisionKind,
+    requested: Option<crate::domain::DecisionAnswerAction>,
+) -> Result<crate::domain::DecisionAnswerAction> {
+    use crate::domain::DecisionAnswerAction as Action;
+
+    if kind == DecisionKind::Direction {
+        return match requested {
+            None | Some(Action::None) => Ok(Action::None),
+            _ => Err(Error::InvalidRequest(
+                "direction decisions do not accept propagation actions".into(),
+            )),
+        };
+    }
+    match requested {
+        None => Ok(Action::Clarification),
+        Some(Action::SpecChange)
+            if matches!(
+                kind,
+                DecisionKind::WordingDrift
+                    | DecisionKind::SpecMismatch
+                    | DecisionKind::SpecConflict
+            ) =>
+        {
+            Ok(Action::SpecChange)
+        }
+        Some(Action::CodeFix) => Ok(Action::CodeFix),
+        Some(Action::Clarification) => Ok(Action::Clarification),
+        Some(Action::DiscoveryBatch) => Err(Error::InvalidRequest(
+            "discovery_batch answers are not supported yet".into(),
+        )),
+        Some(Action::None) | Some(Action::SpecChange) => Err(Error::InvalidRequest(
+            "answer action is not valid for this decision kind".into(),
+        )),
+    }
+}
+
+fn decision_output_draft(
+    kind: DecisionKind,
+    question: &str,
+    answer: &str,
+    action: crate::domain::DecisionAnswerAction,
+) -> Result<crate::domain::DecisionWorkItemDraft> {
+    let (label, instruction) = match action {
+        crate::domain::DecisionAnswerAction::SpecChange => (
+            "Spec change",
+            "Review the requested specification correction and propose a spec delta.",
+        ),
+        crate::domain::DecisionAnswerAction::CodeFix => (
+            "Code fix",
+            "Review the decision and implement the requested code correction.",
+        ),
+        crate::domain::DecisionAnswerAction::Clarification => (
+            "Clarify",
+            "Clarify the intended product change before writing a specification or code.",
+        ),
+        crate::domain::DecisionAnswerAction::DiscoveryBatch
+        | crate::domain::DecisionAnswerAction::None => {
+            return Err(Error::InvalidRequest(
+                "answer action does not produce a board item".into(),
+            ));
+        }
+    };
+    Ok(crate::domain::DecisionWorkItemDraft {
+        title: format!("{label}: {}", question.trim()),
+        description: format!(
+            "{instruction}\n\nDecision kind: {}\nDecision question: {}\nMember answer: {}",
+            kind.as_str(),
+            question.trim(),
+            answer.trim()
+        ),
+    })
+}
+
 impl Factory {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -308,7 +382,76 @@ impl Factory {
         answer: &str,
         work_items: &[crate::domain::DecisionWorkItemDraft],
     ) -> Result<crate::store::DecisionAnswerResult> {
-        let command = crate::domain::DecisionAnswerCommand::from_board_items(answer, work_items);
+        let action =
+            (!work_items.is_empty()).then_some(crate::domain::DecisionAnswerAction::CodeFix);
+        self.answer_decision_classified(org_id, subject, decision_id, answer, action, work_items)
+            .await
+    }
+
+    /// Answers a decision with an explicit propagation action.
+    ///
+    /// A missing action creates clarification work for non-direction decisions.
+    /// Direction decisions only accept no action because workflow gates own them.
+    pub async fn answer_decision_with_action(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+        answer: &str,
+        action: Option<crate::domain::DecisionAnswerAction>,
+    ) -> Result<crate::store::DecisionAnswerResult> {
+        self.answer_decision_classified(org_id, subject, decision_id, answer, action, &[])
+            .await
+    }
+
+    async fn answer_decision_classified(
+        &self,
+        org_id: Uuid,
+        subject: &str,
+        decision_id: Uuid,
+        answer: &str,
+        requested_action: Option<crate::domain::DecisionAnswerAction>,
+        supplied_work_items: &[crate::domain::DecisionWorkItemDraft],
+    ) -> Result<crate::store::DecisionAnswerResult> {
+        let history = self
+            .store
+            .decision_history(org_id, subject, decision_id)
+            .await?;
+        let kind = match history.decision.kind.as_str() {
+            "direction" => DecisionKind::Direction,
+            "wording-drift" => DecisionKind::WordingDrift,
+            "default-applied" => DecisionKind::DefaultApplied,
+            "spec-mismatch" => DecisionKind::SpecMismatch,
+            "spec-conflict" => DecisionKind::SpecConflict,
+            _ => return Err(Error::InvalidRequest("unsupported decision kind".into())),
+        };
+        let action = classify_answer_action(kind, requested_action)?;
+        if !supplied_work_items.is_empty() && action != crate::domain::DecisionAnswerAction::CodeFix
+        {
+            return Err(Error::InvalidRequest(
+                "custom work items require the code_fix action".into(),
+            ));
+        }
+        let work_items = if action == crate::domain::DecisionAnswerAction::None {
+            Vec::new()
+        } else if supplied_work_items.is_empty() {
+            vec![decision_output_draft(
+                kind,
+                &history.decision.question,
+                answer,
+                action,
+            )?]
+        } else {
+            supplied_work_items.to_vec()
+        };
+        let normalized_input = serde_json::json!({"action": action});
+        let command = crate::domain::DecisionAnswerCommand {
+            answer: answer.to_owned(),
+            action,
+            normalized_input,
+            work_items,
+            discovery_references: Vec::new(),
+        };
         let result = self
             .store
             .answer_decision(org_id, subject, decision_id, &command, crate::domain::now())
@@ -2823,6 +2966,178 @@ mod tests {
             factory,
             project_org_id,
         }
+    }
+
+    async fn create_open_decision(
+        h: &Harness,
+        project: &Project,
+        kind: &str,
+    ) -> crate::store::StoredDecision {
+        let board = h.factory.board(project.id).await.unwrap();
+        let stage = board
+            .stages
+            .iter()
+            .map(|column| &column.stage)
+            .find(|stage| !stage.auto_start)
+            .unwrap();
+        let attempt = Attempt::new(project, "decision source");
+        h.store.insert_attempt(attempt.clone()).await.unwrap();
+        let id = Uuid::new_v4();
+        let decision = DecisionDraft {
+            id,
+            project_id: project.id,
+            board_stage_id: stage.id,
+            question: "The signup flow needs a clearer validation rule".into(),
+            kind: kind.into(),
+            evidence: json!([{"source":"spec", "detail":"The rule is unclear"}]),
+            attempt_id: attempt.id,
+            options: if kind == "direction" {
+                vec![json!({"value":"proceed", "label":"Proceed"})]
+            } else {
+                Vec::new()
+            },
+            default_applied: None,
+            blocking: "informational".into(),
+            audience: "member".into(),
+            dedupe_key: format!(
+                "scenario:{kind}:{}",
+                crate::webhook::sha256_hex(format!("{kind}:scenario:{id}").as_bytes())
+            ),
+            affected_work_item_ids: Vec::new(),
+            created_at: crate::domain::now(),
+        };
+        h.store.file_decision(&decision).await.unwrap().decision
+    }
+
+    #[tokio::test]
+    async fn answer_classification_creates_reviewable_work_or_clarification() {
+        let h = harness().await;
+        let project = h
+            .create_project(Some("Answer classification"))
+            .await
+            .unwrap();
+        for (kind, action, expected_action, title_prefix) in [
+            (
+                "spec-mismatch",
+                Some(crate::domain::DecisionAnswerAction::SpecChange),
+                crate::domain::DecisionAnswerAction::SpecChange,
+                "Spec change:",
+            ),
+            (
+                "spec-conflict",
+                Some(crate::domain::DecisionAnswerAction::SpecChange),
+                crate::domain::DecisionAnswerAction::SpecChange,
+                "Spec change:",
+            ),
+            (
+                "wording-drift",
+                Some(crate::domain::DecisionAnswerAction::CodeFix),
+                crate::domain::DecisionAnswerAction::CodeFix,
+                "Code fix:",
+            ),
+            (
+                "wording-drift",
+                None,
+                crate::domain::DecisionAnswerAction::Clarification,
+                "Clarify:",
+            ),
+        ] {
+            let decision = create_open_decision(&h, &project, kind).await;
+            let attempts_before_answer = h.store.list_attempts(project.id).await.unwrap().len();
+            let result = h
+                .factory
+                .answer_decision_with_action(
+                    h.project_org_id,
+                    "owner",
+                    decision.id,
+                    "Please resolve the ambiguity",
+                    action,
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.event.action, expected_action);
+            assert_eq!(result.event.produced.len(), 1);
+            let crate::domain::DecisionProducedReference::BoardItem { id } =
+                result.event.produced[0]
+            else {
+                panic!("expected a board item reference");
+            };
+            let board = h.factory.board(project.id).await.unwrap();
+            let item = board
+                .stages
+                .iter()
+                .find_map(|column| column.items.iter().find(|item| item.item.id == id))
+                .expect("propagated item is on the board");
+            assert!(item.item.title.starts_with(title_prefix));
+            assert!(
+                !board
+                    .stages
+                    .iter()
+                    .find(|column| column.items.iter().any(|item| item.item.id == id))
+                    .unwrap()
+                    .stage
+                    .auto_start
+            );
+            assert!(item
+                .item
+                .description
+                .contains(&format!("Source decision: {}", decision.id)));
+            assert!(item
+                .item
+                .description
+                .contains(&format!("Answer event: {}", result.event.id)));
+            assert!(item.latest_attempt.is_none());
+            assert_eq!(
+                h.store.list_attempts(project.id).await.unwrap().len(),
+                attempts_before_answer
+            );
+            let history = h
+                .factory
+                .decision_history(h.project_org_id, "owner", decision.id)
+                .await
+                .unwrap();
+            assert_eq!(history.events[0].produced, result.event.produced);
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_classification_rejects_direction_propagation_before_answer_write() {
+        let h = harness().await;
+        let project = h.create_project(Some("Direction decision")).await.unwrap();
+        let decision = create_open_decision(&h, &project, "direction").await;
+        let error = h
+            .factory
+            .answer_decision_with_action(
+                h.project_org_id,
+                "owner",
+                decision.id,
+                "Change the code",
+                Some(crate::domain::DecisionAnswerAction::CodeFix),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidRequest(_)), "{error:?}");
+        let history = h
+            .factory
+            .decision_history(h.project_org_id, "owner", decision.id)
+            .await
+            .unwrap();
+        assert_eq!(history.decision.answer_state, "open");
+        assert!(history.events.is_empty());
+
+        let result = h
+            .factory
+            .answer_decision_with_action(h.project_org_id, "owner", decision.id, "proceed", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.event.action,
+            crate::domain::DecisionAnswerAction::None
+        );
+        assert_eq!(
+            result.event.produced,
+            [crate::domain::DecisionProducedReference::NoAction]
+        );
     }
 
     async fn wait_terminal(store: &dyn Store, id: AttemptId) -> Attempt {

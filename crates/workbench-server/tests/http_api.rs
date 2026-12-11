@@ -1541,6 +1541,17 @@ async fn openapi_describes_every_registered_operation() {
             .get("anyOf")
             .is_some()
     );
+    assert_eq!(
+        api::component_schema("DecisionAnswerEvent").unwrap()["properties"]["produced"]["items"]
+            ["$ref"],
+        "#/components/schemas/DecisionProducedReference"
+    );
+    assert!(
+        api::component_schema("DecisionAnswerResult").unwrap()["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("clarification"))
+    );
     assert!(
         api::component_schema("WorkflowPolicy").unwrap()["properties"]
             .get("operator-review")
@@ -2129,10 +2140,37 @@ async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
     );
     assert_eq!(decision["affected_work_items"][0]["title"], "Regular work");
     assert_eq!(decision["answer_state"], "answered");
-    assert_eq!(
-        history["events"][0]["produced"],
-        json!([{ "type": "no_action" }])
+    assert_eq!(answer["action"], "clarification");
+    assert_eq!(answer["produced"], history["events"][0]["produced"]);
+    assert_eq!(answer["produced"][0]["type"], "board_item");
+    let output_id = Uuid::parse_str(answer["produced"][0]["id"].as_str().unwrap()).unwrap();
+    let board = server.factory.board(project_id).await.unwrap();
+    let output = board
+        .stages
+        .iter()
+        .find_map(|column| column.items.iter().find(|item| item.item.id == output_id))
+        .unwrap();
+    assert!(output.item.title.starts_with("Clarify:"));
+    assert!(output
+        .item
+        .description
+        .contains(&format!("Source decision: {decision_id}")));
+    assert!(output
+        .item
+        .description
+        .contains(&format!("Answer event: {}", answer["id"].as_str().unwrap())));
+    assert!(
+        !board
+            .stages
+            .iter()
+            .find(|column| column.items.iter().any(|item| item.item.id == output_id))
+            .unwrap()
+            .stage
+            .auto_start
     );
+    assert!(output.latest_attempt.is_none());
+    assert_schema_keys_match_payload("DecisionAnswerResult", &answer);
+    assert_schema_keys_match_payload("DecisionAnswerEvent", &history["events"][0]);
     let answered = json(call(&router, Method::GET, &inbox_path, None).await).await;
     assert_eq!(
         answered["answered_since_last_look"][0]["id"],

@@ -286,7 +286,7 @@ is and can block the items that depend on it.
 
 | Field           | Meaning                                                                             |
 | --------------- | ----------------------------------------------------------------------------------- |
-| question, kind  | What is asked, and which of the six kinds it is                                     |
+| question, kind  | What is asked and the decision category. |
 | evidence        | Links to a spec scenario, a test, a code line, a PR, a discovery record, an attempt |
 | options         | Each with a trade-off; one marked recommended                                       |
 | default_applied | What the agent already did, if anything                                             |
@@ -309,13 +309,14 @@ about the work.
   `default-applied` items acknowledged in bulk. A digest shows only what changed
   since the member last looked, so nothing is asked twice.
 - **Propagation.** An answer produces work instead of only text.
-  - A `spec-conflict` or `wording-drift` answer produces a spec delta or a
-    code-fix work item, and re-runs the parked scenario.
-  - A `customer-question` answer becomes a discovery write, because it usually
-    sharpens a persona or a story.
-  - A `direction` answer unblocks the dependent work items.
-  - Every answer lands in a decision log that later agents read through a tool,
-    so a settled question stays settled.
+  - A `spec_change` answer on a `spec-conflict`, `spec-mismatch`, or
+    `wording-drift` decision creates a spec-change work item.
+  - A `code_fix` answer creates a code-fix work item.
+  - An answer without an action creates a clarification work item.
+  - A `direction` answer records no propagation output. Workflow gates own its
+    verdict and attempt continuation.
+  - Answer responses and history return the typed references stored on the
+    append-only answer event.
 - **Customer sheet.** Decisions with audience `end-customer` export as a
   shareable document in the customer's language: context, the current default,
   and the options. Answers come back into the same records.
