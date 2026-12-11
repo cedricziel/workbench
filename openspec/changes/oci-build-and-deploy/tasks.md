@@ -7,6 +7,7 @@ Each group is one reviewable PR. Keep each implementation PR below 500 changed l
 - [x] 1.1 Add versioned app spec types and strict TOML parsing for runtime kind, port, health check, env schema, and resource requests and caps; verify parsing and validation with core tests.
 - [ ] 1.2 Replace `Artifact` metadata with a typed OCI image descriptor at the `Builder` boundary; verify fake builder and factory tests cover digest and app spec propagation.
 - [x] 1.3 Add invalid spec cases for unknown fields, unsafe paths, invalid ports, duplicate env names, and values above hard caps; verify the attempt fails before any registry or deployer call.
+- [ ] 1.4 Remove the `app.json` kind and entry contract so `workbench.app.toml` is the only runtime contract.
 
 ## 2. PR 2: Registry port and Forgejo adapter
 
@@ -53,3 +54,4 @@ Each group is one reviewable PR. Keep each implementation PR below 500 changed l
 
 - If `worker-fleet` lands first, carry the OCI image layout through its build-output archive; otherwise the in-process builder uses the same control-plane registry path.
 - Keep custom domains, managed services, and factory self-deployment on separate changes.
+- When the container deployer lands, remove `Artifact.dir`, `StaticBuilder`, and `LocalDeployer`.
