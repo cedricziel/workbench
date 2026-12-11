@@ -68,9 +68,10 @@ impl Server {
         config.check_git()?;
 
         let store = Arc::new(
-            PostgresStore::connect_with_discovery_limits(
+            PostgresStore::connect_with_limits(
                 config.database_url(),
                 config.discovery_limits(),
+                config.model_budgets(),
             )
             .await
             .context("failed to open the workbench database")?,

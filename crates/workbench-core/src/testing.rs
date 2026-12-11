@@ -1026,6 +1026,39 @@ impl Store for NoWakeupStore {
     ) -> Result<Option<DiscoveryRevision>> {
         self.inner.get_discovery_revision(project, counter).await
     }
+    async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool> {
+        self.inner.record_model_usage(usage).await
+    }
+    async fn model_usage_totals(
+        &self,
+        org_id: crate::domain::OrgId,
+        project_id: Option<ProjectId>,
+        month: chrono::NaiveDate,
+    ) -> Result<crate::store::UsageTotals> {
+        self.inner
+            .model_usage_totals(org_id, project_id, month)
+            .await
+    }
+    async fn get_model_reservation(
+        &self,
+        attempt_id: AttemptId,
+    ) -> Result<Option<crate::domain::ModelReservation>> {
+        self.inner.get_model_reservation(attempt_id).await
+    }
+    async fn reconcile_model_reservation(
+        &self,
+        attempt_id: AttemptId,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::domain::ModelReservation>> {
+        self.inner.reconcile_model_reservation(attempt_id, at).await
+    }
+    async fn release_model_reservation(
+        &self,
+        attempt_id: AttemptId,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        self.inner.release_model_reservation(attempt_id, at).await
+    }
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
         self.inner.get_attempt(id).await
     }
@@ -1349,6 +1382,39 @@ impl Store for InsertFailingStore {
             .await
     }
 
+    async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool> {
+        self.inner.record_model_usage(usage).await
+    }
+    async fn model_usage_totals(
+        &self,
+        org_id: crate::domain::OrgId,
+        project_id: Option<ProjectId>,
+        month: chrono::NaiveDate,
+    ) -> Result<crate::store::UsageTotals> {
+        self.inner
+            .model_usage_totals(org_id, project_id, month)
+            .await
+    }
+    async fn get_model_reservation(
+        &self,
+        attempt_id: AttemptId,
+    ) -> Result<Option<crate::domain::ModelReservation>> {
+        self.inner.get_model_reservation(attempt_id).await
+    }
+    async fn reconcile_model_reservation(
+        &self,
+        attempt_id: AttemptId,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::domain::ModelReservation>> {
+        self.inner.reconcile_model_reservation(attempt_id, at).await
+    }
+    async fn release_model_reservation(
+        &self,
+        attempt_id: AttemptId,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        self.inner.release_model_reservation(attempt_id, at).await
+    }
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>> {
         self.inner.get_attempt(id).await
     }

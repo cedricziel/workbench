@@ -4,7 +4,7 @@ use crate::domain::{
     ChatDelta, ChatMessage, ChatTurn, CheckKind, CheckResult, CodeWorkspace, CodeWorkspaceId,
     Counts, CreatedApiToken, CreatedInvite, Deployment, DiscoveryRevision, DiscoveryWorkingSet,
     GeneratedProject, GenerationRequest, Invite, Job, JobContent, JobId, Membership,
-    NewPullRequest, NewThreadMessage, Org, Overview, Persona, PersonaContent, PersonaId,
+    NewPullRequest, NewThreadMessage, Org, OrgId, Overview, Persona, PersonaContent, PersonaId,
     PersonaVersion, Project, ProjectId, PullRequest, RepoDiff, Role, RosterEntry, Thread,
     ThreadDetail, ThreadId, ToolDefinition, UserStory, UserStoryContent, UserStoryId, WorkItem,
     WorkItemDetail, WorkItemId,
@@ -817,6 +817,28 @@ pub trait Store: Send + Sync {
         attempt: Attempt,
         created_by: &str,
     ) -> Result<Attempt>;
+    /// Records a provider-reported response once per provider request id.
+    async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool>;
+    async fn model_usage_totals(
+        &self,
+        _: OrgId,
+        _: Option<ProjectId>,
+        _: chrono::NaiveDate,
+    ) -> Result<crate::store::UsageTotals>;
+    async fn get_model_reservation(
+        &self,
+        _: AttemptId,
+    ) -> Result<Option<crate::domain::ModelReservation>>;
+    async fn reconcile_model_reservation(
+        &self,
+        _: AttemptId,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::domain::ModelReservation>>;
+    async fn release_model_reservation(
+        &self,
+        _: AttemptId,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool>;
     async fn get_attempt(&self, id: AttemptId) -> Result<Option<Attempt>>;
     async fn list_attempts(&self, project: ProjectId) -> Result<Vec<Attempt>>;
     async fn update_attempt(&self, attempt: Attempt) -> Result<()>;

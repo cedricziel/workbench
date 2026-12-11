@@ -310,6 +310,9 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 | `WORKBENCH_MODEL`                         | —                             | Model ID that supports tool calling.                                                                            |
 | `WORKBENCH_MODEL_API_KEY`                 | —                             | Model API key; kept server-side and never logged.                                                               |
 | `WORKBENCH_MODEL_TIMEOUT`                 | `60`                          | Model request timeout in seconds.                                                                               |
+| `WORKBENCH_MODEL_MAX_TOKENS_PER_ATTEMPT`      | unset                         | Maximum reserved input and output tokens for one attempt.                                                       |
+| `WORKBENCH_MODEL_MAX_TOKENS_PER_PROJECT_MONTH` | unset                        | Maximum input and output tokens plus active reservations for one project in a UTC month.                       |
+| `WORKBENCH_MODEL_MAX_TOKENS_PER_ORG_MONTH`     | unset                         | Maximum input and output tokens plus active reservations for one org in a UTC month.                           |
 | `WORKBENCH_DOCKER_API_URL`               | unset                         | Docker API endpoint for coding-agent sandboxes. Required when sandboxed generation is enabled.                |
 | `WORKBENCH_SANDBOX_RUNTIME`              | unset                         | Docker runtime name, normally `runsc`. Production requires `runsc`.                                           |
 | `WORKBENCH_SANDBOX_MODE`                 | `production`                  | `production`, `development`, or `test`. Only development and test modes permit `runc`.                        |
@@ -337,6 +340,18 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 The three `WORKBENCH_MODEL_*` credentials must be set together or not at all. With
 no model configured, the console still loads but `POST /api/chat` returns `503`.
 The model must implement OpenAI-compatible chat completions with tool calls.
+
+Model usage is stored in `model_usage` with the org, project, attempt, provider,
+model, request id, input and output token counts, event time, and UTC month.
+`model_reservations` stores each attempt's ceiling, recorded use, remaining
+reservation, overrun, and release time. The UTC month starts at midnight on
+the first calendar day of the attempt's creation time; provider usage is charged
+to that reservation month even when a response arrives in a later month. Unset
+token ceilings are unlimited. Reservations apply whenever
+`WORKBENCH_MODEL_MAX_TOKENS_PER_ATTEMPT` is set, even when sandboxed generation
+is disabled; sandbox-mode gating is planned for change group 5. Set the attempt
+ceiling when either monthly ceiling is set; queue admission reserves that
+amount against both configured monthly ceilings before it creates the attempt.
 
 The sandbox adapter reads these settings when sandboxed generation is selected. Configure the
 dedicated Linux Docker host and its network firewall as described in the

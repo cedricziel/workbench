@@ -10,10 +10,10 @@ Each numbered group is one reviewable PR targeting fewer than 500 changed lines.
 
 ## 2. PR 2 — Usage ledger and reservations
 
-- [ ] 2.1 Add model usage and reservation domain types with org, project, attempt, provider, model, token counts, and UTC month; verify serialization and budget arithmetic tests.
-- [ ] 2.2 Add fresh-schema usage and reservation tables plus store operations for atomic queue reservation, usage recording, reconciliation, and release; verify store tests cover concurrency, duplicate recording, and rollback.
-- [ ] 2.3 Add configured attempt, project-month, and org-month token ceilings and reject queue admission when any reservation cannot fit; verify factory tests prove no attempt is created on rejection.
-- [ ] 2.4 Document the ledger fields, budget settings, and UTC accounting period in the configuration reference; verify each setting is named exactly as in the parser.
+- [x] 2.1 Add model usage and reservation domain types with org, project, attempt, provider, model, token counts, and UTC month; verify serialization and budget arithmetic tests.
+- [x] 2.2 Add fresh-schema usage and reservation tables plus store operations for atomic queue reservation, usage recording, reconciliation, and release; verify store tests cover concurrency, duplicate recording, and rollback.
+- [x] 2.3 Add configured attempt, project-month, and org-month token ceilings and reject queue admission when any reservation cannot fit; verify factory tests prove no attempt is created on rejection.
+- [x] 2.4 Document the ledger fields, budget settings, and UTC accounting period in the configuration reference; verify each setting is named exactly as in the parser.
 
 ## 3. PR 3 — Metered model gateway
 

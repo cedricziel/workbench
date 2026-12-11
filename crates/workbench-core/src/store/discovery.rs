@@ -116,6 +116,14 @@ impl PostgresStore {
     ) -> Result<crate::domain::Attempt> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         lock_revision_project(&mut tx, attempt.project_id).await?;
+        let month = crate::domain::model_usage_month(attempt.created_at);
+        let reservation = super::usage::check_attempt_reservation(
+            &mut tx,
+            attempt.project_id,
+            month,
+            self.model_budgets,
+        )
+        .await?;
         let working_set = load_working_set(&mut tx, attempt.project_id).await?;
         let counter: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(counter), 0) + 1 FROM discovery_revisions WHERE project_id=$1",
@@ -152,6 +160,18 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await
         .map_err(super::constraint_err)?;
+        if let Some((org_id, tokens)) = reservation {
+            super::usage::insert_attempt_reservation(
+                &mut tx,
+                attempt.id,
+                attempt.project_id,
+                org_id,
+                month,
+                tokens,
+                attempt.created_at,
+            )
+            .await?;
+        }
         sqlx::query("SELECT pg_notify($1, '')")
             .bind(super::NOTIFY_CHANNEL)
             .execute(&mut *tx)
