@@ -2072,6 +2072,30 @@ mod tests {
     }
 
     #[test]
+    fn operator_group_requires_oidc_and_trims_whitespace() {
+        assert!(matches!(
+            config_with(&[(OPERATOR_GROUP_ENV, "operators")]),
+            Err(Error::Config(_))
+        ));
+        let config = config_with(&[
+            (AUTH_MODE_ENV, "oidc"),
+            (AUTH_ISSUER_ENV, "https://idm.example.test/oidc"),
+            (AUTH_CLIENT_ID_ENV, "workbench"),
+            (AUTH_CLIENT_SECRET_ENV, "secret"),
+            (AUTH_REDIRECT_URL_ENV, "https://workbench.test/callback"),
+            (OPERATOR_GROUP_ENV, " operators "),
+        ])
+        .unwrap();
+        assert_eq!(config.operator_group(), Some("operators"));
+        for value in ["", "   "] {
+            assert!(matches!(
+                config_with(&[(OPERATOR_GROUP_ENV, value)]),
+                Err(Error::Config(_))
+            ));
+        }
+    }
+
+    #[test]
     fn auth_variables_without_the_mode_are_rejected() {
         let err = config_with(&[(
             AUTH_ISSUER_ENV,
