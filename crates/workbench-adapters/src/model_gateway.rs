@@ -178,8 +178,21 @@ impl OpenAiCompatibleGateway {
             tokio::spawn(
                 async move { this.dispatch_and_account(scope, reservation, request).await },
             );
-        task.await
-            .map_err(|_| Error::Chat("model request failed".into()))?
+        match task.await {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    is_cancelled = error.is_cancelled(),
+                    is_panic = error.is_panic(),
+                    provider = %self.provider,
+                    "model gateway task failed"
+                );
+                self.record_estimated_and_release(scope, reservation)
+                    .await?;
+                Err(Error::Chat("model request failed".into()))
+            }
+        }
     }
 
     fn clone_for_task(&self) -> Self {
@@ -209,44 +222,56 @@ impl OpenAiCompatibleGateway {
         let response = match response {
             Ok(response) => response,
             Err(error) if error.is_connect() => {
-                match self.ledger.release(scope.attempt_id, reservation).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        tracing::error!(provider = %self.provider, "model gateway could not release reservation after connection refusal")
-                    }
-                    Err(release_error) => {
-                        tracing::error!(error = %release_error, provider = %self.provider, "model gateway failed to release reservation after connection refusal")
-                    }
-                }
-                tracing::warn!(provider = %self.provider, is_timeout = error.is_timeout(), is_connect = error.is_connect(), "model gateway could not connect to upstream");
+                self.release_reservation(scope.attempt_id, reservation, "before upstream dispatch")
+                    .await;
+                tracing::warn!(provider = %self.provider, is_timeout = error.is_timeout(), is_connect = error.is_connect(), "model gateway upstream transport failed before dispatch");
                 return Err(Error::Chat("model request failed".into()));
             }
             Err(error) => {
                 tracing::warn!(provider = %self.provider, is_timeout = error.is_timeout(), is_connect = error.is_connect(), "model gateway upstream request failed");
+                self.record_estimated_and_release(scope, reservation)
+                    .await?;
                 return Err(Error::Chat("model request failed".into()));
             }
         };
         if !response.status().is_success() {
             tracing::warn!(status = %response.status(), provider = %self.provider, "model gateway upstream rejected request");
+            self.record_estimated_and_release(scope, reservation)
+                .await?;
             return Err(Error::Chat("model request failed".into()));
         }
-        let value = read_bounded_json(response, MAX_GATEWAY_RESPONSE_BYTES).await?;
+        let value = match read_bounded_json(response, MAX_GATEWAY_RESPONSE_BYTES).await {
+            Ok(value) => value,
+            Err(error) => {
+                self.record_estimated_and_release(scope, reservation)
+                    .await?;
+                return Err(error);
+            }
+        };
         let Some(input_tokens) = value
             .pointer("/usage/prompt_tokens")
             .and_then(Value::as_i64)
         else {
+            self.record_estimated_and_release(scope, reservation)
+                .await?;
             return Err(Error::Chat("model response omitted usage".into()));
         };
         let Some(output_tokens) = value
             .pointer("/usage/completion_tokens")
             .and_then(Value::as_i64)
         else {
+            self.record_estimated_and_release(scope, reservation)
+                .await?;
             return Err(Error::Chat("model response omitted usage".into()));
         };
         if input_tokens < 0 || output_tokens < 0 {
+            self.record_estimated_and_release(scope, reservation)
+                .await?;
             return Err(Error::Chat("model response usage was invalid".into()));
         }
         let Some(_provider_request_id) = value.get("id").and_then(Value::as_str) else {
+            self.record_estimated_and_release(scope, reservation)
+                .await?;
             return Err(Error::Chat("model response omitted request id".into()));
         };
         let recorded_at = Utc::now();
@@ -264,19 +289,71 @@ impl OpenAiCompatibleGateway {
         };
         match self.ledger.record(usage).await {
             Ok(true) => {}
-            Ok(false) => return Err(Error::Conflict("model usage was already recorded".into())),
-            Err(error) => return Err(error),
+            Ok(false) => {
+                self.record_estimated_and_release(scope, reservation)
+                    .await?;
+                return Err(Error::Conflict("model usage was already recorded".into()));
+            }
+            Err(_) => {
+                tracing::error!(provider = %self.provider, "model usage could not be recorded");
+                self.record_estimated_and_release(scope, reservation)
+                    .await?;
+                return Err(Error::Chat("model usage could not be recorded".into()));
+            }
         }
-        match self.ledger.release(scope.attempt_id, reservation).await {
+        self.release_reservation(scope.attempt_id, reservation, "after usage recording")
+            .await;
+        Ok(value)
+    }
+
+    async fn record_estimated_and_release(
+        &self,
+        scope: AttemptScope,
+        reservation: i64,
+    ) -> Result<()> {
+        let recorded_at = Utc::now();
+        match self
+            .ledger
+            .record(ModelUsage {
+                request_id: format!("estimated-{}", uuid::Uuid::new_v4()),
+                org_id: scope.org_id,
+                project_id: scope.project_id,
+                attempt_id: scope.attempt_id,
+                provider: self.provider.clone(),
+                model: self.model.clone(),
+                input_tokens: reservation,
+                output_tokens: 0,
+                month: workbench_core::domain::model_usage_month(recorded_at),
+                recorded_at,
+            })
+            .await?
+        {
+            true => {}
+            false => {
+                return Err(Error::Conflict(
+                    "estimated model usage was already recorded".into(),
+                ))
+            }
+        }
+        self.release_reservation(
+            scope.attempt_id,
+            reservation,
+            "after estimated usage recording",
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn release_reservation(&self, attempt_id: uuid::Uuid, tokens: i64, phase: &str) {
+        match self.ledger.release(attempt_id, tokens).await {
             Ok(true) => {}
             Ok(false) => {
-                tracing::error!(provider = %self.provider, "model usage was recorded but its reservation could not be released")
+                tracing::warn!(provider = %self.provider, phase, "model gateway reservation was already released")
             }
             Err(error) => {
-                tracing::error!(error = %error, provider = %self.provider, "model usage was recorded but its reservation could not be released")
+                tracing::error!(error = %error, provider = %self.provider, phase, "model gateway failed to release reservation")
             }
         }
-        Ok(value)
     }
 }
 
@@ -468,7 +545,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upstream_error_is_sanitized_and_keeps_budget_inflight() {
+    async fn upstream_error_records_conservative_usage_and_releases_budget() {
         let (gateway, ledger, _) = gateway(
             serde_json::json!({"error":"top-secret-provider-key private prompt"}),
             axum::http::StatusCode::BAD_REQUEST,
@@ -480,12 +557,21 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "chat failed: model request failed");
-        assert_eq!(*ledger.calls.lock().unwrap(), ["reserve"]);
-        assert!(ledger.usage.lock().unwrap().is_empty());
+        assert_eq!(
+            *ledger.calls.lock().unwrap(),
+            ["reserve", "record", "release"]
+        );
+        let usage = &ledger.usage.lock().unwrap()[0];
+        assert_eq!(
+            usage.input_tokens,
+            40 + serde_json::to_vec(&request()).unwrap().len().div_ceil(3) as i64
+        );
+        assert_eq!(usage.output_tokens, 0);
+        assert!(usage.request_id.starts_with("estimated-"));
     }
 
     #[tokio::test]
-    async fn missing_usage_fails_without_recording_and_keeps_budget_inflight() {
+    async fn missing_usage_records_conservative_usage_and_releases_budget() {
         let (gateway, ledger, _) = gateway(
             serde_json::json!({"id":"resp-2", "choices":[]}),
             axum::http::StatusCode::OK,
@@ -500,8 +586,62 @@ mod tests {
                 .to_string(),
             "chat failed: model response omitted usage"
         );
-        assert_eq!(*ledger.calls.lock().unwrap(), ["reserve"]);
-        assert!(ledger.usage.lock().unwrap().is_empty());
+        assert_eq!(
+            *ledger.calls.lock().unwrap(),
+            ["reserve", "record", "release"]
+        );
+        assert_eq!(ledger.usage.lock().unwrap()[0].output_tokens, 0);
+        assert!(ledger.usage.lock().unwrap()[0]
+            .request_id
+            .starts_with("estimated-"));
+    }
+
+    #[tokio::test]
+    async fn malformed_response_records_conservative_usage() {
+        let (gateway, ledger, _) = gateway_with_body(
+            "not-json".into(),
+            StatusCode::OK,
+            true,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(3),
+        )
+        .await;
+        assert!(gateway
+            .complete_scoped(scope(), 40, request())
+            .await
+            .is_err());
+        assert_eq!(
+            *ledger.calls.lock().unwrap(),
+            ["reserve", "record", "release"]
+        );
+        assert!(ledger.usage.lock().unwrap()[0]
+            .request_id
+            .starts_with("estimated-"));
+    }
+
+    #[tokio::test]
+    async fn timeout_after_dispatch_records_conservative_usage() {
+        let (gateway, ledger, seen) = gateway_with_body(
+            serde_json::json!({"id":"late","usage":{"prompt_tokens":8,"completion_tokens":10}})
+                .to_string(),
+            StatusCode::OK,
+            true,
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(10),
+        )
+        .await;
+        assert!(gateway
+            .complete_scoped(scope(), 40, request())
+            .await
+            .is_err());
+        assert!(seen.lock().unwrap().is_some());
+        assert_eq!(
+            *ledger.calls.lock().unwrap(),
+            ["reserve", "record", "release"]
+        );
+        assert!(ledger.usage.lock().unwrap()[0]
+            .request_id
+            .starts_with("estimated-"));
     }
 
     #[tokio::test]
@@ -531,7 +671,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_provider_request_id_keeps_inflight_reservation() {
+    async fn missing_provider_request_id_records_estimated_usage() {
         let (gateway, ledger, _) = gateway(
             serde_json::json!({"usage":{"prompt_tokens":8,"completion_tokens":10},"choices":[]}),
             StatusCode::OK,
@@ -542,11 +682,17 @@ mod tests {
             .complete_scoped(scope(), 40, request())
             .await
             .is_err());
-        assert_eq!(*ledger.calls.lock().unwrap(), ["reserve"]);
+        assert_eq!(
+            *ledger.calls.lock().unwrap(),
+            ["reserve", "record", "release"]
+        );
+        assert!(ledger.usage.lock().unwrap()[0]
+            .request_id
+            .starts_with("estimated-"));
     }
 
     #[tokio::test]
-    async fn invalid_json_after_dispatch_keeps_inflight_reservation() {
+    async fn invalid_json_after_dispatch_records_estimated_usage() {
         let (gateway, ledger, seen) = gateway_with_body(
             "{".into(),
             StatusCode::OK,
@@ -560,11 +706,17 @@ mod tests {
             .await
             .is_err());
         assert!(seen.lock().unwrap().is_some());
-        assert_eq!(*ledger.calls.lock().unwrap(), ["reserve"]);
+        assert_eq!(
+            *ledger.calls.lock().unwrap(),
+            ["reserve", "record", "release"]
+        );
+        assert!(ledger.usage.lock().unwrap()[0]
+            .request_id
+            .starts_with("estimated-"));
     }
 
     #[tokio::test]
-    async fn timeout_after_dispatch_keeps_inflight_reservation() {
+    async fn timeout_after_dispatch_records_estimated_usage() {
         let (gateway, ledger, seen) = gateway_with_body(
             serde_json::json!({"id":"late","usage":{"prompt_tokens":8,"completion_tokens":10}})
                 .to_string(),
@@ -579,7 +731,13 @@ mod tests {
             .await
             .is_err());
         assert!(seen.lock().unwrap().is_some());
-        assert_eq!(*ledger.calls.lock().unwrap(), ["reserve"]);
+        assert_eq!(
+            *ledger.calls.lock().unwrap(),
+            ["reserve", "record", "release"]
+        );
+        assert!(ledger.usage.lock().unwrap()[0]
+            .request_id
+            .starts_with("estimated-"));
     }
 
     #[tokio::test]
@@ -649,7 +807,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_response_is_rejected_and_keeps_budget_inflight() {
+    async fn oversized_response_records_estimated_usage() {
         let response = format!(
             "{{\"id\":\"large\",\"padding\":\"{}\"}}",
             "x".repeat(MAX_GATEWAY_RESPONSE_BYTES)
@@ -667,6 +825,12 @@ mod tests {
             .await
             .is_err());
         assert!(seen.lock().unwrap().is_some());
-        assert_eq!(*ledger.calls.lock().unwrap(), ["reserve"]);
+        assert_eq!(
+            *ledger.calls.lock().unwrap(),
+            ["reserve", "record", "release"]
+        );
+        assert!(ledger.usage.lock().unwrap()[0]
+            .request_id
+            .starts_with("estimated-"));
     }
 }

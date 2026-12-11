@@ -14,13 +14,14 @@ use std::sync::Arc;
 use workbench_adapters::{
     write_askpass_script, CargoChecker, ForgejoClient, ForgejoPullRequests, ForgejoRepository,
     ForgejoWebhook, GitWorkspace, GithubClient, GithubWebhook, LocalDeployer, LocalRepository,
-    ModelSpecWriter, OidcProvider, OpenAiChatModel, StaticBuilder, TemplateAgent,
-    TemplateSpecWriter, DEFAULT_CHECK_TIMEOUT,
+    ModelSpecWriter, OidcProvider, OpenAiChatModel, OpenAiCompatibleGateway, StaticBuilder,
+    TemplateAgent, TemplateSpecWriter, DEFAULT_CHECK_TIMEOUT,
 };
 use workbench_core::{
     Actor, AgentRunner, AuthService, BoardStore, ChatModel, Config, ConversationStore, EventStore,
-    Factory, Forge, ForgeClient, PostgresStore, PublicView, PullRequests, Repository,
-    SessionAuthenticator, SessionStore, SpecWriter, Store, WebhookProvider,
+    Factory, Forge, ForgeClient, HmacAttemptCredentialVerifier, ModelGateway, PostgresStore,
+    PublicView, PullRequests, Repository, SessionAuthenticator, SessionStore, SpecWriter, Store,
+    WebhookProvider,
 };
 
 /// Composition root: everything the surfaces need, built once at startup.
@@ -38,6 +39,8 @@ pub struct Server {
     tasks: rmcp::task_manager::TaskManager,
     relay: Arc<relay::Relay>,
     console_html: Arc<str>,
+    model_gateway: Option<Arc<dyn ModelGateway>>,
+    model_gateway_verifier: Option<Arc<HmacAttemptCredentialVerifier>>,
 }
 
 impl Server {
@@ -59,6 +62,7 @@ impl Server {
         config: Config,
         pull_requests: Option<Arc<dyn PullRequests>>,
     ) -> anyhow::Result<Self> {
+        config.validate_model_gateway()?;
         workbench_core::skills::validate_builtin_catalog()
             .context("the embedded built-in skills are invalid; refusing to serve")?;
         let paths = config.paths();
@@ -81,6 +85,22 @@ impl Server {
         let conversations: Arc<dyn ConversationStore> = store.clone();
         let event_store: Arc<dyn EventStore> = store.clone();
         let store: Arc<dyn Store> = store;
+        let (model_gateway, model_gateway_verifier) = match config.model_gateway() {
+            Some(gateway) => (
+                Some(Arc::new(OpenAiCompatibleGateway::new(
+                    gateway.base_url(),
+                    gateway.provider(),
+                    gateway.model(),
+                    gateway.api_key(),
+                    std::time::Duration::from_secs(60),
+                    Arc::clone(&store),
+                )?) as Arc<dyn ModelGateway>),
+                Some(Arc::new(HmacAttemptCredentialVerifier::new(
+                    gateway.signing_secret().as_bytes().to_vec(),
+                )?)),
+            ),
+            None => (None, None),
+        };
         write_askpass_script(&paths.askpass_path())?;
 
         let auth = match config.auth() {
@@ -221,6 +241,8 @@ impl Server {
             tasks: rmcp::task_manager::TaskManager::new(),
             relay: Arc::new(relay::Relay::default()),
             console_html: web::console_html(&telemetry::TelemetryConfig::default()).into(),
+            model_gateway,
+            model_gateway_verifier,
         })
     }
 
@@ -253,6 +275,8 @@ impl Server {
             tasks: self.tasks.clone(),
             relay: Arc::clone(&self.relay),
             console_html: Arc::clone(&self.console_html),
+            model_gateway: self.model_gateway.clone(),
+            model_gateway_verifier: self.model_gateway_verifier.clone(),
         }
     }
 

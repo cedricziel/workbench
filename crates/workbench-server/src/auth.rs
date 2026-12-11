@@ -231,6 +231,7 @@ fn is_public(path: &str) -> bool {
                 | "/webhooks/forgejo"
                 | "/webhooks/github"
                 | "/mcp/server-card"
+                | "/model-gateway/v1/chat/completions"
                 | "/.well-known/ai-catalog.json"
                 | "/.well-known/oauth-protected-resource"
                 | "/manifest.webmanifest"
