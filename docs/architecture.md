@@ -546,7 +546,7 @@ and write every project. That remains on the roadmap.
 | POST   | `/api/projects/:id/work-items/:item_id/start`                      | Start a linked attempt.                              |
 | GET    | `/api/orgs/:org_id/decision-inbox`                                  | Open decisions and decisions answered since the member's last look; marks returned versions seen. |
 | GET    | `/api/orgs/:org_id/decisions/:decision_id/history`                  | Decision detail and append-only answer events.      |
-| POST   | `/api/orgs/:org_id/decisions/:decision_id/answer`                   | Answer one authorized open decision, including a workflow gate. |
+| POST   | `/api/orgs/:org_id/decisions/:decision_id/answer`                   | Answer one authorized open decision with `action`, `work_items`, or discovery `operations`; workflow gates use their verdict. |
 | POST   | `/api/orgs/:org_id/decision-answers`                                | Approve wording drift or acknowledge defaults in one homogeneous batch of up to 50. |
 | GET    | `/api/orgs/:org_id/workflow-policy`                                 | Read the organization's enabled and locked values for each gate. |
 | PATCH  | `/api/orgs/:org_id/workflow-policy`                                 | Update policy with a gate key and `{ "enabled": true, "locked": false }`; keys include `operator-review`. |

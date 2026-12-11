@@ -115,11 +115,10 @@ The system SHALL compare available specification and implementation signals and 
 - **THEN** reconciliation does not file another conflict
 - **AND** it leaves the existing decision open
 
-#### Scenario: Semantic comparison needs an agent
+#### Scenario: Semantic signals need an optional assessor
 
-- **WHEN** reconciliation cannot determine whether two signals conflict with deterministic rules
-- **THEN** it requests a structured assessment through the agent port
-- **AND** without an agent result it records no conflict decision
+- **WHEN** reconciliation receives semantic signals without an optional assessor configured
+- **THEN** it records no conflict decision
 
 ### Requirement: Reconciliation runs without infrastructure not yet available
 
