@@ -61,17 +61,23 @@ egress by destination. Keep the allowed-destination list in
 The Docker storage driver must honor per-container `StorageOpt.size` for the
 configured disk limit. The adapter fails container creation if the host cannot
 apply that limit. The adapter also sets CPU, memory, process, and disk limits
-for each session.
+for each session. The wall-clock limit is 600 seconds. The attempt credential
+lasts 660 seconds, including a 60-second margin for credential startup. The
+gateway revokes that credential as soon as the attempt leaves `Generating`.
 Each `execute` call has a wall-clock timeout. A container-level `sleep` process
-ends the session at the session deadline, set to the configured wall-clock limit
-plus a 15-second cleanup margin.
+ends the session at the session deadline plus a 15-second cleanup margin.
+
+At factory startup, the adapter removes every container on the configured
+Docker host labelled `workbench.sandbox=true`. Do not share that Docker host
+between factory instances. The adapter attaches containers to the configured
+network, but destination filtering requires a host firewall or egress proxy.
 
 Set `WORKBENCH_SANDBOX_MODE=development` or `test` only on a development or
 test worker to permit `WORKBENCH_SANDBOX_RUNTIME=runc`. The adapter emits a
 warning that gVisor isolation is disabled. Production mode accepts only
 `runsc`; the adapter never silently falls back.
 
-The Docker integration test is ignored by default. Set
+The Docker and `runsc` integration test is opt-in and ignored by default. Set
 `WORKBENCH_DOCKER_INTEGRATION=1`, configure the Docker API URL, digest-pinned
 image, network name, and allowed destination list, then run it with
 `cargo test -p workbench-adapters --test docker_sandbox -- --ignored`.
