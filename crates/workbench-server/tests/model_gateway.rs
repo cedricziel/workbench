@@ -103,6 +103,28 @@ async fn gateway_authenticates_generating_attempts_without_logging_secrets() {
     let _guard = tracing::dispatcher::set_default(&dispatch);
     tracing::info!("gateway-test-capture-marker");
 
+    let oversized_marker = "oversized-request-marker";
+    let oversized = router
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/model-gateway/v1/chat/completions")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    "{oversized_marker}{}",
+                    "x".repeat(1_048_576)
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        oversized.status(),
+        axum::http::StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let oversized_response = text(oversized).await;
+    assert!(!oversized_response.contains(oversized_marker));
+
     let wrong = router
         .clone()
         .oneshot(
@@ -190,6 +212,7 @@ async fn gateway_authenticates_generating_attempts_without_logging_secrets() {
     let logs = String::from_utf8(log_output.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("gateway-test-capture-marker"));
     assert!(!logs.contains("private-prompt-marker"));
+    assert!(!logs.contains(oversized_marker));
     assert!(!logs.contains(&token));
     assert!(!logs.contains("wrong-token"));
 }
