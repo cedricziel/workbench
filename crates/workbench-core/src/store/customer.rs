@@ -125,11 +125,12 @@ impl PostgresStore {
                 "customer sheets contain at most 50 distinct decisions".into(),
             ));
         }
-        let ids = sheet
+        let mut ids = sheet
             .decisions
             .iter()
             .map(|d| d.decision_id)
             .collect::<Vec<_>>();
+        ids.sort_unstable();
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let language: Option<String> = sqlx::query_scalar(
             "SELECT language_tag FROM customer_contacts WHERE project_id=$1 AND id=$2 FOR UPDATE",

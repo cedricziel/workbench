@@ -12,10 +12,10 @@ Implement each numbered group as one reviewable PR with fewer than 500 changed l
 
 ## 2. Factory and deterministic adapters (PR 2)
 
-- [ ] 2.1 Add Factory tests for contact language validation, sheet eligibility, snapshot creation, link authorization, answer attribution, and intake profile bounds; verify they fail before implementation.
-- [ ] 2.2 Add the translation port and passthrough adapter; verify output text remains unchanged and is labeled with source language `en` when no model adapter is configured.
-- [ ] 2.3 Add the signed-link service using `WORKBENCH_CUSTOMER_LINK_SECRET`; verify token tampering, expiry, revocation, single-sheet scope, and redaction behavior.
-- [ ] 2.4 Add Factory operations that create and read sheets, revoke links, answer through the shared decision path with explicit no-action, and read intake status; verify no surface selects an adapter.
+- [x] 2.1 Add Factory tests for contact language validation, sheet eligibility, snapshot creation, link authorization, answer attribution, and intake profile bounds; verify they fail before implementation.
+- [x] 2.2 Add the translation port and passthrough adapter; verify output text remains unchanged and is labeled with source language `en` when no model adapter is configured.
+- [x] 2.3 Add the signed-link service using `WORKBENCH_CUSTOMER_LINK_SECRET`; verify token tampering, expiry, revocation, single-sheet scope, and redaction behavior.
+- [x] 2.4 Add Factory operations that create and read sheets, revoke links, answer through the shared decision path with explicit no-action, and read intake status; verify no surface selects an adapter.
 - [ ] 2.5 Add bounded CSV header inspection and Factory filing for `data-gap` decisions; verify invalid UTF-8, malformed CSV, duplicate normalized headers, size, row, and column limits reject without storing file bytes.
 
 ## 3. HTTP public sheet routes and MCP reads (PR 3)

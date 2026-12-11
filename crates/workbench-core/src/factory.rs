@@ -17,8 +17,8 @@ use crate::domain::{
 use crate::event::{Event, PublishedEvent};
 use crate::gateway::HmacAttemptCredentialVerifier;
 use crate::ports::{
-    Agent, BoardStore, Builder, CheckRunner, ConversationStore, Deployer, EventStore, ModelGateway,
-    PullRequests, Reconciler, Repository, SpecWriter, Store,
+    Agent, BoardStore, Builder, CheckRunner, ConversationStore, CustomerTranslator, Deployer,
+    EventStore, ModelGateway, PullRequests, Reconciler, Repository, SpecWriter, Store,
 };
 use crate::public_view::PublicView;
 use crate::runner::{AgentRunner, RunInput};
@@ -162,6 +162,8 @@ fn normalize_decision_discovery_operations(
 /// same path regardless of how the request arrived.
 pub struct Factory {
     store: Arc<dyn Store>,
+    customer_links: Option<crate::customer::CustomerLinkService>,
+    customer_translator: Option<Arc<dyn CustomerTranslator>>,
     board: Arc<dyn BoardStore>,
     conversations: Arc<dyn ConversationStore>,
     repository: Arc<dyn Repository>,
@@ -552,6 +554,8 @@ impl Factory {
     ) -> Self {
         Self {
             store,
+            customer_links: None,
+            customer_translator: None,
             board,
             conversations,
             repository,
@@ -578,6 +582,269 @@ impl Factory {
             run_queue: RunQueue::new(),
             attempt_duration: attempt_duration(&opentelemetry::global::meter("workbench")),
         }
+    }
+
+    /// Configures signed customer links with a secret supplied by application wiring.
+    pub fn with_customer_link_secret(mut self, secret: impl AsRef<[u8]>) -> Result<Self> {
+        self.customer_links = Some(crate::customer::CustomerLinkService::from_secret(secret)?);
+        Ok(self)
+    }
+
+    /// Configures signed customer links from `WORKBENCH_CUSTOMER_LINK_SECRET`.
+    pub fn with_customer_link_secret_from_env(mut self) -> Result<Self> {
+        self.customer_links = Some(crate::customer::CustomerLinkService::from_env()?);
+        Ok(self)
+    }
+
+    /// Installs the translator selected by application wiring.
+    pub fn with_customer_translator(mut self, translator: Arc<dyn CustomerTranslator>) -> Self {
+        self.customer_translator = Some(translator);
+        self
+    }
+
+    /// Creates a project contact after validating and normalizing its language tag.
+    pub async fn create_customer_contact(
+        &self,
+        project_id: ProjectId,
+        label: Option<String>,
+        language_tag: Option<&str>,
+    ) -> Result<crate::store::CustomerContact> {
+        let language_tag = language_tag.unwrap_or("en");
+        validate_customer_language(language_tag)?;
+        let now = crate::domain::now();
+        let contact = crate::store::CustomerContact {
+            id: Uuid::new_v4(),
+            project_id,
+            label,
+            language_tag: language_tag.to_ascii_lowercase(),
+            created_at: now,
+            updated_at: now,
+        };
+        self.store.create_customer_contact(contact.clone()).await?;
+        Ok(contact)
+    }
+
+    /// Creates a snapshot from open customer decisions and returns its one-time link token.
+    pub async fn create_customer_sheet(
+        &self,
+        project_id: ProjectId,
+        contact_id: Uuid,
+        decision_ids: &[Uuid],
+        intake_profile_id: Option<Uuid>,
+    ) -> Result<(
+        crate::store::CustomerSheet,
+        crate::customer::CustomerLinkToken,
+    )> {
+        if decision_ids.is_empty() || decision_ids.len() > 50 {
+            return Err(Error::InvalidRequest(
+                "customer sheets contain 1 to 50 decisions".into(),
+            ));
+        }
+        let contact = self
+            .store
+            .get_customer_contact(project_id, contact_id)
+            .await?
+            .ok_or(Error::ProjectNotFound(project_id))?;
+        let service = self.customer_link_service()?;
+        let now = crate::domain::now();
+        let expires_at = now + chrono::Duration::days(7);
+        let sheet = crate::store::CustomerSheet {
+            id: Uuid::new_v4(),
+            project_id,
+            contact_id,
+            language_tag: contact.language_tag,
+            decisions: decision_ids
+                .iter()
+                .map(|decision_id| crate::store::CustomerSheetDecision {
+                    decision_id: *decision_id,
+                    question: String::new(),
+                    options: Vec::new(),
+                    default_applied: None,
+                })
+                .collect(),
+            intake_profile_id,
+            created_at: now,
+            expires_at,
+        };
+        self.store.create_customer_sheet(sheet.clone()).await?;
+        let token = service.issue(sheet.id, expires_at);
+        self.store
+            .issue_customer_sheet_link(
+                project_id,
+                sheet.id,
+                &crate::customer::CustomerLinkService::digest(token.as_str()),
+                expires_at,
+                now,
+            )
+            .await?;
+        let sheet = self
+            .store
+            .get_customer_sheet(project_id, sheet.id)
+            .await?
+            .ok_or(Error::WorkItemNotFound(sheet.id))?;
+        Ok((sheet, token))
+    }
+
+    /// Resolves a valid link and consumes one request from its rolling-hour limit.
+    pub async fn customer_sheet_for_link(
+        &self,
+        token: &str,
+    ) -> Result<crate::store::CustomerSheet> {
+        let service = self.customer_link_service()?;
+        let (sheet_id, _) = service.verify(token, crate::domain::now())?;
+        match self
+            .store
+            .customer_sheet_for_link(
+                &crate::customer::CustomerLinkService::digest(token),
+                crate::domain::now(),
+            )
+            .await?
+        {
+            crate::store::CustomerSheetLinkLookup::Found(sheet) if sheet.id == sheet_id => {
+                Ok(sheet)
+            }
+            crate::store::CustomerSheetLinkLookup::RateLimited { retry_after } => {
+                Err(Error::RateLimited { retry_after })
+            }
+            crate::store::CustomerSheetLinkLookup::NotFound
+            | crate::store::CustomerSheetLinkLookup::Found(_) => {
+                Err(Error::WorkItemNotFound(Uuid::nil()))
+            }
+        }
+    }
+
+    /// Reads a stored sheet snapshot under its project scope.
+    pub async fn read_customer_sheet(
+        &self,
+        project_id: ProjectId,
+        sheet_id: Uuid,
+    ) -> Result<Option<crate::store::CustomerSheet>> {
+        self.store.get_customer_sheet(project_id, sheet_id).await
+    }
+
+    /// Answers one captured decision after consuming the link's request allowance.
+    pub async fn answer_customer_decision(
+        &self,
+        token: &str,
+        decision_id: Uuid,
+        answer: &str,
+    ) -> Result<crate::store::DecisionAnswerResult> {
+        let sheet = self.customer_sheet_for_link(token).await?;
+        if !sheet
+            .decisions
+            .iter()
+            .any(|decision| decision.decision_id == decision_id)
+        {
+            return Err(Error::WorkItemNotFound(decision_id));
+        }
+        if answer.contains('<') || answer.contains('>') {
+            return Err(Error::InvalidRequest(
+                "customer answers must be plain text".into(),
+            ));
+        }
+        self.store
+            .answer_customer_decision(
+                &crate::customer::CustomerLinkService::digest(token),
+                decision_id,
+                answer,
+            )
+            .await
+    }
+
+    /// Revokes the active link for a sheet in the supplied project.
+    pub async fn revoke_customer_sheet_link(
+        &self,
+        project_id: ProjectId,
+        sheet_id: Uuid,
+    ) -> Result<bool> {
+        self.store
+            .revoke_customer_sheet_link(project_id, sheet_id, crate::domain::now())
+            .await
+    }
+
+    /// Issues a new token and revokes the previous link for the sheet.
+    pub async fn replace_customer_sheet_link(
+        &self,
+        project_id: ProjectId,
+        sheet_id: Uuid,
+    ) -> Result<crate::customer::CustomerLinkToken> {
+        let sheet = self
+            .store
+            .get_customer_sheet(project_id, sheet_id)
+            .await?
+            .ok_or(Error::WorkItemNotFound(sheet_id))?;
+        let service = self.customer_link_service()?;
+        let now = crate::domain::now();
+        let token = service.issue(sheet.id, sheet.expires_at);
+        self.store
+            .issue_customer_sheet_link(
+                project_id,
+                sheet_id,
+                &crate::customer::CustomerLinkService::digest(token.as_str()),
+                sheet.expires_at,
+                now,
+            )
+            .await?;
+        Ok(token)
+    }
+
+    /// Stores normalized required field names after enforcing profile bounds.
+    pub async fn set_customer_intake_profile(
+        &self,
+        project_id: ProjectId,
+        required_fields: Vec<String>,
+    ) -> Result<crate::store::CustomerIntakeProfile> {
+        validate_customer_fields(&required_fields)?;
+        let profile = crate::store::CustomerIntakeProfile {
+            id: Uuid::new_v4(),
+            project_id,
+            required_fields: required_fields
+                .iter()
+                .map(|field| field.trim().to_ascii_lowercase())
+                .collect(),
+            updated_at: crate::domain::now(),
+        };
+        self.store
+            .put_customer_intake_profile(profile.clone())
+            .await?;
+        self.store
+            .get_customer_intake_profile(project_id)
+            .await?
+            .ok_or_else(|| Error::Store("customer intake profile was not stored".into()))
+    }
+
+    /// Reads an intake summary scoped to its project.
+    pub async fn customer_intake_status(
+        &self,
+        project_id: ProjectId,
+        intake_id: Uuid,
+    ) -> Result<Option<crate::store::CustomerIntakeResult>> {
+        self.store
+            .get_customer_intake_summary(project_id, intake_id)
+            .await
+    }
+
+    /// Translates sheet text or returns unchanged source text labeled as English.
+    pub async fn translate_customer_strings(
+        &self,
+        strings: &[String],
+        target_language: &str,
+    ) -> Result<crate::customer::CustomerTranslation> {
+        if let Some(translator) = &self.customer_translator {
+            translator.translate(strings, "en", target_language).await
+        } else {
+            Ok(crate::customer::CustomerTranslation {
+                strings: strings.to_vec(),
+                language_tag: "en".into(),
+                passthrough: true,
+            })
+        }
+    }
+
+    fn customer_link_service(&self) -> Result<&crate::customer::CustomerLinkService> {
+        self.customer_links
+            .as_ref()
+            .ok_or_else(|| Error::Config("WORKBENCH_CUSTOMER_LINK_SECRET is required".into()))
     }
 
     /// Records metrics on `meter` instead of the global meter provider.
@@ -797,6 +1064,63 @@ fn attempt_duration(meter: &Meter) -> Histogram<f64> {
         .with_unit("s")
         .with_description("Duration of attempt runs, from generating to a terminal stage.")
         .build()
+}
+
+fn validate_customer_language(tag: &str) -> Result<()> {
+    let mut parts = tag.split('-');
+    let language = parts.next().unwrap_or_default();
+    if !(2..=8).contains(&language.len())
+        || !language.bytes().all(|byte| byte.is_ascii_alphabetic())
+        || parts.any(|part| {
+            part.is_empty()
+                || part.len() > 8
+                || !part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        || tag.len() > 63
+    {
+        return Err(Error::InvalidRequest("invalid BCP 47 language tag".into()));
+    }
+    Ok(())
+}
+
+fn validate_customer_fields(fields: &[String]) -> Result<()> {
+    let normalized = fields
+        .iter()
+        .map(|field| field.trim().to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    if fields.is_empty()
+        || fields.len() > 100
+        || fields
+            .iter()
+            .any(|field| field.trim().is_empty() || field.trim().len() > 100)
+        || normalized.len() != fields.len()
+    {
+        return Err(Error::InvalidRequest(
+            "required fields must be 1 to 100 unique names".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod customer_validation_tests {
+    use super::{validate_customer_fields, validate_customer_language};
+
+    #[test]
+    fn customer_language_is_validated_and_case_normalized() {
+        assert!(validate_customer_language("en-US").is_ok());
+        assert!(validate_customer_language("").is_err());
+        assert!(validate_customer_language("en--US").is_err());
+        assert!(validate_customer_language(&"a".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn intake_profile_fields_are_bounded_and_unique_after_normalization() {
+        assert!(validate_customer_fields(&["name".into(), "email".into()]).is_ok());
+        assert!(validate_customer_fields(&["name".into(), " NAME ".into()]).is_err());
+        assert!(validate_customer_fields(&["x".repeat(101)]).is_err());
+        assert!(validate_customer_fields(&vec!["field".into(); 101]).is_err());
+    }
 }
 
 /// Slow subscribers are told to resync rather than growing an unbounded queue.
@@ -3585,6 +3909,8 @@ mod tests {
             pull_requests_for_factory.map(|pull_requests| pull_requests as Arc<dyn PullRequests>),
             paths,
         )
+        .with_customer_link_secret([42; 32])
+        .unwrap()
         .with_reconciler(Arc::new(TestReconciler {
             fail: Arc::clone(&reconciler_failure),
         }));
@@ -3653,6 +3979,97 @@ mod tests {
             created_at: crate::domain::now(),
         };
         h.store.file_decision(&decision).await.unwrap().decision
+    }
+
+    #[tokio::test]
+    async fn customer_factory_snapshots_attributes_answers_and_rate_limits_them() {
+        let h = harness().await;
+        let project = h.create_project(Some("Customer sheet")).await.unwrap();
+        let decision = create_open_decision(&h, &project, "customer-question").await;
+        sqlx::query("UPDATE work_items SET audience='customer' WHERE id=$1")
+            .bind(decision.id)
+            .execute(h.store.pool())
+            .await
+            .unwrap();
+        let contact = h
+            .factory
+            .create_customer_contact(project.id, Some("Acme".into()), Some("en-US"))
+            .await
+            .unwrap();
+        assert_eq!(contact.language_tag, "en-us");
+        assert_eq!(
+            h.factory
+                .create_customer_contact(project.id, None, None)
+                .await
+                .unwrap()
+                .language_tag,
+            "en"
+        );
+        let member_decision = create_open_decision(&h, &project, "customer-question").await;
+        assert!(h
+            .factory
+            .create_customer_sheet(project.id, contact.id, &[member_decision.id], None)
+            .await
+            .is_err());
+        let (sheet, token) = h
+            .factory
+            .create_customer_sheet(project.id, contact.id, &[decision.id], None)
+            .await
+            .unwrap();
+        assert_eq!(sheet.decisions[0].question, decision.question);
+        assert_eq!(
+            h.factory
+                .read_customer_sheet(project.id, sheet.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .decisions[0]
+                .question,
+            decision.question
+        );
+        sqlx::query("UPDATE work_items SET question='Changed later' WHERE id=$1")
+            .bind(decision.id)
+            .execute(h.store.pool())
+            .await
+            .unwrap();
+        let answer = h
+            .factory
+            .answer_customer_decision(token.as_str(), decision.id, "yes")
+            .await
+            .unwrap();
+        assert_eq!(
+            answer.event.action,
+            crate::domain::DecisionAnswerAction::None
+        );
+        assert_eq!(
+            answer.event.produced,
+            vec![crate::domain::DecisionProducedReference::NoAction]
+        );
+        assert_eq!(
+            answer.event.actor_context.as_ref().unwrap().contact_id,
+            contact.id
+        );
+        assert_eq!(
+            answer.event.actor_context.as_ref().unwrap().sheet_id,
+            sheet.id
+        );
+        let digest = crate::customer::CustomerLinkService::digest(token.as_str());
+        let requests: i32 = sqlx::query_scalar(
+            "SELECT cardinality(request_times) FROM customer_sheet_links WHERE digest=$1",
+        )
+        .bind(&digest)
+        .fetch_one(h.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(requests, 1);
+        sqlx::query("UPDATE customer_sheet_links SET request_times=array_fill($2::timestamptz, ARRAY[60]) WHERE digest=$1")
+            .bind(&digest).bind(crate::domain::now()).execute(h.store.pool()).await.unwrap();
+        assert!(matches!(
+            h.factory
+                .answer_customer_decision(token.as_str(), decision.id, "again")
+                .await,
+            Err(Error::RateLimited { retry_after }) if (1..=3600).contains(&retry_after)
+        ));
     }
 
     #[tokio::test]

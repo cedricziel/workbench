@@ -37,6 +37,8 @@ pub enum Error {
     WorkspaceNotFound(Uuid),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("rate limited; retry after {retry_after} seconds")]
+    RateLimited { retry_after: u64 },
     #[error("model token budget exhausted")]
     BudgetExhausted,
     #[error("bulk decision request failed")]

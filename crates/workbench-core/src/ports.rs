@@ -23,6 +23,17 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+#[async_trait]
+/// Translates customer-facing strings and reports the language actually returned.
+pub trait CustomerTranslator: Send + Sync {
+    async fn translate(
+        &self,
+        strings: &[String],
+        source_language: &str,
+        target_language: &str,
+    ) -> Result<crate::customer::CustomerTranslation>;
+}
+
 /// Compares specification facts with implementation facts.
 #[async_trait]
 pub trait Reconciler: Send + Sync {
