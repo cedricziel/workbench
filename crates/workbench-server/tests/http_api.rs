@@ -2118,7 +2118,10 @@ async fn decision_http_routes_enforce_scope_and_report_seen_versions() {
     );
     assert_eq!(decision["affected_work_items"][0]["title"], "Regular work");
     assert_eq!(decision["answer_state"], "answered");
-    assert_eq!(history["events"][0]["resulting_work_item_ids"], json!([]));
+    assert_eq!(
+        history["events"][0]["produced"],
+        json!([{ "type": "no_action" }])
+    );
     let answered = json(call(&router, Method::GET, &inbox_path, None).await).await;
     assert_eq!(
         answered["answered_since_last_look"][0]["id"],

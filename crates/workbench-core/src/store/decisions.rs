@@ -1,5 +1,8 @@
 use super::{db_err, PostgresStore};
-use crate::domain::{DecisionAnswerEvent, DecisionOption};
+use crate::domain::{
+    DecisionAnswerAction, DecisionAnswerCommand, DecisionAnswerEvent, DecisionOption,
+    DecisionProducedReference, DiscoveryEntityKind,
+};
 use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -164,8 +167,7 @@ struct NewAnswerEvent<'a> {
     project_id: Uuid,
     decision_id: Uuid,
     subject: &'a str,
-    answer: &'a str,
-    resulting_work_item_ids: &'a [Uuid],
+    command: &'a DecisionAnswerCommand,
 }
 
 impl PostgresStore {
@@ -635,10 +637,10 @@ impl PostgresStore {
         org_id: Uuid,
         subject: &str,
         decision_id: Uuid,
-        answer: &str,
-        resulting_work_item_ids: &[Uuid],
+        command: &DecisionAnswerCommand,
         _at: DateTime<Utc>,
     ) -> Result<DecisionAnswerResult> {
+        let answer = command.answer.as_str();
         if answer.trim().is_empty() || answer.len() > MAX_DECISION_ANSWER_LENGTH {
             return Err(Error::InvalidRequest(format!(
                 "answer must contain between 1 and {MAX_DECISION_ANSWER_LENGTH} bytes"
@@ -695,10 +697,43 @@ impl PostgresStore {
                 ));
             }
         } else {
+            if state == "answered" {
+                let existing = sqlx::query(
+                    "SELECT id, org_id, project_id, decision_id, subject, answer,
+                            action, normalized_input, produced, created_at
+                     FROM decision_answer_events WHERE decision_id=$1 AND subject=$2
+                     ORDER BY seq LIMIT 1",
+                )
+                .bind(decision_id)
+                .bind(subject)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+                if let Some(existing) = existing {
+                    let event = map_event(&existing)?;
+                    if event.answer == command.answer
+                        && event.action == command.action
+                        && event.normalized_input == command.normalized_input
+                        && event.produced == command.produced
+                    {
+                        tx.commit().await.map_err(db_err)?;
+                        return Ok(DecisionAnswerResult {
+                            event,
+                            project_id,
+                            attempt: None,
+                        });
+                    }
+                }
+                return Err(Error::Conflict("decision is already answered".into()));
+            }
             ensure_answerable(&state, &audience)?;
         }
-        validate_resulting_work_items(&mut tx, project_id, decision_id, resulting_work_item_ids)
-            .await?;
+        if gate.is_some() && command.action != DecisionAnswerAction::None {
+            return Err(Error::InvalidRequest(
+                "workflow gate answers cannot propagate outputs".into(),
+            ));
+        }
+        validate_produced_references(&mut tx, project_id, decision_id, &command.produced).await?;
         let event = append_answer(
             &mut tx,
             NewAnswerEvent {
@@ -706,8 +741,7 @@ impl PostgresStore {
                 project_id,
                 decision_id,
                 subject,
-                answer,
-                resulting_work_item_ids,
+                command,
             },
         )
         .await?;
@@ -910,8 +944,7 @@ impl PostgresStore {
                         project_id,
                         decision_id: *id,
                         subject,
-                        answer,
-                        resulting_work_item_ids: &[],
+                        command: &DecisionAnswerCommand::no_action(answer),
                     },
                 )
                 .await?,
@@ -1020,7 +1053,8 @@ impl PostgresStore {
             updated_at: decision_row.try_get("updated_at").map_err(db_err)?,
         };
         let rows = sqlx::query(
-            "SELECT id, org_id, project_id, decision_id, subject, answer, resulting_work_item_ids, created_at
+            "SELECT id, org_id, project_id, decision_id, subject, answer,
+                    action, normalized_input, produced, created_at
              FROM decision_answer_events WHERE org_id=$1 AND decision_id=$2 ORDER BY seq",
         )
         .bind(org_id)
@@ -1171,23 +1205,64 @@ async fn validate_work_item_refs(
     Ok(())
 }
 
-async fn validate_resulting_work_items(
+async fn validate_produced_references(
     tx: &mut Transaction<'_, Postgres>,
     project_id: Uuid,
     decision_id: Uuid,
-    item_ids: &[Uuid],
+    references: &[DecisionProducedReference],
 ) -> Result<()> {
-    if item_ids.len() > MAX_RESULTING_WORK_ITEMS {
+    if references.len() > MAX_RESULTING_WORK_ITEMS {
         return Err(Error::InvalidRequest(format!(
-            "resulting_work_item_ids supports at most {MAX_RESULTING_WORK_ITEMS} ids"
+            "produced references support at most {MAX_RESULTING_WORK_ITEMS} items"
         )));
     }
-    if item_ids.contains(&decision_id) {
+    if references
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        != references.len()
+    {
+        return Err(Error::InvalidRequest(
+            "produced references must be unique".into(),
+        ));
+    }
+    let board_item_ids = references
+        .iter()
+        .filter_map(|reference| match reference {
+            DecisionProducedReference::BoardItem { id } => Some(*id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if board_item_ids.contains(&decision_id) {
         return Err(Error::InvalidRequest(
             "a decision cannot reference itself as resulting work".into(),
         ));
     }
-    validate_work_item_refs(tx, project_id, item_ids).await
+    validate_work_item_refs(tx, project_id, &board_item_ids).await?;
+    for reference in references {
+        let valid = if let DecisionProducedReference::DiscoveryEntity { kind, id } = reference {
+            let query = match kind {
+                DiscoveryEntityKind::Persona => "SELECT EXISTS(SELECT 1 FROM personas pe JOIN projects p ON p.org_id=pe.org_id WHERE p.id=$1 AND pe.id=$2)",
+                DiscoveryEntityKind::Story => "SELECT EXISTS(SELECT 1 FROM user_stories WHERE project_id=$1 AND id=$2)",
+                DiscoveryEntityKind::Job => "SELECT EXISTS(SELECT 1 FROM jobs WHERE project_id=$1 AND id=$2)",
+            };
+            sqlx::query_scalar::<_, bool>(query)
+                .bind(project_id)
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(db_err)?
+        } else {
+            true
+        };
+        if !valid {
+            return Err(Error::InvalidRequest(
+                "produced references must belong to the decision project".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn append_answer(
@@ -1196,17 +1271,21 @@ async fn append_answer(
 ) -> Result<DecisionAnswerEvent> {
     let row = sqlx::query(
         "INSERT INTO decision_answer_events
-         (id, org_id, project_id, decision_id, subject, answer, resulting_work_item_ids, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now())
-         RETURNING id, org_id, project_id, decision_id, subject, answer, resulting_work_item_ids, created_at",
+         (id, org_id, project_id, decision_id, subject, answer, action,
+          normalized_input, produced, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+         RETURNING id, org_id, project_id, decision_id, subject, answer,
+                   action, normalized_input, produced, created_at",
     )
     .bind(Uuid::new_v4())
     .bind(event.org_id)
     .bind(event.project_id)
     .bind(event.decision_id)
     .bind(event.subject)
-    .bind(event.answer)
-    .bind(event.resulting_work_item_ids)
+    .bind(&event.command.answer)
+    .bind(Json(event.command.action))
+    .bind(Json(event.command.normalized_input.clone()))
+    .bind(Json(event.command.produced.clone()))
     .fetch_one(&mut **tx)
     .await
     .map_err(super::constraint_err)?;
@@ -1247,6 +1326,10 @@ fn map_decision(row: &sqlx::postgres::PgRow) -> Result<StoredDecision> {
 }
 
 fn map_event(row: &sqlx::postgres::PgRow) -> Result<DecisionAnswerEvent> {
+    let action: Json<DecisionAnswerAction> = row.try_get("action").map_err(db_err)?;
+    let produced: Json<Vec<DecisionProducedReference>> = row.try_get("produced").map_err(db_err)?;
+    let normalized_input: Json<serde_json::Value> =
+        row.try_get("normalized_input").map_err(db_err)?;
     Ok(DecisionAnswerEvent {
         id: row.try_get("id").map_err(db_err)?,
         org_id: row.try_get("org_id").map_err(db_err)?,
@@ -1254,7 +1337,9 @@ fn map_event(row: &sqlx::postgres::PgRow) -> Result<DecisionAnswerEvent> {
         decision_id: row.try_get("decision_id").map_err(db_err)?,
         subject: row.try_get("subject").map_err(db_err)?,
         answer: row.try_get("answer").map_err(db_err)?,
-        resulting_work_item_ids: row.try_get("resulting_work_item_ids").map_err(db_err)?,
+        action: action.0,
+        normalized_input: normalized_input.0,
+        produced: produced.0,
         created_at: row.try_get("created_at").map_err(db_err)?,
     })
 }
@@ -1401,6 +1486,21 @@ mod tests {
         }
     }
 
+    async fn create_work_output(store: &PostgresStore, project_id: Uuid, stage_id: Uuid) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO work_items (id, project_id, board_stage_id, title, position, created_at, updated_at)
+             VALUES ($1, $2, $3, 'Output', 0, now(), now())",
+        )
+        .bind(id)
+        .bind(project_id)
+        .bind(stage_id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        id
+    }
+
     fn gate_draft(fixture: &Fixture) -> DecisionDraft {
         let question = "Proceed with generation?";
         DecisionDraft {
@@ -1497,8 +1597,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 decision.id,
-                "approved",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("approved"),
                 Utc::now(),
             )
             .await;
@@ -1512,18 +1611,21 @@ mod tests {
         assert_eq!(waiting.stage, crate::domain::Stage::AwaitingSpec);
         assert_eq!(waiting.gate_decision_id, Some(decision.id));
 
-        fixture
+        let answered = fixture
             .store
             .answer_decision(
                 fixture.org,
                 &fixture.subject,
                 decision.id,
-                "proceed",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("proceed"),
                 Utc::now(),
             )
             .await
             .unwrap();
+        assert_eq!(
+            answered.event.produced,
+            vec![crate::domain::DecisionProducedReference::NoAction]
+        );
         let resumed = fixture
             .store
             .get_attempt(fixture.attempt)
@@ -1544,8 +1646,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 decision.id,
-                "stop",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("stop"),
                 Utc::now(),
             )
             .await;
@@ -1595,8 +1696,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 decision.decision.id,
-                "proceed",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("proceed"),
                 Utc::now(),
             )
             .await
@@ -1707,8 +1807,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 decision.id,
-                "stop",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("stop"),
                 Utc::now(),
             )
             .await
@@ -1757,8 +1856,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 decision.id,
-                "proceed",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("proceed"),
                 Utc::now(),
             )
             .await;
@@ -1776,8 +1874,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 decision.id,
-                "proceed",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("proceed"),
                 Utc::now(),
             )
             .await
@@ -1819,8 +1916,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 decision.id,
-                "proceed",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("proceed"),
                 Utc::now(),
             )
             .await
@@ -1903,8 +1999,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 first.decision.id,
-                "Label A",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("Label A"),
                 Utc::now(),
             )
             .await
@@ -1931,7 +2026,10 @@ mod tests {
         );
         assert_eq!(history.events.len(), 1);
         assert_eq!(history.events[0].subject, fixture.subject);
-        assert!(history.events[0].resulting_work_item_ids.is_empty());
+        assert_eq!(
+            history.events[0].produced,
+            vec![crate::domain::DecisionProducedReference::NoAction]
+        );
     }
 
     #[tokio::test]
@@ -2072,8 +2170,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 filed.decision.id,
-                "Choose A",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("Choose A"),
                 Utc::now(),
             )
             .await
@@ -2159,8 +2256,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 first.decision.id,
-                "Label A",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("Label A"),
                 Utc::now(),
             )
             .await
@@ -2319,7 +2415,13 @@ mod tests {
         for id in [end_customer.decision.id, operator.decision.id] {
             let error = fixture
                 .store
-                .answer_decision(fixture.org, &fixture.subject, id, "answer", &[], Utc::now())
+                .answer_decision(
+                    fixture.org,
+                    &fixture.subject,
+                    id,
+                    &crate::domain::DecisionAnswerCommand::no_action("answer"),
+                    Utc::now(),
+                )
                 .await
                 .unwrap_err();
             assert!(matches!(error, Error::Conflict(_)), "{error:?}");
@@ -2330,8 +2432,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 member.decision.id,
-                "  \n",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("  \n"),
                 Utc::now(),
             )
             .await
@@ -2343,8 +2444,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 member.decision.id,
-                "accepted",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("accepted"),
                 Utc::now(),
             )
             .await
@@ -2355,13 +2455,109 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 member.decision.id,
-                "again",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("again"),
                 Utc::now(),
             )
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn propagation_records_typed_outputs_and_returns_the_same_event_on_retry() {
+        let fixture = fixture().await;
+        let filed = fixture
+            .store
+            .file_decision(&draft(&fixture, "scenario:propagation-retry"))
+            .await
+            .unwrap();
+        let work_id = create_work_output(&fixture.store, fixture.project, fixture.stage).await;
+        let command = crate::domain::DecisionAnswerCommand {
+            answer: "apply the correction".into(),
+            action: crate::domain::DecisionAnswerAction::CodeFix,
+            normalized_input: serde_json::json!({"instruction":"apply the correction"}),
+            produced: vec![crate::domain::DecisionProducedReference::BoardItem { id: work_id }],
+        };
+
+        let first = fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                filed.decision.id,
+                &command,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let retried = fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                filed.decision.id,
+                &command,
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(first.event.id, retried.event.id);
+        assert_eq!(
+            first.event.action,
+            crate::domain::DecisionAnswerAction::CodeFix
+        );
+        assert_eq!(first.event.produced, command.produced);
+        let history = fixture
+            .store
+            .decision_history(fixture.org, &fixture.subject, filed.decision.id)
+            .await
+            .unwrap();
+        assert_eq!(history.events, vec![first.event]);
+    }
+
+    #[tokio::test]
+    async fn answer_write_failure_rolls_back_event_and_decision_state() {
+        let fixture = fixture().await;
+        let filed = fixture
+            .store
+            .file_decision(&draft(&fixture, "scenario:answer-write-failure"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE FUNCTION fail_answer_state_update() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'injected answer write failure'; END $$",
+        )
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_answer_state_update BEFORE UPDATE ON work_items
+             FOR EACH ROW EXECUTE FUNCTION fail_answer_state_update()",
+        )
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+        let command = crate::domain::DecisionAnswerCommand::no_action("answer");
+
+        assert!(fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                filed.decision.id,
+                &command,
+                Utc::now()
+            )
+            .await
+            .is_err());
+        let history = fixture
+            .store
+            .decision_history(fixture.org, &fixture.subject, filed.decision.id)
+            .await
+            .unwrap();
+        assert_eq!(history.decision.answer_state, "open");
+        assert!(history.events.is_empty());
     }
 
     #[tokio::test]
@@ -2387,14 +2583,17 @@ mod tests {
                     .collect(),
             ),
         ] {
+            let command = crate::domain::DecisionAnswerCommand::from_board_items(
+                answer,
+                &resulting_work_item_ids,
+            );
             let error = fixture
                 .store
                 .answer_decision(
                     fixture.org,
                     &fixture.subject,
                     filed.decision.id,
-                    &answer,
-                    &resulting_work_item_ids,
+                    &command,
                     Utc::now(),
                 )
                 .await
@@ -2468,8 +2667,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 answered.decision.id,
-                "done",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("done"),
                 Utc::now(),
             )
             .await
@@ -2521,8 +2719,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 filed.decision.id,
-                "answered",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("answered"),
                 Utc::now(),
             )
             .await
@@ -2549,8 +2746,7 @@ mod tests {
                 fixture.org,
                 &fixture.subject,
                 filed.decision.id,
-                "answer",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("answer"),
                 Utc::now(),
             )
             .await
@@ -2594,8 +2790,7 @@ mod tests {
                 fixture.foreign_org,
                 "member-2",
                 valid.decision.id,
-                "Label A",
-                &[],
+                &crate::domain::DecisionAnswerCommand::no_action("Label A"),
                 Utc::now(),
             )
             .await
@@ -2635,6 +2830,34 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, Error::InvalidRequest(_)), "{error:?}");
+
+        let command = crate::domain::DecisionAnswerCommand {
+            answer: "apply".into(),
+            action: crate::domain::DecisionAnswerAction::CodeFix,
+            normalized_input: serde_json::Value::Null,
+            produced: vec![crate::domain::DecisionProducedReference::BoardItem {
+                id: foreign_work,
+            }],
+        };
+        let error = fixture
+            .store
+            .answer_decision(
+                fixture.org,
+                &fixture.subject,
+                valid.decision.id,
+                &command,
+                Utc::now(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidRequest(_)), "{error:?}");
+        let history = fixture
+            .store
+            .decision_history(fixture.org, &fixture.subject, valid.decision.id)
+            .await
+            .unwrap();
+        assert_eq!(history.decision.answer_state, "open");
+        assert!(history.events.is_empty());
     }
 
     #[tokio::test]

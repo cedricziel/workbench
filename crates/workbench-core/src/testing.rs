@@ -772,8 +772,7 @@ impl Store for NoWakeupStore {
                     project.org_id,
                     "owner",
                     opened.decision.id,
-                    answer,
-                    &[],
+                    &crate::domain::DecisionAnswerCommand::no_action(answer),
                     crate::domain::now(),
                 )
                 .await?;
@@ -793,19 +792,11 @@ impl Store for NoWakeupStore {
         org_id: uuid::Uuid,
         subject: &str,
         decision_id: uuid::Uuid,
-        answer: &str,
-        resulting_work_item_ids: &[uuid::Uuid],
+        command: &crate::domain::DecisionAnswerCommand,
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::store::DecisionAnswerResult> {
         self.inner
-            .answer_decision(
-                org_id,
-                subject,
-                decision_id,
-                answer,
-                resulting_work_item_ids,
-                at,
-            )
+            .answer_decision(org_id, subject, decision_id, command, at)
             .await
     }
     async fn answer_decisions(
@@ -1122,19 +1113,11 @@ impl Store for InsertFailingStore {
         org_id: uuid::Uuid,
         subject: &str,
         decision_id: uuid::Uuid,
-        answer: &str,
-        resulting_work_item_ids: &[uuid::Uuid],
+        command: &crate::domain::DecisionAnswerCommand,
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::store::DecisionAnswerResult> {
         self.inner
-            .answer_decision(
-                org_id,
-                subject,
-                decision_id,
-                answer,
-                resulting_work_item_ids,
-                at,
-            )
+            .answer_decision(org_id, subject, decision_id, command, at)
             .await
     }
     async fn answer_decisions(

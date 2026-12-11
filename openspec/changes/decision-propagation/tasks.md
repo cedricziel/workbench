@@ -4,10 +4,10 @@ Each group is one reviewable PR and must stay below 500 changed lines. Land each
 
 ## 1. Propagation domain and persistence (PR 1)
 
-- [ ] 1.1 Add failing domain and store tests for typed produced references, explicit no-action output, single-answer locking, and repeated propagation; verify each fails before implementation.
-- [ ] 1.2 Add answer action and produced-reference types plus the fresh-schema batch and version bump; verify schema marker reruns and fresh database initialization.
-- [ ] 1.3 Add one atomic Store command for answer, output records, and event result; verify injected write failures leave the decision open with no event or partial output.
-- [ ] 1.4 Add store tests for idempotent retry, project-scoped outputs, append-only events, and direction no-action; verify the persisted history returns identical produced references.
+- [x] 1.1 Add failing domain and store tests for typed produced references, explicit no-action output, single-answer locking, and repeated propagation; verify each fails before implementation.
+- [x] 1.2 Add answer action and produced-reference types plus the fresh-schema batch and version bump; verify schema marker reruns and fresh database initialization.
+- [x] 1.3 Add one atomic Store command for answer, output records, and event result; verify injected write failures leave the decision open with no event or partial output.
+- [x] 1.4 Add store tests for idempotent retry, project-scoped outputs, append-only events, and direction no-action; verify the persisted history returns identical produced references.
 
 ## 2. Factory answer classification and board outputs (PR 2)
 

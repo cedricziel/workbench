@@ -39,7 +39,7 @@ const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 
 /// Bump whenever `SCHEMA` changes. A database whose `workbench_schema` table
 /// lacks this version re-runs the batch; one that has it runs no DDL at all.
-const SCHEMA_VERSION: i32 = 12;
+const SCHEMA_VERSION: i32 = 13;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -329,11 +329,18 @@ CREATE TABLE IF NOT EXISTS decision_answer_events (
   decision_id uuid NOT NULL,
   subject     text NOT NULL,
   answer      text NOT NULL CHECK (length(btrim(answer)) > 0),
-  resulting_work_item_ids uuid[] NOT NULL DEFAULT '{}',
+  action      jsonb NOT NULL CHECK (jsonb_typeof(action) = 'string' AND action #>> '{}' IN ('spec_change', 'code_fix', 'discovery_batch', 'none')),
+  normalized_input jsonb NOT NULL,
+  produced    jsonb NOT NULL CHECK (jsonb_typeof(produced) = 'array'),
   created_at  timestamptz NOT NULL,
   FOREIGN KEY (org_id, project_id) REFERENCES projects(org_id, id),
   FOREIGN KEY (project_id, decision_id) REFERENCES work_items(project_id, id)
 );
+
+ALTER TABLE decision_answer_events
+  ADD COLUMN IF NOT EXISTS action jsonb NOT NULL DEFAULT '"none"'::jsonb,
+  ADD COLUMN IF NOT EXISTS normalized_input jsonb NOT NULL DEFAULT 'null'::jsonb,
+  ADD COLUMN IF NOT EXISTS produced jsonb NOT NULL DEFAULT '[{"type":"no_action"}]'::jsonb;
 
 DROP TABLE IF EXISTS decision_inbox_cursors;
 
@@ -1676,20 +1683,10 @@ impl Store for PostgresStore {
         org_id: Uuid,
         subject: &str,
         decision_id: Uuid,
-        answer: &str,
-        resulting_work_item_ids: &[Uuid],
+        command: &crate::domain::DecisionAnswerCommand,
         at: DateTime<Utc>,
     ) -> Result<decisions::DecisionAnswerResult> {
-        PostgresStore::answer_decision(
-            self,
-            org_id,
-            subject,
-            decision_id,
-            answer,
-            resulting_work_item_ids,
-            at,
-        )
-        .await
+        PostgresStore::answer_decision(self, org_id, subject, decision_id, command, at).await
     }
 
     async fn answer_decisions(

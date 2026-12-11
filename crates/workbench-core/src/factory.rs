@@ -308,16 +308,11 @@ impl Factory {
         answer: &str,
         resulting_work_item_ids: &[Uuid],
     ) -> Result<crate::store::DecisionAnswerResult> {
+        let command =
+            crate::domain::DecisionAnswerCommand::from_board_items(answer, resulting_work_item_ids);
         let result = self
             .store
-            .answer_decision(
-                org_id,
-                subject,
-                decision_id,
-                answer,
-                resulting_work_item_ids,
-                crate::domain::now(),
-            )
+            .answer_decision(org_id, subject, decision_id, &command, crate::domain::now())
             .await?;
         if let Some(attempt) = result.attempt.clone() {
             self.publish(Event::AttemptUpdated(attempt));

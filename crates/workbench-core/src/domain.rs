@@ -923,7 +923,7 @@ pub struct GenerationRequest {
 }
 
 /// Pipeline position of an attempt. `Failed` is terminal; so is `Deployed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Stage {
     Queued,
@@ -1270,6 +1270,63 @@ pub struct DecisionAnswer {
     pub answered_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionAnswerAction {
+    SpecChange,
+    CodeFix,
+    DiscoveryBatch,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DecisionProducedReference {
+    BoardItem { id: WorkItemId },
+    DiscoveryEntity { kind: DiscoveryEntityKind, id: Uuid },
+    NoAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryEntityKind {
+    Persona,
+    Story,
+    Job,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionAnswerCommand {
+    pub answer: String,
+    pub action: DecisionAnswerAction,
+    pub normalized_input: serde_json::Value,
+    pub produced: Vec<DecisionProducedReference>,
+}
+
+impl DecisionAnswerCommand {
+    pub fn from_board_items(answer: impl Into<String>, ids: &[WorkItemId]) -> Self {
+        let produced = if ids.is_empty() {
+            vec![DecisionProducedReference::NoAction]
+        } else {
+            ids.iter()
+                .copied()
+                .map(|id| DecisionProducedReference::BoardItem { id })
+                .collect()
+        };
+        Self {
+            answer: answer.into(),
+            action: DecisionAnswerAction::None,
+            normalized_input: serde_json::Value::Null,
+            produced,
+        }
+    }
+
+    pub fn no_action(answer: impl Into<String>) -> Self {
+        Self::from_board_items(answer, &[])
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionAnswerEvent {
@@ -1279,7 +1336,9 @@ pub struct DecisionAnswerEvent {
     pub decision_id: WorkItemId,
     pub subject: String,
     pub answer: String,
-    pub resulting_work_item_ids: Vec<WorkItemId>,
+    pub action: DecisionAnswerAction,
+    pub normalized_input: serde_json::Value,
+    pub produced: Vec<DecisionProducedReference>,
     pub created_at: DateTime<Utc>,
 }
 

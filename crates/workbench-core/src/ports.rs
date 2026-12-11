@@ -435,8 +435,7 @@ pub trait Store: Send + Sync {
         org_id: Uuid,
         subject: &str,
         decision_id: Uuid,
-        answer: &str,
-        resulting_work_item_ids: &[Uuid],
+        command: &crate::domain::DecisionAnswerCommand,
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::store::DecisionAnswerResult>;
     async fn answer_decisions(
