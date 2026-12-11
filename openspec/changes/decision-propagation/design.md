@@ -73,6 +73,7 @@ Add no `direction` handling to propagation and no attempt state changes. Verify 
 ## Migration Plan
 
 Use one schema batch and bump the schema marker. The fresh-database path is authoritative; do not backfill old answer rows or read legacy event shapes. Deploy the application with the new schema as one release. Rollback uses the prior image and a database snapshot.
+Legacy answer events with NULL propagation fields are unsupported; use a fresh database rather than backfilling them.
 
 ## Open Questions
 
