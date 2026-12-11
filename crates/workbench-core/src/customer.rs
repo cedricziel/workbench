@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct CustomerLinkToken(String);
 
 impl CustomerLinkToken {
@@ -42,12 +42,6 @@ impl CustomerLinkService {
         Ok(Self {
             secret: secret.to_vec(),
         })
-    }
-
-    pub fn from_env() -> Result<Self> {
-        let secret = std::env::var("WORKBENCH_CUSTOMER_LINK_SECRET")
-            .map_err(|_| Error::Config("WORKBENCH_CUSTOMER_LINK_SECRET is required".into()))?;
-        Self::from_secret(secret)
     }
 
     /// Creates a URL-safe bearer token scoped to one sheet and its expiry.

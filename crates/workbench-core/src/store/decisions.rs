@@ -583,11 +583,6 @@ impl PostgresStore {
             ));
         }
         let answer = command.answer.as_str();
-        if answer.trim().is_empty() || answer.len() > MAX_DECISION_ANSWER_LENGTH {
-            return Err(Error::InvalidRequest(format!(
-                "answer must contain between 1 and {MAX_DECISION_ANSWER_LENGTH} bytes"
-            )));
-        }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query(
             "SELECT wi.project_id, wi.answer_state, wi.audience, wi.decision_kind,
@@ -606,6 +601,12 @@ impl PostgresStore {
         .await
         .map_err(db_err)?
         .ok_or(Error::WorkItemNotFound(decision_id))?;
+        if answer.trim().is_empty() || answer.len() > MAX_DECISION_ANSWER_LENGTH {
+            tx.commit().await.map_err(db_err)?;
+            return Err(Error::InvalidRequest(format!(
+                "answer must contain between 1 and {MAX_DECISION_ANSWER_LENGTH} bytes"
+            )));
+        }
         let project_id: Uuid = row.try_get("project_id").map_err(db_err)?;
         let state: String = row.try_get("answer_state").map_err(db_err)?;
         let audience: String = row.try_get("audience").map_err(db_err)?;
@@ -821,43 +822,93 @@ impl PostgresStore {
             discovery_operations: Vec::new(),
             actor_context: None,
         };
-        if answer.trim().is_empty() || answer.len() > MAX_DECISION_ANSWER_LENGTH {
-            return Err(Error::InvalidRequest(format!(
-                "answer must contain between 1 and {MAX_DECISION_ANSWER_LENGTH} bytes"
-            )));
-        }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let row = sqlx::query(
-            "SELECT s.project_id, s.id AS sheet_id, s.contact_id, p.org_id,
-                    wi.answer_state, wi.audience, wi.previous_decision_id
+        let link = sqlx::query(
+            "SELECT s.project_id, s.id AS sheet_id, s.contact_id, p.org_id
              FROM customer_sheet_links l
              JOIN customer_sheets s ON s.id=l.sheet_id
              JOIN projects p ON p.id=s.project_id
              JOIN orgs o ON o.id=p.org_id
-             JOIN work_items wi ON wi.project_id=s.project_id AND wi.id=$2
              WHERE l.digest=$1 AND l.revoked_at IS NULL AND l.expires_at>now()
                AND s.expires_at>now() AND p.deleted_at IS NULL AND o.deleted_at IS NULL
-               AND wi.kind='decision'
-               AND EXISTS (SELECT 1 FROM jsonb_array_elements(s.decisions) d
-                           WHERE d->>'decision_id'=$2::text)
-             FOR UPDATE OF l, wi",
+             FOR UPDATE OF l",
         )
         .bind(digest)
-        .bind(decision_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(db_err)?
-        .ok_or(Error::WorkItemNotFound(decision_id))?;
-        let project_id: Uuid = row.try_get("project_id").map_err(db_err)?;
-        let org_id: Uuid = row.try_get("org_id").map_err(db_err)?;
-        let sheet_id: Uuid = row.try_get("sheet_id").map_err(db_err)?;
-        let contact_id: Uuid = row.try_get("contact_id").map_err(db_err)?;
+        .map_err(db_err)?;
+        let Some(link) = link else {
+            return Err(Error::WorkItemNotFound(decision_id));
+        };
+        let now = chrono::Utc::now();
+        let recent = sqlx::query(
+            "SELECT COUNT(*)::bigint AS count, MIN(requested_at) AS oldest
+             FROM customer_sheet_links l,
+                  LATERAL unnest(l.request_times) AS recent(requested_at)
+             WHERE l.digest=$1 AND recent.requested_at > $2 - interval '1 hour'",
+        )
+        .bind(digest)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let recent_count: i64 = recent.try_get("count").map_err(db_err)?;
+        if recent_count >= 60 {
+            let oldest: DateTime<Utc> = recent.try_get("oldest").map_err(db_err)?;
+            let retry_after = (oldest + chrono::Duration::hours(1) - now)
+                .num_seconds()
+                .max(1) as u64;
+            return Err(Error::RateLimited { retry_after });
+        }
+        sqlx::query(
+            "UPDATE customer_sheet_links l
+             SET request_times=array_append(
+                 ARRAY(SELECT recent.requested_at FROM unnest(l.request_times) AS recent(requested_at)
+                       WHERE recent.requested_at > $2 - interval '1 hour'), $2)
+             WHERE l.digest=$1",
+        )
+        .bind(digest)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if answer.trim().is_empty() || answer.len() > MAX_DECISION_ANSWER_LENGTH {
+            tx.commit().await.map_err(db_err)?;
+            return Err(Error::InvalidRequest(format!(
+                "answer must contain between 1 and {MAX_DECISION_ANSWER_LENGTH} bytes"
+            )));
+        }
+        let project_id: Uuid = link.try_get("project_id").map_err(db_err)?;
+        let org_id: Uuid = link.try_get("org_id").map_err(db_err)?;
+        let sheet_id: Uuid = link.try_get("sheet_id").map_err(db_err)?;
+        let contact_id: Uuid = link.try_get("contact_id").map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT wi.answer_state, wi.audience, wi.previous_decision_id
+             FROM work_items wi
+             WHERE wi.project_id=$1 AND wi.id=$2 AND wi.kind='decision'
+               AND EXISTS (SELECT 1 FROM customer_sheets s,
+                           LATERAL jsonb_array_elements(s.decisions) d
+                           WHERE s.id=$3 AND d->>'decision_id'=$2::text)
+             FOR UPDATE OF wi",
+        )
+        .bind(project_id)
+        .bind(decision_id)
+        .bind(sheet_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            tx.commit().await.map_err(db_err)?;
+            return Err(Error::WorkItemNotFound(decision_id));
+        };
         let state: String = row.try_get("answer_state").map_err(db_err)?;
         let audience: String = row.try_get("audience").map_err(db_err)?;
         if state != "open" {
+            tx.commit().await.map_err(db_err)?;
             return Err(Error::Conflict("decision is already answered".into()));
         }
         if audience != "customer" {
+            tx.commit().await.map_err(db_err)?;
             return Err(Error::Forbidden(
                 "customer sheet cannot answer this decision".into(),
             ));

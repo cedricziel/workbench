@@ -3259,6 +3259,9 @@ impl From<Error> for ApiError {
     fn from(err: Error) -> Self {
         match err {
             Error::ProjectNotFound(id) => ApiError::NotFound(format!("project not found: {id}")),
+            Error::CustomerContactNotFound(id) => {
+                ApiError::NotFound(format!("customer contact not found: {id}"))
+            }
             Error::AttemptNotFound(id) => ApiError::NotFound(format!("attempt not found: {id}")),
             Error::BoardStageNotFound(id) => {
                 ApiError::NotFound(format!("board stage not found: {id}"))

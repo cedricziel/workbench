@@ -55,6 +55,7 @@ async fn a_failed_clone_persists_a_self_authored_error_and_log() {
         Arc::new(FakeCheckRunner),
         None,
         paths,
+        Arc::new(workbench_adapters::PassthroughCustomerTranslator),
     ));
 
     let org = store
@@ -273,6 +274,7 @@ async fn a_model_transport_failure_persists_no_address_in_run_error_or_log() {
             Arc::new(FakeCheckRunner),
             None,
             paths,
+            Arc::new(workbench_adapters::PassthroughCustomerTranslator),
         )
         .with_events(event_store, Some(runner)),
     );

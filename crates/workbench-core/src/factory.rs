@@ -163,7 +163,7 @@ fn normalize_decision_discovery_operations(
 pub struct Factory {
     store: Arc<dyn Store>,
     customer_links: Option<crate::customer::CustomerLinkService>,
-    customer_translator: Option<Arc<dyn CustomerTranslator>>,
+    customer_translator: Arc<dyn CustomerTranslator>,
     board: Arc<dyn BoardStore>,
     conversations: Arc<dyn ConversationStore>,
     repository: Arc<dyn Repository>,
@@ -551,11 +551,12 @@ impl Factory {
         checker: Arc<dyn CheckRunner>,
         pull_requests: Option<Arc<dyn PullRequests>>,
         paths: Paths,
+        customer_translator: Arc<dyn CustomerTranslator>,
     ) -> Self {
         Self {
             store,
             customer_links: None,
-            customer_translator: None,
+            customer_translator,
             board,
             conversations,
             repository,
@@ -590,18 +591,6 @@ impl Factory {
         Ok(self)
     }
 
-    /// Configures signed customer links from `WORKBENCH_CUSTOMER_LINK_SECRET`.
-    pub fn with_customer_link_secret_from_env(mut self) -> Result<Self> {
-        self.customer_links = Some(crate::customer::CustomerLinkService::from_env()?);
-        Ok(self)
-    }
-
-    /// Installs the translator selected by application wiring.
-    pub fn with_customer_translator(mut self, translator: Arc<dyn CustomerTranslator>) -> Self {
-        self.customer_translator = Some(translator);
-        self
-    }
-
     /// Creates a project contact after validating and normalizing its language tag.
     pub async fn create_customer_contact(
         &self,
@@ -610,18 +599,20 @@ impl Factory {
         language_tag: Option<&str>,
     ) -> Result<crate::store::CustomerContact> {
         let language_tag = language_tag.unwrap_or("en");
-        validate_customer_language(language_tag)?;
         let now = crate::domain::now();
         let contact = crate::store::CustomerContact {
             id: Uuid::new_v4(),
             project_id,
             label,
-            language_tag: language_tag.to_ascii_lowercase(),
+            language_tag: language_tag.to_owned(),
             created_at: now,
             updated_at: now,
         };
         self.store.create_customer_contact(contact.clone()).await?;
-        Ok(contact)
+        self.store
+            .get_customer_contact(project_id, contact.id)
+            .await?
+            .ok_or(Error::WorkItemNotFound(contact.id))
     }
 
     /// Creates a snapshot from open customer decisions and returns its one-time link token.
@@ -635,16 +626,11 @@ impl Factory {
         crate::store::CustomerSheet,
         crate::customer::CustomerLinkToken,
     )> {
-        if decision_ids.is_empty() || decision_ids.len() > 50 {
-            return Err(Error::InvalidRequest(
-                "customer sheets contain 1 to 50 decisions".into(),
-            ));
-        }
         let contact = self
             .store
             .get_customer_contact(project_id, contact_id)
             .await?
-            .ok_or(Error::ProjectNotFound(project_id))?;
+            .ok_or(Error::CustomerContactNotFound(contact_id))?;
         let service = self.customer_link_service()?;
         let now = crate::domain::now();
         let expires_at = now + chrono::Duration::days(7);
@@ -729,19 +715,8 @@ impl Factory {
         decision_id: Uuid,
         answer: &str,
     ) -> Result<crate::store::DecisionAnswerResult> {
-        let sheet = self.customer_sheet_for_link(token).await?;
-        if !sheet
-            .decisions
-            .iter()
-            .any(|decision| decision.decision_id == decision_id)
-        {
-            return Err(Error::WorkItemNotFound(decision_id));
-        }
-        if answer.contains('<') || answer.contains('>') {
-            return Err(Error::InvalidRequest(
-                "customer answers must be plain text".into(),
-            ));
-        }
+        self.customer_link_service()?
+            .verify(token, crate::domain::now())?;
         self.store
             .answer_customer_decision(
                 &crate::customer::CustomerLinkService::digest(token),
@@ -794,14 +769,10 @@ impl Factory {
         project_id: ProjectId,
         required_fields: Vec<String>,
     ) -> Result<crate::store::CustomerIntakeProfile> {
-        validate_customer_fields(&required_fields)?;
         let profile = crate::store::CustomerIntakeProfile {
             id: Uuid::new_v4(),
             project_id,
-            required_fields: required_fields
-                .iter()
-                .map(|field| field.trim().to_ascii_lowercase())
-                .collect(),
+            required_fields,
             updated_at: crate::domain::now(),
         };
         self.store
@@ -824,21 +795,64 @@ impl Factory {
             .await
     }
 
+    /// Inspects one CSV header and files deterministic decisions for missing fields.
+    pub async fn submit_customer_intake(
+        &self,
+        token: &str,
+        bytes: &[u8],
+    ) -> Result<crate::store::CustomerIntakeResult> {
+        let sheet = self.customer_sheet_for_link(token).await?;
+        let profile_id = sheet
+            .intake_profile_id
+            .ok_or(Error::WorkItemNotFound(sheet.id))?;
+        let profile = self
+            .store
+            .get_customer_intake_profile(sheet.project_id)
+            .await?
+            .filter(|profile| profile.id == profile_id)
+            .ok_or(Error::WorkItemNotFound(profile_id))?;
+        let inspection = inspect_customer_csv(bytes)?;
+        let headers = inspection.header.iter().cloned().collect::<HashSet<_>>();
+        let gaps = profile
+            .required_fields
+            .iter()
+            .filter(|field| !headers.contains(*field))
+            .map(|field| crate::store::CustomerDataGapDraft {
+                field: field.clone(),
+                question: format!("Please provide the missing field: {field}"),
+            })
+            .collect::<Vec<_>>();
+        let stage = self
+            .board
+            .list_stages(sheet.project_id)
+            .await?
+            .into_iter()
+            .min_by_key(|stage| stage.position)
+            .ok_or_else(|| Error::Store("project has no board stage for data gaps".into()))?;
+        let intake = crate::store::CustomerIntakeSubmission {
+            id: Uuid::new_v4(),
+            project_id: sheet.project_id,
+            sheet_id: Some(sheet.id),
+            profile_id,
+            submitted_at: crate::domain::now(),
+            content_digest: crate::webhook::sha256_hex(bytes),
+            header: inspection.header,
+            row_count: inspection.row_count as i32,
+        };
+        self.store
+            .file_customer_intake(&intake, stage.id, &gaps)
+            .await
+    }
+
     /// Translates sheet text or returns unchanged source text labeled as English.
     pub async fn translate_customer_strings(
         &self,
         strings: &[String],
         target_language: &str,
     ) -> Result<crate::customer::CustomerTranslation> {
-        if let Some(translator) = &self.customer_translator {
-            translator.translate(strings, "en", target_language).await
-        } else {
-            Ok(crate::customer::CustomerTranslation {
-                strings: strings.to_vec(),
-                language_tag: "en".into(),
-                passthrough: true,
-            })
-        }
+        self.customer_translator
+            .translate(strings, "en", target_language)
+            .await
     }
 
     fn customer_link_service(&self) -> Result<&crate::customer::CustomerLinkService> {
@@ -1066,60 +1080,80 @@ fn attempt_duration(meter: &Meter) -> Histogram<f64> {
         .build()
 }
 
-fn validate_customer_language(tag: &str) -> Result<()> {
-    let mut parts = tag.split('-');
-    let language = parts.next().unwrap_or_default();
-    if !(2..=8).contains(&language.len())
-        || !language.bytes().all(|byte| byte.is_ascii_alphabetic())
-        || parts.any(|part| {
-            part.is_empty()
-                || part.len() > 8
-                || !part.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
-        || tag.len() > 63
-    {
-        return Err(Error::InvalidRequest("invalid BCP 47 language tag".into()));
-    }
-    Ok(())
+const MAX_CUSTOMER_CSV_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CUSTOMER_CSV_ROWS: usize = 10_000;
+const MAX_CUSTOMER_CSV_COLUMNS: usize = 128;
+
+struct CustomerCsvInspection {
+    header: Vec<String>,
+    row_count: usize,
 }
 
-fn validate_customer_fields(fields: &[String]) -> Result<()> {
-    let normalized = fields
-        .iter()
-        .map(|field| field.trim().to_ascii_lowercase())
-        .collect::<HashSet<_>>();
-    if fields.is_empty()
-        || fields.len() > 100
-        || fields
-            .iter()
-            .any(|field| field.trim().is_empty() || field.trim().len() > 100)
-        || normalized.len() != fields.len()
-    {
+fn inspect_customer_csv(bytes: &[u8]) -> Result<CustomerCsvInspection> {
+    if bytes.is_empty() || bytes.len() > MAX_CUSTOMER_CSV_BYTES {
         return Err(Error::InvalidRequest(
-            "required fields must be 1 to 100 unique names".into(),
+            "customer CSV must contain 1 to 2097152 bytes".into(),
         ));
     }
-    Ok(())
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Error::InvalidRequest("customer CSV must be UTF-8".into()))?;
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(false)
+        .from_reader(text.as_bytes());
+    let header = reader
+        .headers()
+        .map_err(|_| Error::InvalidRequest("malformed customer CSV".into()))?
+        .iter()
+        .map(|field| field.trim().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    if header.is_empty() || header.len() > MAX_CUSTOMER_CSV_COLUMNS {
+        return Err(Error::InvalidRequest(
+            "customer CSV must have 1 to 128 columns".into(),
+        ));
+    }
+    if header.iter().collect::<HashSet<_>>().len() != header.len() {
+        return Err(Error::InvalidRequest(
+            "customer CSV header names must be unique after normalization".into(),
+        ));
+    }
+    let mut row_count = 0;
+    for record in reader.records() {
+        let record = record.map_err(|_| Error::InvalidRequest("malformed customer CSV".into()))?;
+        if record.len() > MAX_CUSTOMER_CSV_COLUMNS {
+            return Err(Error::InvalidRequest(
+                "customer CSV must have at most 128 columns".into(),
+            ));
+        }
+        row_count += 1;
+        if row_count > MAX_CUSTOMER_CSV_ROWS {
+            return Err(Error::InvalidRequest(
+                "customer CSV must have at most 10000 data rows".into(),
+            ));
+        }
+    }
+    Ok(CustomerCsvInspection { header, row_count })
 }
 
 #[cfg(test)]
-mod customer_validation_tests {
-    use super::{validate_customer_fields, validate_customer_language};
+mod customer_csv_tests {
+    use super::inspect_customer_csv;
 
     #[test]
-    fn customer_language_is_validated_and_case_normalized() {
-        assert!(validate_customer_language("en-US").is_ok());
-        assert!(validate_customer_language("").is_err());
-        assert!(validate_customer_language("en--US").is_err());
-        assert!(validate_customer_language(&"a".repeat(64)).is_err());
-    }
+    fn csv_header_inspection_rejects_invalid_and_unbounded_uploads() {
+        assert!(inspect_customer_csv(b"").is_err());
+        assert!(inspect_customer_csv(&[0xff]).is_err());
+        assert!(inspect_customer_csv(b"name,email\n\"unterminated").is_err());
+        assert!(inspect_customer_csv(b"Name,email\nname,other\n").is_err());
+        assert!(inspect_customer_csv(&vec![b'a'; 2 * 1024 * 1024 + 1]).is_err());
 
-    #[test]
-    fn intake_profile_fields_are_bounded_and_unique_after_normalization() {
-        assert!(validate_customer_fields(&["name".into(), "email".into()]).is_ok());
-        assert!(validate_customer_fields(&["name".into(), " NAME ".into()]).is_err());
-        assert!(validate_customer_fields(&["x".repeat(101)]).is_err());
-        assert!(validate_customer_fields(&vec!["field".into(); 101]).is_err());
+        let too_many_rows = format!("name\n{}", "value\n".repeat(10_001));
+        assert!(inspect_customer_csv(too_many_rows.as_bytes()).is_err());
+
+        let too_many_columns = (0..129)
+            .map(|column| format!("field{column}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(inspect_customer_csv(too_many_columns.as_bytes()).is_err());
     }
 }
 
@@ -3719,6 +3753,7 @@ mod tests {
     use super::*;
     use crate::agents::{AgentDefinition, Skill, Trigger};
     use crate::domain::WorkflowGate;
+    use crate::ports::CustomerTranslator;
     use crate::ports::{Checkout, CheckoutRequest, ForgeClient, Workspace};
     use crate::runner::AgentRunner;
     use crate::test_support::TestDatabase;
@@ -3731,6 +3766,24 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
     use std::time::Duration;
+
+    struct PassthroughTranslator;
+
+    #[async_trait::async_trait]
+    impl CustomerTranslator for PassthroughTranslator {
+        async fn translate(
+            &self,
+            strings: &[String],
+            source_language: &str,
+            _target_language: &str,
+        ) -> Result<crate::customer::CustomerTranslation> {
+            Ok(crate::customer::CustomerTranslation {
+                strings: strings.to_vec(),
+                language_tag: source_language.to_owned(),
+                passthrough: true,
+            })
+        }
+    }
 
     struct TestReconciler {
         fail: Arc<AtomicBool>,
@@ -3908,6 +3961,7 @@ mod tests {
             Arc::new(FakeCheckRunner),
             pull_requests_for_factory.map(|pull_requests| pull_requests as Arc<dyn PullRequests>),
             paths,
+            Arc::new(PassthroughTranslator),
         )
         .with_customer_link_secret([42; 32])
         .unwrap()
@@ -3984,6 +4038,15 @@ mod tests {
     #[tokio::test]
     async fn customer_factory_snapshots_attributes_answers_and_rate_limits_them() {
         let h = harness().await;
+        let source = vec!["Hello <b>customer</b>".to_owned()];
+        let translated = h
+            .factory
+            .translate_customer_strings(&source, "de")
+            .await
+            .unwrap();
+        assert_eq!(translated.strings, source);
+        assert_eq!(translated.language_tag, "en");
+        assert!(translated.passthrough);
         let project = h.create_project(Some("Customer sheet")).await.unwrap();
         let decision = create_open_decision(&h, &project, "customer-question").await;
         sqlx::query("UPDATE work_items SET audience='customer' WHERE id=$1")
@@ -4006,16 +4069,27 @@ mod tests {
             "en"
         );
         let member_decision = create_open_decision(&h, &project, "customer-question").await;
-        assert!(h
-            .factory
-            .create_customer_sheet(project.id, contact.id, &[member_decision.id], None)
-            .await
-            .is_err());
+        assert!(matches!(
+            h.factory
+                .create_customer_sheet(project.id, contact.id, &[member_decision.id], None)
+                .await,
+            Err(Error::InvalidRequest(_))
+        ));
         let (sheet, token) = h
             .factory
             .create_customer_sheet(project.id, contact.id, &[decision.id], None)
             .await
             .unwrap();
+        let replacement = h
+            .factory
+            .replace_customer_sheet_link(project.id, sheet.id)
+            .await
+            .unwrap();
+        assert!(h
+            .factory
+            .customer_sheet_for_link(token.as_str())
+            .await
+            .is_err());
         assert_eq!(sheet.decisions[0].question, decision.question);
         assert_eq!(
             h.factory
@@ -4034,9 +4108,10 @@ mod tests {
             .unwrap();
         let answer = h
             .factory
-            .answer_customer_decision(token.as_str(), decision.id, "yes")
+            .answer_customer_decision(replacement.as_str(), decision.id, "<customer>")
             .await
             .unwrap();
+        assert_eq!(answer.event.answer, "<customer>");
         assert_eq!(
             answer.event.action,
             crate::domain::DecisionAnswerAction::None
@@ -4053,7 +4128,7 @@ mod tests {
             answer.event.actor_context.as_ref().unwrap().sheet_id,
             sheet.id
         );
-        let digest = crate::customer::CustomerLinkService::digest(token.as_str());
+        let digest = crate::customer::CustomerLinkService::digest(replacement.as_str());
         let requests: i32 = sqlx::query_scalar(
             "SELECT cardinality(request_times) FROM customer_sheet_links WHERE digest=$1",
         )
@@ -4062,14 +4137,78 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(requests, 1);
+        assert!(matches!(
+            h.store
+                .answer_customer_decision(&digest, decision.id, "again")
+                .await,
+            Err(Error::Conflict(_))
+        ));
         sqlx::query("UPDATE customer_sheet_links SET request_times=array_fill($2::timestamptz, ARRAY[60]) WHERE digest=$1")
             .bind(&digest).bind(crate::domain::now()).execute(h.store.pool()).await.unwrap();
         assert!(matches!(
-            h.factory
-                .answer_customer_decision(token.as_str(), decision.id, "again")
+            h.store
+                .answer_customer_decision(&digest, decision.id, "again")
                 .await,
             Err(Error::RateLimited { retry_after }) if (1..=3600).contains(&retry_after)
         ));
+    }
+
+    #[tokio::test]
+    async fn customer_csv_intake_files_gaps_and_keeps_only_the_summary() {
+        let h = harness().await;
+        let project = h.create_project(Some("Customer intake")).await.unwrap();
+        let decision = create_open_decision(&h, &project, "customer-question").await;
+        sqlx::query("UPDATE work_items SET audience='customer' WHERE id=$1")
+            .bind(decision.id)
+            .execute(h.store.pool())
+            .await
+            .unwrap();
+        let contact = h
+            .factory
+            .create_customer_contact(project.id, None, None)
+            .await
+            .unwrap();
+        let profile = h
+            .factory
+            .set_customer_intake_profile(project.id, vec!["name".into(), "email".into()])
+            .await
+            .unwrap();
+        let (_, token) = h
+            .factory
+            .create_customer_sheet(project.id, contact.id, &[decision.id], Some(profile.id))
+            .await
+            .unwrap();
+        assert!(matches!(
+            h.factory
+                .submit_customer_intake(token.as_str(), &[0xff])
+                .await,
+            Err(Error::InvalidRequest(_))
+        ));
+        let summaries: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM customer_intake_summaries WHERE project_id=$1",
+        )
+        .bind(project.id)
+        .fetch_one(h.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(summaries, 0);
+
+        let result = h
+            .factory
+            .submit_customer_intake(token.as_str(), b"Name\nAda\n")
+            .await
+            .unwrap();
+        assert_eq!(result.submission.header, vec!["name"]);
+        assert_eq!(result.submission.row_count, 1);
+        assert_eq!(result.decision_ids.len(), 1);
+        let question: String = sqlx::query_scalar(
+            "SELECT question FROM work_items WHERE id=$1 AND kind='decision' AND audience='customer'",
+        )
+        .bind(result.decision_ids[0])
+        .fetch_one(h.store.pool())
+        .await
+        .unwrap();
+        assert!(question.contains("email"));
     }
 
     #[tokio::test]
@@ -7267,6 +7406,7 @@ mod tests {
                 Arc::new(FakeCheckRunner),
                 None,
                 paths,
+                Arc::new(PassthroughTranslator),
             )
             .with_events(event_store, Some(runner)),
         );
