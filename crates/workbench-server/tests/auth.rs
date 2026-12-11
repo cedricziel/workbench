@@ -729,6 +729,6 @@ async fn oidc_exempts_only_the_three_customer_link_routes() {
     assert_eq!(private.status(), StatusCode::UNAUTHORIZED);
 
     let lookalike = get(&fixture.router, "/customer/sheets/invalid/extra", &[]).await;
-    assert_eq!(lookalike.status(), StatusCode::FOUND);
-    assert!(location(&lookalike).starts_with("/auth/login?return_to="));
+    assert_eq!(lookalike.status(), StatusCode::NOT_FOUND);
+    assert!(lookalike.headers().get(header::LOCATION).is_none());
 }
