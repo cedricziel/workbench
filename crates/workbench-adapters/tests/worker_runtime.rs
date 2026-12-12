@@ -37,6 +37,7 @@ struct MockState {
     release_calls: AtomicUsize,
     report_calls: AtomicUsize,
     calls_changed: Notify,
+    request_bodies: Mutex<Vec<(String, Value)>>,
 }
 
 impl MockState {
@@ -63,12 +64,15 @@ impl MockState {
             release_calls: AtomicUsize::new(0),
             report_calls: AtomicUsize::new(0),
             calls_changed: Notify::new(),
+            request_bodies: Mutex::new(Vec::new()),
         })
     }
 
-    fn assert_ref(&self, body: &Value) {
-        assert_eq!(body["attempt_id"], self.lease.attempt_id.to_string());
-        assert_eq!(body["fencing_value"], self.lease.fencing_value);
+    fn record_body(&self, route: &str, body: Value) {
+        self.request_bodies
+            .lock()
+            .unwrap()
+            .push((route.to_string(), body));
     }
 }
 
@@ -118,7 +122,7 @@ async fn heartbeat(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     authorized(&headers);
-    state.assert_ref(&body);
+    state.record_body("heartbeat", body);
     state.heartbeat_calls.fetch_add(1, Ordering::SeqCst);
     state.calls_changed.notify_one();
     let status = StatusCode::from_u16(state.heartbeat_status.load(Ordering::SeqCst)).unwrap();
@@ -136,7 +140,7 @@ async fn report(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     authorized(&headers);
-    state.assert_ref(&body);
+    state.record_body("report", body);
     state.report_calls.fetch_add(1, Ordering::SeqCst);
     (StatusCode::OK, Json(json!({"attempt": state.attempt})))
 }
@@ -148,7 +152,7 @@ async fn release(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     authorized(&headers);
-    state.assert_ref(&body);
+    state.record_body("release", body);
     state.release_calls.fetch_add(1, Ordering::SeqCst);
     state.calls_changed.notify_one();
     if let Some(status) = state.release_script.lock().unwrap().pop_front() {
@@ -160,14 +164,28 @@ async fn release(
 fn config() -> WorkerLoopConfig {
     WorkerLoopConfig {
         heartbeat_interval: Duration::from_secs(30),
+        lease_ttl: Duration::from_secs(90),
         idle_interval: Duration::from_millis(40),
         retry_limit: 5,
         retry_max_delay: Duration::from_millis(120),
+        processor_shutdown_grace: Duration::from_secs(10),
     }
 }
 
 fn client(address: SocketAddr) -> WorkerApiClient {
     WorkerApiClient::new(format!("http://{address}"), "secret").unwrap()
+}
+
+#[test]
+fn worker_config_rejects_a_zero_retry_limit() {
+    let mut worker_config = config();
+    worker_config.retry_limit = 0;
+    assert!(WorkerLoop::new(
+        client("127.0.0.1:1".parse().unwrap()),
+        PendingProcessor::default(),
+        worker_config,
+    )
+    .is_err());
 }
 
 async fn wait_for_calls(state: &MockState, calls: usize) {
@@ -190,7 +208,7 @@ async fn lease_loop_recovers_from_503_and_429_with_bounded_backoff() {
     ]);
     let (address, server) = start_server(Arc::clone(&state)).await;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let worker = WorkerLoop::new(client(address), PendingProcessor::default(), config());
+    let worker = WorkerLoop::new(client(address), PendingProcessor::default(), config()).unwrap();
     let run = tokio::spawn(async move { worker.run(shutdown_rx).await });
     wait_for_calls(&state, 3).await;
     shutdown_tx.send(true).unwrap();
@@ -215,7 +233,7 @@ async fn lease_loop_recovers_after_a_connection_error() {
         axum::serve(listener, routes(router_state)).await.unwrap();
     });
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let worker = WorkerLoop::new(client(address), PendingProcessor::default(), config());
+    let worker = WorkerLoop::new(client(address), PendingProcessor::default(), config()).unwrap();
     let run = tokio::spawn(async move { worker.run(shutdown_rx).await });
     tokio::time::timeout(Duration::from_secs(2), accepted.notified())
         .await
@@ -234,7 +252,8 @@ async fn lease_loop_does_not_retry_401_or_409() {
         let state = MockState::new(false);
         state.lease_script.lock().unwrap().push_back(status);
         let (address, server) = start_server(Arc::clone(&state)).await;
-        let worker = WorkerLoop::new(client(address), PendingProcessor::default(), config());
+        let worker =
+            WorkerLoop::new(client(address), PendingProcessor::default(), config()).unwrap();
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         assert!(worker.run(shutdown_rx).await.is_err());
         assert_eq!(state.lease_calls.load(Ordering::SeqCst), 1);
@@ -242,7 +261,7 @@ async fn lease_loop_does_not_retry_401_or_409() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn empty_queue_uses_a_backoff_before_the_next_lease() {
     install_crypto_provider();
     let state = MockState::new(false);
@@ -250,20 +269,31 @@ async fn empty_queue_uses_a_backoff_before_the_next_lease() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut worker_config = config();
     worker_config.idle_interval = Duration::from_millis(100);
-    let worker = WorkerLoop::new(client(address), PendingProcessor::default(), worker_config);
+    let worker =
+        WorkerLoop::new(client(address), PendingProcessor::default(), worker_config).unwrap();
     let run = tokio::spawn(async move { worker.run(shutdown_rx).await });
-    wait_for_calls(&state, 1).await;
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    while state.lease_calls.load(Ordering::SeqCst) < 1 {
+        state.calls_changed.notified().await;
+    }
+    tokio::time::advance(Duration::from_millis(25)).await;
+    tokio::task::yield_now().await;
     assert_eq!(state.lease_calls.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    while state.lease_calls.load(Ordering::SeqCst) < 2 {
+        state.calls_changed.notified().await;
+    }
     shutdown_tx.send(true).unwrap();
     run.await.unwrap().unwrap();
+    assert_eq!(state.lease_calls.load(Ordering::SeqCst), 2);
     server.abort();
 }
 
 #[derive(Default)]
 struct PendingProcessor {
     started: Option<Arc<Notify>>,
-    cancelled: Option<Arc<Notify>>,
+    cancelled: Option<Arc<AtomicBool>>,
+    cancellation_observed: Option<Arc<Notify>>,
+    dropped: Option<Arc<AtomicBool>>,
 }
 
 struct CompleteProcessor;
@@ -290,44 +320,110 @@ impl WorkerProcessor for PendingProcessor {
         _: LeaseClaim,
         cancellation: tokio_util::sync::CancellationToken,
     ) -> Result<()> {
-        struct NotifyOnDrop(Option<Arc<Notify>>);
-        impl Drop for NotifyOnDrop {
+        struct RecordDrop(Option<Arc<AtomicBool>>, bool);
+        impl Drop for RecordDrop {
             fn drop(&mut self) {
-                if let Some(notify) = &self.0 {
-                    notify.notify_one();
+                if !self.1 {
+                    if let Some(dropped) = &self.0 {
+                        dropped.store(true, Ordering::SeqCst);
+                    }
                 }
             }
         }
-        let _drop_signal = NotifyOnDrop(self.cancelled.clone());
+        let mut drop_signal = RecordDrop(self.dropped.clone(), false);
         if let Some(started) = &self.started {
             started.notify_one();
         }
         cancellation.cancelled().await;
         if let Some(cancelled) = &self.cancelled {
-            cancelled.notify_one();
+            cancelled.store(true, Ordering::SeqCst);
         }
+        if let Some(observed) = &self.cancellation_observed {
+            observed.notify_one();
+        }
+        drop_signal.1 = true;
         Ok(())
     }
 }
 
 #[tokio::test]
-async fn shutdown_cancels_the_started_processor_and_releases_the_lease() {
+async fn shutdown_cancellation_is_observed_before_the_lease_is_released() {
     install_crypto_provider();
     let state = MockState::new(true);
     let (address, server) = start_server(Arc::clone(&state)).await;
     let started = Arc::new(Notify::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
     let processor = PendingProcessor {
         started: Some(Arc::clone(&started)),
-        cancelled: None,
+        cancelled: Some(Arc::clone(&cancelled)),
+        cancellation_observed: None,
+        dropped: Some(Arc::clone(&dropped)),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let worker = WorkerLoop::new(client(address), processor, config());
+    let worker = WorkerLoop::new(client(address), processor, config()).unwrap();
     let run = tokio::spawn(async move { worker.run(shutdown_rx).await });
     tokio::time::timeout(Duration::from_secs(2), started.notified())
         .await
         .unwrap();
     drop(shutdown_tx);
     run.await.unwrap().unwrap();
+    assert!(cancelled.load(Ordering::SeqCst));
+    assert!(!dropped.load(Ordering::SeqCst));
+    assert_eq!(state.release_calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+struct IgnoresCancellation {
+    started: Arc<Notify>,
+    dropped: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl WorkerProcessor for IgnoresCancellation {
+    async fn process(
+        &self,
+        _: WorkerApiClient,
+        _: Attempt,
+        _: LeaseClaim,
+        _: tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        struct RecordDrop(Arc<AtomicBool>, bool);
+        impl Drop for RecordDrop {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let _record_drop = RecordDrop(Arc::clone(&self.dropped), false);
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn processor_ignoring_cancellation_is_dropped_after_the_grace_period() {
+    install_crypto_provider();
+    let state = MockState::new(true);
+    let (address, server) = start_server(Arc::clone(&state)).await;
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let processor = IgnoresCancellation {
+        started: Arc::clone(&started),
+        dropped: Arc::clone(&dropped),
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut worker_config = config();
+    worker_config.processor_shutdown_grace = Duration::from_millis(20);
+    let worker = WorkerLoop::new(client(address), processor, worker_config).unwrap();
+    let run = tokio::spawn(async move { worker.run(shutdown_rx).await });
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    drop(shutdown_tx);
+    run.await.unwrap().unwrap();
+    assert!(dropped.load(Ordering::SeqCst));
     assert_eq!(state.release_calls.load(Ordering::SeqCst), 1);
     server.abort();
 }
@@ -335,34 +431,38 @@ async fn shutdown_cancels_the_started_processor_and_releases_the_lease() {
 #[tokio::test]
 async fn heartbeat_failure_until_expiry_cancels_processing() {
     install_crypto_provider();
-    let mut state = MockState::new(true);
-    Arc::get_mut(&mut state).unwrap().lease.expires_at =
-        chrono::Utc::now() + chrono::Duration::milliseconds(170);
+    let state = MockState::new(true);
     state
         .heartbeat_status
         .store(StatusCode::SERVICE_UNAVAILABLE.as_u16(), Ordering::SeqCst);
     let (address, server) = start_server(Arc::clone(&state)).await;
     let started = Arc::new(Notify::new());
-    let cancelled = Arc::new(Notify::new());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancellation_observed = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
     let processor = PendingProcessor {
         started: Some(Arc::clone(&started)),
         cancelled: Some(Arc::clone(&cancelled)),
+        cancellation_observed: Some(Arc::clone(&cancellation_observed)),
+        dropped: Some(Arc::clone(&dropped)),
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut worker_config = config();
     worker_config.heartbeat_interval = Duration::from_millis(20);
+    worker_config.lease_ttl = Duration::from_millis(170);
     worker_config.retry_limit = 20;
     worker_config.retry_max_delay = Duration::from_millis(50);
-    let worker = WorkerLoop::new(client(address), processor, worker_config);
+    let worker = WorkerLoop::new(client(address), processor, worker_config).unwrap();
     let run = tokio::spawn(async move { worker.run(shutdown_rx).await });
     tokio::time::timeout(Duration::from_secs(2), started.notified())
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), cancelled.notified())
+    tokio::time::timeout(Duration::from_secs(2), cancellation_observed.notified())
         .await
         .unwrap();
     drop(shutdown_tx);
     run.await.unwrap().unwrap();
+    assert!(!dropped.load(Ordering::SeqCst));
     assert!(state.heartbeat_calls.load(Ordering::SeqCst) >= 2);
     assert_eq!(state.release_calls.load(Ordering::SeqCst), 1);
     server.abort();
@@ -383,6 +483,16 @@ async fn mutation_requests_include_attempt_and_fencing_identity() {
     assert_eq!(state.heartbeat_calls.load(Ordering::SeqCst), 1);
     assert_eq!(state.report_calls.load(Ordering::SeqCst), 1);
     assert_eq!(state.release_calls.load(Ordering::SeqCst), 1);
+    let bodies = state.request_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    for (route, body) in bodies.iter() {
+        assert_eq!(
+            body["attempt_id"],
+            state.lease.attempt_id.to_string(),
+            "{route}"
+        );
+        assert_eq!(body["fencing_value"], state.lease.fencing_value, "{route}");
+    }
     server.abort();
 }
 
@@ -396,7 +506,7 @@ async fn worker_release_retries_retryable_errors() {
     ]);
     let (address, server) = start_server(Arc::clone(&state)).await;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let worker = WorkerLoop::new(client(address), CompleteProcessor, config());
+    let worker = WorkerLoop::new(client(address), CompleteProcessor, config()).unwrap();
     let run = tokio::spawn(async move { worker.run(shutdown_rx).await });
     tokio::time::timeout(Duration::from_secs(2), async {
         while state.release_calls.load(Ordering::SeqCst) < 3 {

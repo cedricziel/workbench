@@ -35,6 +35,7 @@ jsonwebtoken.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 serde.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
