@@ -200,7 +200,7 @@ async fn unhealthy_candidate_is_removed_before_stage_returns_error() {
         .stage(&artifact, &project, uuid::Uuid::new_v4())
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("health check failed"));
+    assert!(error.to_string().contains("health check timed out"));
     let calls = api.calls.lock().unwrap();
     assert!(calls
         .iter()
