@@ -54,7 +54,7 @@ pub struct ServiceDeclaration {
     pub kind: ServiceKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ServiceKind {
     Postgres,
@@ -68,7 +68,7 @@ pub struct SecretReference {
     pub scope: SecretScope,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SecretScope {
     Org,
@@ -574,6 +574,7 @@ fn default_storage_mib() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SecretStore, ServiceProvisioner};
 
     const MANAGED_SERVICES: &str = include_str!("../tests/fixtures/managed-services.toml");
 
@@ -622,10 +623,23 @@ required = true
         assert!(binding_names.contains(&"PAYMENTS_KEY".into()));
     }
 
-    #[test]
-    fn rejects_invalid_service_declarations_and_generated_environment_names() {
+    #[tokio::test]
+    async fn rejects_invalid_service_declarations_and_generated_environment_names() {
+        let provisioner = crate::testing::FakeServiceProvisioner::new();
         let unsupported = MANAGED_SERVICES.replace("postgres", "redis");
-        assert!(AppSpec::parse(&unsupported).is_err());
+        if let Ok(spec) = AppSpec::parse(&unsupported) {
+            provisioner
+                .provision(
+                    &crate::DeploymentIdentity::Production {
+                        org_id: uuid::Uuid::new_v4(),
+                        project_id: uuid::Uuid::new_v4(),
+                    },
+                    &spec.services,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(provisioner.creation_count(), 0);
         let duplicate =
             format!("{MANAGED_SERVICES}\n[[services]]\nname = \"database\"\nkind = \"postgres\"\n");
         assert!(AppSpec::parse(&duplicate).is_err());
@@ -659,6 +673,84 @@ required = true
             AppSpec::parse(example).unwrap(),
             AppSpec::parse(MANAGED_SERVICES).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn fake_ports_reuse_provisioned_bindings_resolve_and_deprovision_by_identity() {
+        let spec = AppSpec::parse(MANAGED_SERVICES).unwrap();
+        let org_id = uuid::Uuid::new_v4();
+        let project_id = uuid::Uuid::new_v4();
+        let identity = crate::DeploymentIdentity::Production { org_id, project_id };
+        let provisioner = crate::testing::FakeServiceProvisioner::new();
+        let first = provisioner
+            .provision(&identity, &spec.services)
+            .await
+            .unwrap();
+        let second = provisioner
+            .provision(&identity, &spec.services)
+            .await
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(provisioner.creation_count(), spec.services.len());
+        assert_eq!(provisioner.reuse_count(), spec.services.len());
+        let preview_one = crate::DeploymentIdentity::Preview {
+            org_id,
+            project_id,
+            attempt_id: uuid::Uuid::new_v4(),
+        };
+        let preview_two = crate::DeploymentIdentity::Preview {
+            org_id,
+            project_id,
+            attempt_id: uuid::Uuid::new_v4(),
+        };
+        let first_preview = provisioner
+            .provision(&preview_one, &spec.services)
+            .await
+            .unwrap();
+        let second_preview = provisioner
+            .provision(&preview_two, &spec.services)
+            .await
+            .unwrap();
+        assert_ne!(first_preview.resources, second_preview.resources);
+        assert_eq!(provisioner.creation_count(), spec.services.len() * 3);
+        assert_eq!(first.resources.len(), spec.services.len());
+        assert_eq!(first.resources[0].host, "services.test");
+        assert_eq!(first.resources[0].port, 5432);
+
+        let secrets = crate::testing::FakeSecretStore::new();
+        secrets.insert(SecretScope::Org, "MAPS_KEY", "org-secret");
+        let missing_project = SecretReference {
+            name: "MAPS_KEY".into(),
+            scope: SecretScope::Project,
+        };
+        assert!(secrets
+            .resolve_for_deployment(&identity, &[missing_project])
+            .await
+            .is_err());
+        secrets.insert(SecretScope::Project, "MAPS_KEY", "project-secret");
+        secrets.insert(SecretScope::Org, "PAYMENTS_KEY", "org-payment");
+        let resolved = secrets
+            .resolve_for_deployment(&identity, &spec.secrets)
+            .await
+            .unwrap();
+        assert_eq!(resolved.len(), 2);
+        let debug = format!("{:?}", resolved[0]);
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains(&resolved[0].value));
+
+        provisioner
+            .deprovision(&identity, &spec.services)
+            .await
+            .unwrap();
+        provisioner
+            .deprovision(&identity, &spec.services)
+            .await
+            .unwrap();
+        assert_eq!(
+            provisioner.deprovision_calls(),
+            [identity.clone(), identity]
+        );
+        assert_eq!(provisioner.resource_count(), spec.services.len() * 2);
     }
 
     #[test]

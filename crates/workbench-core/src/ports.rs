@@ -24,6 +24,84 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Distinguishes durable production bindings from attempt-isolated previews.
+pub enum DeploymentEnvironment {
+    Production,
+    Preview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Scope for provider operations; production bindings stay stable across attempts.
+pub enum DeploymentIdentity {
+    Production {
+        org_id: Uuid,
+        project_id: crate::ProjectId,
+    },
+    Preview {
+        org_id: Uuid,
+        project_id: crate::ProjectId,
+        attempt_id: crate::AttemptId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionedResource {
+    pub service_name: String,
+    pub resource_id: String,
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionedServices {
+    pub bindings: Vec<RuntimeEnvironmentVariable>,
+    pub resources: Vec<ProvisionedResource>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+/// A plaintext value passed only through deployment-time runtime configuration.
+pub struct RuntimeEnvironmentVariable {
+    pub name: String,
+    pub value: String,
+}
+
+impl fmt::Debug for RuntimeEnvironmentVariable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RuntimeEnvironmentVariable")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[async_trait]
+/// Creates and removes declared services. Repeated operations for one binding must be safe.
+pub trait ServiceProvisioner: Send + Sync {
+    async fn provision(
+        &self,
+        identity: &DeploymentIdentity,
+        services: &[crate::ServiceDeclaration],
+    ) -> Result<ProvisionedServices>;
+
+    async fn deprovision(
+        &self,
+        identity: &DeploymentIdentity,
+        services: &[crate::ServiceDeclaration],
+    ) -> Result<()>;
+}
+
+#[async_trait]
+/// Resolves only app-declared secrets for one deployment identity.
+pub trait SecretStore: Send + Sync {
+    async fn resolve_for_deployment(
+        &self,
+        identity: &DeploymentIdentity,
+        secrets: &[crate::SecretReference],
+    ) -> Result<Vec<RuntimeEnvironmentVariable>>;
+}
+
 #[async_trait]
 /// Translates customer-facing strings and reports the language actually returned.
 pub trait CustomerTranslator: Send + Sync {

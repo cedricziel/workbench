@@ -1,6 +1,7 @@
 //! Deterministic adapters shared by core unit tests. Production code never
 //! sees this module.
 
+use crate::app_spec::{SecretReference, ServiceDeclaration};
 use crate::auth::{
     AuthProvider, AuthorizationStart, CompletedLogin, Identity, PendingLogin, Session, SessionStore,
 };
@@ -11,19 +12,205 @@ use crate::domain::{
     ThreadId, ToolDefinition,
 };
 use crate::ports::{
-    Agent, Builder, ChatModel, Deployer, ImageReferences, Registry, Repository, Sandbox,
-    SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimits,
-    SandboxOutput, SandboxRequest, SandboxResult, SandboxSession, SpecWriter, Store,
+    Agent, Builder, ChatModel, Deployer, DeploymentIdentity, ImageReferences, Registry, Repository,
+    RuntimeEnvironmentVariable, Sandbox, SandboxCommand, SandboxError, SandboxExecutionResult,
+    SandboxFile, SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult, SandboxSession,
+    SecretStore, ServiceProvisioner, SpecWriter, Store,
 };
 use crate::{Error, Result};
 use async_trait::async_trait;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, Barrier, Notify};
 use uuid::Uuid;
+
+pub struct FakeServiceProvisioner {
+    state: Mutex<FakeProvisionerState>,
+    deprovision_calls: Mutex<Vec<DeploymentIdentity>>,
+}
+
+#[derive(Default)]
+struct FakeProvisionerState {
+    resources: HashMap<(DeploymentIdentity, String), crate::ports::ProvisionedResource>,
+    creations: usize,
+    reuses: usize,
+}
+
+fn fake_calls(calls: &Mutex<Vec<DeploymentIdentity>>) -> Vec<DeploymentIdentity> {
+    calls
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+}
+
+fn record_fake_call(calls: &Mutex<Vec<DeploymentIdentity>>, identity: &DeploymentIdentity) {
+    calls
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .push(identity.clone());
+}
+
+impl FakeServiceProvisioner {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(FakeProvisionerState::default()),
+            deprovision_calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn creation_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .creations
+    }
+
+    pub fn reuse_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .reuses
+    }
+
+    pub fn resource_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .resources
+            .len()
+    }
+
+    pub fn deprovision_calls(&self) -> Vec<DeploymentIdentity> {
+        fake_calls(&self.deprovision_calls)
+    }
+}
+
+#[async_trait]
+impl ServiceProvisioner for FakeServiceProvisioner {
+    async fn provision(
+        &self,
+        identity: &DeploymentIdentity,
+        services: &[ServiceDeclaration],
+    ) -> Result<crate::ports::ProvisionedServices> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut bindings = Vec::new();
+        let mut resources = Vec::new();
+        for service in services {
+            let key = (identity.clone(), service.name.clone());
+            let resource = if let Some(resource) = state.resources.get(&key).cloned() {
+                state.reuses += 1;
+                resource
+            } else {
+                state.creations += 1;
+                let resource = crate::ports::ProvisionedResource {
+                    service_name: service.name.clone(),
+                    resource_id: format!("fake-resource-{}-{}", state.creations, service.name),
+                    host: "services.test".into(),
+                    port: 5432,
+                };
+                state.resources.insert(key, resource.clone());
+                resource
+            };
+            bindings.extend(service.environment_bindings().into_iter().map(|binding| {
+                RuntimeEnvironmentVariable {
+                    name: binding.name,
+                    value: format!(
+                        "fake://{}/{}/{}",
+                        resource.host, resource.port, resource.resource_id
+                    ),
+                }
+            }));
+            resources.push(resource);
+        }
+        Ok(crate::ports::ProvisionedServices {
+            bindings,
+            resources,
+        })
+    }
+
+    async fn deprovision(
+        &self,
+        identity: &DeploymentIdentity,
+        services: &[ServiceDeclaration],
+    ) -> Result<()> {
+        record_fake_call(&self.deprovision_calls, identity);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for service in services {
+            state
+                .resources
+                .remove(&(identity.clone(), service.name.clone()));
+        }
+        Ok(())
+    }
+}
+
+pub struct FakeSecretStore {
+    values: Mutex<HashMap<(crate::SecretScope, String), String>>,
+}
+
+impl FakeSecretStore {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            values: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn insert(
+        &self,
+        scope: crate::SecretScope,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) {
+        self.values
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert((scope, name.into()), value.into());
+    }
+}
+
+#[async_trait]
+impl SecretStore for FakeSecretStore {
+    async fn resolve_for_deployment(
+        &self,
+        _identity: &DeploymentIdentity,
+        secrets: &[SecretReference],
+    ) -> Result<Vec<RuntimeEnvironmentVariable>> {
+        let values = self
+            .values
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        secrets
+            .iter()
+            .map(|secret| {
+                let value = values
+                    .get(&(secret.scope, secret.name.clone()))
+                    .ok_or_else(|| {
+                        Error::InvalidRequest(format!(
+                            "missing {} secret `{}`",
+                            match secret.scope {
+                                crate::SecretScope::Org => "org",
+                                crate::SecretScope::Project => "project",
+                            },
+                            secret.name
+                        ))
+                    })?;
+                Ok(RuntimeEnvironmentVariable {
+                    name: secret.name.clone(),
+                    value: value.clone(),
+                })
+            })
+            .collect()
+    }
+}
 
 struct FakeSandboxState {
     sessions: std::collections::HashMap<Uuid, FakeSandboxSession>,
