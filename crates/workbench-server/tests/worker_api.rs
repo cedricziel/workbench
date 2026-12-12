@@ -206,7 +206,7 @@ async fn invalid_worker_reports_return_conflict_without_mutating_attempts() {
         let response = request(
             &router,
             Method::POST,
-            &format!("/api/workers/v1/leases/{}/reports", claim.id),
+            &format!("/api/workers/v1/leases/{lease_id}/reports"),
             report_token,
             Some(json!({
                 "attempt_id": attempt.id,
@@ -230,7 +230,7 @@ async fn invalid_worker_reports_return_conflict_without_mutating_attempts() {
     let expired = request(
         &router,
         Method::POST,
-        &format!("/api/workers/v1/leases/{}/reports", claim.id),
+        &format!("/api/workers/v1/leases/{lease_id}/reports"),
         &token,
         Some(json!({
             "attempt_id": attempt.id,
@@ -282,8 +282,8 @@ async fn worker_token_is_rejected_by_mcp_and_non_failed_error_is_bad_request() {
         ),
         &token,
         Some(json!({
-            "attempt_id": claim.attempt_id,
-            "fencing_value": claim.fencing_value,
+            "attempt_id": attempt.id,
+            "fencing_value": lease["fencing_value"],
             "stage": "generating",
             "message": "invalid error field",
             "error": "only failed reports may include an error"
