@@ -1,3 +1,4 @@
+mod artifact_store;
 mod checks;
 mod crypto;
 mod docker_sandbox;
@@ -21,6 +22,7 @@ mod worker;
 mod worker_artifact;
 mod workspace;
 
+pub use artifact_store::FilesystemArtifactStore;
 pub use checks::{CargoChecker, DEFAULT_CHECK_TIMEOUT};
 pub use crypto::install_provider as install_crypto_provider;
 pub use docker_sandbox::{DockerSandbox, DockerSandboxConfig};

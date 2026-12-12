@@ -684,6 +684,37 @@ pub trait Repository: Send + Sync {
     async fn remove(&self, slug: &str) -> Result<()>;
 }
 
+/// Stores and validates worker artifact archives outside the control-plane
+/// HTTP surface. Implementations own durable archive paths and temporary
+/// restored build directories.
+#[async_trait]
+pub trait ArtifactStore: Send + Sync {
+    async fn validate_archive(&self, archive: &[u8], max_bytes: usize) -> Result<()>;
+    async fn put_archive(
+        &self,
+        attempt_id: crate::domain::AttemptId,
+        digest: &str,
+        archive: &[u8],
+        max_bytes: usize,
+    ) -> Result<()>;
+    async fn get_archive(
+        &self,
+        attempt_id: crate::domain::AttemptId,
+        digest: &str,
+    ) -> Result<Vec<u8>>;
+    async fn restore_build(
+        &self,
+        attempt_id: crate::domain::AttemptId,
+        digest: &str,
+        max_bytes: usize,
+    ) -> Result<(crate::Artifact, tempfile::TempDir)>;
+    async fn remove_archive(
+        &self,
+        attempt_id: crate::domain::AttemptId,
+        digest: &str,
+    ) -> Result<()>;
+}
+
 /// Persistence boundary for projects and attempts.
 #[async_trait]
 pub trait Store: Send + Sync {

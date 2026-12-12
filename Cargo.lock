@@ -4674,6 +4674,7 @@ dependencies = [
  "fastrand",
  "flate2",
  "futures-util",
+ "hex",
  "jsonwebtoken",
  "openidconnect",
  "opentelemetry",

@@ -50,7 +50,6 @@ pub struct AppState {
     pub factory: Arc<Factory>,
     /// Root of `deployments/<project-id>/<attempt-id>/...` version trees.
     pub deployments_dir: PathBuf,
-    pub artifact_dir: PathBuf,
     pub artifact_max_bytes: usize,
     pub chat: Option<Arc<ChatService>>,
     pub conversations: Arc<dyn ConversationStore>,
@@ -1622,7 +1621,11 @@ async fn worker_lease(
         .await?;
     let response = match leased {
         Some((attempt, lease)) => {
-            let source = match state.factory.worker_source_snapshot(attempt.id).await {
+            let source = match state
+                .factory
+                .worker_source_snapshot(attempt.id, state.artifact_max_bytes)
+                .await
+            {
                 Ok(source) => source,
                 Err(error) => {
                     let claim = LeaseClaim::from(&lease);
@@ -1635,20 +1638,6 @@ async fn worker_lease(
                     )));
                 }
             };
-            let validation_source = source.clone();
-            let artifact_max_bytes = state.artifact_max_bytes;
-            tokio::task::spawn_blocking(move || {
-                workbench_adapters::validate_artifact_archive(
-                    &validation_source,
-                    artifact_max_bytes,
-                    artifact_max_bytes,
-                )
-            })
-            .await
-            .map_err(|error| {
-                ApiError::Internal(format!("source archive validation task failed: {error}"))
-            })?
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
             let digest = hex::encode(Sha256::digest(&source));
             json!({
                 "lease": lease,
@@ -1799,49 +1788,14 @@ async fn worker_put_artifact(
             "artifact SHA-256 digest does not match the request body".into(),
         ));
     }
-    let validation_bytes = bytes.clone();
-    let artifact_max_bytes = state.artifact_max_bytes;
-    tokio::task::spawn_blocking(move || {
-        workbench_adapters::validate_artifact_archive(
-            &validation_bytes,
-            artifact_max_bytes,
-            artifact_max_bytes,
-        )
-    })
-    .await
-    .map_err(|error| ApiError::Internal(format!("artifact validation task failed: {error}")))?
-    .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    let artifact_dir = state.artifact_dir.join(attempt_id.to_string());
-    tokio::fs::create_dir_all(&artifact_dir)
-        .await
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
-    let final_path = artifact_dir.join(format!("{digest}.tar.gz"));
-    let temporary_path = artifact_dir.join(format!(".{digest}-{}.tmp", Uuid::new_v4()));
-    if let Err(error) = tokio::fs::write(&temporary_path, &bytes).await {
-        let _ = tokio::fs::remove_file(&temporary_path).await;
-        return Err(ApiError::Internal(error.to_string()));
-    }
-    if let Err(error) = tokio::fs::rename(&temporary_path, &final_path).await {
-        let _ = tokio::fs::remove_file(&temporary_path).await;
-        return Err(ApiError::Internal(error.to_string()));
-    }
-
-    let storage_key = format!("artifacts/{attempt_id}/{digest}.tar.gz");
     if !state
         .factory
-        .put_artifact_metadata_for_lease(&claim, &kind, &digest, bytes.len() as i64, &storage_key)
+        .accept_worker_artifact(&claim, &kind, &digest, &bytes, state.artifact_max_bytes)
         .await?
     {
         return Err(ApiError::Conflict(
             "lease is foreign, expired, or stale".into(),
         ));
-    }
-    if kind == "source" {
-        state
-            .factory
-            .commit_worker_source(attempt_id, &bytes, state.artifact_max_bytes)
-            .await
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
     }
     Ok((
         StatusCode::ACCEPTED,
@@ -1866,54 +1820,9 @@ async fn worker_release(
     body: Result<Json<WorkerLeaseRef>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let claim = worker_claim(&lease_id, &extract_typed_body(body)?, &worker)?;
-    let build_metadata = state
-        .factory
-        .get_artifact_metadata_for_lease(&claim, "build")
-        .await?;
-    let mut restored = None;
-    let mut artifact_error = None;
-    if let Some(metadata) = build_metadata {
-        let archive_path = state
-            .artifact_dir
-            .join(claim.attempt_id.to_string())
-            .join(format!("{}.tar.gz", metadata.digest));
-        match tokio::fs::read(&archive_path).await {
-            Ok(bytes) => {
-                let artifact_dir = tempfile::Builder::new()
-                    .prefix("workbench-worker-build-")
-                    .tempdir()
-                    .map_err(|error| ApiError::Internal(error.to_string()))?;
-                let restore_path = artifact_dir.path().to_path_buf();
-                let digest = metadata.digest;
-                let artifact_max_bytes = state.artifact_max_bytes;
-                match tokio::task::spawn_blocking(move || {
-                    workbench_adapters::restore_build_artifact(
-                        &bytes,
-                        &restore_path,
-                        &digest,
-                        artifact_max_bytes,
-                    )
-                    .map(|artifact| (artifact, artifact_dir))
-                })
-                .await
-                {
-                    Ok(Ok(artifact)) => restored = Some(artifact),
-                    Ok(Err(error)) => artifact_error = Some(error.to_string()),
-                    Err(error) => {
-                        artifact_error = Some(format!("artifact restore task failed: {error}"))
-                    }
-                }
-            }
-            Err(error) => {
-                artifact_error = Some(format!(
-                    "accepted build artifact could not be read: {error}"
-                ))
-            }
-        }
-    }
     if !state
         .factory
-        .release_worker_lease(&claim, restored, artifact_error)
+        .release_worker_lease(&claim, state.artifact_max_bytes)
         .await?
     {
         return Err(ApiError::Conflict(

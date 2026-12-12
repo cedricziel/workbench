@@ -167,6 +167,7 @@ pub struct Factory {
     board: Arc<dyn BoardStore>,
     conversations: Arc<dyn ConversationStore>,
     repository: Arc<dyn Repository>,
+    artifact_store: Option<Arc<dyn crate::ArtifactStore>>,
     agent: Arc<dyn Agent>,
     spec_writer: Arc<dyn SpecWriter>,
     reconciler: Option<Arc<dyn Reconciler>>,
@@ -498,6 +499,7 @@ impl Factory {
             board,
             conversations,
             repository,
+            artifact_store: None,
             agent,
             spec_writer,
             reconciler: None,
@@ -899,6 +901,11 @@ impl Factory {
     /// Sets the reconciliation adapter used after successful attempts.
     pub fn with_reconciler(mut self, reconciler: Arc<dyn Reconciler>) -> Self {
         self.reconciler = Some(reconciler);
+        self
+    }
+
+    pub fn with_artifact_store(mut self, artifact_store: Arc<dyn crate::ArtifactStore>) -> Self {
+        self.artifact_store = Some(artifact_store);
         self
     }
 
@@ -1776,9 +1783,29 @@ impl Factory {
     pub async fn release_worker_lease(
         self: &Arc<Self>,
         claim: &crate::domain::LeaseClaim,
-        artifact: Option<(crate::Artifact, tempfile::TempDir)>,
-        artifact_error: Option<String>,
+        max_bytes: usize,
     ) -> Result<bool> {
+        let build_metadata = self
+            .store
+            .get_artifact_metadata_for_lease(claim, "build")
+            .await?;
+        let (artifact, artifact_error) = if let Some(metadata) = build_metadata {
+            let result = self
+                .artifact_store()?
+                .restore_build(claim.attempt_id, &metadata.digest, max_bytes)
+                .await;
+            match result {
+                Ok(restored) => (Some(restored), None),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "accepted build artifact could not be restored: {error}"
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         let Some(attempt) = self.store.release_worker_lease(claim).await? else {
             return Ok(false);
         };
@@ -1820,6 +1847,50 @@ impl Factory {
             .await
     }
 
+    fn artifact_store(&self) -> Result<&Arc<dyn crate::ArtifactStore>> {
+        self.artifact_store
+            .as_ref()
+            .ok_or_else(|| Error::Build("worker artifact storage is not configured".into()))
+    }
+
+    pub async fn validate_worker_archive(&self, archive: &[u8], max_bytes: usize) -> Result<()> {
+        self.artifact_store()?
+            .validate_archive(archive, max_bytes)
+            .await
+    }
+
+    pub async fn accept_worker_artifact(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        kind: &str,
+        digest: &str,
+        archive: &[u8],
+        max_bytes: usize,
+    ) -> Result<bool> {
+        self.artifact_store()?
+            .put_archive(claim.attempt_id, digest, archive, max_bytes)
+            .await?;
+        let storage_key = format!("artifacts/{}/{digest}.tar.gz", claim.attempt_id);
+        if !self
+            .store
+            .put_artifact_metadata_for_lease(
+                claim,
+                kind,
+                digest,
+                archive.len() as i64,
+                &storage_key,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        if kind == "source" {
+            self.commit_worker_source(claim.attempt_id, archive, max_bytes)
+                .await?;
+        }
+        Ok(true)
+    }
+
     pub async fn get_artifact_metadata_for_lease(
         &self,
         claim: &crate::domain::LeaseClaim,
@@ -1834,7 +1905,13 @@ impl Factory {
         &self,
         cutoff: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<crate::domain::AttemptArtifactMetadata>> {
-        self.store.expire_terminal_artifacts(cutoff).await
+        let expired = self.store.expire_terminal_artifacts(cutoff).await?;
+        for metadata in &expired {
+            self.artifact_store()?
+                .remove_archive(metadata.attempt_id, &metadata.digest)
+                .await?;
+        }
+        Ok(expired)
     }
 
     /// Marks in-flight attempts failed and repairs deployment pointers. Startup
@@ -2350,10 +2427,12 @@ impl Factory {
             .ok_or(Error::AttemptNotFound(id))
     }
 
-    pub async fn worker_source_snapshot(&self, id: AttemptId) -> Result<Vec<u8>> {
+    pub async fn worker_source_snapshot(&self, id: AttemptId, max_bytes: usize) -> Result<Vec<u8>> {
         let attempt = self.get_attempt(id).await?;
         let project = self.get_project(attempt.project_id).await?;
-        self.repository.source_snapshot(&project, &attempt).await
+        let archive = self.repository.source_snapshot(&project, &attempt).await?;
+        self.validate_worker_archive(&archive, max_bytes).await?;
+        Ok(archive)
     }
 
     /// Commits source produced by a worker through the control-plane
