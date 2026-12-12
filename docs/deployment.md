@@ -82,6 +82,17 @@ The Docker and `runsc` integration test is opt-in and ignored by default. Set
 image, network name, and allowed destination list, then run it with
 `cargo test -p workbench-adapters --test docker_sandbox -- --ignored`.
 
+## Runtime health probe image
+
+The generated-app Docker deployer runs a short-lived health probe container on
+the app's internal project network. Configure its image by digest. HTTP checks
+require GNU `wget` with `--no-proxy` and `--max-redirect`; TCP checks require
+`nc` with `-z`. A suitable operator-built image could be
+`registry.example.net/workbench/health-probe@sha256:<digest>` containing GNU
+Wget and netcat-openbsd. The probe runs with `runsc`, a read-only root, no
+capabilities, and bounded resources. The app registry credential is not sent
+when this image is pulled.
+
 ## Requirements
 
 - TrueNAS SCALE with the MCP control plane, reachable at
