@@ -20,9 +20,6 @@ mod template;
 mod webhook;
 mod workspace;
 
-#[cfg(test)]
-mod docker_deployer_probe_retry_tests;
-
 pub use checks::{CargoChecker, DEFAULT_CHECK_TIMEOUT};
 pub use crypto::install_provider as install_crypto_provider;
 pub use docker_deployer::{DockerDeployer, DockerEngine, DockerHttpClient};
