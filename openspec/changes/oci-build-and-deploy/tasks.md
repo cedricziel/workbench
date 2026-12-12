@@ -33,7 +33,7 @@ Each group is one reviewable PR. Keep each implementation PR below 500 changed l
 ## 5. PR 5: Ingress and separate apps domain
 
 - [x] 5.1 Add the `Ingress` port and fake adapter for production and attempt-scoped preview routes; verify idempotence, route removal, and project isolation.
-- [x] 5.2 Implement the first reverse-proxy adapter and configurable `WORKBENCH_APPS_BASE_DOMAIN`; verify adapter tests cover route switching and TLS readiness checks.
+- [ ] 5.2 Implement the first reverse-proxy adapter and configurable `WORKBENCH_APPS_BASE_DOMAIN`; verify adapter tests cover route switching and TLS readiness checks.
 - [ ] 5.3 Change project and deployment responses to use production hostnames and remove `/apps/...` factory-origin serving routes without aliases; verify HTTP and MCP contracts expose only the new URL shape.
 - [ ] 5.4 Update app-hosting and auth specs and tests to prove factory cookies do not reach app hostnames and app containers cannot reach factory networks.
 
