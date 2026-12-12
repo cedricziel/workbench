@@ -2314,6 +2314,7 @@ mod tests {
                         url: "https://example.test/".into(),
                         target: "/tmp/release".into(),
                         adapter: "fake".into(),
+                        candidate: None,
                     }),
                     spec_snapshot: None,
                 },

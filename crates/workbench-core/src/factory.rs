@@ -3635,12 +3635,57 @@ impl Factory {
             .activate(project, attempt.id, &deployment)
             .await
         {
+            let previous = self
+                .store
+                .list_attempts(project.id)
+                .await?
+                .into_iter()
+                .filter(|candidate| {
+                    candidate.id != attempt.id && candidate.stage == Stage::Deployed
+                })
+                .filter_map(|candidate| {
+                    candidate
+                        .deployment
+                        .map(|deployment| (candidate.updated_at, candidate.id, deployment))
+                })
+                .max_by_key(|(updated_at, _, _)| *updated_at)
+                .map(
+                    |(_, attempt_id, deployment)| crate::domain::DesiredDeployment {
+                        project_id: project.id,
+                        attempt_id,
+                        deployment,
+                        active: true,
+                    },
+                );
+            if let Err(rollback_error) = self
+                .deployer
+                .rollback(
+                    project,
+                    &crate::domain::DeploymentRollback {
+                        failed_attempt: attempt.id,
+                        failed_candidate: deployment,
+                        previous,
+                    },
+                )
+                .await
+            {
+                tracing::error!(attempt = %attempt.id, error = %rollback_error, "deployment rollback failed");
+            }
+            attempt.deployment = None;
+            attempt.gate_checkpoint = None;
+            attempt.error = Some(format!("deployment activation failed: {err}"));
+            attempt.stage = Stage::Failed;
+            attempt.log(format!(
+                "deployment activation failed and rollback was requested: {err}"
+            ));
+            self.persist_attempt(attempt).await?;
             tracing::error!(
                 attempt = %attempt.id,
                 project = %project.id,
                 error = %err,
-                "deployment pointer update failed; startup reconciliation will repair it"
+                "deployment activation failed; previous candidate restored"
             );
+            return Ok(false);
         } else {
             self.publish(Event::DeploymentActivated {
                 project_id: project.id,
@@ -6926,6 +6971,36 @@ mod tests {
         assert!(attempt.deployment.is_none());
         assert!(attempt.error.as_deref().unwrap().contains("deploy"));
         assert!(h.deployer.activated().is_empty());
+    }
+
+    #[tokio::test]
+    async fn activation_failure_rolls_back_candidate_before_failing_attempt() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        h.deployer.fail_activate();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let attempt = wait_stage(h.store.as_ref(), submitted.id, Stage::Failed).await;
+
+        assert_eq!(attempt.stage, Stage::Failed);
+        assert!(attempt.deployment.is_none());
+        assert!(attempt
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("activation failed"));
+        assert_eq!(
+            h.deployer.calls(),
+            vec![
+                format!("stage:{}", submitted.id),
+                format!("activate:{}", submitted.id),
+                format!("deactivate:{}", project.id),
+                format!("rollback:{}", submitted.id),
+            ]
+        );
     }
 
     #[tokio::test]

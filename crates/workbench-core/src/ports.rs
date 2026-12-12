@@ -610,6 +610,24 @@ pub trait Deployer: Send + Sync {
     /// Removes the project's current pointer, if any. Used by startup
     /// reconciliation when no attempt is deployed.
     async fn deactivate(&self, project: &Project) -> Result<()>;
+    /// Restores the previous deployment after a candidate activation failure.
+    async fn rollback(
+        &self,
+        project: &Project,
+        rollback: &crate::domain::DeploymentRollback,
+    ) -> Result<()> {
+        match &rollback.previous {
+            Some(previous) => {
+                self.activate(project, previous.attempt_id, &previous.deployment)
+                    .await
+            }
+            None => self.deactivate(project).await,
+        }
+    }
+    /// Adopts desired deployments and removes stale containers owned by this adapter.
+    async fn reconcile(&self, _desired: &[crate::domain::DesiredDeployment]) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Provisions and writes the git repository a project owns.

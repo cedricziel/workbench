@@ -83,6 +83,8 @@ Workers receive a build request and upload the resulting OCI image layout as a `
 
 This matches the `worker-fleet` archive handoff and stays implementable with the current in-process pipeline before that change lands: the in-process builder hands the OCI layout to the same control-plane registry path.
 
+Container runtime work (group 4) lands ahead of the sandboxed OCI builder (group 3), because group 3 depends on worker-fleet archive transfer. The runtime adapter consumes the existing OCI image descriptor and remains independent of how that image was built.
+
 ### Make fake adapters the CI contract
 
 Use fake builder, registry, runtime, and ingress adapters in core and server tests. Assert call order, digest propagation, health failure cleanup, rollback, preview expiry, and route isolation. Gate real BuildKit, Forgejo registry, Docker plus `runsc`, and reverse-proxy tests behind explicit integration-test configuration. Ordinary CI must not need a daemon or network credentials.
