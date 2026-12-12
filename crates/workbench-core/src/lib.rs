@@ -16,6 +16,7 @@ pub mod ports;
 mod public_view;
 pub mod recovery;
 pub mod runner;
+pub mod secret_encryption;
 pub mod skills;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
@@ -54,13 +55,14 @@ pub use config::{
     DEFAULT_MODEL_TIMEOUT_SECS, DEFAULT_REPO_PREFIX, DEFAULT_RUN_TIMEOUT_SECS,
     DEFAULT_SANDBOX_WALL_CLOCK_SECS, DOCKER_API_URL_ENV, FACTORY_REPOSITORY_ENV,
     FORGEJO_WEBHOOK_SECRET_ENV, GITHUB_API_URL_ENV, GITHUB_CLONE_URL_ENV, GITHUB_OWNER_ENV,
-    GITHUB_TOKEN_ENV, GITHUB_WEBHOOK_SECRET_ENV, MODEL_API_KEY_ENV, MODEL_BASE_URL_ENV,
-    MODEL_GATEWAY_AGENT_URL_ENV, MODEL_GATEWAY_API_KEY_ENV, MODEL_GATEWAY_BASE_URL_ENV,
-    MODEL_GATEWAY_ENABLED_ENV, MODEL_GATEWAY_MODEL_ENV, MODEL_GATEWAY_PROVIDER_ENV,
-    MODEL_GATEWAY_SIGNING_SECRET_ENV, MODEL_GATEWAY_TIMEOUT_SECS_ENV, MODEL_NAME_ENV,
-    MODEL_TIMEOUT_ENV, OPERATOR_GROUP_ENV, RUN_TIMEOUT_ENV, SANDBOX_ALLOWED_DESTINATIONS_ENV,
-    SANDBOX_CREDENTIAL_LIFETIME_SECS, SANDBOX_CREDENTIAL_STARTUP_MARGIN_SECS, SANDBOX_IMAGE_ENV,
-    SANDBOX_MODE_ENV, SANDBOX_NETWORK_ENV, SANDBOX_RUNTIME_ENV,
+    GITHUB_TOKEN_ENV, GITHUB_WEBHOOK_SECRET_ENV, MANAGED_SERVICES_POSTGRES_ADMIN_URL_ENV,
+    MODEL_API_KEY_ENV, MODEL_BASE_URL_ENV, MODEL_GATEWAY_AGENT_URL_ENV, MODEL_GATEWAY_API_KEY_ENV,
+    MODEL_GATEWAY_BASE_URL_ENV, MODEL_GATEWAY_ENABLED_ENV, MODEL_GATEWAY_MODEL_ENV,
+    MODEL_GATEWAY_PROVIDER_ENV, MODEL_GATEWAY_SIGNING_SECRET_ENV, MODEL_GATEWAY_TIMEOUT_SECS_ENV,
+    MODEL_NAME_ENV, MODEL_TIMEOUT_ENV, OPERATOR_GROUP_ENV, RUN_TIMEOUT_ENV,
+    SANDBOX_ALLOWED_DESTINATIONS_ENV, SANDBOX_CREDENTIAL_LIFETIME_SECS,
+    SANDBOX_CREDENTIAL_STARTUP_MARGIN_SECS, SANDBOX_IMAGE_ENV, SANDBOX_MODE_ENV,
+    SANDBOX_NETWORK_ENV, SANDBOX_RUNTIME_ENV, SECRET_ENCRYPTION_KEY_ENV,
 };
 pub use config::{
     DiscoveryLimits, ModelBudgetLimits, DEFAULT_MAX_JOBS_PER_PROJECT, DEFAULT_MAX_PERSONAS_PER_ORG,
@@ -110,11 +112,14 @@ pub use ports::{
     SandboxRuntimeConfig, SandboxRuntimeMode, SandboxSession, SecretStore, ServiceProvisioner,
     SpecWriter, Store, Workspace,
 };
+pub use ports::{ProvisionedResource, ProvisionedServices};
 pub use public_view::PublicView;
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
 pub use runner::{AgentRunner, RunInput};
+pub use secret_encryption::{SecretEncryptionKey, SecretValue};
 pub use skills::SkillFileContent;
 pub use store::PostgresStore;
+pub use store::{SecretMetadata, SecretScopeIdentity};
 pub use webhook::{
     hmac_sha256_hex, sha256_hex, verify_hmac_sha256_hex, Delivery, DeliveryStatus, Forge, RepoRef,
     WebhookEvent, WebhookEventKind, WebhookProvider, WebhookReceipt, WebhookRequest,

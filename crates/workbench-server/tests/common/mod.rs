@@ -28,6 +28,16 @@ pub async fn test_server() -> (Server, tempfile::TempDir, TestDatabase) {
     test_server_with(workbench_core::testing::FakePullRequests::new()).await
 }
 
+/// Starts a server without the in-process dispatcher for worker API tests.
+pub async fn test_server_without_dispatch() -> (Server, tempfile::TempDir, TestDatabase) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = TestDatabase::start().await;
+    let server = Server::build_with_config(Config::local(dir.path(), db.url()))
+        .await
+        .expect("server should build on a local data dir without dispatch");
+    (server, dir, db)
+}
+
 pub async fn customer_server() -> (Server, tempfile::TempDir, TestDatabase) {
     let dir = tempfile::tempdir().expect("temp dir");
     let db = TestDatabase::start().await;

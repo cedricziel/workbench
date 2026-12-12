@@ -11,17 +11,17 @@ Each group is one reviewable PR. Keep each PR below 500 changed lines; split a g
 
 ## 2. PR 2: Persistence and encryption
 
-- [ ] 2.1 Add fresh-schema tables for scoped service bindings, encrypted binding credentials, secrets, and deletion state; verify store tests cover tenant and environment isolation.
-- [ ] 2.2 Implement authenticated encryption with a 32-byte configured key, random nonce, versioned envelope, and scope-bound associated data; verify round-trip, tamper, wrong-scope, and missing-key tests.
-- [ ] 2.3 Add secret writes, metadata listing, deletion, and deployment-only resolution to the store boundary; verify sentinel plaintext never appears in stored rows or debug output.
-- [ ] 2.4 Document key configuration and the no-rotation v1 limit; verify the documented key format matches configuration validation.
+- [x] 2.1 Add fresh-schema tables for scoped service bindings, encrypted binding credentials, secrets, and deletion state; verify store tests cover tenant and environment isolation.
+- [x] 2.2 Implement authenticated encryption with a 32-byte configured key, random nonce, versioned envelope, and scope-bound associated data; verify round-trip, tamper, wrong-scope, and missing-key tests.
+- [x] 2.3 Add secret writes, metadata listing, deletion, and deployment-only resolution to the store boundary; verify sentinel plaintext never appears in stored rows or debug output.
+- [x] 2.4 Document key configuration and the no-rotation v1 limit; verify the documented key format matches configuration validation.
 
 ## 3. PR 3: Shared Postgres adapter
 
-- [ ] 3.1 Add the shared-Postgres `ServiceProvisioner` adapter using a dedicated admin URL and database plus role per project, environment, and service; verify fake-client tests cover idempotence and cleanup.
-- [ ] 3.2 Create databases and least-privilege roles with generated credentials and encrypted persisted bindings; verify generated credentials cannot access another binding's database.
-- [ ] 3.3 Add local-Postgres adapter integration coverage to CI for provision, reuse, credential stability, isolation, and deprovision; verify ordinary CI does not need a remote database.
-- [ ] 3.4 Document Postgres endpoint and admin credential configuration; verify startup rejects incomplete settings without logging credential values.
+- [x] 3.1 Add the shared-Postgres `ServiceProvisioner` adapter using a dedicated admin URL and database plus role per project, environment, and service; verify fake-client tests cover idempotence and cleanup.
+- [x] 3.2 Create databases and least-privilege roles with generated credentials and encrypted persisted bindings; verify generated credentials cannot access another binding's database.
+- [x] 3.3 Add local-Postgres adapter integration coverage to CI for provision, reuse, credential stability, isolation, and deprovision; verify ordinary CI does not need a remote database.
+- [x] 3.4 Document Postgres endpoint and admin credential configuration; verify startup rejects incomplete settings without logging credential values.
 
 ## 4. PR 4: S3-compatible adapter
 

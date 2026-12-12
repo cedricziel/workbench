@@ -9,6 +9,9 @@ pub const DEFAULT_REPO_PREFIX: &str = "workbench-";
 pub const DATA_DIR_ENV: &str = "WORKBENCH_DATA_DIR";
 pub const DATABASE_URL_ENV: &str = "WORKBENCH_DATABASE_URL";
 pub const CUSTOMER_LINK_SECRET_ENV: &str = "WORKBENCH_CUSTOMER_LINK_SECRET";
+pub const SECRET_ENCRYPTION_KEY_ENV: &str = "WORKBENCH_SECRET_ENCRYPTION_KEY";
+pub const MANAGED_SERVICES_POSTGRES_ADMIN_URL_ENV: &str =
+    "WORKBENCH_MANAGED_SERVICES_POSTGRES_ADMIN_URL";
 pub const CONCURRENCY_ENV: &str = "WORKBENCH_CONCURRENCY";
 pub const DEFAULT_CONCURRENCY: usize = 4;
 pub const FORGEJO_HOST_ENV: &str = "WORKBENCH_FORGEJO_HOST";
@@ -439,6 +442,8 @@ pub struct Config {
     sandboxed_agent: bool,
     model_gateway_agent_url: Option<String>,
     customer_link_secret: Option<SecretValue>,
+    managed_postgres_admin_url: Option<SecretValue>,
+    secret_encryption_key: Option<SecretValue>,
 }
 
 #[derive(Clone)]
@@ -951,6 +956,12 @@ impl Config {
 
         let data_dir = non_empty(DATA_DIR_ENV).unwrap_or_else(|| DEFAULT_DATA_DIR.to_string());
         let customer_link_secret = non_empty(CUSTOMER_LINK_SECRET_ENV);
+        let managed_postgres_admin_url = non_empty(MANAGED_SERVICES_POSTGRES_ADMIN_URL_ENV);
+        let secret_encryption_key = non_empty(SECRET_ENCRYPTION_KEY_ENV);
+        crate::SecretEncryptionKey::from_lookup(
+            managed_postgres_admin_url.is_some(),
+            secret_encryption_key.as_deref(),
+        )?;
         if customer_link_secret
             .as_ref()
             .is_some_and(|secret| secret.len() < 32)
@@ -1134,6 +1145,8 @@ impl Config {
                 sandboxed_agent,
                 model_gateway_agent_url,
                 customer_link_secret,
+                managed_postgres_admin_url: managed_postgres_admin_url.map(SecretValue),
+                secret_encryption_key: secret_encryption_key.map(SecretValue),
             });
         };
         let public_host = non_empty(FORGEJO_PUBLIC_HOST_ENV)
@@ -1173,6 +1186,8 @@ impl Config {
             sandboxed_agent,
             model_gateway_agent_url,
             customer_link_secret,
+            managed_postgres_admin_url: managed_postgres_admin_url.map(SecretValue),
+            secret_encryption_key: secret_encryption_key.map(SecretValue),
         })
     }
 
@@ -1197,6 +1212,8 @@ impl Config {
             sandboxed_agent: false,
             model_gateway_agent_url: None,
             customer_link_secret: None,
+            managed_postgres_admin_url: None,
+            secret_encryption_key: None,
         }
     }
 
@@ -1220,6 +1237,18 @@ impl Config {
         self.customer_link_secret
             .as_ref()
             .map(|secret| secret.0.as_str())
+    }
+
+    pub fn managed_postgres_admin_url(&self) -> Option<&str> {
+        self.managed_postgres_admin_url
+            .as_ref()
+            .map(|value| value.0.as_str())
+    }
+
+    pub fn secret_encryption_key(&self) -> Option<&str> {
+        self.secret_encryption_key
+            .as_ref()
+            .map(|value| value.0.as_str())
     }
 
     /// Enables customer sheet links after validating a 32-byte minimum key.
@@ -1545,6 +1574,26 @@ mod tests {
             config_with(&[(CUSTOMER_LINK_SECRET_ENV, &"x".repeat(32))]).unwrap()
         )
         .contains(&"x".repeat(32)));
+    }
+
+    #[test]
+    fn managed_postgres_requires_a_valid_encryption_key_without_echoing_settings() {
+        let admin_url = "postgres://admin:admin-secret@example.test/postgres";
+        let error =
+            config_with(&[(MANAGED_SERVICES_POSTGRES_ADMIN_URL_ENV, admin_url)]).unwrap_err();
+        assert!(error.to_string().contains(SECRET_ENCRYPTION_KEY_ENV));
+        assert!(!error.to_string().contains("admin-secret"));
+        assert!(!error.to_string().contains(admin_url));
+
+        let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7; 32]);
+        let config = config_with(&[
+            (MANAGED_SERVICES_POSTGRES_ADMIN_URL_ENV, admin_url),
+            (SECRET_ENCRYPTION_KEY_ENV, &key),
+        ])
+        .unwrap();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("admin-secret"));
+        assert!(!debug.contains(&key));
     }
 
     #[test]
