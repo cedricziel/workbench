@@ -1,3 +1,4 @@
+use sqlx::AssertSqlSafe;
 use std::sync::Arc;
 use uuid::Uuid;
 use workbench_adapters::{ManagedPostgresProvisioner, PostgresAdminConfig};
@@ -5,6 +6,90 @@ use workbench_core::{
     DeploymentIdentity, PostgresStore, SecretEncryptionKey, ServiceDeclaration, ServiceKind,
     ServiceProvisioner, Store,
 };
+
+struct ManagedObjectsCleanup {
+    admin_url: String,
+    bindings: Vec<(Uuid, Uuid, Option<Uuid>, String)>,
+}
+
+impl ManagedObjectsCleanup {
+    fn new(admin_url: &str) -> Self {
+        Self {
+            admin_url: admin_url.to_owned(),
+            bindings: Vec::new(),
+        }
+    }
+
+    fn add_binding(
+        &mut self,
+        org_id: Uuid,
+        project_id: Uuid,
+        attempt_id: Option<Uuid>,
+        name: &str,
+    ) {
+        self.bindings
+            .push((org_id, project_id, attempt_id, name.to_owned()));
+    }
+}
+
+impl Drop for ManagedObjectsCleanup {
+    fn drop(&mut self) {
+        let admin_url = self.admin_url.clone();
+        let bindings = self.bindings.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                let Ok(admin) = sqlx::PgPool::connect(&admin_url).await else {
+                    return;
+                };
+                for (org_id, project_id, attempt_id, name) in bindings {
+                    let binding_id: Option<Uuid> = sqlx::query_scalar(
+                        "SELECT id FROM managed_service_bindings WHERE org_id = $1 AND project_id = $2 AND environment = $3 AND attempt_id IS NOT DISTINCT FROM $4 AND name = $5 AND kind = 'postgres'",
+                    )
+                    .bind(org_id)
+                    .bind(project_id)
+                    .bind(if attempt_id.is_some() { "preview" } else { "production" })
+                    .bind(attempt_id)
+                    .bind(name)
+                    .fetch_optional(&admin)
+                    .await
+                    .unwrap_or(None);
+                    if let Some(binding_id) = binding_id {
+                        let suffix = binding_id.simple().to_string();
+                        let database = format!("wb_db_{suffix}");
+                        let role = format!("wb_role_{suffix}");
+                        let _ = sqlx::raw_sql(AssertSqlSafe(format!("ALTER ROLE \"{role}\" NOLOGIN")))
+                            .execute(&admin)
+                            .await;
+                        let _ = sqlx::query(
+                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+                        )
+                        .bind(&database)
+                        .execute(&admin)
+                        .await;
+                        let _ = sqlx::raw_sql(AssertSqlSafe(format!("DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)")))
+                            .execute(&admin)
+                            .await;
+                        let _ = sqlx::raw_sql(AssertSqlSafe(format!("DROP ROLE IF EXISTS \"{role}\"")))
+                            .execute(&admin)
+                            .await;
+                        let _ = sqlx::query("DELETE FROM managed_service_bindings WHERE id = $1")
+                            .bind(binding_id)
+                            .execute(&admin)
+                            .await;
+                    }
+                }
+                admin.close().await;
+            });
+        })
+        .join();
+    }
+}
 
 #[tokio::test]
 async fn local_postgres_provisions_reuses_isolates_and_removes_bindings() {
@@ -17,10 +102,10 @@ async fn local_postgres_provisions_reuses_isolates_and_removes_bindings() {
     .fetch_one(&admin)
     .await
     .unwrap();
-    if !permissions.0 && !(permissions.1 && permissions.2) {
-        println!("skipping managed Postgres integration: test role needs SUPERUSER or CREATEROLE and CREATEDB");
-        return;
-    }
+    assert!(
+        permissions.0,
+        "managed Postgres integration requires a superuser test role; current role has rolsuper=false"
+    );
 
     let store = PostgresStore::connect(admin_url).await.unwrap();
     let org_id = Uuid::new_v4();
@@ -59,6 +144,11 @@ async fn local_postgres_provisions_reuses_isolates_and_removes_bindings() {
         project_id,
         attempt_id: Uuid::new_v4(),
     };
+    let mut cleanup = ManagedObjectsCleanup::new(admin_url);
+    cleanup.add_binding(org_id, project_id, None, "database");
+    if let DeploymentIdentity::Preview { attempt_id, .. } = &preview {
+        cleanup.add_binding(org_id, project_id, Some(*attempt_id), "database");
+    }
     let service = ServiceDeclaration {
         name: "database".into(),
         kind: ServiceKind::Postgres,
@@ -92,7 +182,25 @@ async fn local_postgres_provisions_reuses_isolates_and_removes_bindings() {
     .await
     .unwrap();
     assert_eq!(role_limits, (false, false, false));
+    let role_attributes: (bool, bool) = sqlx::query_as(
+        "SELECT rolreplication, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(&production_connection)
+    .await
+    .unwrap();
+    assert_eq!(role_attributes, (false, false));
     production_connection.close().await;
+
+    let public_connect: bool =
+        sqlx::query_scalar("SELECT has_database_privilege('public', $1, 'CONNECT')")
+            .bind(&first.resources[0].resource_id)
+            .fetch_one(&admin)
+            .await
+            .unwrap();
+    assert!(
+        !public_connect,
+        "PUBLIC must not have CONNECT on a managed database"
+    );
 
     let preview_db = &preview_binding.resources[0].resource_id;
     let production_role: String = sqlx::query_scalar(
@@ -147,5 +255,6 @@ async fn local_postgres_provisions_reuses_isolates_and_removes_bindings() {
             .await
             .unwrap();
     assert_eq!(remaining_roles, 0);
+    drop(cleanup);
     admin.close().await;
 }
