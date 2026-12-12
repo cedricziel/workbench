@@ -10,7 +10,7 @@ use std::{
 use tokio::time::{sleep, timeout, Instant};
 use workbench_core::{
     Artifact, Deployer, Deployment, DeploymentCandidate, DeploymentRollback, DesiredDeployment,
-    Error, Project, ProjectId, Result,
+    Error, Project, ProjectId, Result, DEPLOYMENT_RETENTION_PER_PROJECT,
 };
 
 const MANAGED_LABEL: &str = "com.workbench.managed";
@@ -25,7 +25,6 @@ const PROBE_CPU_MILLIS: u32 = 100;
 const PROBE_MEMORY_MIB: u32 = 64;
 const PROBE_PROCESSES: i64 = 32;
 const PROBE_STORAGE_MIB: u32 = 64;
-const STOPPED_RETENTION_PER_PROJECT: usize = 3;
 
 /// Injectable Docker Engine API boundary. Tests can assert requests without a daemon.
 #[async_trait]
@@ -341,12 +340,14 @@ impl DockerDeployer {
         Ok(())
     }
 
-    async fn retain_stopped_containers(&self, project_id: ProjectId) -> Result<()> {
+    async fn retain_stopped_containers(
+        &self,
+        project_id: ProjectId,
+        containers: &[Value],
+    ) -> Result<()> {
         let project_id = project_id.to_string();
-        let mut stopped = self
-            .list_managed_containers()
-            .await?
-            .into_iter()
+        let mut stopped = containers
+            .iter()
             .filter(|container| {
                 container
                     .pointer(&format!("/Labels/{PROJECT_LABEL}"))
@@ -363,7 +364,7 @@ impl DockerDeployer {
                     .unwrap_or(0),
             )
         });
-        for container in stopped.into_iter().skip(STOPPED_RETENTION_PER_PROJECT) {
+        for container in stopped.into_iter().skip(DEPLOYMENT_RETENTION_PER_PROJECT) {
             let Some(id) = container.get("Id").and_then(Value::as_str) else {
                 tracing::warn!(project = %project_id, "Docker container list omitted id during retention");
                 continue;
@@ -742,7 +743,9 @@ impl Deployer for DockerDeployer {
             .lock()
             .await
             .insert(project.id, candidate.container_id.clone());
-        self.retain_stopped_containers(project.id).await?;
+        let containers = self.list_managed_containers().await?;
+        self.retain_stopped_containers(project.id, &containers)
+            .await?;
         Ok(())
     }
 
@@ -822,7 +825,8 @@ impl Deployer for DockerDeployer {
             .collect::<BTreeMap<_, _>>();
         let active_ids = active.values().cloned().collect::<BTreeSet<_>>();
         *self.active.lock().await = active;
-        for container in self.list_managed_containers().await? {
+        let containers = self.list_managed_containers().await?;
+        for container in &containers {
             let id = container
                 .get("Id")
                 .and_then(Value::as_str)
@@ -848,8 +852,12 @@ impl Deployer for DockerDeployer {
                 }
             }
         }
-        for deployment in desired {
-            self.retain_stopped_containers(deployment.project_id)
+        let projects = desired
+            .iter()
+            .map(|deployment| deployment.project_id)
+            .collect::<BTreeSet<_>>();
+        for project_id in projects {
+            self.retain_stopped_containers(project_id, &containers)
                 .await?;
         }
         Ok(())

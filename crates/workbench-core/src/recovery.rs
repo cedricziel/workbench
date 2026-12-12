@@ -76,7 +76,11 @@ pub async fn reconcile_deployments(store: &dyn Store, deployer: &dyn Deployer) -
             deployer.deactivate(&project).await?;
             false
         };
-        for (index, (attempt, deployment)) in deployed.into_iter().take(10).enumerate() {
+        for (index, (attempt, deployment)) in deployed
+            .into_iter()
+            .take(crate::domain::DEPLOYMENT_RETENTION_PER_PROJECT)
+            .enumerate()
+        {
             desired.push(crate::domain::DesiredDeployment {
                 project_id: project.id,
                 attempt_id: attempt.id,
@@ -251,7 +255,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconciliation_keeps_only_the_last_ten_and_marks_newest_active() {
+    async fn reconciliation_keeps_only_the_last_three_and_marks_newest_active() {
         let (_db, store) = setup().await;
         let project = project("notes");
         store.insert_project(project.clone()).await.unwrap();
@@ -267,7 +271,7 @@ mod tests {
             .unwrap();
 
         let retained = deployer.reconciled();
-        assert_eq!(retained.len(), 10);
+        assert_eq!(retained.len(), 3);
         assert_eq!(
             retained
                 .iter()
