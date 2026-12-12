@@ -1794,12 +1794,40 @@ impl Factory {
                         "accepted build artifact was unavailable during release".into(),
                     )),
                 };
-                if let Err(error) = result {
-                    if let Err(failure) = factory
-                        .fail_worker_deployment(attempt.id, error.to_string())
-                        .await
-                    {
-                        tracing::error!(attempt = %attempt.id, error = %failure, "failed to settle worker deployment failure");
+                match result {
+                    Ok(true) => {
+                        if let Err(error) = factory.touch_project(attempt.project_id).await {
+                            tracing::error!(
+                                project = %attempt.project_id,
+                                error = %error,
+                                "failed to touch project after successful worker deployment"
+                            );
+                        }
+                        match factory.get_attempt(attempt.id).await {
+                            Ok(deployed) => {
+                                if let Err(error) = factory.settle_attempt(&deployed).await {
+                                    tracing::error!(
+                                        attempt = %attempt.id,
+                                        error = %error,
+                                        "failed to settle work item after successful worker deployment"
+                                    );
+                                }
+                            }
+                            Err(error) => tracing::error!(
+                                attempt = %attempt.id,
+                                error = %error,
+                                "failed to read deployed worker attempt for work item settlement"
+                            ),
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        if let Err(failure) = factory
+                            .fail_worker_deployment(attempt.id, error.to_string())
+                            .await
+                        {
+                            tracing::error!(attempt = %attempt.id, error = %failure, "failed to settle worker deployment failure");
+                        }
                     }
                 }
             });
@@ -7051,6 +7079,127 @@ mod tests {
             "deployment failed: stage failed"
         );
         assert!(failed.deployment.is_none());
+    }
+
+    #[tokio::test]
+    async fn successful_worker_deploy_routes_its_work_item_forward() {
+        let harness = harness().await;
+        let project = harness
+            .create_project(Some("worker-deploy-routing"))
+            .await
+            .unwrap();
+        let board = harness.factory.board(project.id).await.unwrap();
+        let in_progress = board
+            .stages
+            .iter()
+            .find(|column| column.stage.name == "In progress")
+            .unwrap()
+            .stage
+            .clone();
+        let done = board
+            .stages
+            .iter()
+            .find(|column| column.stage.name == "Done")
+            .unwrap()
+            .stage
+            .clone();
+        let backlog = board
+            .stages
+            .iter()
+            .find(|column| column.stage.name == "Backlog")
+            .unwrap()
+            .stage
+            .clone();
+        let item = harness
+            .factory
+            .create_work_item(project.id, item_input(backlog.id, "fleet deploy"))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE work_items SET board_stage_id=$1 WHERE id=$2")
+            .bind(in_progress.id)
+            .bind(item.id)
+            .execute(harness.store.pool())
+            .await
+            .unwrap();
+
+        let mut attempt = Attempt::new(&project, "fleet deploy");
+        attempt.work_item_id = Some(item.id);
+        attempt.origin_stage_id = Some(in_progress.id);
+        harness.store.insert_attempt(attempt.clone()).await.unwrap();
+        let worker = crate::domain::WorkerIdentity {
+            id: Uuid::new_v4(),
+            name: "fleet-deploy-worker".into(),
+            created_at: crate::domain::now(),
+            disabled_at: None,
+        };
+        harness.store.create_worker(worker.clone()).await.unwrap();
+        let (_, lease) = harness
+            .store
+            .lease_next_attempt(worker.id, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = crate::domain::LeaseClaim::from(&lease);
+        harness
+            .store
+            .report_for_lease(&claim, Stage::Generating, "generating".into(), None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        harness
+            .store
+            .report_for_lease(&claim, Stage::Building, "building".into(), None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let digest = "c".repeat(64);
+        assert!(harness
+            .store
+            .put_artifact_metadata_for_lease(
+                &claim,
+                "build",
+                &digest,
+                16,
+                &format!("artifacts/{}/{}.tar.gz", attempt.id, digest),
+            )
+            .await
+            .unwrap());
+
+        let artifact_dir = tempfile::tempdir().unwrap();
+        let artifact = crate::Artifact {
+            dir: artifact_dir.path().to_path_buf(),
+            image: crate::OciImageDescriptor {
+                repository: "worker/generated".into(),
+                digest: crate::OciDigest::parse(format!("sha256:{}", "d".repeat(64))).unwrap(),
+                app_spec: crate::AppSpec::parse(
+                    "version = 1\nkind = \"web\"\nport = 8080\n[health_check]\nkind = \"http\"\npath = \"/health\"\n",
+                )
+                .unwrap(),
+            },
+        };
+        assert!(harness
+            .factory
+            .release_worker_lease(&claim, Some((artifact, artifact_dir)), None)
+            .await
+            .unwrap());
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let detail = harness
+                    .factory
+                    .work_item(project.id, item.id)
+                    .await
+                    .unwrap();
+                if detail.item.board_stage_id == done.id {
+                    assert_eq!(detail.attempts[0].stage, Stage::Deployed);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("successful fleet deploy did not route its work item");
+        assert_eq!(harness.deployer.activated(), vec![attempt.id]);
     }
 
     #[tokio::test]
