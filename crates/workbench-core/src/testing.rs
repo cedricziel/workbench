@@ -980,7 +980,8 @@ pub struct FakeDeployer {
 
 #[derive(Default)]
 pub struct FakeIngress {
-    routes: Mutex<HashMap<(ProjectId, Option<AttemptId>), IngressRoute>>,
+    routes: Mutex<HashMap<crate::Hostname, IngressRoute>>,
+    tls_ready: std::sync::atomic::AtomicBool,
 }
 
 impl FakeIngress {
@@ -995,6 +996,11 @@ impl FakeIngress {
             .cloned()
             .collect()
     }
+
+    pub fn set_tls_ready(&self, ready: bool) {
+        self.tls_ready
+            .store(ready, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
@@ -1002,22 +1008,31 @@ impl Ingress for FakeIngress {
     fn name(&self) -> &'static str {
         "fake-ingress"
     }
-    async fn switch(&self, route: &IngressRoute) -> Result<()> {
-        self.routes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert((route.project_id, route.attempt_id), route.clone());
-        Ok(())
+    async fn switch(&self, route: &IngressRoute) -> Result<crate::Hostname> {
+        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = routes.get(&route.hostname) {
+            if existing.project_id != route.project_id {
+                return Err(crate::Error::Conflict(format!(
+                    "hostname {} is already routed by another project",
+                    route.hostname
+                )));
+            }
+        }
+        routes.insert(route.hostname.clone(), route.clone());
+        Ok(route.hostname.clone())
     }
     async fn remove(&self, route: &IngressRoute) -> Result<()> {
-        self.routes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(route.project_id, route.attempt_id));
+        let mut routes = self.routes.lock().unwrap_or_else(|p| p.into_inner());
+        if routes
+            .get(&route.hostname)
+            .is_some_and(|existing| existing.project_id == route.project_id)
+        {
+            routes.remove(&route.hostname);
+        }
         Ok(())
     }
     async fn tls_ready(&self, _hostname: &str) -> Result<bool> {
-        Ok(true)
+        Ok(self.tls_ready.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
@@ -2262,27 +2277,54 @@ mod fake_ingress_tests {
         let first = uuid::Uuid::from_u128(1);
         let second = uuid::Uuid::from_u128(2);
         let attempt = uuid::Uuid::from_u128(3);
-        let route = |project_id, attempt_id, target: &str| IngressRoute {
+        let route = |project_id, host: &str, kind, attempt_id, target: &str| IngressRoute {
             project_id,
-            org_label: "acme".into(),
-            project_label: "shop".into(),
+            hostname: crate::Hostname::parse(host).unwrap(),
+            kind,
             attempt_id,
             target: target.into(),
         };
-        let production = route(first, None, "http://10.0.0.1:8080");
-        ingress.switch(&production).await.unwrap();
+        let production = route(
+            first,
+            "shop--acme.apps.example.net",
+            crate::ports::IngressRouteKind::Production,
+            None,
+            "http://10.0.0.1:8080",
+        );
+        assert_eq!(
+            ingress.switch(&production).await.unwrap(),
+            production.hostname
+        );
         ingress.switch(&production).await.unwrap();
         assert_eq!(ingress.routes().len(), 1);
         ingress
-            .switch(&route(first, Some(attempt), "http://10.0.0.2:8080"))
+            .switch(&route(
+                first,
+                "00000003--shop--acme.apps.example.net",
+                crate::ports::IngressRouteKind::Preview,
+                Some(attempt),
+                "http://10.0.0.2:8080",
+            ))
             .await
             .unwrap();
         ingress
-            .switch(&route(second, None, "http://10.0.0.3:8080"))
+            .switch(&route(
+                second,
+                "shop--other.apps.example.net",
+                crate::ports::IngressRouteKind::Production,
+                None,
+                "http://10.0.0.3:8080",
+            ))
             .await
             .unwrap();
         ingress
-            .remove(&route(first, Some(attempt), "http://10.0.0.2:8080"))
+            .remove(&route(
+                first,
+                "00000003--shop--acme.apps.example.net",
+                crate::ports::IngressRouteKind::Preview,
+                Some(attempt),
+                "http://10.0.0.2:8080",
+            ))
             .await
             .unwrap();
         assert_eq!(ingress.routes().len(), 2);
@@ -2295,6 +2337,35 @@ mod fake_ingress_tests {
                 .collect::<Vec<_>>(),
             vec![second]
         );
+        let collision = route(
+            first,
+            "shop--other.apps.example.net",
+            crate::ports::IngressRouteKind::Production,
+            None,
+            "http://10.0.0.4:8080",
+        );
+        assert!(ingress.switch(&collision).await.is_err());
+        ingress
+            .remove(&route(
+                first,
+                "shop--other.apps.example.net",
+                crate::ports::IngressRouteKind::Production,
+                None,
+                "http://10.0.0.4:8080",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ingress.routes().len(), 1);
+        ingress.set_tls_ready(false);
+        assert!(!ingress
+            .tls_ready("shop--other.apps.example.net")
+            .await
+            .unwrap());
+        ingress.set_tls_ready(true);
+        assert!(ingress
+            .tls_ready("shop--other.apps.example.net")
+            .await
+            .unwrap());
     }
 }
 

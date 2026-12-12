@@ -4,7 +4,7 @@
 
 ### Requirement: Serve apps on a separate configurable domain
 
-The system SHALL route generated apps through an `Ingress` port on a configurable apps base domain that is separate from the factory origin. A production app SHALL use `<project>.<org>.apps.<domain>` or the equivalent hostname derived from configured apps-domain settings. The system SHALL NOT hardcode a public domain. TLS SHALL use a wildcard certificate provisioned by the operator.
+The system SHALL route generated apps through an `Ingress` port on a configurable apps base domain that is separate from the factory origin. A production app SHALL use `<project-slug>--<org-slug>.<apps-base-domain>`. A preview app SHALL use `<attempt-short-id>--<project-slug>--<org-slug>.<apps-base-domain>`. Both SHALL be one label below the configured base domain. Slugs SHALL be lowercase DNS labels without `--`; labels over 63 characters and full hostnames over 253 characters SHALL be rejected. The system SHALL NOT hardcode a public domain. TLS SHALL use a `*.<apps-base-domain>` wildcard certificate provisioned by the operator.
 
 #### Scenario: Resolve a production app hostname
 

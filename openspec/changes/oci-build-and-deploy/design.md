@@ -67,7 +67,9 @@ Use a project network per app, no host mounts, no privileged mode, a read-only r
 
 Add an `Ingress` port that creates, changes, and removes hostname-to-deployment routes. The first adapter writes routes for the existing reverse proxy through its supported API or config interface. Avoid embedding that proxy's details in `Factory` or `Deployer`.
 
-Require `WORKBENCH_APPS_BASE_DOMAIN`, for example `apps.example.net`; derive production hosts as `<project>.<org>.<base-domain>` and previews as `<attempt>.<project>.<org>.<base-domain>`. The domain is configuration, never a compiled default. Require DNS wildcard records and a wildcard certificate to be provisioned by the operator. This slice does not issue certificates. App responses do not receive factory cookies, and runtime networks cannot reach the factory origin.
+Require `WORKBENCH_APPS_BASE_DOMAIN`, for example `apps.example.net`; derive production hosts as `<project-slug>--<org-slug>.<base-domain>` and previews as `<attempt-short-id>--<project-slug>--<org-slug>.<base-domain>`. Every app hostname is one label below the configured base domain, so one `*.<base-domain>` wildcard certificate covers both production and preview hosts. Slugs must be lowercase DNS labels and must not contain `--`; reject a composed label over 63 characters or a full hostname over 253 characters with a configuration or validation error. The domain is configuration, never a compiled default. Require DNS wildcard records and a wildcard certificate to be provisioned by the operator. This slice does not issue certificates. App responses do not receive factory cookies, and runtime networks cannot reach the factory origin.
+
+Configure the apps base domain as a dedicated registrable domain, ideally listed in the Public Suffix List's private section. Production and preview hosts share that parent domain, which permits sibling apps to set cookies that affect one another unless browsers treat the apps domain as a public suffix. Task 5.4 must carry this cookie-isolation decision into app-hosting and auth behavior.
 
 **Rejected:** Continue serving `/apps/...` through the factory. That puts customer JavaScript on the factory origin. Add arbitrary customer domains now. Verification and certificate ownership need a separate lifecycle and remain in `custom-domains`.
 
@@ -98,7 +100,8 @@ These are initial operator defaults for this slice. Operators may tighten them. 
 | App contract | Root `workbench.app.toml`, version 1; `web` and `static` kinds |
 | Registry | Forgejo OCI registry, configured endpoint and namespace; deploy by digest |
 | Apps domain | Required `WORKBENCH_APPS_BASE_DOMAIN`; no hardcoded public domain |
-| TLS | Operator-provisioned wildcard certificate and wildcard DNS |
+| Host format | One app label under the base domain; `--` separates validated slugs |
+| TLS | Operator-provisioned `*.<base-domain>` certificate and wildcard DNS |
 | Build method | Rootless BuildKit in a disposable sandbox; no socket or host mounts |
 | Build budget | 2 CPU, 4 GiB memory, 10 GiB scratch, 256 processes, 20 minute timeout |
 | Per-app default cap | 1 CPU, 512 MiB memory, 128 processes, 1 GiB writable temp storage |

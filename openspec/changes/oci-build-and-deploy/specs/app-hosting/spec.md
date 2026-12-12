@@ -4,7 +4,7 @@
 
 ### Requirement: Project app URL
 
-The system SHALL serve a project's active deployment through the configured apps domain at `<project-slug>.<org-slug>.apps.<apps-base-domain>`, using the app container as the request target. It SHALL NOT serve generated apps on the factory origin. Requests to the old factory-origin path SHALL return `404`.
+The system SHALL serve a project's active deployment through the configured apps base domain at `<project-slug>--<org-slug>.<apps-base-domain>`, using the app container as the request target. It SHALL NOT serve generated apps on the factory origin. Requests to the old factory-origin path SHALL return `404`.
 
 #### Scenario: Serve the project entry page
 
