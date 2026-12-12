@@ -6,7 +6,7 @@ use common::{json, test_server};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
-use workbench_core::Attempt;
+use workbench_core::{Attempt, AttemptLease, LeaseClaim};
 
 async fn worker_token(state: &workbench_server::web::AppState, name: &str) -> String {
     let worker = workbench_core::WorkerIdentity {
@@ -99,18 +99,18 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     .await;
     assert_eq!(lease_response.status(), StatusCode::OK);
     let lease_body = json(lease_response).await;
-    let lease = &lease_body["lease"];
-    assert_eq!(lease["attempt_id"], attempt.id.to_string());
-    let lease_id = lease["id"].as_str().unwrap();
+    let lease: AttemptLease = serde_json::from_value(lease_body["lease"].clone()).unwrap();
+    let claim = LeaseClaim::from(&lease);
+    assert_eq!(claim.attempt_id, attempt.id);
     let reference = json!({
-        "attempt_id": attempt.id,
-        "fencing_value": lease["fencing_value"]
+        "attempt_id": claim.attempt_id,
+        "fencing_value": claim.fencing_value
     });
 
     let heartbeat = request(
         &router,
         Method::POST,
-        &format!("/api/workers/v1/leases/{lease_id}/heartbeat"),
+        &format!("/api/workers/v1/leases/{}/heartbeat", claim.id),
         &token,
         Some(reference.clone()),
     )
@@ -120,11 +120,11 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     let report = request(
         &router,
         Method::POST,
-        &format!("/api/workers/v1/leases/{lease_id}/reports"),
+        &format!("/api/workers/v1/leases/{}/reports", claim.id),
         &token,
         Some(json!({
-            "attempt_id": attempt.id,
-            "fencing_value": lease["fencing_value"],
+            "attempt_id": claim.attempt_id,
+            "fencing_value": claim.fencing_value,
             "stage": "generating",
             "message": "worker started generation"
         })),
@@ -139,11 +139,11 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     let put = request(
         &router,
         Method::PUT,
-        &format!("/api/workers/v1/leases/{lease_id}/artifacts/source"),
+        &format!("/api/workers/v1/leases/{}/artifacts/source", claim.id),
         &token,
         Some(json!({
-            "attempt_id": attempt.id,
-            "fencing_value": lease["fencing_value"],
+            "attempt_id": claim.attempt_id,
+            "fencing_value": claim.fencing_value,
             "digest": digest,
             "byte_size": 2048
         })),
@@ -154,8 +154,8 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
         &router,
         Method::GET,
         &format!(
-            "/api/workers/v1/leases/{lease_id}/artifacts/source?attempt_id={}&fencing_value={}",
-            attempt.id, lease["fencing_value"]
+            "/api/workers/v1/leases/{}/artifacts/source?attempt_id={}&fencing_value={}",
+            claim.id, claim.attempt_id, claim.fencing_value
         ),
         &token,
         None,
@@ -167,7 +167,7 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     let release = request(
         &router,
         Method::DELETE,
-        &format!("/api/workers/v1/leases/{lease_id}"),
+        &format!("/api/workers/v1/leases/{}", claim.id),
         &token,
         Some(reference),
     )
@@ -206,7 +206,7 @@ async fn invalid_worker_reports_return_conflict_without_mutating_attempts() {
         let response = request(
             &router,
             Method::POST,
-            &format!("/api/workers/v1/leases/{lease_id}/reports"),
+            &format!("/api/workers/v1/leases/{}/reports", claim.id),
             report_token,
             Some(json!({
                 "attempt_id": attempt.id,
@@ -230,7 +230,7 @@ async fn invalid_worker_reports_return_conflict_without_mutating_attempts() {
     let expired = request(
         &router,
         Method::POST,
-        &format!("/api/workers/v1/leases/{lease_id}/reports"),
+        &format!("/api/workers/v1/leases/{}/reports", claim.id),
         &token,
         Some(json!({
             "attempt_id": attempt.id,
@@ -282,8 +282,8 @@ async fn worker_token_is_rejected_by_mcp_and_non_failed_error_is_bad_request() {
         ),
         &token,
         Some(json!({
-            "attempt_id": attempt.id,
-            "fencing_value": lease["fencing_value"],
+            "attempt_id": claim.attempt_id,
+            "fencing_value": claim.fencing_value,
             "stage": "generating",
             "message": "invalid error field",
             "error": "only failed reports may include an error"
