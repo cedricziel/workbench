@@ -119,7 +119,9 @@ fn probe_config(requests: &[RecordedRequest]) -> (String, Value) {
 fn assert_removed_with_volumes(requests: &[RecordedRequest], ids: &[&str]) {
     let removals = requests
         .iter()
-        .filter(|request| request.method == Method::DELETE)
+        .filter(|request| {
+            request.method == Method::DELETE && request.path.starts_with("/containers/")
+        })
         .collect::<Vec<_>>();
     assert!(!removals.is_empty());
     assert!(removals.iter().all(|request| request
@@ -228,6 +230,25 @@ async fn health_timeout_removes_candidate_and_probe() {
         .stage(&artifact(), &project, uuid::Uuid::new_v4())
         .await
         .is_err());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let removed = {
+                let requests = api.requests.lock().unwrap();
+                ["container-1", "container-2"].iter().all(|id| {
+                    requests.iter().any(|request| {
+                        request.method == Method::DELETE
+                            && request.path == format!("/containers/{id}")
+                    })
+                })
+            };
+            if removed {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timeout cleanup did not remove the candidate and probe");
     let requests = api.requests.lock().unwrap();
     assert_removed_with_volumes(&requests, &["container-1", "container-2"]);
 }
