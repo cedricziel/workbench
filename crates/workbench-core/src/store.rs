@@ -9,7 +9,7 @@ use crate::domain::{
     WorkerIdentity,
 };
 use crate::ports::{BoardStore, ConversationStore, Store};
-use crate::{Error, Result};
+use crate::{Error, Result, SecretEncryptionKey, SecretValue};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgListener, PgPool, PgPoolOptions, PgRow};
@@ -97,13 +97,66 @@ pub async fn cleanup_registry_images(
     Ok(cleaned)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretScopeIdentity {
+    Org { org_id: Uuid },
+    Project { org_id: Uuid, project_id: ProjectId },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretMetadata {
+    pub scope: SecretScopeIdentity,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn scope_parts(scope: SecretScopeIdentity) -> (&'static str, Uuid, Option<ProjectId>) {
+    match scope {
+        SecretScopeIdentity::Org { org_id } => ("org", org_id, None),
+        SecretScopeIdentity::Project { org_id, project_id } => {
+            ("project", org_id, Some(project_id))
+        }
+    }
+}
+
+fn secret_aad(scope: SecretScopeIdentity, name: &str) -> Vec<u8> {
+    let (kind, org_id, project_id) = scope_parts(scope);
+    format!(
+        "workbench-secret-v1|{kind}|{org_id}|{}|{name}",
+        project_id.map_or_else(|| "-".to_string(), |id| id.to_string())
+    )
+    .into_bytes()
+}
+
+fn deployment_ids(identity: &crate::ports::DeploymentIdentity) -> (Uuid, ProjectId) {
+    match identity {
+        crate::ports::DeploymentIdentity::Production { org_id, project_id }
+        | crate::ports::DeploymentIdentity::Preview {
+            org_id, project_id, ..
+        } => (*org_id, *project_id),
+    }
+}
+
+fn validate_secret_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_uppercase() || first == '_')
+        && chars.all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_');
+    if name.len() > 64 || !valid {
+        return Err(Error::Store("secret name is invalid".into()));
+    }
+    Ok(())
+}
+
 /// Serializes schema creation across processes starting at the same time.
 const SCHEMA_LOCK_KEY: i64 = 0x7762_656E_6368_0001;
 const WORKER_LEASE_LOCK_KEY: i64 = SCHEMA_LOCK_KEY ^ 0x4c45415345;
 
 /// Bump whenever `SCHEMA` changes. A missing marker permits creation only when
 /// the configured schema has no application tables; other versions are refused.
-const SCHEMA_VERSION: i32 = 25;
+const SCHEMA_VERSION: i32 = 26;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -172,6 +225,66 @@ CREATE UNIQUE INDEX IF NOT EXISTS projects_org_slug_key
 
 CREATE UNIQUE INDEX IF NOT EXISTS projects_repository_url_key
   ON projects (repository_url);
+
+CREATE TABLE IF NOT EXISTS managed_service_bindings (
+  id              uuid PRIMARY KEY,
+  org_id          uuid NOT NULL REFERENCES orgs(id),
+  project_id      uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  environment     text NOT NULL CHECK (environment IN ('production', 'preview')),
+  attempt_id      uuid,
+  name            text NOT NULL,
+  kind            text NOT NULL CHECK (kind IN ('postgres', 'object-storage')),
+  resource_id     text,
+  endpoint_host   text,
+  endpoint_port   integer CHECK (endpoint_port BETWEEN 1 AND 65535),
+  provision_state text NOT NULL CHECK (provision_state IN ('pending', 'ready', 'failed')),
+  created_at      timestamptz NOT NULL,
+  updated_at      timestamptz NOT NULL,
+  CHECK ((environment = 'production' AND attempt_id IS NULL)
+      OR (environment = 'preview' AND attempt_id IS NOT NULL)),
+  FOREIGN KEY (org_id, project_id) REFERENCES projects(org_id, id) ON DELETE CASCADE,
+  UNIQUE (id, org_id, project_id, environment, attempt_id, name)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS managed_service_bindings_production_key
+  ON managed_service_bindings (org_id, project_id, name, kind)
+  WHERE environment = 'production';
+CREATE UNIQUE INDEX IF NOT EXISTS managed_service_bindings_preview_key
+  ON managed_service_bindings (org_id, project_id, attempt_id, name, kind)
+  WHERE environment = 'preview';
+
+CREATE TABLE IF NOT EXISTS managed_service_credentials (
+  binding_id      uuid PRIMARY KEY REFERENCES managed_service_bindings(id) ON DELETE CASCADE,
+  ciphertext      bytea NOT NULL,
+  updated_at      timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS managed_service_deletions (
+  binding_id      uuid PRIMARY KEY REFERENCES managed_service_bindings(id) ON DELETE CASCADE,
+  delete_after    timestamptz NOT NULL,
+  attempt_count   integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+  last_attempt_at timestamptz,
+  last_error      text
+);
+
+CREATE TABLE IF NOT EXISTS managed_secrets (
+  id          uuid PRIMARY KEY,
+  scope       text NOT NULL CHECK (scope IN ('org', 'project')),
+  org_id      uuid NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+  project_id  uuid REFERENCES projects(id) ON DELETE CASCADE,
+  name        text NOT NULL,
+  ciphertext  bytea NOT NULL,
+  created_at  timestamptz NOT NULL,
+  updated_at  timestamptz NOT NULL,
+  CHECK ((scope = 'org' AND project_id IS NULL)
+      OR (scope = 'project' AND project_id IS NOT NULL)),
+  FOREIGN KEY (org_id, project_id) REFERENCES projects(org_id, id) ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS managed_secrets_org_name_key
+  ON managed_secrets (org_id, name) WHERE scope = 'org';
+CREATE UNIQUE INDEX IF NOT EXISTS managed_secrets_project_name_key
+  ON managed_secrets (org_id, project_id, name) WHERE scope = 'project';
 
 -- Databases created before the column existed keep their rows and gain a
 -- managed origin. Startup recovery reads this column, so the upgrade has to
@@ -877,6 +990,7 @@ CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions(expires_at);
 /// this one.
 pub struct PostgresStore {
     pool: PgPool,
+    secret_encryption_key: Option<SecretEncryptionKey>,
     discovery_limits: crate::config::DiscoveryLimits,
     model_budgets: crate::config::ModelBudgetLimits,
     wakeup: Option<Arc<Notify>>,
@@ -987,6 +1101,7 @@ impl PostgresStore {
         };
         Ok(Self {
             pool,
+            secret_encryption_key: None,
             discovery_limits,
             model_budgets,
             wakeup,
@@ -997,6 +1112,154 @@ impl PostgresStore {
     /// The pool, for store implementations that share this schema.
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    pub fn with_secret_encryption_key(mut self, key: SecretEncryptionKey) -> Self {
+        self.secret_encryption_key = Some(key);
+        self
+    }
+
+    fn secret_encryption_key(&self) -> Result<&SecretEncryptionKey> {
+        self.secret_encryption_key.as_ref().ok_or_else(|| {
+            Error::Config("WORKBENCH_SECRET_ENCRYPTION_KEY is required for managed services".into())
+        })
+    }
+
+    async fn put_secret_value(
+        &self,
+        scope: SecretScopeIdentity,
+        name: &str,
+        value: SecretValue,
+    ) -> Result<SecretMetadata> {
+        validate_secret_name(name)?;
+        let key = self.secret_encryption_key()?;
+        let ciphertext = crate::secret_encryption::encrypt(
+            key,
+            &secret_aad(scope, name),
+            value.expose().as_bytes(),
+        )?;
+        let now = crate::domain::now();
+        let id = Uuid::new_v4();
+        let (scope_name, org_id, project_id) = scope_parts(scope);
+        let query = if scope_name == "org" {
+            "INSERT INTO managed_secrets (id, scope, org_id, project_id, name, ciphertext, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7) \
+             ON CONFLICT (org_id, name) WHERE scope = 'org' DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at"
+        } else {
+            "INSERT INTO managed_secrets (id, scope, org_id, project_id, name, ciphertext, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7) \
+             ON CONFLICT (org_id, project_id, name) WHERE scope = 'project' DO UPDATE SET ciphertext = EXCLUDED.ciphertext, updated_at = EXCLUDED.updated_at"
+        };
+        sqlx::query(query)
+            .bind(id)
+            .bind(scope_name)
+            .bind(org_id)
+            .bind(project_id)
+            .bind(name)
+            .bind(ciphertext)
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT created_at, updated_at FROM managed_secrets WHERE scope = $1 AND org_id = $2 AND project_id IS NOT DISTINCT FROM $3 AND name = $4",
+        )
+        .bind(scope_name)
+        .bind(org_id)
+        .bind(project_id)
+        .bind(name)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(SecretMetadata {
+            scope,
+            name: name.to_string(),
+            created_at: row.try_get("created_at").map_err(db_err)?,
+            updated_at: row.try_get("updated_at").map_err(db_err)?,
+        })
+    }
+
+    async fn list_secret_metadata(
+        &self,
+        scope: SecretScopeIdentity,
+    ) -> Result<Vec<SecretMetadata>> {
+        let (scope_name, org_id, project_id) = scope_parts(scope);
+        let rows = sqlx::query(
+            "SELECT name, created_at, updated_at FROM managed_secrets WHERE scope = $1 AND org_id = $2 AND project_id IS NOT DISTINCT FROM $3 ORDER BY name",
+        )
+        .bind(scope_name)
+        .bind(org_id)
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(SecretMetadata {
+                    scope,
+                    name: row.try_get("name").map_err(db_err)?,
+                    created_at: row.try_get("created_at").map_err(db_err)?,
+                    updated_at: row.try_get("updated_at").map_err(db_err)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn delete_secret_value(&self, scope: SecretScopeIdentity, name: &str) -> Result<bool> {
+        validate_secret_name(name)?;
+        let (scope_name, org_id, project_id) = scope_parts(scope);
+        let result = sqlx::query(
+            "DELETE FROM managed_secrets WHERE scope = $1 AND org_id = $2 AND project_id IS NOT DISTINCT FROM $3 AND name = $4",
+        )
+        .bind(scope_name)
+        .bind(org_id)
+        .bind(project_id)
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    async fn resolve_secrets(
+        &self,
+        identity: &crate::ports::DeploymentIdentity,
+        secrets: &[crate::SecretReference],
+    ) -> Result<Vec<crate::ports::RuntimeEnvironmentVariable>> {
+        let key = self.secret_encryption_key()?;
+        let (org_id, project_id) = deployment_ids(identity);
+        let mut bindings = Vec::with_capacity(secrets.len());
+        for secret in secrets {
+            let scope = match secret.scope {
+                crate::SecretScope::Org => SecretScopeIdentity::Org { org_id },
+                crate::SecretScope::Project => SecretScopeIdentity::Project { org_id, project_id },
+            };
+            let (scope_name, bound_org, bound_project) = scope_parts(scope);
+            let ciphertext: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT ciphertext FROM managed_secrets WHERE scope = $1 AND org_id = $2 AND project_id IS NOT DISTINCT FROM $3 AND name = $4",
+            )
+            .bind(scope_name)
+            .bind(bound_org)
+            .bind(bound_project)
+            .bind(&secret.name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            let ciphertext =
+                ciphertext.ok_or_else(|| Error::Store("declared secret is unavailable".into()))?;
+            let plaintext = crate::secret_encryption::decrypt(
+                key,
+                &secret_aad(scope, &secret.name),
+                &ciphertext,
+            )?;
+            let value = String::from_utf8(plaintext)
+                .map_err(|_| Error::Store("stored secret is not valid UTF-8".into()))?;
+            bindings.push(crate::ports::RuntimeEnvironmentVariable {
+                name: secret.name.clone(),
+                value,
+            });
+        }
+        Ok(bindings)
     }
 
     /// Convenience for fixtures: insert a project with the default board.
@@ -1322,6 +1585,22 @@ async fn lock_schema(tx: &mut Transaction<'_, Postgres>) -> std::result::Result<
 
 #[async_trait]
 impl Store for PostgresStore {
+    async fn put_secret(
+        &self,
+        scope: SecretScopeIdentity,
+        name: &str,
+        value: SecretValue,
+    ) -> Result<SecretMetadata> {
+        self.put_secret_value(scope, name, value).await
+    }
+
+    async fn list_secrets(&self, scope: SecretScopeIdentity) -> Result<Vec<SecretMetadata>> {
+        self.list_secret_metadata(scope).await
+    }
+
+    async fn delete_secret(&self, scope: SecretScopeIdentity, name: &str) -> Result<bool> {
+        self.delete_secret_value(scope, name).await
+    }
     async fn list_customer_contacts(&self, project: ProjectId) -> Result<Vec<CustomerContact>> {
         PostgresStore::list_customer_contacts(self, project).await
     }
@@ -3000,6 +3279,17 @@ impl Store for PostgresStore {
 }
 
 #[async_trait]
+impl crate::ports::SecretStore for PostgresStore {
+    async fn resolve_for_deployment(
+        &self,
+        identity: &crate::ports::DeploymentIdentity,
+        secrets: &[crate::SecretReference],
+    ) -> Result<Vec<crate::ports::RuntimeEnvironmentVariable>> {
+        self.resolve_secrets(identity, secrets).await
+    }
+}
+
+#[async_trait]
 impl BoardStore for PostgresStore {
     async fn list_stages(&self, project: ProjectId) -> Result<Vec<BoardStage>> {
         let rows = sqlx::query(
@@ -4374,6 +4664,184 @@ mod tests {
         .await
         .unwrap();
         (db, store)
+    }
+
+    #[tokio::test]
+    async fn encrypted_secrets_are_tenant_scoped_and_tamper_evident() {
+        use crate::ports::SecretStore as _;
+        use crate::{SecretEncryptionKey, SecretValue};
+
+        const SENTINEL: &str = "managed-secret-sentinel-98231";
+        let (_db, plain_store) = store().await;
+        let other_org = plain_store
+            .create_org(Some("Other org"), "owner-sub", "owner")
+            .await
+            .unwrap();
+        let project = new_project("secret-tenant");
+        plain_store.insert_project(project.clone()).await.unwrap();
+        let key = SecretEncryptionKey::from_base64(&base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [6; 32],
+        ))
+        .unwrap();
+        let store = plain_store.with_secret_encryption_key(key);
+        let org_scope = SecretScopeIdentity::Org {
+            org_id: Uuid::from_u128(1),
+        };
+        let other_scope = SecretScopeIdentity::Org {
+            org_id: other_org.id,
+        };
+        let metadata = store
+            .put_secret(org_scope, "PAYMENTS_KEY", SecretValue::new(SENTINEL))
+            .await
+            .unwrap();
+        assert_eq!(metadata.name, "PAYMENTS_KEY");
+        assert_eq!(store.list_secrets(org_scope).await.unwrap(), vec![metadata]);
+        assert_eq!(store.list_secrets(other_scope).await.unwrap(), Vec::new());
+
+        let production = crate::DeploymentIdentity::Production {
+            org_id: Uuid::from_u128(1),
+            project_id: project.id,
+        };
+        let preview = crate::DeploymentIdentity::Preview {
+            org_id: Uuid::from_u128(1),
+            project_id: project.id,
+            attempt_id: Uuid::new_v4(),
+        };
+        let reference = crate::SecretReference {
+            name: "PAYMENTS_KEY".into(),
+            scope: crate::SecretScope::Org,
+        };
+        let resolved = store
+            .resolve_for_deployment(&production, std::slice::from_ref(&reference))
+            .await
+            .unwrap();
+        assert_eq!(resolved[0].value, SENTINEL);
+        assert!(!format!("{resolved:?}").contains(SENTINEL));
+        assert!(store
+            .resolve_for_deployment(
+                &crate::DeploymentIdentity::Production {
+                    org_id: other_org.id,
+                    project_id: Uuid::new_v4(),
+                },
+                &[reference],
+            )
+            .await
+            .is_err());
+        assert!(store
+            .resolve_for_deployment(
+                &production,
+                &[crate::SecretReference {
+                    name: "PAYMENTS_KEY".into(),
+                    scope: crate::SecretScope::Project,
+                }],
+            )
+            .await
+            .is_err());
+
+        let stored: Vec<u8> = sqlx::query_scalar(
+            "SELECT ciphertext FROM managed_secrets WHERE scope = 'org' AND org_id = $1 AND name = 'PAYMENTS_KEY'",
+        )
+        .bind(Uuid::from_u128(1))
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&stored).contains(SENTINEL));
+        assert!(!format!("{store:?}").contains(SENTINEL));
+
+        let binding_kind = crate::ServiceKind::Postgres;
+        let production_credentials = crate::secret_encryption::encrypt_service_credentials(
+            store.secret_encryption_key().unwrap(),
+            &production,
+            "database",
+            binding_kind,
+            &SecretValue::new(SENTINEL),
+        )
+        .unwrap();
+        let preview_credentials = crate::secret_encryption::encrypt_service_credentials(
+            store.secret_encryption_key().unwrap(),
+            &preview,
+            "database",
+            binding_kind,
+            &SecretValue::new(SENTINEL),
+        )
+        .unwrap();
+        for (identity, environment, attempt_id, ciphertext) in [
+            (&production, "production", None, production_credentials),
+            (
+                &preview,
+                "preview",
+                match &preview {
+                    crate::DeploymentIdentity::Preview { attempt_id, .. } => Some(*attempt_id),
+                    _ => unreachable!(),
+                },
+                preview_credentials,
+            ),
+        ] {
+            let binding_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO managed_service_bindings (id, org_id, project_id, environment, attempt_id, name, kind, provision_state, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'database', 'postgres', 'ready', now(), now())",
+            )
+            .bind(binding_id)
+            .bind(Uuid::from_u128(1))
+            .bind(project.id)
+            .bind(environment)
+            .bind(attempt_id)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO managed_service_credentials (binding_id, ciphertext, updated_at) VALUES ($1, $2, now())",
+            )
+            .bind(binding_id)
+            .bind(&ciphertext)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            assert!(crate::secret_encryption::decrypt_service_credentials(
+                store.secret_encryption_key().unwrap(),
+                identity,
+                "database",
+                binding_kind,
+                &ciphertext,
+            )
+            .is_ok());
+            let wrong_identity = if environment == "production" {
+                &preview
+            } else {
+                &production
+            };
+            assert!(crate::secret_encryption::decrypt_service_credentials(
+                store.secret_encryption_key().unwrap(),
+                wrong_identity,
+                "database",
+                binding_kind,
+                &ciphertext,
+            )
+            .is_err());
+            assert!(!String::from_utf8_lossy(&ciphertext).contains(SENTINEL));
+        }
+
+        sqlx::query(
+            "UPDATE managed_secrets SET ciphertext = set_byte(ciphertext, octet_length(ciphertext) - 1, get_byte(ciphertext, octet_length(ciphertext) - 1) # 1) WHERE scope = 'org' AND org_id = $1 AND name = 'PAYMENTS_KEY'",
+        )
+        .bind(Uuid::from_u128(1))
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let reference = crate::SecretReference {
+            name: "PAYMENTS_KEY".into(),
+            scope: crate::SecretScope::Org,
+        };
+        assert!(store
+            .resolve_for_deployment(&production, &[reference])
+            .await
+            .is_err());
+        assert!(store
+            .delete_secret(org_scope, "PAYMENTS_KEY")
+            .await
+            .unwrap());
+        assert!(store.list_secrets(org_scope).await.unwrap().is_empty());
     }
 
     async fn store_with_model_budgets(
