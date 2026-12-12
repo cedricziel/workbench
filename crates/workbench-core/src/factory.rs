@@ -3819,7 +3819,7 @@ impl Factory {
         &self,
         attempt: &mut Attempt,
         project: &Project,
-        deployment: Deployment,
+        mut deployment: Deployment,
         previous_gate: Stage,
         spec_snapshot: Option<String>,
         settings: Option<&crate::domain::WorkflowSettings>,
@@ -3864,6 +3864,9 @@ impl Factory {
 
         // Persist `deployed` before the pointer moves: content must never be
         // served before the attempt reports itself deployed.
+        if let Some(candidate) = deployment.candidate.as_mut() {
+            candidate.activated_at = Some(crate::domain::now());
+        }
         attempt.deployment = Some(deployment.clone());
         attempt.gate_checkpoint = None;
         self.transition(attempt, Stage::Deployed, "attempt deployed")
@@ -3874,12 +3877,56 @@ impl Factory {
             .activate(project, attempt.id, &deployment)
             .await
         {
+            let previous = self
+                .store
+                .list_attempts(project.id)
+                .await?
+                .into_iter()
+                .filter(|candidate| {
+                    candidate.id != attempt.id && candidate.stage == Stage::Deployed
+                })
+                .filter_map(|candidate| {
+                    candidate.deployment.map(|deployment| {
+                        let activated_at = deployment
+                            .candidate
+                            .as_ref()
+                            .and_then(|candidate| candidate.activated_at)
+                            .unwrap_or(candidate.created_at);
+                        (activated_at, candidate.id, deployment)
+                    })
+                })
+                .max_by_key(|(activated_at, attempt_id, _)| (*activated_at, *attempt_id))
+                .map(
+                    |(_, attempt_id, deployment)| crate::domain::DesiredDeployment {
+                        project_id: project.id,
+                        attempt_id,
+                        deployment,
+                        active: true,
+                    },
+                );
+            if let Err(rollback_error) = self
+                .deployer
+                .rollback(
+                    project,
+                    &crate::domain::DeploymentRollback {
+                        failed_attempt: attempt.id,
+                        failed_candidate: deployment,
+                        previous,
+                    },
+                )
+                .await
+            {
+                tracing::error!(attempt = %attempt.id, error = %rollback_error, "deployment rollback failed");
+            }
             tracing::error!(
                 attempt = %attempt.id,
                 project = %project.id,
                 error = %err,
-                "deployment pointer update failed; startup reconciliation will repair it"
+                "deployment activation failed; previous candidate restored"
             );
+            return Err(Error::Deploy(format!(
+                "deployment activation failed: {err}"
+            )));
         } else {
             self.publish(Event::DeploymentActivated {
                 project_id: project.id,
@@ -7443,6 +7490,103 @@ mod tests {
         assert!(attempt.deployment.is_none());
         assert!(attempt.error.as_deref().unwrap().contains("deploy"));
         assert!(h.deployer.activated().is_empty());
+    }
+
+    #[tokio::test]
+    async fn activation_failure_rolls_back_candidate_before_failing_attempt() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        h.deployer.fail_activate();
+        let submitted = h
+            .factory
+            .submit_attempt(project.id, "add a page")
+            .await
+            .unwrap();
+        let attempt = wait_stage(h.store.as_ref(), submitted.id, Stage::Failed).await;
+
+        assert_eq!(attempt.stage, Stage::Failed);
+        assert!(attempt.deployment.is_none());
+        assert!(attempt
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("activation failed"));
+        assert_eq!(
+            h.deployer.calls(),
+            vec![
+                format!("stage:{}", submitted.id),
+                format!("activate:{}", submitted.id),
+                format!("rollback:{}", submitted.id),
+            ]
+        );
+        assert!(h.deployer.rollbacks()[0].previous.is_none());
+    }
+
+    #[tokio::test]
+    async fn activation_failure_with_previous_deployment_rolls_back_to_it() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        let first = h
+            .factory
+            .submit_attempt(project.id, "first release")
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_terminal(h.store.as_ref(), first.id).await.stage,
+            Stage::Deployed
+        );
+        wait_workers_idle(&h.factory).await;
+
+        h.deployer.fail_activate();
+        let second = h
+            .factory
+            .submit_attempt(project.id, "second release")
+            .await
+            .unwrap();
+        assert_eq!(
+            wait_stage(h.store.as_ref(), second.id, Stage::Failed)
+                .await
+                .stage,
+            Stage::Failed
+        );
+        let rollback = h.deployer.rollbacks().pop().unwrap();
+        assert_eq!(rollback.failed_attempt, second.id);
+        assert_eq!(rollback.previous.unwrap().attempt_id, first.id);
+    }
+
+    #[tokio::test]
+    async fn activation_failure_settles_auto_started_work_item() {
+        let h = harness().await;
+        let project = h.create_project(Some("notes")).await.unwrap();
+        h.deployer.fail_activate();
+        let board = h.factory.board(project.id).await.unwrap();
+        let item = h
+            .factory
+            .create_work_item(
+                project.id,
+                item_input(board.stages[1].stage.id, "deploy a release"),
+            )
+            .await
+            .unwrap();
+
+        let settled = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let detail = h.factory.work_item(project.id, item.id).await.unwrap();
+                if detail.item.retry_count == 3
+                    && detail.attempts.len() == 4
+                    && detail
+                        .attempts
+                        .iter()
+                        .all(|attempt| attempt.stage == Stage::Failed)
+                {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("activation failures left the work item unsettled");
+        assert_eq!(settled.item.retry_count, 3);
     }
 
     #[tokio::test]

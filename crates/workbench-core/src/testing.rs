@@ -962,11 +962,16 @@ impl Builder for FakeBuilder {
 
 #[derive(Default)]
 struct DeployerState {
+    calls: Vec<String>,
     staged: Vec<AttemptId>,
     images: Vec<crate::OciImageDescriptor>,
     activated: Vec<AttemptId>,
     deactivated: Vec<ProjectId>,
     fail_stage: bool,
+    fail_activate: bool,
+    fail_ensure_running: Option<ProjectId>,
+    reconciled: Vec<crate::domain::DesiredDeployment>,
+    rollbacks: Vec<crate::domain::DeploymentRollback>,
 }
 
 pub struct FakeDeployer {
@@ -990,6 +995,18 @@ impl FakeDeployer {
         self.state().fail_stage = true;
     }
 
+    pub fn fail_activate(&self) {
+        self.state().fail_activate = true;
+    }
+
+    pub fn fail_ensure_running_for(&self, project_id: ProjectId) {
+        self.state().fail_ensure_running = Some(project_id);
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.state().calls.clone()
+    }
+
     pub fn staged(&self) -> Vec<AttemptId> {
         self.state().staged.clone()
     }
@@ -1004,6 +1021,14 @@ impl FakeDeployer {
 
     pub fn deactivated(&self) -> Vec<ProjectId> {
         self.state().deactivated.clone()
+    }
+
+    pub fn reconciled(&self) -> Vec<crate::domain::DesiredDeployment> {
+        self.state().reconciled.clone()
+    }
+
+    pub fn rollbacks(&self) -> Vec<crate::domain::DeploymentRollback> {
+        self.state().rollbacks.clone()
     }
 }
 
@@ -1023,12 +1048,14 @@ impl Deployer for FakeDeployer {
         if state.fail_stage {
             return Err(Error::Deploy("stage rejected".into()));
         }
+        state.calls.push(format!("stage:{attempt}"));
         state.staged.push(attempt);
         state.images.push(artifact.image.clone());
         Ok(Deployment {
             url: project.url.clone(),
             target: format!("/fake/{}", attempt),
             adapter: self.name().to_string(),
+            candidate: None,
         })
     }
 
@@ -1038,12 +1065,58 @@ impl Deployer for FakeDeployer {
         attempt: AttemptId,
         _deployment: &Deployment,
     ) -> Result<()> {
-        self.state().activated.push(attempt);
+        let mut state = self.state();
+        state.calls.push(format!("activate:{attempt}"));
+        if state.fail_activate {
+            return Err(Error::Deploy("activate rejected".into()));
+        }
+        state.activated.push(attempt);
+        Ok(())
+    }
+
+    async fn ensure_running(
+        &self,
+        project: &Project,
+        attempt: AttemptId,
+        _deployment: &Deployment,
+    ) -> Result<()> {
+        let mut state = self.state();
+        state
+            .calls
+            .push(format!("ensure-running:{}:{attempt}", project.id));
+        if state.fail_ensure_running == Some(project.id) {
+            return Err(Error::Deploy("container recovery rejected".into()));
+        }
         Ok(())
     }
 
     async fn deactivate(&self, project: &Project) -> Result<()> {
-        self.state().deactivated.push(project.id);
+        let mut state = self.state();
+        state.calls.push(format!("deactivate:{}", project.id));
+        state.deactivated.push(project.id);
+        Ok(())
+    }
+
+    async fn rollback(
+        &self,
+        _project: &Project,
+        rollback: &crate::domain::DeploymentRollback,
+    ) -> Result<()> {
+        let mut state = self.state();
+        state
+            .calls
+            .push(format!("rollback:{}", rollback.failed_attempt));
+        if let Some(previous) = &rollback.previous {
+            state.activated.push(previous.attempt_id);
+        }
+        state.rollbacks.push(rollback.clone());
+        Ok(())
+    }
+
+    async fn reconcile(&self, desired: &[crate::domain::DesiredDeployment]) -> Result<()> {
+        let mut state = self.state();
+        state.calls.push(format!("reconcile:{}", desired.len()));
+        state.reconciled = desired.to_vec();
         Ok(())
     }
 }

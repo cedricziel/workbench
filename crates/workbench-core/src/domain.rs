@@ -1826,6 +1826,63 @@ pub struct Deployment {
     /// Adapter-specific locator (filesystem path, image tag, service name...).
     pub target: String,
     pub adapter: String,
+    /// Runtime identity for a staged container candidate. Local deployments do not set it.
+    pub candidate: Option<DeploymentCandidate>,
+}
+
+/// Container identity and runtime contract attached to a deployment candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentCandidate {
+    pub project_id: ProjectId,
+    pub attempt_id: AttemptId,
+    pub container_id: String,
+    pub network: String,
+    pub image_digest: OciDigest,
+    pub health_check: crate::HealthCheck,
+    pub resources: RuntimeResources,
+    /// Ordering marker assigned immediately before activation and persisted
+    /// with the attempt for deterministic recovery.
+    pub activated_at: Option<DateTime<Utc>>,
+}
+
+/// Resource ceilings applied to a running app container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeResources {
+    pub cpu_millis: u32,
+    pub memory_mib: u32,
+    pub processes: u32,
+    pub storage_mib: u32,
+}
+
+impl From<&crate::app_spec::ResourceLimits> for RuntimeResources {
+    fn from(limits: &crate::app_spec::ResourceLimits) -> Self {
+        Self {
+            cpu_millis: limits.cpu_millis,
+            memory_mib: limits.memory_mib,
+            processes: limits.processes,
+            storage_mib: limits.storage_mib,
+        }
+    }
+}
+
+/// Number of previous deployments retained alongside the active one.
+pub const DEPLOYMENT_RETENTION_PER_PROJECT: usize = 3;
+
+/// A project deployment that startup reconciliation should keep and adopt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesiredDeployment {
+    pub project_id: ProjectId,
+    pub attempt_id: AttemptId,
+    pub deployment: Deployment,
+    pub active: bool,
+}
+
+/// Roll back a failed candidate to the previously active deployment, if any.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeploymentRollback {
+    pub failed_attempt: AttemptId,
+    pub failed_candidate: Deployment,
+    pub previous: Option<DesiredDeployment>,
 }
 
 /// One build run inside a project.
