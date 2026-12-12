@@ -106,7 +106,7 @@ impl Hostname {
     pub fn production(project: &str, org: &str, base: &Hostname) -> crate::Result<Self> {
         validate_app_slug(project)?;
         validate_app_slug(org)?;
-        Self::parse(format!("{project}--{org}.{}", base.as_str()))
+        Self::parse(format!("{}.{}", app_label(project, org, 63), base.as_str()))
     }
 
     pub fn preview(
@@ -118,12 +118,34 @@ impl Hostname {
         validate_app_slug(project)?;
         validate_app_slug(org)?;
         let short_id = attempt.simple().to_string();
-        Self::parse(format!(
-            "{}--{project}--{org}.{}",
-            &short_id[..8],
-            base.as_str()
-        ))
+        let label = app_label(project, org, 63 - 12 - 2);
+        Self::parse(format!("{}--{label}.{}", &short_id[..12], base.as_str()))
     }
+}
+
+fn app_label(project: &str, org: &str, limit: usize) -> String {
+    let full = format!("{project}--{org}");
+    if full.len() <= limit {
+        return full;
+    }
+
+    use sha2::{Digest, Sha256};
+
+    let hash: String = Sha256::digest(full.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let available = limit - 10;
+    let mut project_len = available.div_ceil(2).min(project.len());
+    let mut org_len = (available - project_len).min(org.len());
+    project_len += (available - project_len - org_len).min(project.len() - project_len);
+    org_len += (available - project_len - org_len).min(org.len() - org_len);
+    format!(
+        "{}--{}--{}",
+        &project[..project_len],
+        &org[..org_len],
+        &hash[..6]
+    )
 }
 
 impl TryFrom<String> for Hostname {
@@ -182,14 +204,58 @@ mod hostname_tests {
             Hostname::preview(Uuid::from_u128(1), "shop", "acme", &base)
                 .unwrap()
                 .as_str(),
-            "00000000--shop--acme.apps.example.net"
+            "000000000000--shop--acme.apps.example.net"
         );
         assert!(Hostname::production("two--parts", "acme", &base).is_err());
-        assert!(Hostname::production(&"a".repeat(60), "acme", &base).is_err());
         assert!(Hostname::parse(format!("{}.example.net", "a".repeat(64))).is_err());
         assert!(Hostname::parse(format!("{}.{}", "a".repeat(63), "b".repeat(190))).is_err());
         assert!(Hostname::parse("Shop.example.net").is_err());
         assert!(Hostname::parse("shop..example.net").is_err());
+    }
+
+    #[test]
+    fn long_app_slugs_are_truncated_stably_for_production_and_preview() {
+        let base = Hostname::parse("apps.example.net").unwrap();
+        let project = "project".repeat(9);
+        let org = "organization".repeat(5) + "org";
+        let production = Hostname::production(&project, &org, &base).unwrap();
+        let preview = Hostname::preview(Uuid::from_u128(1), &project, &org, &base).unwrap();
+
+        assert_eq!(
+            production.as_str(),
+            Hostname::production(&project, &org, &base)
+                .unwrap()
+                .as_str()
+        );
+        assert_eq!(
+            preview.as_str(),
+            Hostname::preview(Uuid::from_u128(1), &project, &org, &base)
+                .unwrap()
+                .as_str()
+        );
+        assert_eq!(production.as_str().split('.').next().unwrap().len(), 63);
+        assert_eq!(preview.as_str().split('.').next().unwrap().len(), 63);
+        assert!(production.as_str().contains("--"));
+        assert!(preview.as_str().starts_with("000000000000--"));
+        let production_hash = production
+            .as_str()
+            .split('.')
+            .next()
+            .unwrap()
+            .rsplit("--")
+            .next()
+            .unwrap();
+        let preview_hash = preview
+            .as_str()
+            .split('.')
+            .next()
+            .unwrap()
+            .rsplit("--")
+            .next()
+            .unwrap();
+        assert_eq!(production_hash, preview_hash);
+        assert_eq!(production_hash.len(), 6);
+        assert!(production_hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 }
 
