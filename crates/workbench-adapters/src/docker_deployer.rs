@@ -656,6 +656,23 @@ impl Deployer for DockerDeployer {
         attempt: workbench_core::AttemptId,
         deployment: &Deployment,
     ) -> Result<()> {
+        self.ensure_running(project, attempt, deployment).await?;
+        let candidate = deployment.candidate.as_ref().ok_or_else(|| {
+            Error::Deploy("Docker deployment is missing candidate identity".into())
+        })?;
+        self.active
+            .lock()
+            .await
+            .insert(project.id, candidate.container_id.clone());
+        Ok(())
+    }
+
+    async fn ensure_running(
+        &self,
+        project: &Project,
+        attempt: workbench_core::AttemptId,
+        deployment: &Deployment,
+    ) -> Result<()> {
         let candidate = deployment.candidate.as_ref().ok_or_else(|| {
             Error::Deploy("Docker deployment is missing candidate identity".into())
         })?;
@@ -675,15 +692,19 @@ impl Deployer for DockerDeployer {
                 DockerRegistryAuth::Configured,
             )
             .await?;
-        if inspect.pointer("/State/Running") != Some(&Value::Bool(true)) {
-            return Err(Error::Deploy(
-                "Docker candidate container is not running".into(),
-            ));
+        if inspect.pointer("/State/Running") == Some(&Value::Bool(true)) {
+            return Ok(());
         }
-        self.active
-            .lock()
-            .await
-            .insert(project.id, candidate.container_id.clone());
+        let path = format!("/containers/{}/start", encode_path(&candidate.container_id));
+        self.api
+            .request(
+                Method::POST,
+                &path,
+                &[],
+                None,
+                DockerRegistryAuth::Configured,
+            )
+            .await?;
         Ok(())
     }
 
@@ -1217,7 +1238,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activation_rejects_a_candidate_that_is_not_running() {
+    async fn activation_starts_a_candidate_that_is_not_running() {
         let api = Arc::new(FakeDocker::default());
         let deployer = deployer(api.clone());
         *api.container_running.lock().unwrap() = false;
@@ -1246,11 +1267,13 @@ mod tests {
                 activated_at: None,
             }),
         };
-        let error = deployer
+        deployer
             .activate(&project, attempt, &deployment)
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("not running"));
+            .unwrap();
+        assert!(api.requests.lock().unwrap().iter().any(|request| {
+            request.method == Method::POST && request.path == "/containers/container-1/start"
+        }));
     }
 
     #[test]
