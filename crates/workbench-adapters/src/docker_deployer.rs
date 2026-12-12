@@ -553,6 +553,7 @@ impl Deployer for DockerDeployer {
                 image_digest: artifact.image.digest.clone(),
                 health_check: artifact.image.app_spec.health_check.clone(),
                 resources: (&artifact.image.app_spec.resources.limits).into(),
+                activated_at: None,
             }),
         })
     }
@@ -1011,6 +1012,7 @@ mod tests {
                     .resources
                     .limits)
                     .into(),
+                activated_at: None,
             }),
         };
         let error = deployer

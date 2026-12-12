@@ -7,7 +7,8 @@ struct FakeDockerApi {
     calls: Mutex<Vec<(Method, String, Value)>>,
     list: Mutex<Value>,
     fail_runtime: bool,
-    host_port: u16,
+    probe_status: i64,
+    create_count: Mutex<usize>,
 }
 
 #[async_trait]
@@ -35,34 +36,47 @@ impl DockerEngine for FakeDockerApi {
         if path == "/containers/json" {
             return Ok(self.list.lock().unwrap().clone());
         }
-        if path == "/containers/create" {
-            return Ok(json!({"Id": "container-1"}));
+        if path == "/networks/create" {
+            return Ok(json!({"Id": "network-1"}));
         }
-        if path == "/containers/container-1" {
-            return Ok(
-                json!({"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": self.host_port.to_string()}]}}}),
-            );
+        if path.starts_with("/networks/") {
+            return Ok(json!({"Internal": true}));
+        }
+        if path == "/images/create" {
+            return Ok(Value::Null);
+        }
+        if path.starts_with("/images/") {
+            return Ok(json!({"Config": {"Volumes": null}}));
+        }
+        if path == "/containers/create" {
+            let mut count = self.create_count.lock().unwrap();
+            *count += 1;
+            return Ok(json!({"Id": format!("container-{}", *count)}));
+        }
+        if path.ends_with("/wait") {
+            return Ok(json!({"StatusCode": self.probe_status}));
+        }
+        if method == Method::GET && path.starts_with("/containers/") {
+            return Ok(json!({"State": {"Running": true}}));
         }
         Ok(Value::Null)
     }
 }
 
+fn new_deployer(api: Arc<FakeDockerApi>, timeout: Duration) -> DockerDeployer {
+    DockerDeployer::new(
+        api,
+        timeout,
+        format!("probe@sha256:{}", "b".repeat(64)),
+        "test-instance",
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn staging_uses_digest_and_hardened_runsc_container_options() {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let host_port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            drop(stream);
-        }
-    });
-    let api = Arc::new(FakeDockerApi {
-        host_port,
-        ..Default::default()
-    });
-    let deployer = DockerDeployer::new(api.clone(), Duration::from_millis(1));
+    let api = Arc::new(FakeDockerApi::default());
+    let deployer = new_deployer(api.clone(), Duration::from_secs(3));
     let mut spec = workbench_core::AppSpec::default();
     spec.health_check.kind = workbench_core::HealthCheckKind::Tcp;
     spec.health_check.path = None;
@@ -129,18 +143,12 @@ async fn staging_uses_digest_and_hardened_runsc_container_options() {
             .and_then(Value::as_str),
         Some("1024m")
     );
-    assert_eq!(
-        body.pointer("/HostConfig/Binds")
-            .and_then(Value::as_array)
-            .unwrap()
-            .len(),
-        0
-    );
+    assert!(body.pointer("/HostConfig/Binds").is_none());
     assert!(body
         .pointer("/HostConfig/NetworkMode")
         .and_then(Value::as_str)
         .unwrap()
-        .starts_with("workbench-project-"));
+        .starts_with("workbench-test-instance-project-"));
 }
 
 #[tokio::test]
@@ -149,7 +157,7 @@ async fn runtime_without_runsc_fails_before_creating_a_container() {
         fail_runtime: true,
         ..Default::default()
     });
-    let deployer = DockerDeployer::new(api.clone(), Duration::from_secs(1));
+    let deployer = new_deployer(api.clone(), Duration::from_secs(3));
     assert!(deployer
         .ensure_runtime()
         .await
@@ -161,8 +169,11 @@ async fn runtime_without_runsc_fails_before_creating_a_container() {
 
 #[tokio::test]
 async fn unhealthy_candidate_is_removed_before_stage_returns_error() {
-    let api = Arc::new(FakeDockerApi::default());
-    let deployer = DockerDeployer::new(api.clone(), Duration::from_millis(1));
+    let api = Arc::new(FakeDockerApi {
+        probe_status: 1,
+        ..Default::default()
+    });
+    let deployer = new_deployer(api.clone(), Duration::from_secs(3));
     let artifact = Artifact {
         dir: std::path::PathBuf::new(),
         image: workbench_core::OciImageDescriptor {
@@ -189,7 +200,7 @@ async fn unhealthy_candidate_is_removed_before_stage_returns_error() {
         .stage(&artifact, &project, uuid::Uuid::new_v4())
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("health check timed out"));
+    assert!(error.to_string().contains("health check failed"));
     let calls = api.calls.lock().unwrap();
     assert!(calls
         .iter()
@@ -202,7 +213,7 @@ async fn rollback_removes_candidate_and_restores_previous_active_container() {
     let previous_attempt = uuid::Uuid::new_v4();
     let failed_attempt = uuid::Uuid::new_v4();
     let api = Arc::new(FakeDockerApi::default());
-    let deployer = DockerDeployer::new(api.clone(), Duration::from_secs(1));
+    let deployer = new_deployer(api.clone(), Duration::from_secs(3));
     let mut project = Project::with_org(
         project_id,
         "org",
@@ -260,7 +271,7 @@ async fn startup_reconciliation_adopts_retained_labels_and_removes_stale_contain
         ])),
         ..Default::default()
     });
-    let deployer = DockerDeployer::new(api.clone(), Duration::from_secs(1));
+    let deployer = new_deployer(api.clone(), Duration::from_secs(3));
     let attempt_id = uuid::Uuid::new_v4();
     let desired = DesiredDeployment {
         project_id,
@@ -273,7 +284,7 @@ async fn startup_reconciliation_adopts_retained_labels_and_removes_stale_contain
                 project_id,
                 attempt_id,
                 container_id: "container-retained".into(),
-                network: network_name(project_id),
+                network: network_name("test-instance", project_id),
                 image_digest: OciDigest::parse(format!("sha256:{}", "a".repeat(64))).unwrap(),
                 health_check: workbench_core::HealthCheck {
                     kind: workbench_core::HealthCheckKind::Tcp,
@@ -285,6 +296,7 @@ async fn startup_reconciliation_adopts_retained_labels_and_removes_stale_contain
                     processes: 128,
                     storage_mib: 1024,
                 },
+                activated_at: Some(workbench_core::domain::now()),
             }),
         },
         active: true,

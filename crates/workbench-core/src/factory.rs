@@ -3651,12 +3651,12 @@ impl Factory {
                         let activated_at = deployment
                             .candidate
                             .as_ref()
-                            .and_then(|candidate| candidate.activated_at.clone())
-                            .unwrap_or_else(|| candidate.created_at.clone());
+                            .and_then(|candidate| candidate.activated_at)
+                            .unwrap_or(candidate.created_at);
                         (activated_at, candidate.id, deployment)
                     })
                 })
-                .max_by_key(|(activated_at, attempt_id, _)| (activated_at.clone(), *attempt_id))
+                .max_by_key(|(activated_at, attempt_id, _)| (*activated_at, *attempt_id))
                 .map(
                     |(_, attempt_id, deployment)| crate::domain::DesiredDeployment {
                         project_id: project.id,
