@@ -539,7 +539,19 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeAdmin(Mutex<HashMap<(String, String), String>>);
+    struct FakeAdmin {
+        resources: Mutex<HashMap<(String, String), String>>,
+        fail_after_create: Mutex<bool>,
+    }
+
+    impl FakeAdmin {
+        fn failing_after_create_once() -> Self {
+            Self {
+                resources: Mutex::default(),
+                fail_after_create: Mutex::new(true),
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl PostgresAdminClient for FakeAdmin {
@@ -550,7 +562,7 @@ mod tests {
             password: &str,
         ) -> workbench_core::Result<()> {
             let key = (database.to_owned(), role.to_owned());
-            let mut resources = self.0.lock().unwrap();
+            let mut resources = self.resources.lock().unwrap();
             if let Some(existing) = resources.get(&key) {
                 if existing != password {
                     return Err(workbench_core::Error::Store(
@@ -560,6 +572,13 @@ mod tests {
             } else {
                 resources.insert(key, password.to_owned());
             }
+            let mut fail_after_create = self.fail_after_create.lock().unwrap();
+            if *fail_after_create {
+                *fail_after_create = false;
+                return Err(workbench_core::Error::Store(
+                    "fake managed resource failed after create".into(),
+                ));
+            }
             Ok(())
         }
 
@@ -568,7 +587,7 @@ mod tests {
             database: &str,
             role: &str,
         ) -> workbench_core::Result<()> {
-            self.0
+            self.resources
                 .lock()
                 .unwrap()
                 .remove(&(database.to_owned(), role.to_owned()));
@@ -685,11 +704,61 @@ mod tests {
         let first = provisioner.provision(&identity, &services).await.unwrap();
         let retry = provisioner.provision(&identity, &services).await.unwrap();
         assert_eq!(first, retry);
-        assert_eq!(admin.0.lock().unwrap().len(), 1);
+        assert_eq!(admin.resources.lock().unwrap().len(), 1);
         assert_eq!(store.0.lock().unwrap().len(), 1);
 
         provisioner.deprovision(&identity, &services).await.unwrap();
-        assert!(admin.0.lock().unwrap().is_empty());
+        assert!(admin.resources.lock().unwrap().is_empty());
         assert!(store.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retry_after_partial_provision_reuses_binding_and_credential() {
+        let config =
+            PostgresAdminConfig::from_lookup(Some("postgres://admin:secret@localhost/postgres"))
+                .unwrap()
+                .unwrap();
+        let store = Arc::new(FakeBindings::default());
+        let admin = Arc::new(FakeAdmin::failing_after_create_once());
+        let provisioner =
+            ManagedPostgresProvisioner::with_admin_client(config, store.clone(), admin.clone());
+        let identity = DeploymentIdentity::Production {
+            org_id: Uuid::from_u128(3),
+            project_id: Uuid::from_u128(4),
+        };
+        let services = [ServiceDeclaration {
+            name: "database".into(),
+            kind: ServiceKind::Postgres,
+        }];
+
+        assert!(provisioner.provision(&identity, &services).await.is_err());
+        let binding_after_failure = store
+            .0
+            .lock()
+            .unwrap()
+            .get(&(identity.clone(), "database".into()))
+            .unwrap()
+            .clone();
+        assert!(binding_after_failure.resource_id.is_none());
+        assert_eq!(admin.resources.lock().unwrap().len(), 1);
+
+        let retry = provisioner.provision(&identity, &services).await.unwrap();
+        let binding_after_retry = store
+            .0
+            .lock()
+            .unwrap()
+            .get(&(identity, "database".into()))
+            .unwrap()
+            .clone();
+        assert_eq!(binding_after_retry.id, binding_after_failure.id);
+        assert_eq!(
+            binding_after_retry.credential,
+            binding_after_failure.credential
+        );
+        assert_eq!(
+            admin.resources.lock().unwrap().values().next().unwrap(),
+            &binding_after_failure.credential
+        );
+        assert_eq!(retry.resources.len(), 1);
     }
 }
