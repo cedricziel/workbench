@@ -65,6 +65,42 @@ impl PostgresAdminConfig {
             self.admin_url.port().unwrap_or(5432),
         )
     }
+
+    fn app_connection_url(
+        &self,
+        database: &str,
+        role: &str,
+        password: &str,
+    ) -> workbench_core::Result<url::Url> {
+        let mut connection =
+            url::Url::parse("postgres://localhost/").expect("static PostgreSQL URL is valid");
+        connection
+            .set_scheme(self.admin_url.scheme())
+            .map_err(|_| Error::Store("managed Postgres binding URL could not be built".into()))?;
+        connection
+            .set_host(self.admin_url.host_str())
+            .map_err(|_| Error::Store("managed Postgres binding URL could not be built".into()))?;
+        connection
+            .set_port(Some(self.admin_url.port().unwrap_or(5432)))
+            .map_err(|_| Error::Store("managed Postgres binding URL could not be built".into()))?;
+        connection.set_path(&format!("/{database}"));
+        connection
+            .set_username(role)
+            .map_err(|_| Error::Store("managed Postgres binding URL could not be built".into()))?;
+        connection
+            .set_password(Some(password))
+            .map_err(|_| Error::Store("managed Postgres binding URL could not be built".into()))?;
+        if let Some(sslmode) = self
+            .admin_url
+            .query_pairs()
+            .find_map(|(name, value)| (name == "sslmode").then(|| value.into_owned()))
+        {
+            connection
+                .query_pairs_mut()
+                .append_pair("sslmode", &sslmode);
+        }
+        Ok(connection)
+    }
 }
 
 impl std::fmt::Debug for PostgresAdminConfig {
@@ -178,7 +214,7 @@ impl SqlxPostgresAdmin {
             .bind(role)
             .fetch_one(&self.pool)
             .await
-            .map_err(|_| Error::Store("managed Postgres operation failed".into()))
+            .map_err(|error| admin_error("check role", &error))
     }
 
     async fn database_exists(&self, database: &str) -> workbench_core::Result<bool> {
@@ -186,8 +222,31 @@ impl SqlxPostgresAdmin {
             .bind(database)
             .fetch_one(&self.pool)
             .await
-            .map_err(|_| Error::Store("managed Postgres operation failed".into()))
+            .map_err(|error| admin_error("check database", &error))
     }
+
+    async fn require_superuser(&self) -> workbench_core::Result<()> {
+        let is_superuser: bool =
+            sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|error| admin_error("check superuser", &error))?;
+        if !is_superuser {
+            return Err(Error::Store(
+                "managed Postgres requires a superuser admin connection".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn admin_error(step: &str, error: &sqlx::Error) -> Error {
+    let code = error
+        .as_database_error()
+        .and_then(|database_error| database_error.code())
+        .map(|code| code.into_owned())
+        .unwrap_or_else(|| "unknown".to_owned());
+    Error::Store(format!("managed Postgres {step} failed (SQLSTATE {code})"))
 }
 
 #[async_trait]
@@ -198,19 +257,20 @@ impl PostgresAdminClient for SqlxPostgresAdmin {
         role: &str,
         password: &str,
     ) -> workbench_core::Result<()> {
+        self.require_superuser().await?;
         if !self.role_exists(role).await? {
             let statement: String = sqlx::query_scalar(
-                "SELECT format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD %L', $1, $2)",
+                "SELECT format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD %L', $1, $2)",
             )
             .bind(role)
             .bind(password)
             .fetch_one(&self.pool)
             .await
-            .map_err(|_| Error::Store("managed Postgres operation failed".into()))?;
+            .map_err(|error| admin_error("build role statement", &error))?;
             sqlx::raw_sql(AssertSqlSafe(statement))
                 .execute(&self.pool)
                 .await
-                .map_err(|_| Error::Store("managed Postgres operation failed".into()))?;
+                .map_err(|error| admin_error("create role", &error))?;
         }
         if !self.database_exists(database).await? {
             let statement = format!(
@@ -221,7 +281,7 @@ impl PostgresAdminClient for SqlxPostgresAdmin {
             sqlx::raw_sql(AssertSqlSafe(statement))
                 .execute(&self.pool)
                 .await
-                .map_err(|_| Error::Store("managed Postgres operation failed".into()))?;
+                .map_err(|error| admin_error("create database", &error))?;
         }
         let revoke = format!(
             "REVOKE CONNECT ON DATABASE {} FROM PUBLIC",
@@ -230,7 +290,7 @@ impl PostgresAdminClient for SqlxPostgresAdmin {
         sqlx::raw_sql(AssertSqlSafe(revoke))
             .execute(&self.pool)
             .await
-            .map_err(|_| Error::Store("managed Postgres operation failed".into()))?;
+            .map_err(|error| admin_error("revoke public connect", &error))?;
         let grant = format!(
             "GRANT CONNECT ON DATABASE {} TO {}",
             quote_identifier(database),
@@ -239,31 +299,50 @@ impl PostgresAdminClient for SqlxPostgresAdmin {
         sqlx::raw_sql(AssertSqlSafe(grant))
             .execute(&self.pool)
             .await
-            .map_err(|_| Error::Store("managed Postgres operation failed".into()))?;
+            .map_err(|error| admin_error("grant role connect", &error))?;
+        let public_connect: bool =
+            sqlx::query_scalar("SELECT has_database_privilege('public', $1, 'CONNECT')")
+                .bind(database)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|error| admin_error("verify public connect", &error))?;
+        if public_connect {
+            return Err(Error::Store(
+                "managed Postgres revoke public connect failed (PUBLIC still has CONNECT)".into(),
+            ));
+        }
         Ok(())
     }
 
     async fn deprovision_database(&self, database: &str, role: &str) -> workbench_core::Result<()> {
+        self.require_superuser().await?;
+        if self.role_exists(role).await? {
+            let statement = format!("ALTER ROLE {} NOLOGIN", quote_identifier(role));
+            sqlx::raw_sql(AssertSqlSafe(statement))
+                .execute(&self.pool)
+                .await
+                .map_err(|error| admin_error("disable role login", &error))?;
+        }
         let terminate = sqlx::query(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
         )
         .bind(database)
         .execute(&self.pool)
         .await;
-        terminate.map_err(|_| Error::Store("managed Postgres operation failed".into()))?;
+        terminate.map_err(|error| admin_error("terminate database connections", &error))?;
         if self.database_exists(database).await? {
-            let statement = format!("DROP DATABASE {}", quote_identifier(database));
+            let statement = format!("DROP DATABASE {} WITH (FORCE)", quote_identifier(database));
             sqlx::raw_sql(AssertSqlSafe(statement))
                 .execute(&self.pool)
                 .await
-                .map_err(|_| Error::Store("managed Postgres operation failed".into()))?;
+                .map_err(|error| admin_error("drop database", &error))?;
         }
         if self.role_exists(role).await? {
             let statement = format!("DROP ROLE {}", quote_identifier(role));
             sqlx::raw_sql(AssertSqlSafe(statement))
                 .execute(&self.pool)
                 .await
-                .map_err(|_| Error::Store("managed Postgres operation failed".into()))?;
+                .map_err(|error| admin_error("drop role", &error))?;
         }
         Ok(())
     }
@@ -336,14 +415,9 @@ impl ManagedPostgresProvisioner {
         self.store
             .mark_ready(identity, &service.name, &database, &host, port)
             .await?;
-        let mut connection = self.config.admin_url.clone();
-        connection.set_path(&format!("/{database}"));
-        connection
-            .set_username(&role)
-            .map_err(|_| Error::Store("managed Postgres binding failed".into()))?;
-        connection
-            .set_password(Some(binding.credential.expose()))
-            .map_err(|_| Error::Store("managed Postgres binding failed".into()))?;
+        let connection =
+            self.config
+                .app_connection_url(&database, &role, binding.credential.expose())?;
         Ok((
             ProvisionedResource {
                 service_name: service.name.clone(),
@@ -436,6 +510,32 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert!(!format!("{config:?}").contains("secret"));
+    }
+
+    #[test]
+    fn app_url_does_not_copy_admin_credentials_or_query_options() {
+        let config = PostgresAdminConfig::from_lookup(Some(
+            "postgres://admin:admin-secret@localhost/postgres?user=query-admin&password=query-secret&options=-c%20role%3Dadmin&sslcert=%2Fadmin.crt&sslmode=require",
+        ))
+        .unwrap()
+        .unwrap();
+        let app_url = config
+            .app_connection_url("wb_db_test", "wb_role_test", "app secret/@")
+            .unwrap()
+            .to_string();
+
+        assert!(app_url
+            .starts_with("postgres://wb_role_test:app%20secret%2F%40@localhost:5432/wb_db_test"));
+        assert!(app_url.ends_with("?sslmode=require"));
+        for forbidden in [
+            "admin-secret",
+            "query-admin",
+            "query-secret",
+            "options",
+            "sslcert",
+        ] {
+            assert!(!app_url.contains(forbidden), "app URL contains {forbidden}");
+        }
     }
 
     #[derive(Default)]

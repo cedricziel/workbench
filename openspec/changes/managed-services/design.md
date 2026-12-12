@@ -54,7 +54,7 @@ Keep production bindings across app deployments. Delete preview databases, bucke
 
 ### Use a generic S3-compatible adapter and keep hive as a candidate
 
-Configure the Postgres service adapter with a dedicated administrative connection string, separate from `WORKBENCH_DATABASE_URL`. Configure S3 with an endpoint, region, bucket prefix, and provisioning credentials. The adapter provisions a bucket and a scoped application key; it returns endpoint and bucket details but not provisioning credentials. Keep all adapter configuration in environment-backed server configuration and redact it from `Debug`, logs, and telemetry.
+Configure the Postgres service adapter with a dedicated superuser connection string, separate from `WORKBENCH_DATABASE_URL`. The admin URL's host and port are the app endpoint and must be reachable from app containers. Operators should revoke `CONNECT` from `PUBLIC` on databases that already exist on the server when generated roles must not connect to them. Configure S3 with an endpoint, region, bucket prefix, and provisioning credentials. The adapter provisions a bucket and a scoped application key; it returns endpoint and bucket details but not provisioning credentials. Keep all adapter configuration in environment-backed server configuration and redact it from `Debug`, logs, and telemetry.
 
 Use `WORKBENCH_MANAGED_SERVICES_POSTGRES_ADMIN_URL` for the Postgres adapter. Use `WORKBENCH_MANAGED_SERVICES_S3_ENDPOINT`, `WORKBENCH_MANAGED_SERVICES_S3_REGION`, `WORKBENCH_MANAGED_SERVICES_S3_BUCKET_PREFIX`, `WORKBENCH_MANAGED_SERVICES_S3_ACCESS_KEY_ID`, and `WORKBENCH_MANAGED_SERVICES_S3_SECRET_ACCESS_KEY` for S3 provisioning. Keep `WORKBENCH_SECRET_ENCRYPTION_KEY` and `WORKBENCH_MANAGED_SERVICES_RETENTION_DAYS` as the secret-key and retention settings.
 
@@ -119,7 +119,6 @@ These questions do not block implementation. The defaults above define the first
 - Is a 30-day deletion grace period sufficient for production data?
 - Should the factory add a backup and restore contract before managed services are enabled for production workloads?
 - Should org-scoped secrets later require an explicit project grant in addition to an app's declared reference?
-- Should production run the admin URL as a dedicated role with only `CREATEDB` and `CREATEROLE`, or as a superuser? The adapter accepts either; termination of sessions owned by other roles may require elevated PostgreSQL privileges.
 - Key rotation is out of scope for v1. Operators must retain the configured key for the lifetime of encrypted rows; replacing it requires an offline re-encryption procedure before managed services can start again.
 
 ## Risks / Trade-offs
