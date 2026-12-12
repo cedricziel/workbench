@@ -87,6 +87,78 @@ pub trait PostgresAdminClient: Send + Sync {
     async fn deprovision_database(&self, database: &str, role: &str) -> workbench_core::Result<()>;
 }
 
+#[async_trait]
+trait BindingStore: Send + Sync {
+    async fn get(
+        &self,
+        identity: &DeploymentIdentity,
+        name: &str,
+    ) -> workbench_core::Result<Option<workbench_core::store::ManagedPostgresBinding>>;
+    async fn prepare(
+        &self,
+        identity: &DeploymentIdentity,
+        name: &str,
+        proposed_id: Uuid,
+        credential: SecretValue,
+    ) -> workbench_core::Result<workbench_core::store::ManagedPostgresBinding>;
+    async fn mark_ready(
+        &self,
+        identity: &DeploymentIdentity,
+        name: &str,
+        resource_id: &str,
+        host: &str,
+        port: u16,
+    ) -> workbench_core::Result<()>;
+    async fn delete(&self, identity: &DeploymentIdentity, name: &str)
+        -> workbench_core::Result<()>;
+}
+
+struct StoreBindingStore(Arc<dyn Store>);
+
+#[async_trait]
+impl BindingStore for StoreBindingStore {
+    async fn get(
+        &self,
+        identity: &DeploymentIdentity,
+        name: &str,
+    ) -> workbench_core::Result<Option<workbench_core::store::ManagedPostgresBinding>> {
+        self.0.get_managed_postgres_binding(identity, name).await
+    }
+
+    async fn prepare(
+        &self,
+        identity: &DeploymentIdentity,
+        name: &str,
+        proposed_id: Uuid,
+        credential: SecretValue,
+    ) -> workbench_core::Result<workbench_core::store::ManagedPostgresBinding> {
+        self.0
+            .prepare_managed_postgres_binding(identity, name, proposed_id, credential)
+            .await
+    }
+
+    async fn mark_ready(
+        &self,
+        identity: &DeploymentIdentity,
+        name: &str,
+        resource_id: &str,
+        host: &str,
+        port: u16,
+    ) -> workbench_core::Result<()> {
+        self.0
+            .mark_managed_postgres_binding_ready(identity, name, resource_id, host, port)
+            .await
+    }
+
+    async fn delete(
+        &self,
+        identity: &DeploymentIdentity,
+        name: &str,
+    ) -> workbench_core::Result<()> {
+        self.0.delete_managed_postgres_binding(identity, name).await
+    }
+}
+
 struct SqlxPostgresAdmin {
     pool: PgPool,
 }
@@ -215,7 +287,7 @@ fn generated_password() -> workbench_core::Result<String> {
 pub struct ManagedPostgresProvisioner {
     config: PostgresAdminConfig,
     admin: Arc<dyn PostgresAdminClient>,
-    store: Arc<dyn Store>,
+    store: Arc<dyn BindingStore>,
 }
 
 impl ManagedPostgresProvisioner {
@@ -223,13 +295,14 @@ impl ManagedPostgresProvisioner {
         Self {
             admin: Arc::new(SqlxPostgresAdmin::new(&config)),
             config,
-            store,
+            store: Arc::new(StoreBindingStore(store)),
         }
     }
 
-    pub fn with_admin_client(
+    #[cfg(test)]
+    fn with_admin_client(
         config: PostgresAdminConfig,
-        store: Arc<dyn Store>,
+        store: Arc<dyn BindingStore>,
         admin: Arc<dyn PostgresAdminClient>,
     ) -> Self {
         Self {
@@ -246,7 +319,7 @@ impl ManagedPostgresProvisioner {
     ) -> workbench_core::Result<(ProvisionedResource, RuntimeEnvironmentVariable)> {
         let binding = self
             .store
-            .prepare_managed_postgres_binding(
+            .prepare(
                 identity,
                 &service.name,
                 Uuid::new_v4(),
@@ -261,7 +334,7 @@ impl ManagedPostgresProvisioner {
             .await?;
         let (host, port) = self.config.endpoint();
         self.store
-            .mark_managed_postgres_binding_ready(identity, &service.name, &database, &host, port)
+            .mark_ready(identity, &service.name, &database, &host, port)
             .await?;
         let mut connection = self.config.admin_url.clone();
         connection.set_path(&format!("/{database}"));
@@ -320,20 +393,14 @@ impl ServiceProvisioner for ManagedPostgresProvisioner {
             if service.kind != ServiceKind::Postgres {
                 continue;
             }
-            let Some(binding) = self
-                .store
-                .get_managed_postgres_binding(identity, &service.name)
-                .await?
-            else {
+            let Some(binding) = self.store.get(identity, &service.name).await? else {
                 continue;
             };
             let suffix = binding.id.simple().to_string();
             self.admin
                 .deprovision_database(&format!("wb_db_{suffix}"), &format!("wb_role_{suffix}"))
                 .await?;
-            self.store
-                .delete_managed_postgres_binding(identity, &service.name)
-                .await?;
+            self.store.delete(identity, &service.name).await?;
         }
         Ok(())
     }
@@ -341,8 +408,17 @@ impl ServiceProvisioner for ManagedPostgresProvisioner {
 
 #[cfg(test)]
 mod tests {
-    use super::{generated_password, quote_identifier, PostgresAdminClient, PostgresAdminConfig};
-    use std::sync::Mutex;
+    use super::{
+        generated_password, quote_identifier, BindingStore, ManagedPostgresProvisioner,
+        PostgresAdminClient, PostgresAdminConfig,
+    };
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use uuid::Uuid;
+    use workbench_core::{
+        DeploymentIdentity, SecretValue, ServiceDeclaration, ServiceKind, ServiceProvisioner,
+    };
 
     #[test]
     fn generated_password_has_at_least_32_bytes_of_entropy() {
@@ -363,7 +439,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeAdmin(Mutex<Vec<String>>);
+    struct FakeAdmin(Mutex<HashMap<(String, String), String>>);
 
     #[async_trait::async_trait]
     impl PostgresAdminClient for FakeAdmin {
@@ -371,12 +447,19 @@ mod tests {
             &self,
             database: &str,
             role: &str,
-            _password: &str,
+            password: &str,
         ) -> workbench_core::Result<()> {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("provision:{database}:{role}"));
+            let key = (database.to_owned(), role.to_owned());
+            let mut resources = self.0.lock().unwrap();
+            if let Some(existing) = resources.get(&key) {
+                if existing != password {
+                    return Err(workbench_core::Error::Store(
+                        "fake managed resource conflict".into(),
+                    ));
+                }
+            } else {
+                resources.insert(key, password.to_owned());
+            }
             Ok(())
         }
 
@@ -388,23 +471,125 @@ mod tests {
             self.0
                 .lock()
                 .unwrap()
-                .push(format!("remove:{database}:{role}"));
+                .remove(&(database.to_owned(), role.to_owned()));
             Ok(())
         }
     }
 
+    #[derive(Clone)]
+    struct Stored {
+        id: Uuid,
+        credential: String,
+        resource_id: Option<String>,
+        host: Option<String>,
+        port: Option<u16>,
+    }
+
+    #[derive(Default)]
+    struct FakeBindings(Mutex<HashMap<(DeploymentIdentity, String), Stored>>);
+
+    #[async_trait]
+    impl BindingStore for FakeBindings {
+        async fn get(
+            &self,
+            identity: &DeploymentIdentity,
+            name: &str,
+        ) -> workbench_core::Result<Option<workbench_core::store::ManagedPostgresBinding>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&(identity.clone(), name.to_owned()))
+                .map(binding))
+        }
+
+        async fn prepare(
+            &self,
+            identity: &DeploymentIdentity,
+            name: &str,
+            proposed_id: Uuid,
+            credential: SecretValue,
+        ) -> workbench_core::Result<workbench_core::store::ManagedPostgresBinding> {
+            let mut bindings = self.0.lock().unwrap();
+            let stored = bindings
+                .entry((identity.clone(), name.to_owned()))
+                .or_insert_with(|| Stored {
+                    id: proposed_id,
+                    credential: credential.expose().to_owned(),
+                    resource_id: None,
+                    host: None,
+                    port: None,
+                });
+            Ok(binding(stored))
+        }
+
+        async fn mark_ready(
+            &self,
+            identity: &DeploymentIdentity,
+            name: &str,
+            resource_id: &str,
+            host: &str,
+            port: u16,
+        ) -> workbench_core::Result<()> {
+            let mut bindings = self.0.lock().unwrap();
+            let stored = bindings
+                .get_mut(&(identity.clone(), name.to_owned()))
+                .ok_or_else(|| workbench_core::Error::Store("fake binding missing".into()))?;
+            stored.resource_id = Some(resource_id.to_owned());
+            stored.host = Some(host.to_owned());
+            stored.port = Some(port);
+            Ok(())
+        }
+
+        async fn delete(
+            &self,
+            identity: &DeploymentIdentity,
+            name: &str,
+        ) -> workbench_core::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .remove(&(identity.clone(), name.to_owned()));
+            Ok(())
+        }
+    }
+
+    fn binding(stored: &Stored) -> workbench_core::store::ManagedPostgresBinding {
+        workbench_core::store::ManagedPostgresBinding {
+            id: stored.id,
+            resource_id: stored.resource_id.clone(),
+            host: stored.host.clone(),
+            port: stored.port,
+            credential: SecretValue::new(stored.credential.clone()),
+        }
+    }
+
     #[tokio::test]
-    async fn fake_admin_records_repeatable_provision_and_cleanup_boundaries() {
-        let fake = FakeAdmin::default();
-        fake.provision_database("wb_db_123", "wb_role_123", "unused")
-            .await
-            .unwrap();
-        fake.provision_database("wb_db_123", "wb_role_123", "unused")
-            .await
-            .unwrap();
-        fake.deprovision_database("wb_db_123", "wb_role_123")
-            .await
-            .unwrap();
-        assert_eq!(fake.0.lock().unwrap().len(), 3);
+    async fn fake_clients_cover_provision_retry_and_cleanup() {
+        let config =
+            PostgresAdminConfig::from_lookup(Some("postgres://admin:secret@localhost/postgres"))
+                .unwrap()
+                .unwrap();
+        let store = Arc::new(FakeBindings::default());
+        let admin = Arc::new(FakeAdmin::default());
+        let provisioner =
+            ManagedPostgresProvisioner::with_admin_client(config, store.clone(), admin.clone());
+        let identity = DeploymentIdentity::Production {
+            org_id: Uuid::from_u128(1),
+            project_id: Uuid::from_u128(2),
+        };
+        let services = [ServiceDeclaration {
+            name: "database".into(),
+            kind: ServiceKind::Postgres,
+        }];
+        let first = provisioner.provision(&identity, &services).await.unwrap();
+        let retry = provisioner.provision(&identity, &services).await.unwrap();
+        assert_eq!(first, retry);
+        assert_eq!(admin.0.lock().unwrap().len(), 1);
+        assert_eq!(store.0.lock().unwrap().len(), 1);
+
+        provisioner.deprovision(&identity, &services).await.unwrap();
+        assert!(admin.0.lock().unwrap().is_empty());
+        assert!(store.0.lock().unwrap().is_empty());
     }
 }
