@@ -65,6 +65,7 @@ mod tests {
             url: "/apps/test/notes/".into(),
             target: "/data/deployments/x".into(),
             adapter: "local".into(),
+            candidate: None,
         }
     }
 

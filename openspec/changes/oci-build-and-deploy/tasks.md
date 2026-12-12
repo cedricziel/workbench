@@ -25,7 +25,7 @@ Each group is one reviewable PR. Keep each implementation PR below 500 changed l
 
 ## 4. PR 4: Container runtime and deployment lifecycle
 
-- [ ] 4.1 Add deployment candidate, health check, runtime resource, and rollback domain types plus fake `Deployer`; verify factory tests assert stage, activate, deactivate, and rollback order.
+- [x] 4.1 Add deployment candidate, health check, runtime resource, and rollback domain types plus fake `Deployer`; verify factory tests assert stage, activate, deactivate, and rollback order.
 - [ ] 4.2 Implement the Docker plus `runsc` runtime adapter to pull by digest and start isolated candidates with no mounts, read-only root, limits, and project networking; verify adapter tests use a fake Docker API.
 - [ ] 4.3 Implement health timeout cleanup, active deployment retention, startup reconciliation, and failure rollback; verify tests prove unhealthy candidates cannot replace production.
 - [ ] 4.4 Add opt-in runtime tests for gVisor, limits, health checks, cleanup, and network denial; verify CI skips them without the configured runtime host.

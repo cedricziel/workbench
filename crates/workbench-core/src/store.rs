@@ -5700,6 +5700,7 @@ mod tests {
             url: "/apps/projects/notes/".into(),
             target: "/data/deployments/project/attempt".into(),
             adapter: "local".into(),
+            candidate: None,
         }
     }
 
