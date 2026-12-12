@@ -1,6 +1,6 @@
 mod common;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode};
 use base64::Engine as _;
 use common::{json, test_server_without_dispatch};
@@ -217,6 +217,28 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     .await;
     assert_eq!(release.status(), StatusCode::OK);
     assert_eq!(json(release).await["released"], true);
+
+    let stale_put = router
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/workers/v1/leases/{}/artifacts/source",
+                    claim.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/gzip")
+                .header("x-workbench-attempt-id", claim.attempt_id.to_string())
+                .header("x-workbench-fencing-value", claim.fencing_value.to_string())
+                .header("x-workbench-sha256", digest)
+                .body(Body::from_stream(tokio_stream::iter([Err::<Bytes, _>(
+                    std::io::Error::other("stale upload body must not be read"),
+                )])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_put.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]

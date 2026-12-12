@@ -1,9 +1,10 @@
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use tar::{Builder, EntryType, Header};
 
 pub const MAX_SOURCE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
@@ -46,6 +47,7 @@ pub fn validate_artifact_archive(
         .entries()
         .map_err(|error| WorkerArtifactError::InvalidArchive(error.to_string()))?;
     let mut expanded_files = 0u64;
+    let mut paths = HashSet::new();
     for entry in entries {
         let entry =
             entry.map_err(|error| WorkerArtifactError::InvalidArchive(error.to_string()))?;
@@ -62,6 +64,15 @@ pub fn validate_artifact_archive(
         {
             return Err(WorkerArtifactError::InvalidArchive(
                 "absolute paths, parent traversal, and .git entries are not allowed".into(),
+            ));
+        }
+        let normalized_path = path
+            .components()
+            .filter(|component| *component != Component::CurDir)
+            .collect::<PathBuf>();
+        if !paths.insert(normalized_path) {
+            return Err(WorkerArtifactError::InvalidArchive(
+                "duplicate archive paths are not allowed".into(),
             ));
         }
         let kind = entry.header().entry_type();
@@ -211,7 +222,7 @@ mod tests {
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::fs;
-    use std::io::Read;
+    use std::io::{Cursor, Read};
     use tar::{Archive, Builder, EntryType, Header};
 
     fn archive(path: &str, kind: EntryType, bytes: &[u8]) -> Vec<u8> {
@@ -224,6 +235,21 @@ mod tests {
         header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
         header.set_cksum();
         builder.append(&header, bytes).unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn duplicate_archive(path: &str) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = Builder::new(encoder);
+        for bytes in [b"first".as_slice(), b"second".as_slice()] {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(EntryType::Regular);
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            builder
+                .append_data(&mut header, path, Cursor::new(bytes))
+                .unwrap();
+        }
         builder.into_inner().unwrap().finish().unwrap()
     }
 
@@ -285,6 +311,12 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn archive_validator_rejects_duplicate_normalized_paths() {
+        let duplicate = duplicate_archive("nested/./index.html");
+        assert!(validate_artifact_archive(&duplicate, 20_000, 20_000).is_err());
     }
 
     #[test]

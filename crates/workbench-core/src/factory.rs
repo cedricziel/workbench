@@ -1736,6 +1736,10 @@ impl Factory {
             .await
     }
 
+    pub async fn validate_worker_lease(&self, claim: &crate::domain::LeaseClaim) -> Result<bool> {
+        self.store.validate_worker_lease(claim).await
+    }
+
     pub async fn heartbeat_lease(
         &self,
         claim: &crate::domain::LeaseClaim,

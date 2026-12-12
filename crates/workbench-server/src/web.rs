@@ -1634,11 +1634,18 @@ async fn worker_lease(
                     )));
                 }
             };
-            workbench_adapters::validate_artifact_archive(
-                &source,
-                MAX_WORKER_ARTIFACT_BYTES,
-                MAX_WORKER_ARTIFACT_BYTES,
-            )
+            let validation_source = source.clone();
+            tokio::task::spawn_blocking(move || {
+                workbench_adapters::validate_artifact_archive(
+                    &validation_source,
+                    MAX_WORKER_ARTIFACT_BYTES,
+                    MAX_WORKER_ARTIFACT_BYTES,
+                )
+            })
+            .await
+            .map_err(|error| {
+                ApiError::Internal(format!("source archive validation task failed: {error}"))
+            })?
             .map_err(|error| ApiError::Internal(error.to_string()))?;
             let digest = hex::encode(Sha256::digest(&source));
             json!({
@@ -1767,6 +1774,19 @@ async fn worker_put_artifact(
         .ok_or_else(|| {
             ApiError::BadRequest("x-workbench-sha256 must be a SHA-256 digest".into())
         })?;
+    let claim = worker_claim(
+        &lease_id,
+        &WorkerLeaseRef {
+            attempt_id,
+            fencing_value,
+        },
+        &worker,
+    )?;
+    if !state.factory.validate_worker_lease(&claim).await? {
+        return Err(ApiError::Conflict(
+            "lease is foreign, expired, or stale".into(),
+        ));
+    }
     let bytes = to_bytes(body, MAX_WORKER_ARTIFACT_BYTES)
         .await
         .map_err(|_| {
@@ -1777,21 +1797,17 @@ async fn worker_put_artifact(
             "artifact SHA-256 digest does not match the request body".into(),
         ));
     }
-    workbench_adapters::validate_artifact_archive(
-        &bytes,
-        MAX_WORKER_ARTIFACT_BYTES,
-        MAX_WORKER_ARTIFACT_BYTES,
-    )
+    let validation_bytes = bytes.clone();
+    tokio::task::spawn_blocking(move || {
+        workbench_adapters::validate_artifact_archive(
+            &validation_bytes,
+            MAX_WORKER_ARTIFACT_BYTES,
+            MAX_WORKER_ARTIFACT_BYTES,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::Internal(format!("artifact validation task failed: {error}")))?
     .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-
-    let claim = worker_claim(
-        &lease_id,
-        &WorkerLeaseRef {
-            attempt_id,
-            fencing_value,
-        },
-        &worker,
-    )?;
     let data_dir = state
         .deployments_dir
         .parent()
@@ -1802,27 +1818,20 @@ async fn worker_put_artifact(
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     let final_path = artifact_dir.join(format!("{digest}.tar.gz"));
     let temporary_path = artifact_dir.join(format!(".{digest}-{}.tmp", Uuid::new_v4()));
-    tokio::fs::write(&temporary_path, &bytes)
-        .await
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
-    let created_file = match tokio::fs::hard_link(&temporary_path, &final_path).await {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&temporary_path).await;
-            return Err(ApiError::Internal(error.to_string()));
-        }
-    };
-    let _ = tokio::fs::remove_file(&temporary_path).await;
+    if let Err(error) = tokio::fs::write(&temporary_path, &bytes).await {
+        let _ = tokio::fs::remove_file(&temporary_path).await;
+        return Err(ApiError::Internal(error.to_string()));
+    }
+    if let Err(error) = tokio::fs::rename(&temporary_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&temporary_path).await;
+        return Err(ApiError::Internal(error.to_string()));
+    }
 
     if !state
         .factory
         .put_artifact_metadata_for_lease(&claim, &kind, &digest, bytes.len() as i64)
         .await?
     {
-        if created_file {
-            let _ = tokio::fs::remove_file(&final_path).await;
-        }
         return Err(ApiError::Conflict(
             "lease is foreign, expired, or stale".into(),
         ));
