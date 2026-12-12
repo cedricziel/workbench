@@ -2,8 +2,10 @@ use super::*;
 use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 use workbench_core::OciDigest;
 
+type RecordedDockerRequest = (Method, String, Vec<(String, String)>, Value);
+
 struct FakeDockerApi {
-    calls: Mutex<Vec<(Method, String, Vec<(String, String)>, Value)>>,
+    calls: Mutex<Vec<RecordedDockerRequest>>,
     list: Mutex<Value>,
     fail_runtime: bool,
     probe_status: i64,
@@ -34,7 +36,7 @@ impl DockerEngine for FakeDockerApi {
         path: &str,
         query: &[(&str, String)],
         body: Option<Value>,
-        _: Option<&str>,
+        _: DockerRegistryAuth<'_>,
     ) -> Result<Value> {
         self.calls.lock().unwrap().push((
             method.clone(),
@@ -447,8 +449,9 @@ async fn stopped_retention_removes_only_entries_older_than_three() {
         ..Default::default()
     });
     let deployer = new_deployer(api.clone(), Duration::from_secs(3));
+    let containers = deployer.list_managed_containers().await.unwrap();
     deployer
-        .retain_stopped_containers(project.id)
+        .retain_stopped_containers(project.id, &containers)
         .await
         .unwrap();
     let removed = api
