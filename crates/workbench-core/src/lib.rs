@@ -106,11 +106,11 @@ pub use gateway::{
 pub use ports::{
     Agent, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
     ConversationStore, Deployer, DeploymentEnvironment, DeploymentIdentity, EventStore,
-    ForgeClient, ImageReferences, ModelGateway, PullRequests, Reconciler, Registry, Repository,
-    RuntimeEnvironmentVariable, Sandbox, SandboxCommand, SandboxError, SandboxExecutionResult,
-    SandboxFile, SandboxLimitKind, SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult,
-    SandboxRuntimeConfig, SandboxRuntimeMode, SandboxSession, SecretStore, ServiceProvisioner,
-    SpecWriter, Store, Workspace,
+    ForgeClient, ImageReferences, Ingress, IngressRoute, ModelGateway, PullRequests, Reconciler,
+    Registry, Repository, RuntimeEnvironmentVariable, Sandbox, SandboxCommand, SandboxError,
+    SandboxExecutionResult, SandboxFile, SandboxLimitKind, SandboxLimits, SandboxOutput,
+    SandboxRequest, SandboxResult, SandboxRuntimeConfig, SandboxRuntimeMode, SandboxSession,
+    SecretStore, ServiceProvisioner, SpecWriter, Store, Workspace,
 };
 pub use ports::{ProvisionedResource, ProvisionedServices};
 pub use public_view::PublicView;

@@ -11,10 +11,11 @@ use crate::domain::{
     NewPullRequest, Project, ProjectId, PullRequest, RepoDiff, ThreadId, ToolDefinition,
 };
 use crate::ports::{
-    Agent, Builder, ChatModel, Deployer, DeploymentIdentity, ImageReferences, Registry, Repository,
-    RuntimeEnvironmentVariable, Sandbox, SandboxCommand, SandboxError, SandboxExecutionResult,
-    SandboxFile, SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult, SandboxSession,
-    SecretStore, ServiceProvisioner, SpecWriter, Store,
+    Agent, Builder, ChatModel, Deployer, DeploymentIdentity, ImageReferences, Ingress,
+    IngressRoute, Registry, Repository, RuntimeEnvironmentVariable, Sandbox, SandboxCommand,
+    SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimits, SandboxOutput,
+    SandboxRequest, SandboxResult, SandboxSession, SecretStore, ServiceProvisioner, SpecWriter,
+    Store,
 };
 use crate::{Error, Result};
 use async_trait::async_trait;
@@ -975,6 +976,49 @@ struct DeployerState {
 
 pub struct FakeDeployer {
     state: Mutex<DeployerState>,
+}
+
+#[derive(Default)]
+pub struct FakeIngress {
+    routes: Mutex<HashMap<(ProjectId, Option<AttemptId>), IngressRoute>>,
+}
+
+impl FakeIngress {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+    pub fn routes(&self) -> Vec<IngressRoute> {
+        self.routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Ingress for FakeIngress {
+    fn name(&self) -> &'static str {
+        "fake-ingress"
+    }
+    async fn switch(&self, route: &IngressRoute) -> Result<()> {
+        self.routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((route.project_id, route.attempt_id), route.clone());
+        Ok(())
+    }
+    async fn remove(&self, route: &IngressRoute) -> Result<()> {
+        self.routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&(route.project_id, route.attempt_id));
+        Ok(())
+    }
+    async fn tls_ready(&self, _hostname: &str) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 impl FakeDeployer {
@@ -2205,6 +2249,52 @@ impl crate::ports::PullRequests for FakePullRequests {
             number: 1,
             url: "https://forge.test/cedricziel/workbench/pulls/1".to_string(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod fake_ingress_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn routes_are_idempotent_removable_and_isolated_by_project_and_attempt() {
+        let ingress = FakeIngress::new();
+        let first = uuid::Uuid::from_u128(1);
+        let second = uuid::Uuid::from_u128(2);
+        let attempt = uuid::Uuid::from_u128(3);
+        let route = |project_id, attempt_id, target: &str| IngressRoute {
+            project_id,
+            org_label: "acme".into(),
+            project_label: "shop".into(),
+            attempt_id,
+            target: target.into(),
+        };
+        let production = route(first, None, "http://10.0.0.1:8080");
+        ingress.switch(&production).await.unwrap();
+        ingress.switch(&production).await.unwrap();
+        assert_eq!(ingress.routes().len(), 1);
+        ingress
+            .switch(&route(first, Some(attempt), "http://10.0.0.2:8080"))
+            .await
+            .unwrap();
+        ingress
+            .switch(&route(second, None, "http://10.0.0.3:8080"))
+            .await
+            .unwrap();
+        ingress
+            .remove(&route(first, Some(attempt), "http://10.0.0.2:8080"))
+            .await
+            .unwrap();
+        assert_eq!(ingress.routes().len(), 2);
+        ingress.remove(&production).await.unwrap();
+        assert_eq!(
+            ingress
+                .routes()
+                .iter()
+                .map(|r| r.project_id)
+                .collect::<Vec<_>>(),
+            vec![second]
+        );
     }
 }
 
