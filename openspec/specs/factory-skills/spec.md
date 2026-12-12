@@ -103,7 +103,7 @@ stored skills alike. Rendering SHALL be deterministic.
 #### Scenario: Read a reference
 
 - **WHEN** a client reads `references/app-contract.md` of `shipping-attempts`
-- **THEN** the media type is `text/markdown` and the text describes `app.json`
+- **THEN** the media type is `text/markdown` and the text describes `workbench.app.toml`
 
 #### Scenario: Reject a traversal
 

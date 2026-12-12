@@ -1263,25 +1263,6 @@ pub struct LogLine {
     pub message: String,
 }
 
-/// What kind of runtime the generated project expects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AppKind {
-    Static,
-}
-
-/// Every generated project ships an `app.json` with this shape. Builders and
-/// deployers read it instead of guessing from file names.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Manifest {
-    pub name: String,
-    pub kind: AppKind,
-    /// Path inside the project that should be served, e.g. `index.html`.
-    pub entry: String,
-    #[serde(default)]
-    pub description: Option<String>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DecisionKind {
@@ -1761,11 +1742,10 @@ pub fn decision_dedupe_key(
 
 pub const AGENT_RESULT_CONTRACT: &str = r#"Return a JSON object with required `decisions` and `spec_mismatches` arrays, including empty arrays when there are no entries. Each decision has `kind` (`direction`, `wording-drift`, or `default-applied`), `question`, non-empty `evidence` (objects with `source`, `detail`, optional `location`), `options` (objects with unique `value` and `label`), optional `default_applied` (required for `default-applied` and selected from `options`), `blocking` (`blocks-work`, `blocks-release`, or `informational`), and `audience` (`member`, `customer`, or `operator`). A `direction` decision requires at least one option. Each spec mismatch has `question`, non-empty `evidence`, `blocking` (`blocks-work`, `blocks-release`, or `informational`), `audience`, and optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Both entry types may include optional `scenario_id`, `discovery_record_id`, and `affected_work_item_ids`. Do not include answer fields or unlisted fields."#;
 
-/// Output of the agent stage: a directory plus the manifest it wrote.
+/// Output of the agent stage: a generated project tree and agent result.
 #[derive(Debug, Clone)]
 pub struct GeneratedProject {
     pub dir: PathBuf,
-    pub manifest: Manifest,
     pub result: AgentResult,
 }
 
@@ -1842,7 +1822,7 @@ pub struct Deployment {
 pub struct Attempt {
     pub id: AttemptId,
     pub project_id: ProjectId,
-    /// Manifest name handed to the agent; the project slug by default.
+    /// App name handed to the agent; the project slug by default.
     pub name: String,
     pub prompt: String,
     pub stage: Stage,

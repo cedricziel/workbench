@@ -407,18 +407,16 @@ Existing ports keep their roles. New ports are marked with _new_.
 
 ## App contract
 
-`app.json` grows into an app spec that every kind fills in:
+`workbench.app.toml` is the runtime contract every app fills in:
 
-```json
-{
-  "name": "coffee-shop",
-  "kind": "web",
-  "build": { "dockerfile": "Dockerfile" },
-  "run": { "port": 8080, "health": "/healthz" },
-  "services": ["postgres", "object-storage"],
-  "env": ["STRIPE_KEY"],
-  "schedule": null
-}
+```toml
+version = 1
+kind = "web"
+port = 8080
+
+[health_check]
+kind = "http"
+path = "/healthz"
 ```
 
 - `kind` is `static`, `web`, or `job`. CRUD tools are `web` apps built on a

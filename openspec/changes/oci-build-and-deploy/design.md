@@ -35,7 +35,7 @@ Use TOML because generated repositories already use TOML configuration and it ca
 
 Accept container ports from 1024 through 65535. App containers run as rootless processes with capabilities dropped, so they cannot bind privileged ports.
 
-**Rejected:** Infer the run command and port from repository files. Inference is ambiguous and can silently expose the wrong process. Keep the existing `app.json` manifest as a second contract. That would make build and runtime metadata disagree.
+**Rejected:** Infer the run command and port from repository files. Inference is ambiguous and can silently expose the wrong process. Keep a second runtime contract alongside the app spec. That would make build and runtime metadata disagree.
 
 ### Build in a fresh rootless BuildKit sandbox
 

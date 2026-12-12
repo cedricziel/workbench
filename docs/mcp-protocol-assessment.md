@@ -149,7 +149,6 @@ through `subscriptions/listen`.
 | `workbench://orgs/{org_id}/projects/{slug}/attempts` | Attempt list       |
 | `workbench://attempts/{id}`            | Attempt                      |
 | `workbench://attempts/{id}/logs`       | Log lines as `text/markdown` |
-| `workbench://attempts/{id}/manifest`   | `app.json`                   |
 
 - Declare `resources` with `subscribe: true` and `listChanged: true`.
 - Add a resource template per parameterized URI so clients can construct URIs
