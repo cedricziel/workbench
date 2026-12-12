@@ -1,5 +1,6 @@
 mod checks;
 mod crypto;
+mod docker_deployer;
 mod docker_sandbox;
 mod forge;
 mod forgejo;
@@ -21,6 +22,7 @@ mod workspace;
 
 pub use checks::{CargoChecker, DEFAULT_CHECK_TIMEOUT};
 pub use crypto::install_provider as install_crypto_provider;
+pub use docker_deployer::{DockerDeployer, DockerEngine, DockerHttpClient};
 pub use docker_sandbox::{DockerSandbox, DockerSandboxConfig};
 pub use forge::{ForgejoClient, GithubClient};
 pub use forgejo::ForgejoRepository;
