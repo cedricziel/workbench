@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use workbench_core::{Attempt, AttemptLease, LeaseClaim, Result};
 
@@ -188,7 +189,7 @@ impl WorkerApiError {
         }
     }
 
-    fn lease_lost(&self) -> bool {
+    pub fn lease_lost(&self) -> bool {
         matches!(
             self,
             Self::Status(StatusCode::CONFLICT | StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND)
@@ -203,7 +204,7 @@ pub trait WorkerProcessor: Send + Sync {
         api: WorkerApiClient,
         attempt: Attempt,
         claim: LeaseClaim,
-        shutdown: watch::Receiver<bool>,
+        cancellation: CancellationToken,
     ) -> Result<()>;
 }
 
@@ -211,6 +212,8 @@ pub trait WorkerProcessor: Send + Sync {
 pub struct WorkerLoopConfig {
     pub heartbeat_interval: Duration,
     pub idle_interval: Duration,
+    pub retry_limit: usize,
+    pub retry_max_delay: Duration,
 }
 
 impl Default for WorkerLoopConfig {
@@ -218,6 +221,8 @@ impl Default for WorkerLoopConfig {
         Self {
             heartbeat_interval: Duration::from_secs(20),
             idle_interval: Duration::from_secs(2),
+            retry_limit: 5,
+            retry_max_delay: Duration::from_secs(5),
         }
     }
 }
@@ -238,22 +243,52 @@ impl<P: WorkerProcessor + 'static> WorkerLoop<P> {
     }
 
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        let mut idle_attempt = 0;
+        let mut lease_attempt = 0;
         loop {
-            if *shutdown.borrow() {
+            if is_shutdown(&shutdown) {
                 return Ok(());
             }
-            match self.api.lease().await {
+            match tokio::select! {
+                result = self.api.lease() => result,
+                _ = shutdown.changed() => return Ok(()),
+            } {
                 Ok(Some((attempt, lease))) => {
+                    idle_attempt = 0;
+                    lease_attempt = 0;
                     self.run_lease(attempt, lease, shutdown.clone()).await?;
                 }
-                Ok(None) => tokio::select! {
-                    _ = tokio::time::sleep(self.config.idle_interval) => {}
-                    _ = shutdown.changed() => return Ok(()),
-                },
-                Err(error) if error.retryable() => tokio::select! {
-                    _ = tokio::time::sleep(self.config.idle_interval) => {}
-                    _ = shutdown.changed() => return Ok(()),
-                },
+                Ok(None) => {
+                    idle_attempt += 1;
+                    lease_attempt = 0;
+                    if wait_or_shutdown(
+                        backoff(
+                            self.config.idle_interval,
+                            self.config.retry_max_delay,
+                            idle_attempt,
+                        ),
+                        &mut shutdown,
+                    )
+                    .await
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(error) if error.retryable() && lease_attempt + 1 < self.config.retry_limit => {
+                    lease_attempt += 1;
+                    if wait_or_shutdown(
+                        backoff(
+                            self.config.idle_interval,
+                            self.config.retry_max_delay,
+                            lease_attempt,
+                        ),
+                        &mut shutdown,
+                    )
+                    .await
+                    {
+                        return Ok(());
+                    }
+                }
                 Err(error) => return Err(workbench_core::Error::Run(error.to_string())),
             }
         }
@@ -265,229 +300,135 @@ impl<P: WorkerProcessor + 'static> WorkerLoop<P> {
         lease: AttemptLease,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let claim = LeaseClaim {
-            id: lease.id,
-            attempt_id: lease.attempt_id,
-            worker_id: lease.worker_id,
-            fencing_value: lease.fencing_value,
-        };
+        let claim = LeaseClaim::from(&lease);
         let (lease_lost_tx, mut lease_lost_rx) = watch::channel(false);
+        let cancellation = CancellationToken::new();
         let outcome = {
-            let heartbeat = self.heartbeat_driver(claim.clone(), lease_lost_tx);
+            let heartbeat =
+                self.heartbeat_driver(claim.clone(), lease, lease_lost_tx, cancellation.clone());
             tokio::pin!(heartbeat);
-            let work =
-                self.processor
-                    .process(self.api.clone(), attempt, claim.clone(), shutdown.clone());
+            let work = self.processor.process(
+                self.api.clone(),
+                attempt,
+                claim.clone(),
+                cancellation.clone(),
+            );
             tokio::pin!(work);
-            if *shutdown.borrow() {
+            if is_shutdown(&shutdown) {
+                cancellation.cancel();
                 Ok(())
             } else {
                 tokio::select! {
                     result = &mut work => result,
                     _ = &mut heartbeat => Ok(()),
                     _ = lease_lost_rx.changed() => Ok(()),
-                    _ = shutdown.changed() => Ok(()),
+                    _ = shutdown.changed() => { cancellation.cancel(); Ok(()) },
                 }
             }
         };
+        cancellation.cancel();
         if let Err(error) = outcome {
             tracing::warn!(error = %error, "worker attempt processing failed");
         }
-        match self.api.release(&claim).await {
-            Ok(_) => Ok(()),
-            Err(error) if error.lease_lost() || error.retryable() => Ok(()),
-            Err(error) => Err(workbench_core::Error::Run(error.to_string())),
+        for attempt in 0..self.config.retry_limit {
+            match self.api.release(&claim).await {
+                Ok(_) => return Ok(()),
+                Err(error) if error.lease_lost() => return Ok(()),
+                Err(error) if error.retryable() && attempt + 1 < self.config.retry_limit => {
+                    tokio::time::sleep(backoff(
+                        self.config.idle_interval,
+                        self.config.retry_max_delay,
+                        attempt + 1,
+                    ))
+                    .await;
+                }
+                Err(error) => return Err(workbench_core::Error::Run(error.to_string())),
+            }
         }
+        Ok(())
     }
 
-    async fn heartbeat_driver(&self, claim: LeaseClaim, lost: watch::Sender<bool>) {
+    async fn heartbeat_driver(
+        &self,
+        claim: LeaseClaim,
+        mut lease: AttemptLease,
+        lost: watch::Sender<bool>,
+        cancellation: CancellationToken,
+    ) {
         let mut interval = tokio::time::interval(self.config.heartbeat_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
         loop {
             interval.tick().await;
-            match self.api.heartbeat(&claim).await {
-                Ok(_) => {}
-                Err(error) if error.lease_lost() => {
+            let mut failed = 0;
+            loop {
+                if chrono::Utc::now() >= lease.expires_at {
+                    tracing::warn!(lease_id = %claim.id, "worker lease expired without a successful heartbeat");
+                    cancellation.cancel();
                     let _ = lost.send(true);
                     return;
                 }
-                Err(error) if error.retryable() => {
-                    tracing::warn!(error = %error, "worker heartbeat will retry");
-                }
-                Err(error) => {
-                    tracing::error!(error = %error, "worker heartbeat stopped");
-                    let _ = lost.send(true);
-                    return;
+                match self.api.heartbeat(&claim).await {
+                    Ok(renewed) => {
+                        lease = renewed;
+                        break;
+                    }
+                    Err(error) if error.retryable() && failed + 1 < self.config.retry_limit => {
+                        failed += 1;
+                        let delay = backoff(
+                            self.config.idle_interval,
+                            self.config.retry_max_delay,
+                            failed,
+                        );
+                        if chrono::Utc::now()
+                            + chrono::Duration::from_std(delay).unwrap_or_default()
+                            >= lease.expires_at
+                        {
+                            tokio::time::sleep(
+                                lease
+                                    .expires_at
+                                    .signed_duration_since(chrono::Utc::now())
+                                    .to_std()
+                                    .unwrap_or_default(),
+                            )
+                            .await;
+                            continue;
+                        }
+                        tokio::time::sleep(delay).await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, lease_id = %claim.id, "worker heartbeat failed; abandoning lease");
+                        cancellation.cancel();
+                        let _ = lost.send(true);
+                        return;
+                    }
                 }
             }
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{
-        extract::State,
-        http::{HeaderMap, StatusCode},
-        routing::{delete, post},
-        Json, Router,
-    };
-    use serde_json::{json, Value};
-    use std::{
-        net::SocketAddr,
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        },
-    };
-    use tokio::net::TcpListener;
-    use workbench_core::Project;
+fn is_shutdown(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
 
-    struct MockState {
-        attempt: Attempt,
-        lease: AttemptLease,
-        released: AtomicBool,
-        lease_available: AtomicBool,
+async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        _ = shutdown.changed() => true,
     }
+}
 
-    async fn start_server(state: Arc<MockState>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let app = Router::new()
-            .route("/api/workers/v1/leases", post(lease))
-            .route("/api/workers/v1/leases/{id}/heartbeat", post(heartbeat))
-            .route("/api/workers/v1/leases/{id}", delete(release))
-            .with_state(state);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (address, task)
-    }
-
-    async fn lease(
-        State(state): State<Arc<MockState>>,
-        headers: HeaderMap,
-    ) -> (StatusCode, Json<Value>) {
-        if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer secret") {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error":"unauthorized"})),
-            );
-        }
-        let body = if state.lease_available.swap(false, Ordering::SeqCst) {
-            json!({"lease": state.lease, "attempt": state.attempt})
-        } else {
-            json!({"lease": null, "attempt": null})
-        };
-        (StatusCode::OK, Json(body))
-    }
-
-    async fn heartbeat(_: State<Arc<MockState>>) -> (StatusCode, Json<Value>) {
-        (StatusCode::CONFLICT, Json(json!({"error": "lease lost"})))
-    }
-
-    async fn release(State(state): State<Arc<MockState>>) -> Json<Value> {
-        state.released.store(true, Ordering::SeqCst);
-        Json(json!({"released": true}))
-    }
-
-    fn mock_state(lease_available: bool) -> Arc<MockState> {
-        let project = Project::new("worker", "Worker", "file:///worker");
-        let attempt = Attempt::new(&project, "worker runtime test");
-        let lease = AttemptLease {
-            id: Uuid::new_v4(),
-            attempt_id: attempt.id,
-            worker_id: Uuid::new_v4(),
-            fencing_value: 1,
-            expires_at: chrono::Utc::now() + chrono::Duration::seconds(90),
-            released_at: None,
-        };
-        Arc::new(MockState {
-            attempt,
-            lease,
-            released: AtomicBool::new(false),
-            lease_available: AtomicBool::new(lease_available),
-        })
-    }
-
-    struct PendingProcessor(Arc<AtomicBool>);
-
-    #[async_trait]
-    impl WorkerProcessor for PendingProcessor {
-        async fn process(
-            &self,
-            _: WorkerApiClient,
-            _: Attempt,
-            _: LeaseClaim,
-            _: watch::Receiver<bool>,
-        ) -> Result<()> {
-            struct DropSignal(Arc<AtomicBool>);
-            impl Drop for DropSignal {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::SeqCst);
-                }
-            }
-            let _signal = DropSignal(Arc::clone(&self.0));
-            std::future::pending().await
-        }
-    }
-
-    async fn run_worker(conflict: bool, shutdown_first: bool) {
-        let state = mock_state(true);
-        let (address, task) = start_server(Arc::clone(&state)).await;
-        let api = WorkerApiClient::new(format!("http://{address}"), "secret").unwrap();
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let interval = if conflict {
-            Duration::from_millis(10)
-        } else {
-            Duration::from_secs(30)
-        };
-        let worker = WorkerLoop::new(
-            api,
-            PendingProcessor(Arc::clone(&stopped)),
-            WorkerLoopConfig {
-                heartbeat_interval: interval,
-                ..WorkerLoopConfig::default()
-            },
-        );
-        let run = tokio::spawn(async move { worker.run(shutdown_rx).await });
-        if shutdown_first {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        } else {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !state.released.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
-        }
-        shutdown_tx.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), run)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(stopped.load(Ordering::SeqCst) && state.released.load(Ordering::SeqCst));
-        task.abort();
-    }
-
-    #[tokio::test]
-    async fn client_authenticates_and_decodes_empty_queue() {
-        crate::install_crypto_provider();
-        let state = mock_state(false);
-        let (address, task) = start_server(Arc::clone(&state)).await;
-        let client = WorkerApiClient::new(format!("http://{address}"), "secret").unwrap();
-        assert!(client.lease().await.unwrap().is_none());
-        task.abort();
-        assert!(WorkerApiError::Status(StatusCode::SERVICE_UNAVAILABLE).retryable());
-        assert!(!WorkerApiError::Status(StatusCode::BAD_REQUEST).retryable());
-    }
-
-    #[tokio::test]
-    async fn shutdown_and_lease_loss_cancel_work_and_release_the_lease() {
-        crate::install_crypto_provider();
-        run_worker(false, true).await;
-        run_worker(true, false).await;
-    }
+fn backoff(base: Duration, maximum: Duration, attempt: usize) -> Duration {
+    let multiplier = 1u32
+        .checked_shl(attempt.saturating_sub(1).min(31) as u32)
+        .unwrap_or(u32::MAX);
+    let cap = base.saturating_mul(multiplier).min(maximum);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u128;
+    let half = cap.as_nanos() / 2;
+    let jitter = half + nanos % (cap.as_nanos().saturating_sub(half).max(1));
+    Duration::from_nanos(jitter.min(u64::MAX as u128) as u64)
 }

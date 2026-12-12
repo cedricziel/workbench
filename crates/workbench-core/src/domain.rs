@@ -142,6 +142,17 @@ pub struct LeaseClaim {
     pub fencing_value: i64,
 }
 
+impl From<&AttemptLease> for LeaseClaim {
+    fn from(lease: &AttemptLease) -> Self {
+        Self {
+            id: lease.id,
+            attempt_id: lease.attempt_id,
+            worker_id: lease.worker_id,
+            fencing_value: lease.fencing_value,
+        }
+    }
+}
+
 /// How a persona version entered the org library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
