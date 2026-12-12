@@ -28,7 +28,7 @@ Each group is one reviewable PR and must stay below 500 changed lines. If a grou
 - [x] 4.1 Add the remote worker HTTP client and worker loop with independent heartbeats; verify client tests cover empty queues, lease loss, shutdown, and retryable HTTP failures.
 - [ ] 4.2 Run the worker's sandbox and builder adapters from attempt-scoped inputs; verify adapter tests run without database or Forgejo configuration.
 - [ ] 4.3 Add the `workbench worker` process mode and the in-process local worker; verify local mode calls the bound HTTP routes and does not call `Factory::run_attempt` or Store methods directly.
-- [ ] 4.4 Add an HTTP integration test that leases an attempt, reports a stage, and releases it through Axum; verify CI runs it with an ephemeral listener and no extra host.
+- [x] 4.4 Add an HTTP integration test that leases an attempt, reports a stage, and releases it through Axum; verify CI runs it with an ephemeral listener and no extra host.
 - [ ] 4.5 Document local single-binary mode and remote worker startup; verify the commands match the executable configuration.
 
 ## 5. Attempt archive transfer and adapter handoff (PR 5)
