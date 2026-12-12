@@ -119,6 +119,7 @@ These questions do not block implementation. The defaults above define the first
 - Is a 30-day deletion grace period sufficient for production data?
 - Should the factory add a backup and restore contract before managed services are enabled for production workloads?
 - Should org-scoped secrets later require an explicit project grant in addition to an app's declared reference?
+- Key rotation is out of scope for v1. Operators must retain the configured key for the lifetime of encrypted rows; replacing it requires an offline re-encryption procedure before managed services can start again.
 
 ## Risks / Trade-offs
 

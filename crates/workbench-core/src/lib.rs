@@ -16,6 +16,7 @@ pub mod ports;
 mod public_view;
 pub mod recovery;
 pub mod runner;
+pub mod secret_encryption;
 pub mod skills;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
@@ -60,7 +61,7 @@ pub use config::{
     MODEL_GATEWAY_SIGNING_SECRET_ENV, MODEL_GATEWAY_TIMEOUT_SECS_ENV, MODEL_NAME_ENV,
     MODEL_TIMEOUT_ENV, OPERATOR_GROUP_ENV, RUN_TIMEOUT_ENV, SANDBOX_ALLOWED_DESTINATIONS_ENV,
     SANDBOX_CREDENTIAL_LIFETIME_SECS, SANDBOX_CREDENTIAL_STARTUP_MARGIN_SECS, SANDBOX_IMAGE_ENV,
-    SANDBOX_MODE_ENV, SANDBOX_NETWORK_ENV, SANDBOX_RUNTIME_ENV,
+    SANDBOX_MODE_ENV, SANDBOX_NETWORK_ENV, SANDBOX_RUNTIME_ENV, SECRET_ENCRYPTION_KEY_ENV,
 };
 pub use config::{
     DiscoveryLimits, ModelBudgetLimits, DEFAULT_MAX_JOBS_PER_PROJECT, DEFAULT_MAX_PERSONAS_PER_ORG,
@@ -112,8 +113,10 @@ pub use ports::{
 pub use public_view::PublicView;
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
 pub use runner::{AgentRunner, RunInput};
+pub use secret_encryption::{SecretEncryptionKey, SecretValue};
 pub use skills::SkillFileContent;
 pub use store::PostgresStore;
+pub use store::{SecretMetadata, SecretScopeIdentity};
 pub use webhook::{
     hmac_sha256_hex, sha256_hex, verify_hmac_sha256_hex, Delivery, DeliveryStatus, Forge, RepoRef,
     WebhookEvent, WebhookEventKind, WebhookProvider, WebhookReceipt, WebhookRequest,
