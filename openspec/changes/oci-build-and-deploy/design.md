@@ -112,6 +112,9 @@ These are initial operator defaults for this slice. Operators may tighten them. 
 
 ## Open questions
 
+- Active deployment records currently live in process memory; decide whether the adapter should persist or reconstruct them from a durable route/deployment record.
+- Rejected-gate candidates remain running until preview expiry; decide whether the gate stop path should stop them immediately while preserving the preview cleanup record.
+- Project Docker networks are not garbage-collected when their last deployment is removed; add bounded network cleanup.
 - Should startup derive the default registry URL and image namespace from `WORKBENCH_FORGEJO_HOST` and `WORKBENCH_FORGEJO_OWNER`, or require explicit registry settings? The adapter currently accepts an explicit endpoint and control-plane credential; startup wiring remains in task group 7.
 
 ## User questions

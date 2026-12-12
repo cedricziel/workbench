@@ -166,7 +166,7 @@ const WORKER_LEASE_LOCK_KEY: i64 = SCHEMA_LOCK_KEY ^ 0x4c45415345;
 
 /// Bump whenever `SCHEMA` changes. A missing marker permits creation only when
 /// the configured schema has no application tables; other versions are refused.
-const SCHEMA_VERSION: i32 = 26;
+const SCHEMA_VERSION: i32 = 27;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";

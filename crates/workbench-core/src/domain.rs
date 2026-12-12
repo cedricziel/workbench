@@ -1840,6 +1840,9 @@ pub struct DeploymentCandidate {
     pub image_digest: OciDigest,
     pub health_check: crate::HealthCheck,
     pub resources: RuntimeResources,
+    /// Ordering marker assigned immediately before activation and persisted
+    /// with the attempt for deterministic recovery.
+    pub activated_at: Option<DateTime<Utc>>,
 }
 
 /// Resource ceilings applied to a running app container.
@@ -1861,6 +1864,9 @@ impl From<&crate::app_spec::ResourceLimits> for RuntimeResources {
         }
     }
 }
+
+/// Number of previous deployments retained alongside the active one.
+pub const DEPLOYMENT_RETENTION_PER_PROJECT: usize = 3;
 
 /// A project deployment that startup reconciliation should keep and adopt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -10,7 +10,7 @@ use std::{
 use tokio::time::{sleep, timeout, Instant};
 use workbench_core::{
     Artifact, Deployer, Deployment, DeploymentCandidate, DeploymentRollback, DesiredDeployment,
-    Error, Project, ProjectId, Result,
+    Error, Project, ProjectId, Result, DEPLOYMENT_RETENTION_PER_PROJECT,
 };
 
 const MANAGED_LABEL: &str = "com.workbench.managed";
@@ -35,8 +35,16 @@ pub trait DockerEngine: Send + Sync {
         path: &str,
         query: &[(&str, String)],
         body: Option<Value>,
-        registry_auth: Option<&str>,
+        registry_auth: DockerRegistryAuth<'_>,
     ) -> Result<Value>;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DockerRegistryAuth<'a> {
+    #[default]
+    Configured,
+    None,
+    Explicit(&'a str),
 }
 
 /// HTTP client for a Docker Engine API endpoint. Registry credentials are supplied only for pulls.
@@ -48,6 +56,7 @@ pub struct DockerHttpClient {
 
 impl DockerHttpClient {
     pub fn new(endpoint: &str, registry_auth: Option<String>) -> Result<Arc<Self>> {
+        crate::crypto::install_provider();
         let endpoint = Url::parse(endpoint)
             .map_err(|error| Error::InvalidRequest(format!("Docker API endpoint: {error}")))?;
         if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host_str().is_none() {
@@ -82,7 +91,7 @@ impl DockerEngine for DockerHttpClient {
         path: &str,
         query: &[(&str, String)],
         body: Option<Value>,
-        registry_auth: Option<&str>,
+        registry_auth: DockerRegistryAuth<'_>,
     ) -> Result<Value> {
         let mut url = self.endpoint.clone();
         let base_path = url.path().trim_end_matches('/');
@@ -100,9 +109,9 @@ impl DockerEngine for DockerHttpClient {
         }
         if path == "/images/create" {
             let auth = match registry_auth {
-                Some("") => None,
-                Some(auth) => Some(auth),
-                None => self.registry_auth.as_deref(),
+                DockerRegistryAuth::Configured => self.registry_auth.as_deref(),
+                DockerRegistryAuth::None => None,
+                DockerRegistryAuth::Explicit(auth) => Some(auth),
             };
             if let Some(auth) = auth {
                 request = request.header("X-Registry-Auth", auth);
@@ -171,6 +180,102 @@ pub struct DockerDeployer {
     active: tokio::sync::Mutex<BTreeMap<ProjectId, String>>,
 }
 
+struct StageCleanupGuard {
+    api: Arc<dyn DockerEngine>,
+    container_id: Option<String>,
+    probe_container_ids: BTreeSet<String>,
+    network_name: Option<String>,
+}
+
+impl StageCleanupGuard {
+    fn new(api: Arc<dyn DockerEngine>, network_name: String, remove_network: bool) -> Self {
+        Self {
+            api,
+            container_id: None,
+            probe_container_ids: BTreeSet::new(),
+            network_name: remove_network.then_some(network_name),
+        }
+    }
+
+    fn container(&mut self, id: String) {
+        self.container_id = Some(id);
+    }
+
+    fn probe_container(&mut self, id: String) {
+        self.probe_container_ids.insert(id);
+    }
+
+    fn probe_removed(&mut self, id: &str) {
+        self.probe_container_ids.remove(id);
+    }
+
+    fn disarm(&mut self) {
+        self.container_id = None;
+        self.probe_container_ids.clear();
+        self.network_name = None;
+    }
+}
+
+impl Drop for StageCleanupGuard {
+    fn drop(&mut self) {
+        let containers = self
+            .container_id
+            .take()
+            .into_iter()
+            .chain(std::mem::take(&mut self.probe_container_ids))
+            .collect::<Vec<_>>();
+        let network_name = self.network_name.take();
+        if containers.is_empty() && network_name.is_none() {
+            return;
+        }
+        let api = self.api.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                for id in containers {
+                    let stop_path = format!("/containers/{}/stop", encode_path(&id));
+                    let _ = api
+                        .request(
+                            Method::POST,
+                            &stop_path,
+                            &[("t", "2".into())],
+                            None,
+                            DockerRegistryAuth::Configured,
+                        )
+                        .await;
+                    let path = format!("/containers/{}", encode_path(&id));
+                    if let Err(error) = api
+                        .request(
+                            Method::DELETE,
+                            &path,
+                            &[("force", "true".into()), ("v", "true".into())],
+                            None,
+                            DockerRegistryAuth::Configured,
+                        )
+                        .await
+                    {
+                        tracing::warn!(container = %id, error = %error, "failed to clean up staged Docker container");
+                    }
+                }
+                if let Some(name) = network_name {
+                    let path = format!("/networks/{}", encode_path(&name));
+                    if let Err(error) = api
+                        .request(
+                            Method::DELETE,
+                            &path,
+                            &[],
+                            None,
+                            DockerRegistryAuth::Configured,
+                        )
+                        .await
+                    {
+                        tracing::warn!(network = %name, error = %error, "failed to clean up staged Docker network");
+                    }
+                }
+            });
+        }
+    }
+}
+
 impl DockerDeployer {
     pub fn new(
         api: Arc<dyn DockerEngine>,
@@ -202,7 +307,13 @@ impl DockerDeployer {
     async fn ensure_runtime(&self) -> Result<()> {
         let info = self
             .api
-            .request(Method::GET, "/info", &[], None, None)
+            .request(
+                Method::GET,
+                "/info",
+                &[],
+                None,
+                DockerRegistryAuth::Configured,
+            )
             .await?;
         if info.pointer("/Runtimes/runsc").is_none_or(Value::is_null) {
             return Err(Error::Deploy(
@@ -212,14 +323,15 @@ impl DockerDeployer {
         Ok(())
     }
 
-    async fn ensure_network(&self, project_id: ProjectId) -> Result<String> {
+    async fn ensure_network(&self, project_id: ProjectId) -> Result<(String, bool)> {
         let name = network_name(&self.instance_id, project_id);
         let labels = json!({
             MANAGED_LABEL: "true",
             PROJECT_LABEL: project_id.to_string(),
             INSTANCE_LABEL: self.instance_id,
         });
-        self.api
+        let created = match self
+            .api
             .request(
                 Method::POST,
                 "/networks/create",
@@ -232,35 +344,65 @@ impl DockerDeployer {
                     "Attachable": false,
                     "Labels": labels,
                 })),
-                None,
+                DockerRegistryAuth::Configured,
             )
             .await
-            .or_else(|error| {
-                if error.to_string().contains("already exists") {
-                    Ok(Value::Null)
-                } else {
-                    Err(error)
-                }
-            })?;
+        {
+            Ok(_) => true,
+            Err(error) if error.to_string().contains("already exists") => false,
+            Err(error) => return Err(error),
+        };
         let inspect_path = format!("/networks/{}", encode_path(&name));
-        let network = self
+        let network = match self
             .api
-            .request(Method::GET, &inspect_path, &[], None, None)
-            .await?;
+            .request(
+                Method::GET,
+                &inspect_path,
+                &[],
+                None,
+                DockerRegistryAuth::Configured,
+            )
+            .await
+        {
+            Ok(network) => network,
+            Err(error) => {
+                if created {
+                    let _ = self
+                        .api
+                        .request(
+                            Method::DELETE,
+                            &inspect_path,
+                            &[],
+                            None,
+                            DockerRegistryAuth::Configured,
+                        )
+                        .await;
+                }
+                return Err(error);
+            }
+        };
         if network.get("Internal") != Some(&Value::Bool(true)) {
+            if created {
+                let _ = self
+                    .api
+                    .request(
+                        Method::DELETE,
+                        &inspect_path,
+                        &[],
+                        None,
+                        DockerRegistryAuth::Configured,
+                    )
+                    .await;
+            }
             return Err(Error::Deploy(format!(
                 "Docker network {name} must be internal"
             )));
         }
-        Ok(name)
+        Ok((name, created))
     }
 
     async fn remove_container(&self, id: &str) -> Result<()> {
-        let path = format!("/containers/{}/stop", encode_path(id));
-        let _ = self
-            .api
-            .request(Method::POST, &path, &[("t", "2".into())], None, None)
-            .await;
+        self.stop_container(id).await.ok();
         let path = format!("/containers/{}", encode_path(id));
         self.api
             .request(
@@ -268,9 +410,94 @@ impl DockerDeployer {
                 &path,
                 &[("force", "true".into()), ("v", "true".into())],
                 None,
-                None,
+                DockerRegistryAuth::Configured,
             )
             .await?;
+        Ok(())
+    }
+
+    async fn container_running(&self, id: &str) -> Result<bool> {
+        let path = format!("/containers/{}/json", encode_path(id));
+        let inspect = self
+            .api
+            .request(
+                Method::GET,
+                &path,
+                &[],
+                None,
+                DockerRegistryAuth::Configured,
+            )
+            .await?;
+        Ok(inspect.pointer("/State/Running") == Some(&Value::Bool(true)))
+    }
+
+    async fn stop_container(&self, id: &str) -> Result<()> {
+        if !self.container_running(id).await? {
+            return Ok(());
+        }
+        let path = format!("/containers/{}/stop", encode_path(id));
+        self.api
+            .request(
+                Method::POST,
+                &path,
+                &[("t", "2".into())],
+                None,
+                DockerRegistryAuth::Configured,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn start_container(&self, id: &str) -> Result<()> {
+        if self.container_running(id).await? {
+            return Ok(());
+        }
+        let path = format!("/containers/{}/start", encode_path(id));
+        self.api
+            .request(
+                Method::POST,
+                &path,
+                &[],
+                None,
+                DockerRegistryAuth::Configured,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn retain_stopped_containers(
+        &self,
+        project_id: ProjectId,
+        containers: &[Value],
+    ) -> Result<()> {
+        let project_id = project_id.to_string();
+        let mut stopped = containers
+            .iter()
+            .filter(|container| {
+                container
+                    .pointer(&format!("/Labels/{PROJECT_LABEL}"))
+                    .and_then(Value::as_str)
+                    == Some(project_id.as_str())
+                    && container.pointer("/State").and_then(Value::as_str) != Some("running")
+            })
+            .collect::<Vec<_>>();
+        stopped.sort_by_key(|container| {
+            std::cmp::Reverse(
+                container
+                    .get("Created")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            )
+        });
+        for container in stopped.into_iter().skip(DEPLOYMENT_RETENTION_PER_PROJECT) {
+            let Some(id) = container.get("Id").and_then(Value::as_str) else {
+                tracing::warn!(project = %project_id, "Docker container list omitted id during retention");
+                continue;
+            };
+            if let Err(error) = self.remove_container(id).await {
+                tracing::warn!(project = %project_id, container = %id, error = %error, "failed to remove expired stopped deployment");
+            }
+        }
         Ok(())
     }
 
@@ -281,7 +508,11 @@ impl DockerDeployer {
                 "/images/create",
                 &[("fromImage", image.to_owned())],
                 None,
-                (!use_registry_auth).then_some(""),
+                if use_registry_auth {
+                    DockerRegistryAuth::Configured
+                } else {
+                    DockerRegistryAuth::None
+                },
             )
             .await?;
         Ok(())
@@ -291,7 +522,13 @@ impl DockerDeployer {
         let path = format!("/images/{}/json", encode_path(image));
         let inspect = self
             .api
-            .request(Method::GET, &path, &[], None, None)
+            .request(
+                Method::GET,
+                &path,
+                &[],
+                None,
+                DockerRegistryAuth::Configured,
+            )
             .await?;
         if inspect
             .pointer("/Config/Volumes")
@@ -308,12 +545,12 @@ impl DockerDeployer {
 
     async fn wait_healthy(
         &self,
-        candidate_id: &str,
         network: &str,
         container_name: &str,
         artifact: &Artifact,
         project_id: ProjectId,
         attempt: workbench_core::AttemptId,
+        cleanup_guard: &mut StageCleanupGuard,
     ) -> Result<()> {
         let deadline = Instant::now() + self.health_timeout;
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -386,7 +623,6 @@ impl DockerDeployer {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let _ = self.remove_container(candidate_id).await;
                 return Err(Error::Deploy("candidate health check timed out".into()));
             }
             let created = self
@@ -396,7 +632,7 @@ impl DockerDeployer {
                     "/containers/create",
                     &[("name", probe_name.clone())],
                     Some(probe_config.clone()),
-                    None,
+                    DockerRegistryAuth::Configured,
                 )
                 .await?;
             let probe_id = created
@@ -404,10 +640,17 @@ impl DockerDeployer {
                 .and_then(Value::as_str)
                 .ok_or_else(|| Error::Deploy("Docker did not return a probe container id".into()))?
                 .to_owned();
+            cleanup_guard.probe_container(probe_id.clone());
             let probe_result = async {
                 let start_path = format!("/containers/{}/start", encode_path(&probe_id));
                 self.api
-                    .request(Method::POST, &start_path, &[], None, None)
+                    .request(
+                        Method::POST,
+                        &start_path,
+                        &[],
+                        None,
+                        DockerRegistryAuth::Configured,
+                    )
                     .await?;
                 let wait_path = format!("/containers/{}/wait", encode_path(&probe_id));
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -418,7 +661,7 @@ impl DockerDeployer {
                         &wait_path,
                         &[("condition", "not-running".into())],
                         None,
-                        None,
+                        DockerRegistryAuth::Configured,
                     ),
                 )
                 .await
@@ -426,22 +669,19 @@ impl DockerDeployer {
                 Ok::<bool, Error>(wait.get("StatusCode").and_then(Value::as_i64) == Some(0))
             }
             .await;
-            if let Err(cleanup) = self.remove_container(&probe_id).await {
-                tracing::warn!(container = %probe_id, error = %cleanup, "failed to remove health probe container");
+            match self.remove_container(&probe_id).await {
+                Ok(()) => cleanup_guard.probe_removed(&probe_id),
+                Err(error) => {
+                    tracing::warn!(container = %probe_id, error = %error, "failed to remove health probe container")
+                }
             }
             match probe_result {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
-                Err(error) => {
-                    if error.to_string().contains("health check timed out") {
-                        let _ = self.remove_container(candidate_id).await;
-                    }
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let _ = self.remove_container(candidate_id).await;
                 return Err(Error::Deploy("candidate health check timed out".into()));
             }
             sleep(HEALTH_POLL_INTERVAL.min(remaining)).await;
@@ -461,7 +701,7 @@ impl DockerDeployer {
                 "/containers/json",
                 &[("all", "true".into()), ("filters", filters)],
                 None,
-                None,
+                DockerRegistryAuth::Configured,
             )
             .await?;
         value
@@ -484,8 +724,10 @@ impl Deployer for DockerDeployer {
         attempt: workbench_core::AttemptId,
     ) -> Result<Deployment> {
         self.ensure_runtime().await?;
-        let network = self.ensure_network(project.id).await?;
         validate_repository(&artifact.image.repository)?;
+        let (network, network_created) = self.ensure_network(project.id).await?;
+        let mut cleanup_guard =
+            StageCleanupGuard::new(self.api.clone(), network.clone(), network_created);
         let image = format!(
             "{}@{}",
             artifact.image.repository,
@@ -529,7 +771,7 @@ impl Deployer for DockerDeployer {
                 "/containers/create",
                 &[("name", container_name.clone())],
                 Some(container_config),
-                None,
+                DockerRegistryAuth::Configured,
             )
             .await?;
         let container_id = created
@@ -537,39 +779,47 @@ impl Deployer for DockerDeployer {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Deploy("Docker did not return a container id".into()))?
             .to_owned();
+        cleanup_guard.container(container_id.clone());
         let path = format!("/containers/{}/start", encode_path(&container_id));
-        if let Err(error) = self.api.request(Method::POST, &path, &[], None, None).await {
-            let _ = self.remove_container(&container_id).await;
-            return Err(error);
-        }
+        self.api
+            .request(
+                Method::POST,
+                &path,
+                &[],
+                None,
+                DockerRegistryAuth::Configured,
+            )
+            .await?;
         let path = format!("/containers/{}", encode_path(&container_id));
-        let inspect = match self.api.request(Method::GET, &path, &[], None, None).await {
+        let inspect = match self
+            .api
+            .request(
+                Method::GET,
+                &path,
+                &[],
+                None,
+                DockerRegistryAuth::Configured,
+            )
+            .await
+        {
             Ok(inspect) => inspect,
-            Err(error) => {
-                let _ = self.remove_container(&container_id).await;
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
         if inspect.pointer("/State/Running") != Some(&Value::Bool(true)) {
-            let _ = self.remove_container(&container_id).await;
             return Err(Error::Deploy(
                 "Docker candidate exited before health checking".into(),
             ));
         }
-        if let Err(error) = self
-            .wait_healthy(
-                &container_id,
-                &network,
-                &container_name,
-                artifact,
-                project.id,
-                attempt,
-            )
-            .await
-        {
-            let _ = self.remove_container(&container_id).await;
-            return Err(error);
-        }
+        self.wait_healthy(
+            &network,
+            &container_name,
+            artifact,
+            project.id,
+            attempt,
+            &mut cleanup_guard,
+        )
+        .await?;
+        cleanup_guard.disarm();
         Ok(Deployment {
             url: project.url.clone(),
             target: container_id.clone(),
@@ -582,11 +832,36 @@ impl Deployer for DockerDeployer {
                 image_digest: artifact.image.digest.clone(),
                 health_check: artifact.image.app_spec.health_check.clone(),
                 resources: (&artifact.image.app_spec.resources.limits).into(),
+                activated_at: None,
             }),
         })
     }
 
     async fn activate(
+        &self,
+        project: &Project,
+        attempt: workbench_core::AttemptId,
+        deployment: &Deployment,
+    ) -> Result<()> {
+        self.ensure_running(project, attempt, deployment).await?;
+        let candidate = deployment.candidate.as_ref().ok_or_else(|| {
+            Error::Deploy("Docker deployment is missing candidate identity".into())
+        })?;
+        let previous = self.active.lock().await.get(&project.id).cloned();
+        if let Some(previous) = previous.filter(|previous| previous != &candidate.container_id) {
+            self.stop_container(&previous).await?;
+        }
+        self.active
+            .lock()
+            .await
+            .insert(project.id, candidate.container_id.clone());
+        let containers = self.list_managed_containers().await?;
+        self.retain_stopped_containers(project.id, &containers)
+            .await?;
+        Ok(())
+    }
+
+    async fn ensure_running(
         &self,
         project: &Project,
         attempt: workbench_core::AttemptId,
@@ -600,20 +875,9 @@ impl Deployer for DockerDeployer {
                 "Docker candidate labels do not match deployment".into(),
             ));
         }
-        let path = format!("/containers/{}/json", encode_path(&candidate.container_id));
-        let inspect = self
-            .api
-            .request(Method::GET, &path, &[], None, None)
-            .await?;
-        if inspect.pointer("/State/Running") != Some(&Value::Bool(true)) {
-            return Err(Error::Deploy(
-                "Docker candidate container is not running".into(),
-            ));
+        if !self.container_running(&candidate.container_id).await? {
+            self.start_container(&candidate.container_id).await?;
         }
-        self.active
-            .lock()
-            .await
-            .insert(project.id, candidate.container_id.clone());
         Ok(())
     }
 
@@ -630,18 +894,27 @@ impl Deployer for DockerDeployer {
             .map(|candidate| candidate.container_id.as_str())
             .unwrap_or(&rollback.failed_candidate.target);
         let remove_result = self.remove_container(id).await;
-        match rollback.previous.as_ref() {
+        let restore_result = match rollback.previous.as_ref() {
             Some(previous) => {
+                let previous_id = previous
+                    .deployment
+                    .candidate
+                    .as_ref()
+                    .map(|candidate| candidate.container_id.as_str())
+                    .unwrap_or(&previous.deployment.target);
+                self.start_container(previous_id).await?;
                 self.active
                     .lock()
                     .await
-                    .insert(project.id, previous.deployment.target.clone());
+                    .insert(project.id, previous_id.to_owned());
+                Ok(())
             }
             None => {
                 self.active.lock().await.remove(&project.id);
+                Ok(())
             }
-        }
-        remove_result
+        };
+        remove_result.and(restore_result)
     }
 
     async fn reconcile(&self, desired: &[DesiredDeployment]) -> Result<()> {
@@ -662,15 +935,42 @@ impl Deployer for DockerDeployer {
                     .map(|candidate| (deployment.project_id, candidate.container_id.clone()))
             })
             .collect::<BTreeMap<_, _>>();
+        let active_ids = active.values().cloned().collect::<BTreeSet<_>>();
         *self.active.lock().await = active;
-        for container in self.list_managed_containers().await? {
+        let containers = self.list_managed_containers().await?;
+        for container in &containers {
             let id = container
                 .get("Id")
                 .and_then(Value::as_str)
                 .ok_or_else(|| Error::Deploy("Docker container list omitted id".into()))?;
             if !keep.contains(id) {
-                self.remove_container(id).await?;
+                if let Err(error) = self.remove_container(id).await {
+                    tracing::warn!(container = %id, error = %error, "failed to remove stale deployment during reconciliation");
+                }
+            } else if !active_ids.contains(id) {
+                let pending_gate_candidate = desired.iter().any(|deployment| {
+                    deployment
+                        .deployment
+                        .candidate
+                        .as_ref()
+                        .is_some_and(|candidate| {
+                            candidate.container_id == id && candidate.activated_at.is_none()
+                        })
+                });
+                if !pending_gate_candidate {
+                    if let Err(error) = self.stop_container(id).await {
+                        tracing::warn!(container = %id, error = %error, "failed to stop inactive deployment during reconciliation");
+                    }
+                }
             }
+        }
+        let projects = desired
+            .iter()
+            .map(|deployment| deployment.project_id)
+            .collect::<BTreeSet<_>>();
+        for project_id in projects {
+            self.retain_stopped_containers(project_id, &containers)
+                .await?;
         }
         Ok(())
     }
@@ -721,3 +1021,7 @@ fn validate_repository(repository: &str) -> Result<()> {
 fn encode_path(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
+
+#[cfg(test)]
+#[path = "docker_deployer_tests.rs"]
+mod lifecycle_tests;

@@ -32,7 +32,7 @@ pub async fn test_server() -> (Server, tempfile::TempDir, TestDatabase) {
 pub async fn test_server_without_dispatch() -> (Server, tempfile::TempDir, TestDatabase) {
     let dir = tempfile::tempdir().expect("temp dir");
     let db = TestDatabase::start().await;
-    let server = Server::build_without_dispatch_for_tests(Config::local(dir.path(), db.url()))
+    let server = Server::build_with_config(Config::local(dir.path(), db.url()))
         .await
         .expect("server should build on a local data dir without dispatch");
     (server, dir, db)

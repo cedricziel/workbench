@@ -607,6 +607,15 @@ pub trait Deployer: Send + Sync {
         attempt: AttemptId,
         deployment: &Deployment,
     ) -> Result<()>;
+    /// Ensures a retained deployment process is running before startup adopts it.
+    async fn ensure_running(
+        &self,
+        _project: &Project,
+        _attempt: AttemptId,
+        _deployment: &Deployment,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Removes the project's current pointer, if any. Used by startup
     /// reconciliation when no attempt is deployed.
     async fn deactivate(&self, project: &Project) -> Result<()>;

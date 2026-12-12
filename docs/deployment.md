@@ -58,14 +58,15 @@ provider, and other hosts. Docker network isolation by itself does not filter
 egress by destination. Keep the allowed-destination list in
 `WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS` aligned with the firewall rules.
 
-The Docker storage driver must honor per-container `StorageOpt.size` for the
-configured disk limit. The adapter fails container creation if the host cannot
-apply that limit. The adapter also sets CPU, memory, process, and disk limits
-for each session. The wall-clock limit is 600 seconds. The attempt credential
-lasts 660 seconds, including a 60-second margin for credential startup. The
-gateway revokes that credential as soon as the attempt leaves `Generating`.
-Each `execute` call has a wall-clock timeout. A container-level `sleep` process
-ends the session at the session deadline plus a 15-second cleanup margin.
+The Docker storage driver must honor per-container `StorageOpt.size` for both
+app containers and sandbox disk limits. The adapters fail container creation
+if the host cannot apply the configured limit. They also set CPU, memory,
+process, and disk limits for each container. The sandbox wall-clock limit is
+600 seconds. The attempt credential lasts 660 seconds, including a 60-second
+margin for credential startup. The gateway revokes that credential as soon as
+the attempt leaves `Generating`. Each `execute` call has a wall-clock timeout.
+A container-level `sleep` process ends the session at the session deadline
+plus a 15-second cleanup margin.
 
 At factory startup, the adapter removes every container on the configured
 Docker host labelled `workbench.sandbox=true`. Do not share that Docker host
@@ -82,17 +83,37 @@ The Docker and `runsc` integration test is opt-in and ignored by default. Set
 image, network name, and allowed destination list, then run it with
 `cargo test -p workbench-adapters --test docker_sandbox -- --ignored`.
 
-## Runtime health probe image
-
-The generated-app Docker deployer runs a short-lived health probe container on
-the app's internal project network. Configure its image by digest. HTTP checks
-require GNU `wget` with `--no-proxy` and `--max-redirect`; TCP checks require
-`nc` with `-z`. A suitable operator-built image could be
+Generated app containers use the Docker Engine API with `runsc`, a read-only
+root, no bind mounts or published host ports, dropped capabilities,
+no-new-privileges, and per-instance project internal networks. Each staged
+image must be addressed by `repository@sha256`. Health checks run in a
+short-lived container using the operator-configured probe image pinned by
+digest. The probe runs on the candidate's internal network, makes one HTTP GET
+without redirects or proxies, or one TCP connection, then exits.
+HTTP probes require GNU `wget` with `--no-proxy` and `--max-redirect`; TCP
+probes require `nc` with `-z`. A suitable operator-built image could be
 `registry.example.net/workbench/health-probe@sha256:<digest>` containing GNU
-Wget and netcat-openbsd. The probe runs with `runsc`, a read-only root, no
-capabilities, and bounded resources. The app registry credential is not sent
-when this image is pulled.
+Wget and netcat-openbsd. The probe runs with bounded resources, and the app
+registry credential is not sent when this image is pulled.
+Apply host firewall rules that deny the factory control-plane and worker
+subnets from every app network; Docker's internal network also blocks general
+egress.
 
+The runtime adapter's real-host test needs a disposable Docker host with runsc
+and a digest-pinned test image that serves `/health` on port 8080 and includes
+`sh` and `nc` for the network-denial probes. It also needs a digest-pinned
+health probe image. Set
+`WORKBENCH_RUNTIME_INTEGRATION_TESTS=1`,
+`WORKBENCH_RUNTIME_TEST_DOCKER_API_URL`, `WORKBENCH_RUNTIME_TEST_IMAGE`, and
+`WORKBENCH_RUNTIME_TEST_PROBE_IMAGE`; set `WORKBENCH_RUNTIME_TEST_REGISTRY_AUTH`
+when the registry requires Docker's encoded registry-auth value. Run
+`cargo test -p workbench-adapters --test docker_deployer_integration -- --ignored`.
+Without the opt-in flag or endpoint and image settings, the test prints a
+specific skip reason and returns without contacting Docker. Optional
+`WORKBENCH_RUNTIME_TEST_CONTROL_PLANE_ADDRESS` and
+`WORKBENCH_RUNTIME_TEST_METADATA_ADDRESS` values add TCP denial probes for
+those host addresses; the test always probes the bridge gateway, Docker API
+port, and a candidate on another project's network.
 ## Requirements
 
 - TrueNAS SCALE with the MCP control plane, reachable at
