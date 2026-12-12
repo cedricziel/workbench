@@ -6,10 +6,9 @@ use crate::auth::{
     AuthProvider, AuthorizationStart, CompletedLogin, Identity, PendingLogin, Session, SessionStore,
 };
 use crate::domain::{
-    AppKind, Artifact, Attempt, AttemptId, ChatDelta, ChatMessage, ChatToolCall, ChatTurn,
-    CodeWorkspace, CodeWorkspaceId, Counts, Deployment, DiscoveryRevision, GeneratedProject,
-    GenerationRequest, Manifest, NewPullRequest, Project, ProjectId, PullRequest, RepoDiff,
-    ThreadId, ToolDefinition,
+    Artifact, Attempt, AttemptId, ChatDelta, ChatMessage, ChatToolCall, ChatTurn, CodeWorkspace,
+    CodeWorkspaceId, Counts, Deployment, DiscoveryRevision, GeneratedProject, GenerationRequest,
+    NewPullRequest, Project, ProjectId, PullRequest, RepoDiff, ThreadId, ToolDefinition,
 };
 use crate::ports::{
     Agent, Builder, ChatModel, Deployer, DeploymentIdentity, ImageReferences, Registry, Repository,
@@ -634,7 +633,6 @@ pub struct FakeAgent {
     app_spec_source: Mutex<String>,
     fail: AtomicBool,
     delete_spec: AtomicBool,
-    omit_manifest: AtomicBool,
     calls: AtomicUsize,
     active: AtomicUsize,
     max_concurrent: AtomicUsize,
@@ -649,7 +647,6 @@ impl FakeAgent {
             ),
             fail: AtomicBool::new(false),
             delete_spec: AtomicBool::new(false),
-            omit_manifest: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             max_concurrent: AtomicUsize::new(0),
@@ -711,10 +708,6 @@ impl FakeAgent {
 
     pub fn scopes(&self) -> Vec<crate::AttemptScope> {
         self.state().scopes.clone()
-    }
-
-    pub fn omit_manifest(&self) {
-        self.omit_manifest.store(true, Ordering::SeqCst);
     }
 
     pub fn set_app_spec_source(&self, source: impl Into<String>) {
@@ -798,19 +791,6 @@ impl Agent for FakeAgent {
 
         tokio::fs::create_dir_all(dir).await?;
         tokio::fs::write(dir.join("index.html"), &request.prompt).await?;
-        let manifest = Manifest {
-            name: request.name.clone().unwrap_or_else(|| "fake".into()),
-            kind: AppKind::Static,
-            entry: "index.html".into(),
-            description: Some(request.prompt.clone()),
-        };
-        if !self.omit_manifest.load(Ordering::SeqCst) {
-            tokio::fs::write(
-                dir.join("app.json"),
-                serde_json::to_vec(&manifest).map_err(|error| Error::Agent(error.to_string()))?,
-            )
-            .await?;
-        }
         let app_spec_source = self
             .app_spec_source
             .lock()
@@ -820,7 +800,6 @@ impl Agent for FakeAgent {
         Ok(GeneratedProject {
             dir: dir.to_path_buf(),
             result,
-            manifest,
         })
     }
 }
@@ -2540,8 +2519,6 @@ mod registry_contract_tests {
                 services: Vec::new(),
                 secrets: Vec::new(),
                 resources: Default::default(),
-                services: Vec::new(),
-                secrets: Vec::new(),
             },
         };
         registry.push(Path::new("unused"), &image).await.unwrap();

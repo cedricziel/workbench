@@ -4637,7 +4637,6 @@ fn constraint_err(err: sqlx::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{AppKind, Manifest};
     use crate::test_support::TestDatabase;
     use crate::AttemptCredentialVerifier;
     use sqlx::Connection;
@@ -8264,17 +8263,5 @@ mod tests {
             marker_versions(store.pool()).await,
             vec![SCHEMA_VERSION - 1]
         );
-    }
-
-    #[tokio::test]
-    async fn app_kind_is_still_serializable_in_manifests() {
-        // Guards the manifest shape shared with adapters.
-        let manifest = Manifest {
-            name: "notes".into(),
-            kind: AppKind::Static,
-            entry: "index.html".into(),
-            description: None,
-        };
-        assert!(serde_json::to_string(&manifest).unwrap().contains("static"));
     }
 }

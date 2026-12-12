@@ -28,7 +28,7 @@ An attempt ends `failed` from any non-terminal stage, with the error recorded.
 
 - `generating`: the factory checks out the repository, the agent writes the
   app, and the factory commits and pushes.
-- `building`: the builder validates `app.json` and copies the artifact.
+- `building`: the builder uses the validated `workbench.app.toml` app spec.
 - `deploying`: the deployer stages an immutable version.
 - `deployed`: the new version is live.
 
@@ -43,9 +43,9 @@ version untouched.
 
 ## App contract
 
-Every generated project has an `app.json` with `name`, `kind`, `entry`, and
-`description`. `kind` is `static`, the only kind today. `entry` must be a file
-inside the project. See the `shipping-attempts` skill.
+Every generated project has a root `workbench.app.toml` app spec. It is the
+only runtime contract; static projects use `index.html` as their document
+root. See the `shipping-attempts` skill.
 
 ## Board, BoardStage, WorkItem
 

@@ -24,8 +24,7 @@ column names the outcome: retry, rewrite the prompt, change code, or stop.
 | `generating`         | `git <command> could not start`                       | The server could not run git, so the attempt never reached the repository. | Stop and report. |
 | `generating`         | `the attempt worktree path is not usable`             | The attempt's checkout directory has a name git cannot be given. | Stop and report. |
 | `generating`         | `agent failed: ...`                                   | The agent could not produce the app.               | Read the message. Rewrite the prompt.          |
-| `building`           | `build failed: invalid entry path: <entry>`           | `app.json` `entry` is absolute or contains `..`.   | Rewrite the prompt. See the app contract in `shipping-attempts`. |
-| `building`           | `build failed: entry <entry> not found in generated project` | `entry` names a file that does not exist.   | Rewrite the prompt to keep `index.html`. If the repo holds its own `app.json`, change code. |
+| `building`           | `build failed: static app is missing required index.html` | A static app has no root `index.html`. | Add a root `index.html`. See the app contract in `shipping-attempts`. |
 | `building`           | `build failed: ...` with an OS error                  | Copy or disk error.                                | Retry once. Then stop and report.              |
 | `deploying`          | `deploy failed: ...`                                  | Staging the version failed.                        | Retry once. Then stop and report.              |
 | `deployed`           | App still shows old content                           | The pointer switch failed after `deployed` was recorded. Startup recovery repairs it. | Stop and report. A restart repairs it. |

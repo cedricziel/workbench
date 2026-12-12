@@ -35,7 +35,7 @@ Use TOML because generated repositories already use TOML configuration and it ca
 
 Accept container ports from 1024 through 65535. App containers run as rootless processes with capabilities dropped, so they cannot bind privileged ports.
 
-**Rejected:** Infer the run command and port from repository files. Inference is ambiguous and can silently expose the wrong process. Keep the existing `app.json` manifest as a second contract. That would make build and runtime metadata disagree.
+**Rejected:** Infer the run command and port from repository files. Inference is ambiguous and can silently expose the wrong process. Keep a second runtime contract alongside the app spec. That would make build and runtime metadata disagree.
 
 ### Build in a fresh rootless BuildKit sandbox
 
@@ -107,6 +107,10 @@ These are initial operator defaults for this slice. Operators may tighten them. 
 | Image retention | Active image, last 10 activated images per project, and all unexpired previews |
 | Failed push retention | Unreferenced blobs eligible for cleanup after 24 hours |
 | App egress | Deny by default; package registries only during build through a proxy |
+
+## Open questions
+
+- Should startup derive the default registry URL and image namespace from `WORKBENCH_FORGEJO_HOST` and `WORKBENCH_FORGEJO_OWNER`, or require explicit registry settings? The adapter currently accepts an explicit endpoint and control-plane credential; startup wiring remains in task group 7.
 
 ## User questions
 

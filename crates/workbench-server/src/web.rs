@@ -26,11 +26,11 @@ use workbench_core::{
     CheckResult, CodeWorkspace, CodeWorkspaceDeletion, CodeWorkspaceFile, CodeWorkspaceId,
     CodeWorkspaceListing, CodeWorkspaceWriteResult, ConversationStore, CreatedApiToken,
     CreatedInvite, CreatedWorkerToken, Delivery, DiscoveryRevision, Error, Factory, Forge,
-    Identity, Job, JobContent, LeaseClaim, Manifest, Origin, Persona, PersonaContent,
-    PersonaVersion, Priority, PublicView, PublishedEvent, PublishedWorkspace, RepoDiff, Role,
-    RosterEntry, Run, Skill, SkillFileContent, SkillPatch, Stage, StagePatch, Store, Thread,
-    ThreadDetail, ThreadId, Trigger, TriggerPatch, UserStory, UserStoryContent, WebhookEventKind,
-    WebhookProvider, WebhookRequest, WorkItemInput, WorkItemPatch, WorkerIdentity,
+    Identity, Job, JobContent, LeaseClaim, Origin, Persona, PersonaContent, PersonaVersion,
+    Priority, PublicView, PublishedEvent, PublishedWorkspace, RepoDiff, Role, RosterEntry, Run,
+    Skill, SkillFileContent, SkillPatch, Stage, StagePatch, Store, Thread, ThreadDetail, ThreadId,
+    Trigger, TriggerPatch, UserStory, UserStoryContent, WebhookEventKind, WebhookProvider,
+    WebhookRequest, WorkItemInput, WorkItemPatch, WorkerIdentity,
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -3485,7 +3485,7 @@ async fn serve_app(state: &AppState, org_slug: &str, slug: &str, path: &str) -> 
     };
 
     let relative = if path.trim().is_empty() {
-        index_entry(&base).await
+        "index.html".to_string()
     } else {
         path.to_string()
     };
@@ -3636,18 +3636,6 @@ async fn current_version(
     // corrupt or tampered pointer from becoming a path segment.
     let attempt = Uuid::parse_str(pointer.trim()).map_err(|_| no_deployment())?;
     Ok(project_dir.join(attempt.to_string()))
-}
-
-/// The manifest entry file is the document root; fall back to `index.html`.
-async fn index_entry(base: &Path) -> String {
-    let entry = tokio::fs::read(base.join("app.json"))
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok())
-        .map(|manifest| manifest.entry);
-    entry
-        .filter(|entry| safe_relative(entry).is_some())
-        .unwrap_or_else(|| "index.html".to_string())
 }
 
 fn extract_body(body: Result<Json<Value>, JsonRejection>) -> Result<Value, ApiError> {
