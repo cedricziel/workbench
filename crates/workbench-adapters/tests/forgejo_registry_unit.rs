@@ -301,6 +301,8 @@ fn layout() -> (tempfile::TempDir, OciImageDescriptor) {
             },
             env: Vec::new(),
             resources: Default::default(),
+            services: Vec::new(),
+            secrets: Vec::new(),
         },
     };
     (root, image)
