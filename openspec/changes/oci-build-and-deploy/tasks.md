@@ -12,9 +12,9 @@ Each group is one reviewable PR. Keep each implementation PR below 500 changed l
 ## 2. PR 2: Registry port and Forgejo adapter
 
 - [x] 2.1 Add the `Registry` port for push-by-digest, lookup, and reference-aware deletion; verify contract tests use a fake registry.
-- [ ] 2.2 Implement the Forgejo OCI registry adapter with credentials held by the control plane; verify adapter tests cover auth rejection, digest mismatch, retry, and sanitized errors.
+- [x] 2.2 Implement the Forgejo OCI registry adapter with credentials held by the control plane; verify adapter tests cover auth rejection, digest mismatch, retry, and sanitized errors.
 - [x] 2.3 Add active, preview, and last-ten image retention records and bounded cleanup; verify cleanup never removes a referenced digest.
-- [ ] 2.4 Add opt-in registry integration tests and configuration documentation; verify ordinary CI skips them without registry credentials.
+- [x] 2.4 Add opt-in registry integration tests and configuration documentation; verify ordinary CI skips them without registry credentials.
 
 ## 3. PR 3: Sandboxed OCI builder
 
