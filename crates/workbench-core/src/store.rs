@@ -7351,6 +7351,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_snapshot_failure_is_terminal_and_releases_capacity() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "snapshot-failure-worker").await;
+        let project = new_project("worker-snapshot-failure");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "snapshot failure");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = LeaseClaim::from(&lease);
+
+        let failed = store
+            .report_for_lease(
+                &claim,
+                Stage::Failed,
+                "source snapshot failed: unsupported symlink".into(),
+                None,
+                Some("source snapshot failed: unsupported symlink".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.stage, Stage::Failed);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("source snapshot failed: unsupported symlink")
+        );
+        assert!(store.release_lease(&claim).await.unwrap());
+        assert!(store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn artifact_metadata_is_fenced_to_the_active_lease() {
         let (_db, store) = store().await;
         let worker = insert_worker(&store, "artifact-worker").await;

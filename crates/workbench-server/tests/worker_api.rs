@@ -2,8 +2,10 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
+use base64::Engine as _;
 use common::{json, test_server_without_dispatch};
 use serde_json::{json, Value};
+use sha2::Digest;
 use tower::ServiceExt;
 use uuid::Uuid;
 use workbench_core::{Attempt, AttemptLease, LeaseClaim};
@@ -100,6 +102,14 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     assert_eq!(lease_response.status(), StatusCode::OK);
     let lease_body = json(lease_response).await;
     let lease: AttemptLease = serde_json::from_value(lease_body["lease"].clone()).unwrap();
+    let source_archive = base64::engine::general_purpose::STANDARD
+        .decode(lease_body["source_archive"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        hex::encode(sha2::Sha256::digest(&source_archive)),
+        lease_body["source_digest"]
+    );
+    assert!(!source_archive.is_empty());
     let claim = LeaseClaim::from(&lease);
     assert_eq!(claim.attempt_id, attempt.id);
     let reference = json!({

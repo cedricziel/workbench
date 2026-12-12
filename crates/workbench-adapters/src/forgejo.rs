@@ -241,6 +241,14 @@ impl Repository for ForgejoRepository {
         clone_into(&self.git, &project.repository_url, dir).await
     }
 
+    async fn source_snapshot(
+        &self,
+        project: &Project,
+        attempt: &workbench_core::Attempt,
+    ) -> Result<Vec<u8>> {
+        crate::worker_artifact::create_repository_source_snapshot(self, project, attempt).await
+    }
+
     async fn head(&self, dir: &std::path::Path) -> Result<String> {
         crate::git::head(&self.git, dir).await
     }

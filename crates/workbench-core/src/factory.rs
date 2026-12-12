@@ -2304,6 +2304,31 @@ impl Factory {
             .ok_or(Error::AttemptNotFound(id))
     }
 
+    pub async fn worker_source_snapshot(&self, id: AttemptId) -> Result<Vec<u8>> {
+        let attempt = self.get_attempt(id).await?;
+        let project = self.get_project(attempt.project_id).await?;
+        self.repository.source_snapshot(&project, &attempt).await
+    }
+
+    pub async fn fail_worker_source_snapshot(
+        self: &Arc<Self>,
+        claim: &crate::domain::LeaseClaim,
+        message: String,
+    ) -> Result<bool> {
+        let error = format!("source snapshot failed: {message}");
+        let Some(attempt) = self
+            .store
+            .report_for_lease(claim, Stage::Failed, error.clone(), None, Some(error))
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.store.release_lease(claim).await?;
+        self.settle_attempt(&attempt).await?;
+        self.touch_project(attempt.project_id).await?;
+        Ok(true)
+    }
+
     pub async fn get_attempt_for_subject(&self, id: AttemptId, subject: &str) -> Result<Attempt> {
         let attempt = self.get_attempt(id).await?;
         self.get_project_for_subject(attempt.project_id, subject)
