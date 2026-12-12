@@ -10,7 +10,7 @@ secret values.
 
 ```toml
 version = 1
-kind = "web"
+kind = "static"
 port = 8080
 
 [health_check]
@@ -18,6 +18,8 @@ kind = "http"
 path = "/health"
 
 ```
+
+For `kind = "static"`, a root `index.html` is required.
 
 Services and secrets are optional. To request managed resources, add entries
 like these:

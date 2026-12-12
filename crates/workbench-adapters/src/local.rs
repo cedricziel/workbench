@@ -38,12 +38,27 @@ impl Builder for StaticBuilder {
     }
 
     async fn build(&self, project: &GeneratedProject, app_spec: &AppSpec) -> Result<Artifact> {
-        if app_spec.kind == workbench_core::RuntimeKind::Static
-            && !project.dir.join("index.html").is_file()
-        {
-            return Err(Error::Build(
-                "static app is missing required index.html".into(),
-            ));
+        if app_spec.kind == workbench_core::RuntimeKind::Static {
+            let index_path = project.dir.join("index.html");
+            let index_metadata = match std::fs::symlink_metadata(&index_path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::Build(
+                        "static app is missing required index.html".into(),
+                    ));
+                }
+                Err(error) => {
+                    return Err(Error::Build(format!(
+                        "cannot inspect static app index.html: {error}"
+                    )));
+                }
+            };
+            if !index_metadata.file_type().is_file() {
+                return Err(Error::Build(
+                    "static app index.html must be a regular file; symlinks are not supported"
+                        .into(),
+                ));
+            }
         }
 
         let build_dir = self.artifact_dir(project);
@@ -274,6 +289,34 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::Build(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn static_build_rejects_symlinked_index_html() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = generated(&dir.path().join("attempt"));
+        tokio::fs::create_dir_all(&project.dir).await.unwrap();
+        tokio::fs::write(dir.path().join("outside.html"), "hi")
+            .await
+            .unwrap();
+        symlink(
+            dir.path().join("outside.html"),
+            project.dir.join("index.html"),
+        )
+        .unwrap();
+
+        let err = StaticBuilder::new(dir.path().join("builds"))
+            .build(&project, &workbench_core::AppSpec::default())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            Error::Build(message) if message.contains("index.html") && message.contains("symlinks are not supported")
+        ));
     }
 
     #[tokio::test]
