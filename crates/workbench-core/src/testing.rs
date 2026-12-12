@@ -970,6 +970,7 @@ struct DeployerState {
     fail_stage: bool,
     fail_activate: bool,
     reconciled: Vec<crate::domain::DesiredDeployment>,
+    rollbacks: Vec<crate::domain::DeploymentRollback>,
 }
 
 pub struct FakeDeployer {
@@ -1019,6 +1020,10 @@ impl FakeDeployer {
 
     pub fn reconciled(&self) -> Vec<crate::domain::DesiredDeployment> {
         self.state().reconciled.clone()
+    }
+
+    pub fn rollbacks(&self) -> Vec<crate::domain::DeploymentRollback> {
+        self.state().rollbacks.clone()
     }
 }
 
@@ -1073,20 +1078,17 @@ impl Deployer for FakeDeployer {
 
     async fn rollback(
         &self,
-        project: &Project,
+        _project: &Project,
         rollback: &crate::domain::DeploymentRollback,
     ) -> Result<()> {
         let mut state = self.state();
-        if rollback.previous.is_none() {
-            state.calls.push(format!("deactivate:{}", project.id));
-            state.deactivated.push(project.id);
-        }
         state
             .calls
             .push(format!("rollback:{}", rollback.failed_attempt));
         if let Some(previous) = &rollback.previous {
             state.activated.push(previous.attempt_id);
         }
+        state.rollbacks.push(rollback.clone());
         Ok(())
     }
 
