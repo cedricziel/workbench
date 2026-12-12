@@ -1,3 +1,4 @@
+mod caddy_ingress;
 mod checks;
 mod crypto;
 mod docker_deployer;
@@ -22,6 +23,7 @@ mod webhook;
 mod worker;
 mod workspace;
 
+pub use caddy_ingress::{CaddyIngress, APPS_BASE_DOMAIN_ENV};
 pub use checks::{CargoChecker, DEFAULT_CHECK_TIMEOUT};
 pub use crypto::install_provider as install_crypto_provider;
 pub use docker_deployer::{DockerDeployer, DockerEngine, DockerHttpClient};
