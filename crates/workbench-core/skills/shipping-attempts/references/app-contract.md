@@ -23,16 +23,46 @@ Every generated project also contains a root `workbench.app.toml` file. It is
 version 1 and declares the runtime port and health check. `kind` is `static` or
 `web`; an HTTP health check includes a safe absolute `path`, while a TCP check
 does not. Optional `env` entries declare uppercase environment names and their
-`string`, `integer`, `boolean`, or `secret` type.
+`string`, `integer`, or `boolean` type. Use `[[secrets]]` for secret values.
 
 ```toml
 version = 1
-kind = "static"
+kind = "web"
 port = 8080
 
 [health_check]
 kind = "http"
-path = "/"
+path = "/health"
+
+```
+
+Services and secrets are optional. To request managed resources, add entries
+like these:
+
+```toml
+version = 1
+kind = "web"
+port = 8080
+
+[health_check]
+kind = "http"
+path = "/health"
+
+[[services]]
+name = "database"
+kind = "postgres"
+
+[[services]]
+name = "uploads"
+kind = "object-storage"
+
+[[secrets]]
+name = "PAYMENTS_KEY"
+scope = "org"
+
+[[secrets]]
+name = "MAPS_KEY"
+scope = "project"
 ```
 
 Optional `[resources.requests]` and `[resources.limits]` fields accept
@@ -40,7 +70,22 @@ Optional `[resources.requests]` and `[resources.limits]` fields accept
 1000, 512, 128, and 1024 respectively. Limits must be at least their requests
 and cannot exceed 4000 CPU millicores, 4096 MiB memory, 512 processes, or 4096
 MiB storage. Unknown keys, unsafe paths, and duplicate environment names fail
-the attempt before building.
+the attempt before building. Invalid service declarations and generated
+environment name collisions fail before provisioning.
+
+The factory generates `WORKBENCH_SERVICE_DATABASE_DATABASE_URL` for Postgres.
+Object storage generates `WORKBENCH_SERVICE_UPLOADS_ENDPOINT`,
+`WORKBENCH_SERVICE_UPLOADS_BUCKET`, `WORKBENCH_SERVICE_UPLOADS_ACCESS_KEY_ID`,
+and `WORKBENCH_SERVICE_UPLOADS_SECRET_ACCESS_KEY`. Secret references use their
+declared name as the environment variable. Service names are lowercase and
+unique; secret and environment variable names use uppercase letters, digits,
+and underscores. Service names are at most 32 characters and may use either
+hyphens or underscores, but not both; separators cannot be doubled or trailing.
+An app may declare at most 8 services and 32 secrets. The combined count of
+user environment variables and generated service and secret bindings cannot
+exceed 64. Duplicate generated names and unsupported kinds fail before
+provisioning. Secret scope is explicit; a missing project secret does not fall
+back to an org secret.
 
 ## What the build checks
 
