@@ -264,10 +264,6 @@ impl Server {
         factory.set_public_view(PublicView::new(config.forgejo()));
         factory.set_concurrency(config.concurrency());
         let factory = Arc::new(factory);
-        factory.recover().await?;
-        // Queued attempts survive a restart, so dispatch has to start even when
-        // nothing new is submitted.
-        factory.start_dispatch();
 
         let chat = model.map(|model| {
             Arc::new(chat::ChatService::new(

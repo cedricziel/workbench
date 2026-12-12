@@ -3580,7 +3580,7 @@ impl Factory {
         &self,
         attempt: &mut Attempt,
         project: &Project,
-        deployment: Deployment,
+        mut deployment: Deployment,
         previous_gate: Stage,
         spec_snapshot: Option<String>,
         settings: Option<&crate::domain::WorkflowSettings>,
@@ -3625,6 +3625,9 @@ impl Factory {
 
         // Persist `deployed` before the pointer moves: content must never be
         // served before the attempt reports itself deployed.
+        if let Some(candidate) = deployment.candidate.as_mut() {
+            candidate.activated_at = Some(crate::domain::now());
+        }
         attempt.deployment = Some(deployment.clone());
         attempt.gate_checkpoint = None;
         self.transition(attempt, Stage::Deployed, "attempt deployed")
@@ -3644,11 +3647,16 @@ impl Factory {
                     candidate.id != attempt.id && candidate.stage == Stage::Deployed
                 })
                 .filter_map(|candidate| {
-                    candidate
-                        .deployment
-                        .map(|deployment| (candidate.updated_at, candidate.id, deployment))
+                    candidate.deployment.map(|deployment| {
+                        let activated_at = deployment
+                            .candidate
+                            .as_ref()
+                            .and_then(|candidate| candidate.activated_at.clone())
+                            .unwrap_or_else(|| candidate.created_at.clone());
+                        (activated_at, candidate.id, deployment)
+                    })
                 })
-                .max_by_key(|(updated_at, _, _)| *updated_at)
+                .max_by_key(|(activated_at, attempt_id, _)| (activated_at.clone(), *attempt_id))
                 .map(
                     |(_, attempt_id, deployment)| crate::domain::DesiredDeployment {
                         project_id: project.id,
