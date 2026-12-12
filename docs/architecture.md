@@ -118,8 +118,8 @@ interrupted during active stages still fail during startup recovery.
 | `CodeWorkspace`     | Thread-scoped checkout of a project repository: base commit, branch, pull-request URL, open/closed.      |
 | `GenerationRequest` | `prompt` plus the project `name` passed to the agent.                                                    |
 | `AppSpec`           | Validated runtime contract written by the agent (`workbench.app.toml`).                                   |
-| `GeneratedProject`  | Agent output: directory + manifest.                                                                      |
-| `Artifact`          | Build output: immutable directory + manifest.                                                            |
+| `GeneratedProject`  | Agent output: source directory and validated app spec.                                                    |
+| `Artifact`          | Build output: immutable directory and OCI image descriptor with the validated app spec.                   |
 | `Deployment`        | URL, adapter-specific target, adapter name.                                                              |
 
 A project's `url` is assigned at creation as
