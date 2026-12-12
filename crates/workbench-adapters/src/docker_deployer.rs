@@ -61,7 +61,6 @@ impl DockerHttpClient {
         }
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(30))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -90,6 +89,16 @@ impl DockerEngine for DockerHttpClient {
         url.query_pairs_mut()
             .extend_pairs(query.iter().map(|(key, value)| (*key, value)));
         let mut request = self.client.request(method, url);
+        let request_timeout = if path == "/images/create" {
+            None
+        } else if path.ends_with("/wait") {
+            Some(Duration::from_secs(24 * 60 * 60))
+        } else {
+            Some(Duration::from_secs(30))
+        };
+        if let Some(request_timeout) = request_timeout {
+            request = request.timeout(request_timeout);
+        }
         if path == "/images/create" {
             if let Some(auth) = registry_auth.or(self.registry_auth.as_deref()) {
                 request = request.header("X-Registry-Auth", auth);
