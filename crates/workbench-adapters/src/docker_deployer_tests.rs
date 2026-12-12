@@ -9,6 +9,7 @@ struct FakeDockerApi {
     list: Mutex<Value>,
     fail_runtime: bool,
     probe_status: i64,
+    wait_forever: bool,
     not_running: Mutex<BTreeSet<String>>,
     fail_delete: BTreeSet<String>,
     create_count: Mutex<usize>,
@@ -21,6 +22,7 @@ impl Default for FakeDockerApi {
             list: Mutex::new(json!([])),
             fail_runtime: false,
             probe_status: 0,
+            wait_forever: false,
             not_running: Mutex::new(BTreeSet::new()),
             fail_delete: BTreeSet::new(),
             create_count: Mutex::new(0),
@@ -36,7 +38,7 @@ impl DockerEngine for FakeDockerApi {
         path: &str,
         query: &[(&str, String)],
         body: Option<Value>,
-        _: Option<&str>,
+        _: DockerRegistryAuth<'_>,
     ) -> Result<Value> {
         self.calls.lock().unwrap().push((
             method.clone(),
@@ -75,6 +77,9 @@ impl DockerEngine for FakeDockerApi {
             return Ok(json!({"Id": format!("container-{}", *count)}));
         }
         if path.ends_with("/wait") {
+            if self.wait_forever {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
             return Ok(json!({"StatusCode": self.probe_status}));
         }
         if method == Method::GET && path.starts_with("/containers/") {
@@ -222,7 +227,7 @@ async fn unhealthy_candidate_is_removed_before_stage_returns_error() {
         probe_status: 1,
         ..Default::default()
     });
-    let deployer = new_deployer(api.clone(), Duration::from_secs(3));
+    let deployer = new_deployer(api.clone(), Duration::from_millis(75));
     let artifact = Artifact {
         dir: std::path::PathBuf::new(),
         image: workbench_core::OciImageDescriptor {
@@ -249,25 +254,28 @@ async fn unhealthy_candidate_is_removed_before_stage_returns_error() {
         .stage(&artifact, &project, uuid::Uuid::new_v4())
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("health check failed"));
+    assert!(error.to_string().contains("health check timed out"));
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if api
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(method, path, _, _)| {
-                    *method == Method::DELETE && path == "/containers/container-1"
-                })
-            {
+            let (candidate_removed, probe_removed) = {
+                let calls = api.calls.lock().unwrap();
+                (
+                    calls.iter().any(|(method, path, _, _)| {
+                        *method == Method::DELETE && path == "/containers/container-1"
+                    }),
+                    calls.iter().any(|(method, path, _, _)| {
+                        *method == Method::DELETE && path == "/containers/container-2"
+                    }),
+                )
+            };
+            if candidate_removed && probe_removed {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("candidate cleanup guard did not remove the failed container");
+    .expect("candidate and probe cleanup did not finish");
 }
 
 #[tokio::test]
@@ -463,8 +471,9 @@ async fn stopped_retention_removes_only_entries_older_than_three() {
         ..Default::default()
     });
     let deployer = new_deployer(api.clone(), Duration::from_secs(3));
+    let containers = deployer.list_managed_containers().await.unwrap();
     deployer
-        .retain_stopped_containers(project.id)
+        .retain_stopped_containers(project.id, &containers)
         .await
         .unwrap();
     let removed = api
@@ -562,4 +571,91 @@ async fn startup_reconciliation_adopts_retained_labels_and_removes_stale_contain
         .iter()
         .any(|(method, path, _, _)| method == Method::DELETE
             && path == "/containers/container-retained"));
+}
+
+#[tokio::test]
+async fn cancelled_staging_removes_candidate_and_probe_containers() {
+    let api = Arc::new(FakeDockerApi {
+        wait_forever: true,
+        ..Default::default()
+    });
+    let deployer = new_deployer(api.clone(), Duration::from_secs(30));
+    let artifact = Artifact {
+        dir: std::path::PathBuf::new(),
+        image: workbench_core::OciImageDescriptor {
+            repository: "registry.example/app".into(),
+            digest: OciDigest::parse(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            app_spec: workbench_core::AppSpec {
+                health_check: workbench_core::HealthCheck {
+                    kind: workbench_core::HealthCheckKind::Tcp,
+                    path: None,
+                },
+                ..Default::default()
+            },
+        },
+    };
+    let project = Project::with_org(
+        uuid::Uuid::new_v4(),
+        "org",
+        "cancelled",
+        "Cancelled",
+        "https://cancelled.example/",
+        workbench_core::domain::RepositoryOrigin::Managed,
+    );
+    let task_api = api.clone();
+    let task_project = project.clone();
+    let task = tokio::spawn(async move {
+        deployer
+            .stage(&artifact, &task_project, uuid::Uuid::new_v4())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if api
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, path, _, _)| path.ends_with("/wait"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("probe did not start");
+    task.abort();
+    let _ = task.await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let (removed_candidate, removed_probe, removals_use_volumes) = {
+                let calls = task_api.calls.lock().unwrap();
+                let removed_candidate = calls.iter().any(|(method, path, _, _)| {
+                    *method == Method::DELETE && path == "/containers/container-1"
+                });
+                let removed_probe = calls.iter().any(|(method, path, _, _)| {
+                    *method == Method::DELETE && path == "/containers/container-2"
+                });
+                let removals_use_volumes = calls
+                    .iter()
+                    .filter(|(method, path, _, _)| {
+                        *method == Method::DELETE && path.starts_with("/containers/")
+                    })
+                    .all(|(_, _, query, _)| {
+                        query
+                            .iter()
+                            .any(|(key, value)| key == "v" && value == "true")
+                    });
+                (removed_candidate, removed_probe, removals_use_volumes)
+            };
+            if removed_candidate && removed_probe {
+                assert!(removals_use_volumes);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("stage cleanup guard did not remove candidate and probe");
 }

@@ -46,17 +46,46 @@ pub async fn reconcile_deployments(store: &dyn Store, deployer: &dyn Deployer) -
                 .unwrap_or(attempt.created_at);
             std::cmp::Reverse((activated_at, attempt.id))
         });
-        if let Some((active, deployment)) = deployed.first() {
-            deployer.activate(&project, active.id, deployment).await?;
+        let active_recovered = if let Some((active, deployment)) = deployed.first() {
+            match deployer
+                .ensure_running(&project, active.id, deployment)
+                .await
+            {
+                Ok(()) => {
+                    deployer.activate(&project, active.id, deployment).await?;
+                    true
+                }
+                Err(error) => {
+                    tracing::error!(
+                        project_id = %project.id,
+                        attempt_id = %active.id,
+                        error = %error,
+                        "failed to recover active deployment; continuing startup"
+                    );
+                    if let Err(deactivate_error) = deployer.deactivate(&project).await {
+                        tracing::warn!(
+                            project_id = %project.id,
+                            error = %deactivate_error,
+                            "failed to clear unrecovered deployment"
+                        );
+                    }
+                    false
+                }
+            }
         } else {
             deployer.deactivate(&project).await?;
-        }
-        for (index, (attempt, deployment)) in deployed.into_iter().take(10).enumerate() {
+            false
+        };
+        for (index, (attempt, deployment)) in deployed
+            .into_iter()
+            .take(crate::domain::DEPLOYMENT_RETENTION_PER_PROJECT)
+            .enumerate()
+        {
             desired.push(crate::domain::DesiredDeployment {
                 project_id: project.id,
                 attempt_id: attempt.id,
                 deployment,
-                active: index == 0,
+                active: index == 0 && active_recovered,
             });
         }
         for attempt in store
@@ -226,7 +255,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconciliation_keeps_only_the_last_ten_and_marks_newest_active() {
+    async fn reconciliation_keeps_only_the_last_three_and_marks_newest_active() {
         let (_db, store) = setup().await;
         let project = project("notes");
         store.insert_project(project.clone()).await.unwrap();
@@ -242,7 +271,7 @@ mod tests {
             .unwrap();
 
         let retained = deployer.reconciled();
-        assert_eq!(retained.len(), 10);
+        assert_eq!(retained.len(), 3);
         assert_eq!(
             retained
                 .iter()
@@ -330,6 +359,34 @@ mod tests {
         let loaded = store.get_attempt(interrupted.id).await.unwrap().unwrap();
         assert_eq!(loaded.stage, Stage::Failed);
         assert_eq!(deployer.activated(), vec![deployed_attempt.id]);
+    }
+
+    #[tokio::test]
+    async fn recovery_continues_when_one_active_container_cannot_be_restarted() {
+        let (_db, store) = setup().await;
+        let unrecoverable = project("unrecoverable");
+        let healthy = project("healthy");
+        store.insert_project(unrecoverable.clone()).await.unwrap();
+        store.insert_project(healthy.clone()).await.unwrap();
+        deployed(store.as_ref(), &unrecoverable, "stopped").await;
+        let healthy_attempt = deployed(store.as_ref(), &healthy, "running").await;
+
+        let deployer = FakeDeployer::new();
+        deployer.fail_ensure_running_for(unrecoverable.id);
+        reconcile_deployments(store.as_ref(), deployer.as_ref())
+            .await
+            .unwrap();
+
+        assert_eq!(deployer.activated(), vec![healthy_attempt.id]);
+        assert_eq!(deployer.deactivated(), vec![unrecoverable.id]);
+        let desired = deployer.reconciled();
+        assert_eq!(desired.len(), 2);
+        assert!(desired
+            .iter()
+            .any(|deployment| deployment.project_id == healthy.id && deployment.active));
+        assert!(desired
+            .iter()
+            .any(|deployment| { deployment.project_id == unrecoverable.id && !deployment.active }));
     }
 
     #[tokio::test]

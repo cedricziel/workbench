@@ -1854,6 +1854,9 @@ impl From<&crate::app_spec::ResourceLimits> for RuntimeResources {
     }
 }
 
+/// Number of previous deployments retained alongside the active one.
+pub const DEPLOYMENT_RETENTION_PER_PROJECT: usize = 3;
+
 /// A project deployment that startup reconciliation should keep and adopt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesiredDeployment {

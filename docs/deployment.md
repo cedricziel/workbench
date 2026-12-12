@@ -90,6 +90,11 @@ image must be addressed by `repository@sha256`. Health checks run in a
 short-lived container using the operator-configured probe image pinned by
 digest. The probe runs on the candidate's internal network, makes one HTTP GET
 without redirects or proxies, or one TCP connection, then exits.
+HTTP probes require GNU `wget` with `--no-proxy` and `--max-redirect`; TCP
+probes require `nc` with `-z`. A suitable operator-built image could be
+`registry.example.net/workbench/health-probe@sha256:<digest>` containing GNU
+Wget and netcat-openbsd. The probe runs with bounded resources, and the app
+registry credential is not sent when this image is pulled.
 Apply host firewall rules that deny the factory control-plane and worker
 subnets from every app network; Docker's internal network also blocks general
 egress.
@@ -109,7 +114,6 @@ specific skip reason and returns without contacting Docker. Optional
 `WORKBENCH_RUNTIME_TEST_METADATA_ADDRESS` values add TCP denial probes for
 those host addresses; the test always probes the bridge gateway, Docker API
 port, and a candidate on another project's network.
-
 ## Requirements
 
 - TrueNAS SCALE with the MCP control plane, reachable at
