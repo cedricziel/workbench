@@ -34,7 +34,7 @@ impl DockerEngine for FakeDockerApi {
         path: &str,
         query: &[(&str, String)],
         body: Option<Value>,
-        _: Option<&str>,
+        _: DockerRegistryAuth<'_>,
     ) -> Result<Value> {
         self.calls.lock().unwrap().push((
             method.clone(),
