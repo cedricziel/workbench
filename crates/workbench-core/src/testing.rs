@@ -1017,6 +1017,15 @@ impl Ingress for FakeIngress {
                     route.hostname
                 )));
             }
+            if existing.kind == crate::ports::IngressRouteKind::Preview
+                && route.kind == crate::ports::IngressRouteKind::Preview
+                && existing.attempt_id != route.attempt_id
+            {
+                return Err(crate::Error::Conflict(format!(
+                    "preview hostname {} is already routed by another attempt",
+                    route.hostname
+                )));
+            }
         }
         routes.insert(route.hostname.clone(), route.clone());
         Ok(route.hostname.clone())
@@ -2300,13 +2309,29 @@ mod fake_ingress_tests {
         ingress
             .switch(&route(
                 first,
-                "00000003--shop--acme.apps.example.net",
+                "000000000003--shop--acme.apps.example.net",
                 crate::ports::IngressRouteKind::Preview,
                 Some(attempt),
                 "http://10.0.0.2:8080",
             ))
             .await
             .unwrap();
+        let preview_collision = route(
+            first,
+            "000000000003--shop--acme.apps.example.net",
+            crate::ports::IngressRouteKind::Preview,
+            Some(Uuid::from_u128(4)),
+            "http://10.0.0.9:8080",
+        );
+        assert!(matches!(
+            ingress.switch(&preview_collision).await,
+            Err(crate::Error::Conflict(_))
+        ));
+        assert!(ingress.routes().iter().any(|existing| {
+            existing.hostname == preview_collision.hostname
+                && existing.attempt_id == Some(attempt)
+                && existing.target == "http://10.0.0.2:8080"
+        }));
         ingress
             .switch(&route(
                 second,
@@ -2320,7 +2345,7 @@ mod fake_ingress_tests {
         ingress
             .remove(&route(
                 first,
-                "00000003--shop--acme.apps.example.net",
+                "000000000003--shop--acme.apps.example.net",
                 crate::ports::IngressRouteKind::Preview,
                 Some(attempt),
                 "http://10.0.0.2:8080",
