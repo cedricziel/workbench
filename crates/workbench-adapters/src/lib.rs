@@ -23,7 +23,9 @@ mod webhook;
 mod worker;
 mod workspace;
 
-pub use caddy_ingress::{CaddyIngress, APPS_BASE_DOMAIN_ENV};
+pub use caddy_ingress::{
+    CaddyIngress, APPS_BASE_DOMAIN_ENV, APPS_PROXY_ADDRESS_ENV, CADDY_ROUTES_PATH_ENV,
+};
 pub use checks::{CargoChecker, DEFAULT_CHECK_TIMEOUT};
 pub use crypto::install_provider as install_crypto_provider;
 pub use docker_deployer::{DockerDeployer, DockerEngine, DockerHttpClient};

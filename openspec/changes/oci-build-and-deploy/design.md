@@ -71,6 +71,8 @@ Require `WORKBENCH_APPS_BASE_DOMAIN`, for example `apps.example.net`; derive pro
 
 Configure the apps base domain as a dedicated registrable domain, ideally listed in the Public Suffix List's private section. Production and preview hosts share that parent domain, which permits sibling apps to set cookies that affect one another unless browsers treat the apps domain as a public suffix. Task 5.4 must carry this cookie-isolation decision into app-hosting and auth behavior.
 
+The first adapter targets Caddy's admin API. Configure the routes array with `WORKBENCH_CADDY_ROUTES_PATH` (default `/config/apps/http/servers/srv0/routes`), and configure the proxy listener checked by TLS readiness with `WORKBENCH_APPS_PROXY_ADDRESS` as a socket address. The adapter verifies the routes array on its first operation and performs a hostname-specific TLS handshake through that listener before reporting readiness.
+
 **Rejected:** Continue serving `/apps/...` through the factory. That puts customer JavaScript on the factory origin. Add arbitrary customer domains now. Verification and certificate ownership need a separate lifecycle and remain in `custom-domains`.
 
 ### Give preview gates a URL and bounded lifetime
