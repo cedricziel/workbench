@@ -38,8 +38,8 @@ Each group is one reviewable PR and must stay below 500 changed lines. If a grou
 - [x] 5.2 Add generated-source and build archive uploads with SHA-256 checks, compressed and expanded size limits, and path and symlink rejection; verify valid and malicious archive tests.
 - [x] 5.3 Persist accepted archives by attempt and digest, restore generated source into the control-plane checkout, and commit through Repository; verify an adapter boundary test confirms workers never push to Forgejo.
 - [x] 5.4 Restore build output into a temporary Artifact directory and invoke the control-plane Deployer; verify LocalDeployer stages and serves output after the worker releases its lease.
-- [ ] 5.5 Add terminal artifact retention cleanup with configurable size and retention limits; verify active and gate-waiting artifacts survive and terminal artifacts expire on schedule.
-- [ ] 5.6 Document artifact limits, data-directory usage, and cleanup behavior; verify defaults and environment variable names match configuration.
+- [x] 5.5 Add terminal artifact retention cleanup with configurable size and retention limits; verify active and gate-waiting artifacts survive and terminal artifacts expire on schedule.
+- [x] 5.6 Document artifact limits, data-directory usage, and cleanup behavior; verify defaults and environment variable names match configuration.
 
 ## 6. Factory pipeline, retries, and gate continuation (PR 6)
 

@@ -39,7 +39,6 @@ const INDEX_HTML: &str = include_str!("../static/index.html");
 static UI_ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
 /// Stable-named files must revalidate so a deploy is picked up immediately.
 const REVALIDATE: &str = "no-cache";
-const MAX_WORKER_ARTIFACT_BYTES: usize = 512 * 1024 * 1024;
 /// Vite content-hashes everything under `assets/`; `private` because it sits behind auth.
 const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 const MAX_WEBHOOK_BODY: usize = 1024 * 1024;
@@ -51,6 +50,8 @@ pub struct AppState {
     pub factory: Arc<Factory>,
     /// Root of `deployments/<project-id>/<attempt-id>/...` version trees.
     pub deployments_dir: PathBuf,
+    pub artifact_dir: PathBuf,
+    pub artifact_max_bytes: usize,
     pub chat: Option<Arc<ChatService>>,
     pub conversations: Arc<dyn ConversationStore>,
     pub auth: Option<Arc<AuthService>>,
@@ -1624,8 +1625,8 @@ async fn worker_lease(
             let source = state.factory.worker_source_snapshot(attempt.id).await?;
             workbench_adapters::validate_artifact_archive(
                 &source,
-                MAX_WORKER_ARTIFACT_BYTES,
-                MAX_WORKER_ARTIFACT_BYTES,
+                state.artifact_max_bytes,
+                state.artifact_max_bytes,
             )
             .map_err(|error| ApiError::Internal(error.to_string()))?;
             let digest = hex::encode(Sha256::digest(&source));
@@ -1755,7 +1756,7 @@ async fn worker_put_artifact(
         .ok_or_else(|| {
             ApiError::BadRequest("x-workbench-sha256 must be a SHA-256 digest".into())
         })?;
-    let bytes = to_bytes(body, MAX_WORKER_ARTIFACT_BYTES)
+    let bytes = to_bytes(body, state.artifact_max_bytes)
         .await
         .map_err(|_| {
             ApiError::BadRequest("artifact archive exceeds the compressed size limit".into())
@@ -1767,8 +1768,8 @@ async fn worker_put_artifact(
     }
     workbench_adapters::validate_artifact_archive(
         &bytes,
-        MAX_WORKER_ARTIFACT_BYTES,
-        MAX_WORKER_ARTIFACT_BYTES,
+        state.artifact_max_bytes,
+        state.artifact_max_bytes,
     )
     .map_err(|error| ApiError::BadRequest(error.to_string()))?;
 
@@ -1780,11 +1781,7 @@ async fn worker_put_artifact(
         },
         &worker,
     )?;
-    let data_dir = state
-        .deployments_dir
-        .parent()
-        .unwrap_or(&state.deployments_dir);
-    let artifact_dir = data_dir.join("artifacts").join(attempt_id.to_string());
+    let artifact_dir = state.artifact_dir.join(attempt_id.to_string());
     tokio::fs::create_dir_all(&artifact_dir)
         .await
         .map_err(|error| ApiError::Internal(error.to_string()))?;
@@ -1851,12 +1848,8 @@ async fn worker_release(
         .get_artifact_metadata_for_lease(&claim, "build")
         .await?;
     let restored = if let Some(metadata) = build_metadata {
-        let data_dir = state
-            .deployments_dir
-            .parent()
-            .unwrap_or(&state.deployments_dir);
-        let archive_path = data_dir
-            .join("artifacts")
+        let archive_path = state
+            .artifact_dir
             .join(claim.attempt_id.to_string())
             .join(format!("{}.tar.gz", metadata.digest));
         let bytes = tokio::fs::read(&archive_path)
@@ -1871,6 +1864,7 @@ async fn worker_release(
             &bytes,
             &artifact_dir,
             &metadata.digest,
+            state.artifact_max_bytes,
         ) {
             Ok(artifact) => artifact,
             Err(error) => {

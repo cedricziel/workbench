@@ -186,8 +186,9 @@ pub fn restore_build_artifact(
     compressed: &[u8],
     destination: &Path,
     digest: &str,
+    max_bytes: usize,
 ) -> workbench_core::Result<Artifact> {
-    let expanded = validate_artifact_archive(compressed, 512 * 1024 * 1024, 512 * 1024 * 1024)
+    let expanded = validate_artifact_archive(compressed, max_bytes, max_bytes)
         .map_err(|error| workbench_core::Error::Build(error.to_string()))?;
     fs::create_dir_all(destination)?;
     let mut archive = tar::Archive::new(Cursor::new(expanded));

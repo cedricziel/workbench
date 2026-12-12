@@ -9,7 +9,7 @@ pub mod web;
 
 use anyhow::Context;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use workbench_adapters::{
     write_askpass_script, CargoChecker, DeterministicReconciler, DockerSandbox,
@@ -33,6 +33,8 @@ use workbench_core::{
 pub struct Server {
     pub factory: Arc<Factory>,
     pub deployments_dir: PathBuf,
+    artifacts_dir: PathBuf,
+    artifact_max_bytes: usize,
     chat: Option<Arc<chat::ChatService>>,
     conversations: Arc<dyn ConversationStore>,
     auth: Option<Arc<AuthService>>,
@@ -201,6 +203,9 @@ impl Server {
         };
         let builder = Arc::new(StaticBuilder::new(paths.builds_dir()));
         let deployments_dir = paths.deployments_dir();
+        let artifacts_dir = paths.artifacts_dir();
+        let artifact_max_bytes = config.artifact_max_bytes();
+        let artifact_retention_days = config.artifact_retention_days();
         let deployer = Arc::new(LocalDeployer::new(deployments_dir.clone()));
 
         let mut webhooks: Vec<Arc<dyn WebhookProvider>> = Vec::new();
@@ -282,6 +287,21 @@ impl Server {
         factory.set_concurrency(config.concurrency());
         let factory = Arc::new(factory);
         factory.recover().await?;
+        cleanup_worker_artifacts(&factory, &artifacts_dir, artifact_retention_days).await;
+        let cleanup_factory = Arc::clone(&factory);
+        let cleanup_artifacts_dir = artifacts_dir.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+            loop {
+                interval.tick().await;
+                cleanup_worker_artifacts(
+                    &cleanup_factory,
+                    &cleanup_artifacts_dir,
+                    artifact_retention_days,
+                )
+                .await;
+            }
+        });
         // Queued attempts survive a restart, so dispatch has to start even when
         // nothing new is submitted.
         if start_dispatch {
@@ -306,6 +326,8 @@ impl Server {
         Ok(Self {
             factory,
             deployments_dir,
+            artifacts_dir,
+            artifact_max_bytes,
             chat,
             conversations,
             auth,
@@ -339,6 +361,8 @@ impl Server {
         web::AppState {
             factory: Arc::clone(&self.factory),
             deployments_dir: self.deployments_dir.clone(),
+            artifact_dir: self.artifacts_dir.clone(),
+            artifact_max_bytes: self.artifact_max_bytes,
             chat: self.chat.clone(),
             conversations: Arc::clone(&self.conversations),
             auth: self.auth.clone(),
@@ -356,6 +380,39 @@ impl Server {
     }
 }
 
+async fn cleanup_worker_artifacts(factory: &Factory, artifacts_dir: &Path, retention_days: i64) {
+    let Some(retention) = chrono::Duration::try_days(retention_days) else {
+        tracing::error!(retention_days, "artifact retention period is out of range");
+        return;
+    };
+    let Some(cutoff) = chrono::Utc::now().checked_sub_signed(retention) else {
+        tracing::error!(retention_days, "artifact retention cutoff is out of range");
+        return;
+    };
+    match factory.expire_terminal_artifacts(cutoff).await {
+        Ok(expired) => {
+            remove_expired_worker_artifact_files(artifacts_dir, &expired).await;
+        }
+        Err(error) => tracing::error!(error = %error, "failed to expire worker artifacts"),
+    }
+}
+
+async fn remove_expired_worker_artifact_files(
+    artifacts_dir: &Path,
+    artifacts: &[workbench_core::AttemptArtifactMetadata],
+) {
+    for artifact in artifacts {
+        let path = artifacts_dir
+            .join(artifact.attempt_id.to_string())
+            .join(format!("{}.tar.gz", artifact.digest));
+        if let Err(error) = tokio::fs::remove_file(path).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(error = %error, attempt = %artifact.attempt_id, "failed to remove expired worker artifact");
+            }
+        }
+    }
+}
+
 fn store_budget_limits(config: &Config) -> workbench_core::ModelBudgetLimits {
     if config.sandboxed_agent() {
         config.model_budgets()
@@ -367,6 +424,26 @@ fn store_budget_limits(config: &Config) -> workbench_core::ModelBudgetLimits {
 #[cfg(test)]
 mod wiring_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn artifact_cleanup_removes_files_selected_by_terminal_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = workbench_core::AttemptArtifactMetadata {
+            attempt_id: uuid::Uuid::new_v4(),
+            kind: "build".into(),
+            digest: "a".repeat(64),
+            byte_size: 10,
+            created_at: chrono::Utc::now(),
+        };
+        let artifact_dir = dir.path().join(artifact.attempt_id.to_string());
+        tokio::fs::create_dir_all(&artifact_dir).await.unwrap();
+        let archive = artifact_dir.join(format!("{}.tar.gz", artifact.digest));
+        tokio::fs::write(&archive, b"archive").await.unwrap();
+
+        remove_expired_worker_artifact_files(dir.path(), &[artifact]).await;
+
+        assert!(!archive.exists());
+    }
 
     #[test]
     fn gateway_in_template_mode_does_not_enable_sandbox_budget_reservations() {

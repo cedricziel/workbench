@@ -1284,6 +1284,14 @@ pub trait Store: Send + Sync {
             "worker artifact storage unavailable".into(),
         ))
     }
+    async fn expire_terminal_artifacts(
+        &self,
+        _cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<crate::domain::AttemptArtifactMetadata>> {
+        Err(crate::Error::Store(
+            "worker artifact storage unavailable".into(),
+        ))
+    }
     async fn recover_expired_leases(
         &self,
         _at: chrono::DateTime<chrono::Utc>,

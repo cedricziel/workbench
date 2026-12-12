@@ -1792,6 +1792,13 @@ impl Factory {
             .await
     }
 
+    pub async fn expire_terminal_artifacts(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<crate::domain::AttemptArtifactMetadata>> {
+        self.store.expire_terminal_artifacts(cutoff).await
+    }
+
     /// Marks in-flight attempts failed and repairs deployment pointers. Startup
     /// calls this once before serving traffic.
     pub async fn recover(self: &Arc<Self>) -> Result<usize> {

@@ -3188,6 +3188,32 @@ impl Store for PostgresStore {
         .transpose()
     }
 
+    async fn expire_terminal_artifacts(
+        &self,
+        cutoff: DateTime<Utc>,
+    ) -> Result<Vec<crate::domain::AttemptArtifactMetadata>> {
+        let rows = sqlx::query(
+            "DELETE FROM attempt_artifacts a USING attempts t
+             WHERE a.attempt_id=t.id AND t.stage IN ('deployed','failed') AND t.updated_at<$1
+             RETURNING a.attempt_id, a.kind, a.digest, a.byte_size, a.created_at",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(crate::domain::AttemptArtifactMetadata {
+                    attempt_id: row.try_get("attempt_id").map_err(db_err)?,
+                    kind: row.try_get("kind").map_err(db_err)?,
+                    digest: row.try_get("digest").map_err(db_err)?,
+                    byte_size: row.try_get("byte_size").map_err(db_err)?,
+                    created_at: row.try_get("created_at").map_err(db_err)?,
+                })
+            })
+            .collect()
+    }
+
     async fn recover_expired_leases(&self, at: DateTime<Utc>) -> Result<Vec<Attempt>> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -7158,6 +7184,58 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn artifact_retention_expires_only_old_terminal_attempts() {
+        let (_db, store) = store().await;
+        let old = crate::domain::now() - chrono::Duration::days(45);
+        let mut attempts = Vec::new();
+        for (index, stage) in ["generating", "awaiting_spec", "deployed"]
+            .into_iter()
+            .enumerate()
+        {
+            let project = new_project(&format!("artifact-retention-{index}"));
+            store.insert_project(project.clone()).await.unwrap();
+            let attempt = Attempt::new(&project, "retention");
+            store.insert_attempt(attempt.clone()).await.unwrap();
+            sqlx::query("UPDATE attempts SET stage=$1, updated_at=$2 WHERE id=$3")
+                .bind(stage)
+                .bind(old)
+                .bind(attempt.id)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO attempt_artifacts
+                 (attempt_id, kind, digest, byte_size, storage_key, created_at)
+                 VALUES ($1,'source',$2,10,$3,$4)",
+            )
+            .bind(attempt.id)
+            .bind(format!("{index:064x}"))
+            .bind(format!("artifacts/{}/{}.tar.gz", attempt.id, index))
+            .bind(old)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+            attempts.push(attempt);
+        }
+
+        let expired = store
+            .expire_terminal_artifacts(crate::domain::now() - chrono::Duration::days(30))
+            .await
+            .unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].attempt_id, attempts[2].id);
+        for attempt in &attempts[..2] {
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM attempt_artifacts WHERE attempt_id=$1")
+                    .bind(attempt.id)
+                    .fetch_one(&store.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 1, "active and gate-waiting artifacts must survive");
+        }
     }
 
     #[tokio::test]
