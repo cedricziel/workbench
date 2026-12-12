@@ -24,19 +24,36 @@ pub async fn recover(store: &dyn Store, deployer: &dyn Deployer) -> Result<Vec<A
 /// attempt that reports `deployed` wins, and projects without one lose their
 /// pointer. This heals a crash between the deployment row and the pointer.
 pub async fn reconcile_deployments(store: &dyn Store, deployer: &dyn Deployer) -> Result<()> {
+    let mut desired = Vec::new();
     for project in store.list_projects().await? {
-        let newest = store
+        let mut deployed = store
             .list_attempts(project.id)
             .await?
             .into_iter()
-            .find(|attempt| attempt.stage == Stage::Deployed && attempt.deployment.is_some());
-        match newest.and_then(|attempt| attempt.deployment.map(|d| (attempt.id, d))) {
-            Some((attempt, deployment)) => {
-                deployer.activate(&project, attempt, &deployment).await?;
-            }
-            None => deployer.deactivate(&project).await?,
+            .filter(|attempt| attempt.stage == Stage::Deployed)
+            .filter_map(|attempt| {
+                attempt
+                    .deployment
+                    .clone()
+                    .map(|deployment| (attempt, deployment))
+            })
+            .collect::<Vec<_>>();
+        deployed.sort_by_key(|(attempt, _)| std::cmp::Reverse(attempt.updated_at));
+        if let Some((active, deployment)) = deployed.first() {
+            deployer.activate(&project, active.id, deployment).await?;
+        } else {
+            deployer.deactivate(&project).await?;
+        }
+        for (index, (attempt, deployment)) in deployed.into_iter().take(10).enumerate() {
+            desired.push(crate::domain::DesiredDeployment {
+                project_id: project.id,
+                attempt_id: attempt.id,
+                deployment,
+                active: index == 0,
+            });
         }
     }
+    deployer.reconcile(&desired).await?;
     Ok(())
 }
 
@@ -65,6 +82,7 @@ mod tests {
             url: "/apps/test/notes/".into(),
             target: "/data/deployments/x".into(),
             adapter: "local".into(),
+            candidate: None,
         }
     }
 
@@ -145,6 +163,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconciliation_keeps_only_the_last_ten_and_marks_newest_active() {
+        let (_db, store) = setup().await;
+        let project = project("notes");
+        store.insert_project(project.clone()).await.unwrap();
+        let mut attempts = Vec::new();
+        for index in 0..12 {
+            let attempt = deployed(store.as_ref(), &project, &format!("attempt {index}")).await;
+            attempts.push(attempt);
+        }
+
+        let deployer = FakeDeployer::new();
+        reconcile_deployments(store.as_ref(), deployer.as_ref())
+            .await
+            .unwrap();
+
+        let retained = deployer.reconciled();
+        assert_eq!(retained.len(), 10);
+        assert_eq!(
+            retained
+                .iter()
+                .filter(|deployment| deployment.active)
+                .count(),
+            1
+        );
+        assert_eq!(retained[0].attempt_id, attempts.last().unwrap().id);
+        assert!(retained
+            .iter()
+            .all(|deployment| deployment.project_id == project.id));
+    }
+
+    #[tokio::test]
     async fn recovery_fails_interrupted_attempts_before_reconciling() {
         let (_db, store) = setup().await;
         let project = project("notes");
@@ -188,6 +237,16 @@ mod tests {
             }
             async fn deactivate(&self, _: &Project) -> Result<()> {
                 Err(Error::Deploy("deactivate rejected".into()))
+            }
+            async fn rollback(
+                &self,
+                _: &Project,
+                _: &crate::domain::DeploymentRollback,
+            ) -> Result<()> {
+                Err(Error::Deploy("rollback rejected".into()))
+            }
+            async fn reconcile(&self, _: &[crate::domain::DesiredDeployment]) -> Result<()> {
+                Err(Error::Deploy("reconcile rejected".into()))
             }
         }
 

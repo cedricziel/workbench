@@ -1,0 +1,308 @@
+use super::*;
+use std::sync::Mutex;
+use workbench_core::OciDigest;
+
+#[derive(Default)]
+struct FakeDockerApi {
+    calls: Mutex<Vec<(Method, String, Value)>>,
+    list: Mutex<Value>,
+    fail_runtime: bool,
+    host_port: u16,
+}
+
+#[async_trait]
+impl DockerEngine for FakeDockerApi {
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        _: &[(&str, String)],
+        body: Option<Value>,
+        _: Option<&str>,
+    ) -> Result<Value> {
+        self.calls.lock().unwrap().push((
+            method.clone(),
+            path.into(),
+            body.clone().unwrap_or(Value::Null),
+        ));
+        if path == "/info" {
+            return Ok(if self.fail_runtime {
+                json!({"Runtimes": {"runc": {}}})
+            } else {
+                json!({"Runtimes": {"runsc": {}}})
+            });
+        }
+        if path == "/containers/json" {
+            return Ok(self.list.lock().unwrap().clone());
+        }
+        if path == "/containers/create" {
+            return Ok(json!({"Id": "container-1"}));
+        }
+        if path == "/containers/container-1" {
+            return Ok(
+                json!({"NetworkSettings": {"Ports": {"8080/tcp": [{"HostPort": self.host_port.to_string()}]}}}),
+            );
+        }
+        Ok(Value::Null)
+    }
+}
+
+#[tokio::test]
+async fn staging_uses_digest_and_hardened_runsc_container_options() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let host_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    let api = Arc::new(FakeDockerApi {
+        host_port,
+        ..Default::default()
+    });
+    let deployer = DockerDeployer::new(api.clone(), Duration::from_millis(1));
+    let mut spec = workbench_core::AppSpec::default();
+    spec.health_check.kind = workbench_core::HealthCheckKind::Tcp;
+    spec.health_check.path = None;
+    let artifact = Artifact {
+        dir: std::path::PathBuf::new(),
+        image: workbench_core::OciImageDescriptor {
+            repository: "registry.example/app".into(),
+            digest: OciDigest::parse(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            app_spec: spec,
+        },
+    };
+    let project = Project::with_org(
+        uuid::Uuid::nil(),
+        "org",
+        "app",
+        "app",
+        "https://app.example/",
+        workbench_core::domain::RepositoryOrigin::Managed,
+    );
+    let attempt = uuid::Uuid::new_v4();
+    let deployment = deployer.stage(&artifact, &project, attempt).await.unwrap();
+    assert_eq!(deployment.candidate.unwrap().attempt_id, attempt);
+    let calls = api.calls.lock().unwrap();
+    assert!(calls.iter().any(|(_, path, _)| path == "/images/create"));
+    let create = calls
+        .iter()
+        .find(|(_, path, _)| path == "/containers/create")
+        .unwrap();
+    let body = &create.2;
+    assert_eq!(
+        body.pointer("/HostConfig/Runtime").and_then(Value::as_str),
+        Some("runsc")
+    );
+    assert_eq!(
+        body.pointer("/HostConfig/ReadonlyRootfs")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        body.pointer("/HostConfig/Privileged")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        body.pointer("/HostConfig/CapDrop/0")
+            .and_then(Value::as_str),
+        Some("ALL")
+    );
+    assert_eq!(
+        body.pointer("/HostConfig/Memory").and_then(Value::as_u64),
+        Some(512 * 1024 * 1024)
+    );
+    assert_eq!(
+        body.pointer("/HostConfig/NanoCpus").and_then(Value::as_i64),
+        Some(1_000_000_000)
+    );
+    assert_eq!(
+        body.pointer("/HostConfig/PidsLimit")
+            .and_then(Value::as_u64),
+        Some(128)
+    );
+    assert_eq!(
+        body.pointer("/HostConfig/StorageOpt/size")
+            .and_then(Value::as_str),
+        Some("1024m")
+    );
+    assert_eq!(
+        body.pointer("/HostConfig/Binds")
+            .and_then(Value::as_array)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(body
+        .pointer("/HostConfig/NetworkMode")
+        .and_then(Value::as_str)
+        .unwrap()
+        .starts_with("workbench-project-"));
+}
+
+#[tokio::test]
+async fn runtime_without_runsc_fails_before_creating_a_container() {
+    let api = Arc::new(FakeDockerApi {
+        fail_runtime: true,
+        ..Default::default()
+    });
+    let deployer = DockerDeployer::new(api.clone(), Duration::from_secs(1));
+    assert!(deployer
+        .ensure_runtime()
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("runsc"));
+    assert_eq!(api.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unhealthy_candidate_is_removed_before_stage_returns_error() {
+    let api = Arc::new(FakeDockerApi::default());
+    let deployer = DockerDeployer::new(api.clone(), Duration::from_millis(1));
+    let artifact = Artifact {
+        dir: std::path::PathBuf::new(),
+        image: workbench_core::OciImageDescriptor {
+            repository: "registry.example/app".into(),
+            digest: OciDigest::parse(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            app_spec: workbench_core::AppSpec {
+                health_check: workbench_core::HealthCheck {
+                    kind: workbench_core::HealthCheckKind::Tcp,
+                    path: None,
+                },
+                ..Default::default()
+            },
+        },
+    };
+    let project = Project::with_org(
+        uuid::Uuid::new_v4(),
+        "org",
+        "app",
+        "app",
+        "https://app.example/",
+        workbench_core::domain::RepositoryOrigin::Managed,
+    );
+    let error = deployer
+        .stage(&artifact, &project, uuid::Uuid::new_v4())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("health check timed out"));
+    let calls = api.calls.lock().unwrap();
+    assert!(calls
+        .iter()
+        .any(|(method, path, _)| method == Method::DELETE && path == "/containers/container-1"));
+}
+
+#[tokio::test]
+async fn rollback_removes_candidate_and_restores_previous_active_container() {
+    let project_id = uuid::Uuid::new_v4();
+    let previous_attempt = uuid::Uuid::new_v4();
+    let failed_attempt = uuid::Uuid::new_v4();
+    let api = Arc::new(FakeDockerApi::default());
+    let deployer = DockerDeployer::new(api.clone(), Duration::from_secs(1));
+    let mut project = Project::with_org(
+        project_id,
+        "org",
+        "app",
+        "app",
+        "https://app.example/",
+        workbench_core::domain::RepositoryOrigin::Managed,
+    );
+    project.id = project_id;
+    let previous = Deployment {
+        url: "https://app.example/".into(),
+        target: "container-previous".into(),
+        adapter: RUNTIME_NAME.into(),
+        candidate: None,
+    };
+    let failed = Deployment {
+        url: "https://app.example/".into(),
+        target: "container-failed".into(),
+        adapter: RUNTIME_NAME.into(),
+        candidate: None,
+    };
+    deployer
+        .rollback(
+            &project,
+            &DeploymentRollback {
+                failed_attempt,
+                failed_candidate: failed,
+                previous: Some(DesiredDeployment {
+                    project_id,
+                    attempt_id: previous_attempt,
+                    deployment: previous,
+                    active: true,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        deployer.active.lock().await.get(&project_id).unwrap(),
+        "container-previous"
+    );
+    assert!(api.calls.lock().unwrap().iter().any(|(method, path, _)| {
+        method == Method::DELETE && path == "/containers/container-failed"
+    }));
+}
+
+#[tokio::test]
+async fn startup_reconciliation_adopts_retained_labels_and_removes_stale_containers() {
+    let project_id = uuid::Uuid::new_v4();
+    let api = Arc::new(FakeDockerApi {
+        list: Mutex::new(json!([
+            {"Id": "container-retained", "Labels": {MANAGED_LABEL: "true"}},
+            {"Id": "container-stale", "Labels": {MANAGED_LABEL: "true"}}
+        ])),
+        ..Default::default()
+    });
+    let deployer = DockerDeployer::new(api.clone(), Duration::from_secs(1));
+    let attempt_id = uuid::Uuid::new_v4();
+    let desired = DesiredDeployment {
+        project_id,
+        attempt_id,
+        deployment: Deployment {
+            url: "https://app.example/".into(),
+            target: "container-retained".into(),
+            adapter: RUNTIME_NAME.into(),
+            candidate: Some(DeploymentCandidate {
+                project_id,
+                attempt_id,
+                container_id: "container-retained".into(),
+                network: network_name(project_id),
+                image_digest: OciDigest::parse(format!("sha256:{}", "a".repeat(64))).unwrap(),
+                health_check: workbench_core::HealthCheck {
+                    kind: workbench_core::HealthCheckKind::Tcp,
+                    path: None,
+                },
+                resources: workbench_core::RuntimeResources {
+                    cpu_millis: 1000,
+                    memory_mib: 512,
+                    processes: 128,
+                    storage_mib: 1024,
+                },
+            }),
+        },
+        active: true,
+    };
+    deployer.reconcile(&[desired]).await.unwrap();
+    assert_eq!(
+        deployer.active.lock().await.get(&project_id).unwrap(),
+        "container-retained"
+    );
+    let calls = api.calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|(method, path, _)| method == Method::DELETE
+                && path == "/containers/container-stale")
+    );
+    assert!(!calls
+        .iter()
+        .any(|(method, path, _)| method == Method::DELETE
+            && path == "/containers/container-retained"));
+}

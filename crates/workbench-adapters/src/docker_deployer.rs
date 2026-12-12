@@ -472,3 +472,6 @@ fn encode_path(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
+#[cfg(test)]
+#[path = "docker_deployer_tests.rs"]
+mod tests;
