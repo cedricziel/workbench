@@ -2,8 +2,10 @@ use super::*;
 use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 use workbench_core::OciDigest;
 
+type RecordedDockerCalls = Vec<(Method, String, Vec<(String, String)>, Value)>;
+
 struct FakeDockerApi {
-    calls: Mutex<Vec<(Method, String, Vec<(String, String)>, Value)>>,
+    calls: Mutex<RecordedDockerCalls>,
     list: Mutex<Value>,
     fail_runtime: bool,
     probe_status: i64,

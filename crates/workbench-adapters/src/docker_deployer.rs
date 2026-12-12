@@ -656,9 +656,9 @@ impl Deployer for DockerDeployer {
             .to_owned();
         cleanup.container(container_id.clone());
         let path = format!("/containers/{}/start", encode_path(&container_id));
-        if let Err(error) = self.api.request(Method::POST, &path, &[], None, None).await {
-            return Err(error);
-        }
+        self.api
+            .request(Method::POST, &path, &[], None, None)
+            .await?;
         let path = format!("/containers/{}", encode_path(&container_id));
         let inspect = match self.api.request(Method::GET, &path, &[], None, None).await {
             Ok(inspect) => inspect,
@@ -669,12 +669,8 @@ impl Deployer for DockerDeployer {
                 "Docker candidate exited before health checking".into(),
             ));
         }
-        if let Err(error) = self
-            .wait_healthy(&network, &container_name, artifact, project.id, attempt)
-            .await
-        {
-            return Err(error);
-        }
+        self.wait_healthy(&network, &container_name, artifact, project.id, attempt)
+            .await?;
         cleanup.disarm();
         Ok(Deployment {
             url: project.url.clone(),
