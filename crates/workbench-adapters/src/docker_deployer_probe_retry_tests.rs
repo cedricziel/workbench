@@ -33,7 +33,7 @@ impl crate::DockerEngine for FakeDocker {
         path: &str,
         query: &[(&str, String)],
         body: Option<Value>,
-        _registry_auth: Option<&str>,
+        _registry_auth: crate::DockerRegistryAuth<'_>,
     ) -> Result<Value> {
         self.requests.lock().unwrap().push(RecordedRequest {
             method: method.clone(),
