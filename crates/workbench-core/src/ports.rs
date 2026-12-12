@@ -1346,6 +1346,14 @@ pub trait Store: Send + Sync {
             "worker lease storage unavailable".into(),
         ))
     }
+    async fn release_worker_lease(
+        &self,
+        _claim: &crate::domain::LeaseClaim,
+    ) -> Result<Option<Attempt>> {
+        Err(crate::Error::Store(
+            "worker lease storage unavailable".into(),
+        ))
+    }
     async fn put_artifact_metadata_for_lease(
         &self,
         _claim: &crate::domain::LeaseClaim,

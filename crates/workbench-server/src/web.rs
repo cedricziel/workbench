@@ -1867,7 +1867,54 @@ async fn worker_release(
     body: Result<Json<WorkerLeaseRef>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let claim = worker_claim(&lease_id, &extract_typed_body(body)?, &worker)?;
-    if !state.factory.release_lease(&claim).await? {
+    let build_metadata = state
+        .factory
+        .get_artifact_metadata_for_lease(&claim, "build")
+        .await?;
+    let mut restored = None;
+    let mut artifact_error = None;
+    if let Some(metadata) = build_metadata {
+        let data_dir = state
+            .deployments_dir
+            .parent()
+            .unwrap_or(&state.deployments_dir);
+        let archive_path = data_dir
+            .join("artifacts")
+            .join(claim.attempt_id.to_string())
+            .join(format!("{}.tar.gz", metadata.digest));
+        match tokio::fs::read(&archive_path).await {
+            Ok(bytes) => {
+                let artifact_dir = tempfile::Builder::new()
+                    .prefix("workbench-worker-build-")
+                    .tempdir()
+                    .map_err(|error| ApiError::Internal(error.to_string()))?;
+                let restore_path = artifact_dir.path().to_path_buf();
+                let digest = metadata.digest;
+                match tokio::task::spawn_blocking(move || {
+                    workbench_adapters::restore_build_artifact(&bytes, &restore_path, &digest)
+                        .map(|artifact| (artifact, artifact_dir))
+                })
+                .await
+                {
+                    Ok(Ok(artifact)) => restored = Some(artifact),
+                    Ok(Err(error)) => artifact_error = Some(error.to_string()),
+                    Err(error) => {
+                        artifact_error = Some(format!("artifact restore task failed: {error}"))
+                    }
+                }
+            }
+            Err(error) => {
+                artifact_error = Some(format!(
+                    "accepted build artifact could not be read: {error}"
+                ))
+            }
+        }
+    }
+    if !state
+        .factory
+        .release_worker_lease(&claim, restored, artifact_error)
+        .await?
+    {
         return Err(ApiError::Conflict(
             "lease is foreign, expired, or stale".into(),
         ));
