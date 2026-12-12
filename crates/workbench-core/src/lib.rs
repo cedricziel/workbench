@@ -83,8 +83,8 @@ pub use domain::{
     DecisionAudience, DecisionBlockingLevel, DecisionEvidence, DecisionKind, DecisionOption,
     Deployment, DeploymentCandidate, DeploymentRollback, DesiredDeployment, DiscoveryRevision,
     DiscoveryRevisionId, DiscoveryWorkingSet, EffectiveGateSetting, GateCheckpoint, GateSetting,
-    GeneratedProject, GenerationRequest, ImplementationSignal, Invite, Job, JobId, LeaseClaim,
-    LogLine, Membership, MessageStatus, ModelReservation, ModelUsage, NewPullRequest,
+    GeneratedProject, GenerationRequest, Hostname, ImplementationSignal, Invite, Job, JobId,
+    LeaseClaim, LogLine, Membership, MessageStatus, ModelReservation, ModelUsage, NewPullRequest,
     NewThreadMessage, OciDigest, OciImageDescriptor, Org, OrgWithRole, Origin, Overview, Persona,
     PersonaContent, PersonaId, PersonaVersion, Priority, Project, ProjectId, ProjectOverview,
     ProjectWorkflowGatePatch, ProjectWorkflowOverrides, PublishedWorkspace, PullRequest,
@@ -106,11 +106,12 @@ pub use gateway::{
 pub use ports::{
     Agent, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
     ConversationStore, Deployer, DeploymentEnvironment, DeploymentIdentity, EventStore,
-    ForgeClient, ImageReferences, Ingress, IngressRoute, ModelGateway, PullRequests, Reconciler,
-    Registry, Repository, RuntimeEnvironmentVariable, Sandbox, SandboxCommand, SandboxError,
-    SandboxExecutionResult, SandboxFile, SandboxLimitKind, SandboxLimits, SandboxOutput,
-    SandboxRequest, SandboxResult, SandboxRuntimeConfig, SandboxRuntimeMode, SandboxSession,
-    SecretStore, ServiceProvisioner, SpecWriter, Store, Workspace,
+    ForgeClient, ImageReferences, Ingress, IngressRoute, IngressRouteKind, ModelGateway,
+    PullRequests, Reconciler, Registry, Repository, RuntimeEnvironmentVariable, Sandbox,
+    SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimitKind,
+    SandboxLimits, SandboxOutput, SandboxRequest, SandboxResult, SandboxRuntimeConfig,
+    SandboxRuntimeMode, SandboxSession, SecretStore, ServiceProvisioner, SpecWriter, Store,
+    Workspace,
 };
 pub use ports::{ProvisionedResource, ProvisionedServices};
 pub use public_view::PublicView;
