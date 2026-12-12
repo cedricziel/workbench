@@ -64,6 +64,201 @@ pub type CodeWorkspaceId = Uuid;
 pub type WorkerId = Uuid;
 pub type LeaseId = Uuid;
 
+/// A validated DNS hostname used by app ingress routes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Hostname(String);
+
+impl Hostname {
+    pub fn parse(value: impl Into<String>) -> crate::Result<Self> {
+        let value = value.into();
+        if value.is_empty() || value.len() > 253 {
+            return Err(crate::Error::InvalidRequest(
+                "hostname must be between 1 and 253 characters".into(),
+            ));
+        }
+        if value.ends_with('.') || !value.is_ascii() || value != value.to_ascii_lowercase() {
+            return Err(crate::Error::InvalidRequest(
+                "hostname must be lowercase ASCII without a trailing dot".into(),
+            ));
+        }
+        for label in value.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || !label.as_bytes()[0].is_ascii_alphanumeric()
+                || !label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            {
+                return Err(crate::Error::InvalidRequest(format!(
+                    "invalid hostname label: {label}"
+                )));
+            }
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn production(project: &str, org: &str, base: &Hostname) -> crate::Result<Self> {
+        validate_app_slug(project)?;
+        validate_app_slug(org)?;
+        Self::parse(format!("{}.{}", app_label(project, org, 63), base.as_str()))
+    }
+
+    pub fn preview(
+        attempt: AttemptId,
+        project: &str,
+        org: &str,
+        base: &Hostname,
+    ) -> crate::Result<Self> {
+        validate_app_slug(project)?;
+        validate_app_slug(org)?;
+        let short_id = attempt.simple().to_string();
+        let label = app_label(project, org, 63 - 12 - 2);
+        Self::parse(format!("{}--{label}.{}", &short_id[..12], base.as_str()))
+    }
+}
+
+fn app_label(project: &str, org: &str, limit: usize) -> String {
+    let full = format!("{project}--{org}");
+    if full.len() <= limit {
+        return full;
+    }
+
+    use sha2::{Digest, Sha256};
+
+    let hash: String = Sha256::digest(full.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let available = limit - 10;
+    let mut project_len = available.div_ceil(2).min(project.len());
+    let mut org_len = (available - project_len).min(org.len());
+    project_len += (available - project_len - org_len).min(project.len() - project_len);
+    org_len += (available - project_len - org_len).min(org.len() - org_len);
+    format!(
+        "{}--{}--{}",
+        &project[..project_len],
+        &org[..org_len],
+        &hash[..6]
+    )
+}
+
+impl TryFrom<String> for Hostname {
+    type Error = crate::Error;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(value)
+    }
+}
+
+impl From<Hostname> for String {
+    fn from(value: Hostname) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for Hostname {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn validate_app_slug(slug: &str) -> crate::Result<()> {
+    if slug.contains("--")
+        || slug.is_empty()
+        || slug.len() > 63
+        || !slug.as_bytes()[0].is_ascii_lowercase() && !slug.as_bytes()[0].is_ascii_digit()
+        || !slug.as_bytes()[slug.len() - 1].is_ascii_lowercase()
+            && !slug.as_bytes()[slug.len() - 1].is_ascii_digit()
+        || !slug
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(crate::Error::InvalidRequest(
+            "app slugs must be lowercase DNS labels without '--'".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod hostname_tests {
+    use super::Hostname;
+    use uuid::Uuid;
+
+    #[test]
+    fn app_hostnames_use_one_label_and_validate_lengths_and_slugs() {
+        let base = Hostname::parse("apps.example.net").unwrap();
+        assert_eq!(
+            Hostname::production("shop", "acme", &base)
+                .unwrap()
+                .as_str(),
+            "shop--acme.apps.example.net"
+        );
+        assert_eq!(
+            Hostname::preview(Uuid::from_u128(1), "shop", "acme", &base)
+                .unwrap()
+                .as_str(),
+            "000000000000--shop--acme.apps.example.net"
+        );
+        assert!(Hostname::production("two--parts", "acme", &base).is_err());
+        assert!(Hostname::parse(format!("{}.example.net", "a".repeat(64))).is_err());
+        assert!(Hostname::parse(format!("{}.{}", "a".repeat(63), "b".repeat(190))).is_err());
+        assert!(Hostname::parse("Shop.example.net").is_err());
+        assert!(Hostname::parse("shop..example.net").is_err());
+    }
+
+    #[test]
+    fn long_app_slugs_are_truncated_stably_for_production_and_preview() {
+        let base = Hostname::parse("apps.example.net").unwrap();
+        let project = "project".repeat(9);
+        let org = "organization".repeat(5) + "org";
+        let production = Hostname::production(&project, &org, &base).unwrap();
+        let preview = Hostname::preview(Uuid::from_u128(1), &project, &org, &base).unwrap();
+
+        assert_eq!(
+            production.as_str(),
+            Hostname::production(&project, &org, &base)
+                .unwrap()
+                .as_str()
+        );
+        assert_eq!(
+            preview.as_str(),
+            Hostname::preview(Uuid::from_u128(1), &project, &org, &base)
+                .unwrap()
+                .as_str()
+        );
+        assert_eq!(production.as_str().split('.').next().unwrap().len(), 63);
+        assert_eq!(preview.as_str().split('.').next().unwrap().len(), 63);
+        assert!(production.as_str().contains("--"));
+        assert!(preview.as_str().starts_with("000000000000--"));
+        let production_hash = production
+            .as_str()
+            .split('.')
+            .next()
+            .unwrap()
+            .rsplit("--")
+            .next()
+            .unwrap();
+        let preview_hash = preview
+            .as_str()
+            .split('.')
+            .next()
+            .unwrap()
+            .rsplit("--")
+            .next()
+            .unwrap();
+        assert_eq!(production_hash, preview_hash);
+        assert_eq!(production_hash.len(), 6);
+        assert!(production_hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerIdentity {
     pub id: WorkerId,

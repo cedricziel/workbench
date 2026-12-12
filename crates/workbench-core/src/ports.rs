@@ -639,6 +639,36 @@ pub trait Deployer: Send + Sync {
     }
 }
 
+/// A hostname binding to one healthy deployment target. Production bindings
+/// are stable per project; previews are additionally scoped to one attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IngressRoute {
+    pub project_id: crate::ProjectId,
+    pub hostname: crate::Hostname,
+    pub kind: IngressRouteKind,
+    pub attempt_id: Option<crate::AttemptId>,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IngressRouteKind {
+    Production,
+    Preview,
+    Custom,
+}
+
+/// Manages external app hostnames independently of deployment orchestration.
+#[async_trait]
+pub trait Ingress: Send + Sync {
+    fn name(&self) -> &'static str;
+    /// The caller resolves the hostname before routing so it can persist and
+    /// return the same URL that every ingress adapter receives. Project and
+    /// attempt ownership must be checked by `Factory` before this call.
+    async fn switch(&self, route: &IngressRoute) -> Result<crate::Hostname>;
+    async fn remove(&self, route: &IngressRoute) -> Result<()>;
+    async fn tls_ready(&self, hostname: &str) -> Result<bool>;
+}
+
 /// Provisions and writes the git repository a project owns.
 #[async_trait]
 pub trait Repository: Send + Sync {
