@@ -106,6 +106,27 @@ impl CaddyIngress {
         })
     }
 
+    fn validate_route_hostname(&self, route: &IngressRoute) -> Result<()> {
+        if matches!(
+            route.kind,
+            workbench_core::IngressRouteKind::Production
+                | workbench_core::IngressRouteKind::Preview
+        ) {
+            let suffix = format!(".{}", self.base_domain.as_str());
+            let label = route
+                .hostname
+                .as_str()
+                .strip_suffix(&suffix)
+                .filter(|label| !label.is_empty() && !label.contains('.'));
+            if label.is_none() {
+                return Err(Error::Deploy(
+                    "production and preview ingress hostnames must be under the configured apps base domain".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn target(&self, target: &str) -> Result<String> {
         let parsed = url::Url::parse(target)
             .map_err(|_| Error::Deploy("invalid ingress target URL".into()))?;
@@ -172,6 +193,7 @@ impl Ingress for CaddyIngress {
 
     async fn switch(&self, route: &IngressRoute) -> Result<Hostname> {
         self.ensure_routes_path().await?;
+        self.validate_route_hostname(route)?;
         let target = self.target(&route.target)?;
         let id = self.route_id(&route.hostname);
         let config = self.route_config(route, &target);
@@ -188,7 +210,11 @@ impl Ingress for CaddyIngress {
         }
 
         let response = self
-            .request(Method::POST, &self.routes_path, Some(config.clone()))
+            .request(
+                Method::PUT,
+                &format!("{}/0", self.routes_path),
+                Some(config.clone()),
+            )
             .await?;
         if response.status().is_success() {
             return Ok(route.hostname.clone());
@@ -221,7 +247,6 @@ impl Ingress for CaddyIngress {
     }
 
     async fn tls_ready(&self, hostname: &str) -> Result<bool> {
-        self.ensure_routes_path().await?;
         let hostname = match Hostname::parse(hostname) {
             Ok(hostname) => hostname,
             Err(_) => return Ok(false),
