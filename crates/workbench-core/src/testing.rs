@@ -2325,6 +2325,8 @@ mod registry_contract_tests {
                 },
                 env: Vec::new(),
                 resources: Default::default(),
+                services: Vec::new(),
+                secrets: Vec::new(),
             },
         };
         registry.push(Path::new("unused"), &image).await.unwrap();
