@@ -63,6 +63,23 @@ impl Server {
         config: Config,
         pull_requests: Option<Arc<dyn PullRequests>>,
     ) -> anyhow::Result<Self> {
+        Self::build_with_config_and_pull_requests_and_dispatch(config, pull_requests, true).await
+    }
+
+    /// Builds a server without starting the in-process dispatcher.
+    ///
+    /// This is intended for worker API integration tests, where dispatching
+    /// queued attempts would race with the worker lease request.
+    #[doc(hidden)]
+    pub async fn build_without_dispatch_for_tests(config: Config) -> anyhow::Result<Self> {
+        Self::build_with_config_and_pull_requests_and_dispatch(config, None, false).await
+    }
+
+    async fn build_with_config_and_pull_requests_and_dispatch(
+        config: Config,
+        pull_requests: Option<Arc<dyn PullRequests>>,
+        start_dispatch: bool,
+    ) -> anyhow::Result<Self> {
         workbench_core::skills::validate_builtin_catalog()
             .context("the embedded built-in skills are invalid; refusing to serve")?;
         let paths = config.paths();
@@ -267,7 +284,9 @@ impl Server {
         factory.recover().await?;
         // Queued attempts survive a restart, so dispatch has to start even when
         // nothing new is submitted.
-        factory.start_dispatch();
+        if start_dispatch {
+            factory.start_dispatch();
+        }
 
         let chat = model.map(|model| {
             Arc::new(chat::ChatService::new(

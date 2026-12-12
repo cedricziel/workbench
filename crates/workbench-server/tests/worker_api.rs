@@ -2,7 +2,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
-use common::{json, test_server};
+use common::{json, test_server_without_dispatch};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -83,7 +83,7 @@ async fn queued_attempt(
 
 #[tokio::test]
 async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifact_metadata() {
-    let (server, _dir, db) = test_server().await;
+    let (server, _dir, db) = test_server_without_dispatch().await;
     let state = server.state();
     let token = worker_token(&state, "worker-api-flow").await;
     let attempt = queued_attempt(&server, &db, "worker-api-flow").await;
@@ -178,7 +178,7 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
 
 #[tokio::test]
 async fn invalid_worker_reports_return_conflict_without_mutating_attempts() {
-    let (server, _dir, db) = test_server().await;
+    let (server, _dir, db) = test_server_without_dispatch().await;
     let state = server.state();
     let token = worker_token(&state, "report-owner").await;
     let other_token = worker_token(&state, "report-foreign").await;
@@ -249,7 +249,7 @@ async fn invalid_worker_reports_return_conflict_without_mutating_attempts() {
 
 #[tokio::test]
 async fn worker_token_is_rejected_by_mcp_and_non_failed_error_is_bad_request() {
-    let (server, _dir, db) = test_server().await;
+    let (server, _dir, db) = test_server_without_dispatch().await;
     let state = server.state();
     let token = worker_token(&state, "mcp-isolation").await;
     let router = server.router();
@@ -335,7 +335,7 @@ fn worker_api_request_examples_match_openapi_component_fields() {
 #[tokio::test]
 async fn worker_client_leases_reports_and_releases_through_axum() {
     workbench_adapters::install_crypto_provider();
-    let (server, _dir, db) = test_server().await;
+    let (server, _dir, db) = test_server_without_dispatch().await;
     let state = server.state();
     let token = worker_token(&state, "worker-client-integration").await;
     let queued = queued_attempt(&server, &db, "worker-client-integration").await;
@@ -349,12 +349,7 @@ async fn worker_client_leases_reports_and_releases_through_axum() {
 
     let (attempt, lease) = api.lease().await.unwrap().unwrap();
     assert_eq!(attempt.id, queued.id);
-    let claim = workbench_core::LeaseClaim {
-        id: lease.id,
-        attempt_id: lease.attempt_id,
-        worker_id: lease.worker_id,
-        fencing_value: lease.fencing_value,
-    };
+    let claim = LeaseClaim::from(&lease);
     let reported = api
         .report(
             &claim,
