@@ -16,6 +16,7 @@ struct RecordedRequest {
     path: String,
     query: Vec<(String, String)>,
     body: Option<Value>,
+    auth_disabled: bool,
 }
 
 #[derive(Default)]
@@ -23,6 +24,7 @@ struct FakeDocker {
     requests: Mutex<Vec<RecordedRequest>>,
     create_count: AtomicUsize,
     wait_count: AtomicUsize,
+    timeout_wait: bool,
 }
 
 #[async_trait]
@@ -33,16 +35,17 @@ impl crate::DockerEngine for FakeDocker {
         path: &str,
         query: &[(&str, String)],
         body: Option<Value>,
-        _registry_auth: crate::DockerRegistryAuth<'_>,
+        registry_auth: crate::DockerRegistryAuth<'_>,
     ) -> Result<Value> {
         self.requests.lock().unwrap().push(RecordedRequest {
             method: method.clone(),
             path: path.into(),
             query: query
                 .iter()
-                .map(|(key, value)| ((*key).into(), value.clone()))
+                .map(|(k, v)| ((*k).into(), v.clone()))
                 .collect(),
             body: body.clone(),
+            auth_disabled: registry_auth == crate::DockerRegistryAuth::None,
         });
         match (method, path) {
             (Method::GET, "/info") => Ok(json!({"Runtimes": {"runsc": {}}})),
@@ -61,15 +64,79 @@ impl crate::DockerEngine for FakeDocker {
             }
             (Method::POST, path) if path.ends_with("/wait") => {
                 let number = self.wait_count.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({"StatusCode": if number == 0 { 1 } else { 0 }}))
+                if self.timeout_wait {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(json!({"StatusCode": 0}))
+                } else {
+                    Ok(json!({"StatusCode": if number == 0 { 1 } else { 0 }}))
+                }
             }
             _ => Ok(Value::Null),
         }
     }
 }
 
+fn artifact() -> Artifact {
+    Artifact {
+        dir: std::path::PathBuf::new(),
+        image: OciImageDescriptor {
+            repository: "registry.local/org/app".into(),
+            digest: OciDigest::parse(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            app_spec: AppSpec::default(),
+        },
+    }
+}
+
+fn probe_config(requests: &[RecordedRequest]) -> (String, Value) {
+    let (name, body) = requests
+        .iter()
+        .find_map(|request| {
+            (request.method == Method::POST && request.path == "/containers/create")
+                .then(|| {
+                    request
+                        .body
+                        .as_ref()
+                        .filter(|body| body.get("Cmd").is_some())
+                        .map(|body| {
+                            (
+                                request
+                                    .query
+                                    .iter()
+                                    .find(|(key, _)| key == "name")
+                                    .unwrap()
+                                    .1
+                                    .clone(),
+                                body.clone(),
+                            )
+                        })
+                })
+                .flatten()
+        })
+        .unwrap();
+    (name, body)
+}
+
+fn assert_removed_with_volumes(requests: &[RecordedRequest], ids: &[&str]) {
+    let removals = requests
+        .iter()
+        .filter(|request| request.method == Method::DELETE)
+        .collect::<Vec<_>>();
+    assert!(!removals.is_empty());
+    assert!(removals.iter().all(|request| request
+        .query
+        .iter()
+        .any(|(key, value)| key == "v" && value == "true")));
+    for id in ids {
+        let removal = removals
+            .iter()
+            .find(|request| request.path == format!("/containers/{id}"))
+            .unwrap();
+        assert_eq!(removal.method, Method::DELETE);
+    }
+}
+
 #[tokio::test]
-async fn retries_failed_probe_until_candidate_becomes_healthy() {
+async fn retry_uses_hardened_isolated_probe_and_removes_each_probe() {
     let api = Arc::new(FakeDocker::default());
     let deployer = crate::DockerDeployer::new(
         api.clone(),
@@ -78,52 +145,89 @@ async fn retries_failed_probe_until_candidate_becomes_healthy() {
         "factory-one",
     )
     .unwrap();
-    let artifact = Artifact {
-        dir: std::path::PathBuf::new(),
-        image: OciImageDescriptor {
-            repository: "registry.local/org/app".into(),
-            digest: OciDigest::parse(format!("sha256:{}", "a".repeat(64))).unwrap(),
-            app_spec: AppSpec::default(),
-        },
-    };
     let project = Project::new("probe-test", "Probe Test", "file:///probe.git");
-
     let deployment = deployer
-        .stage(&artifact, &project, uuid::Uuid::new_v4())
+        .stage(&artifact(), &project, uuid::Uuid::new_v4())
         .await
         .unwrap();
-
     assert_eq!(deployment.target, "container-1");
     assert_eq!(api.wait_count.load(Ordering::SeqCst), 2);
+
     let requests = api.requests.lock().unwrap();
-    let probe_ids = requests
+    let (probe_name, probe) = probe_config(&requests);
+    let network = probe
+        .pointer("/HostConfig/NetworkMode")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(network.starts_with("workbench-factory-one-project-"));
+    let candidate = requests
         .iter()
-        .filter(|request| {
+        .find(|request| {
             request.method == Method::POST
                 && request.path == "/containers/create"
                 && request
                     .body
                     .as_ref()
-                    .is_some_and(|body| body.get("Cmd").is_some())
+                    .is_some_and(|body| body.get("Cmd").is_none())
         })
-        .map(|request| {
-            request
-                .query
-                .iter()
-                .find(|(key, _)| key == "name")
-                .unwrap()
-                .1
-                .clone()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(probe_ids.len(), 2);
-    let removed = requests
+        .unwrap();
+    assert_eq!(
+        candidate.body.as_ref().unwrap()["HostConfig"]["NetworkMode"],
+        network
+    );
+    assert_eq!(
+        probe.pointer("/NetworkingConfig/EndpointsConfig").unwrap()[network]["Aliases"][0],
+        probe_name
+    );
+    assert_eq!(
+        probe.pointer("/HostConfig/Memory").unwrap(),
+        64 * 1024 * 1024
+    );
+    assert_eq!(probe.pointer("/HostConfig/NanoCpus").unwrap(), 100_000_000);
+    assert_eq!(probe.pointer("/HostConfig/PidsLimit").unwrap(), 32);
+    assert_eq!(probe.pointer("/HostConfig/StorageOpt/size").unwrap(), "64m");
+    assert!(probe["HostConfig"]["Tmpfs"]["/tmp"]
+        .as_str()
+        .unwrap()
+        .contains("size=16m"));
+    assert_eq!(probe.pointer("/HostConfig/Privileged").unwrap(), false);
+    assert_eq!(probe.pointer("/HostConfig/CapDrop/0").unwrap(), "ALL");
+    assert_eq!(
+        probe.pointer("/HostConfig/SecurityOpt/0").unwrap(),
+        "no-new-privileges:true"
+    );
+    assert_eq!(probe.pointer("/HostConfig/ReadonlyRootfs").unwrap(), true);
+    assert_eq!(probe.pointer("/User").unwrap(), "65532:65532");
+    assert_eq!(probe.pointer("/HostConfig/Runtime").unwrap(), "runsc");
+    let pulls = requests
         .iter()
-        .filter(|request| request.method == Method::DELETE)
-        .map(|request| (request.path.clone(), request.query.clone()))
+        .filter(|request| request.method == Method::POST && request.path == "/images/create")
         .collect::<Vec<_>>();
-    assert_eq!(removed.len(), 2);
-    assert!(removed.iter().all(|(_, query)| query
-        .iter()
-        .any(|(key, value)| { key == "v" && value == "true" })));
+    assert_eq!(pulls.len(), 2);
+    assert!(!pulls[0].auth_disabled);
+    assert!(pulls[1].auth_disabled);
+    assert_removed_with_volumes(&requests, &["container-2", "container-3"]);
+}
+
+#[tokio::test]
+async fn health_timeout_removes_candidate_and_probe() {
+    let api = Arc::new(FakeDocker {
+        timeout_wait: true,
+        ..Default::default()
+    });
+    let deployer = crate::DockerDeployer::new(
+        api.clone(),
+        Duration::from_millis(30),
+        format!("probe@sha256:{}", "b".repeat(64)),
+        "factory-one",
+    )
+    .unwrap();
+    let project = Project::new("probe-test", "Probe Test", "file:///probe.git");
+    assert!(deployer
+        .stage(&artifact(), &project, uuid::Uuid::new_v4())
+        .await
+        .is_err());
+    let requests = api.requests.lock().unwrap();
+    assert_removed_with_volumes(&requests, &["container-1", "container-2"]);
 }
