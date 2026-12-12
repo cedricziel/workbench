@@ -128,6 +128,17 @@ impl Repository for LocalRepository {
         crate::worker_artifact::create_repository_source_snapshot(self, project, attempt).await
     }
 
+    async fn commit_generated_source(
+        &self,
+        project: &Project,
+        attempt: &workbench_core::Attempt,
+        archive: &[u8],
+        max_bytes: usize,
+    ) -> Result<()> {
+        crate::worker_artifact::commit_generated_source(self, project, attempt, archive, max_bytes)
+            .await
+    }
+
     async fn head(&self, dir: &Path) -> Result<String> {
         crate::git::head(&self.git, dir).await
     }
@@ -156,6 +167,16 @@ impl Repository for LocalRepository {
         commit_and_push(&self.git, dir, attempt, summary).await
     }
 
+    async fn replace_attempt_branch(
+        &self,
+        _project: &Project,
+        attempt: AttemptId,
+        dir: &Path,
+        summary: &str,
+    ) -> Result<()> {
+        crate::git::commit_and_force_push_attempt(&self.git, dir, attempt, summary).await
+    }
+
     async fn remove(&self, slug: &str) -> Result<()> {
         let path = self.repo_path(slug);
         if !path.exists() {
@@ -176,7 +197,7 @@ mod tests {
     use crate::local::{LocalDeployer, StaticBuilder};
     use crate::template::TemplateAgent;
     use std::path::Path;
-    use workbench_core::{Agent, Builder, Deployer, GenerationRequest};
+    use workbench_core::{Agent, Attempt, Builder, Deployer, GenerationRequest};
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let output = std::process::Command::new("git")
@@ -340,6 +361,74 @@ mod tests {
         let message = git(&bare, &["log", &branch, "--format=%s"]);
         assert!(message.contains(&attempt.to_string()), "{message}");
         assert!(message.contains("add a page"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn repeated_worker_source_replaces_only_its_attempt_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repository, _, _, _) = layout(dir.path());
+        let (project, bare) = project(&repository, "worker-source-retry").await;
+        let attempt = Attempt::new(&project, "worker source retry");
+        let source_one = tempfile::tempdir().unwrap();
+        std::fs::write(source_one.path().join("index.html"), "first").unwrap();
+        let archive_one = crate::worker_artifact::create_source_snapshot(
+            source_one.path(),
+            &serde_json::json!({"attempt_id": attempt.id}),
+        )
+        .unwrap();
+        repository
+            .commit_generated_source(&project, &attempt, &archive_one, 20_000)
+            .await
+            .unwrap();
+        let main_head = git(&bare, &["rev-parse", "main"]);
+
+        let source_two = tempfile::tempdir().unwrap();
+        std::fs::write(source_two.path().join("index.html"), "second").unwrap();
+        let archive_two = crate::worker_artifact::create_source_snapshot(
+            source_two.path(),
+            &serde_json::json!({"attempt_id": attempt.id}),
+        )
+        .unwrap();
+        repository
+            .commit_generated_source(&project, &attempt, &archive_two, 20_000)
+            .await
+            .unwrap();
+
+        assert_eq!(git(&bare, &["rev-parse", "main"]), main_head);
+        assert_eq!(
+            git(
+                &bare,
+                &[
+                    "show",
+                    &format!("{}:index.html", workbench_core::attempt_branch(attempt.id))
+                ]
+            ),
+            "second"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_source_commit_enforces_the_supplied_archive_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repository, _, _, _) = layout(dir.path());
+        let (project, _) = project(&repository, "worker-source-limit").await;
+        let attempt = Attempt::new(&project, "worker source limit");
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("index.html"), "source").unwrap();
+        let archive = crate::worker_artifact::create_source_snapshot(
+            source.path(),
+            &serde_json::json!({"attempt_id": attempt.id}),
+        )
+        .unwrap();
+
+        let error = repository
+            .commit_generated_source(&project, &attempt, &archive, 1024)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, Error::Repository(message) if message.contains("expanded size limit"))
+        );
     }
 
     #[tokio::test]

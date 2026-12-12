@@ -1827,14 +1827,22 @@ async fn worker_put_artifact(
         return Err(ApiError::Internal(error.to_string()));
     }
 
+    let storage_key = format!("artifacts/{attempt_id}/{digest}.tar.gz");
     if !state
         .factory
-        .put_artifact_metadata_for_lease(&claim, &kind, &digest, bytes.len() as i64)
+        .put_artifact_metadata_for_lease(&claim, &kind, &digest, bytes.len() as i64, &storage_key)
         .await?
     {
         return Err(ApiError::Conflict(
             "lease is foreign, expired, or stale".into(),
         ));
+    }
+    if kind == "source" {
+        state
+            .factory
+            .commit_worker_source(attempt_id, &bytes, MAX_WORKER_ARTIFACT_BYTES)
+            .await
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
     }
     Ok((
         StatusCode::ACCEPTED,

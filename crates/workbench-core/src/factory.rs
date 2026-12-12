@@ -1779,9 +1779,10 @@ impl Factory {
         kind: &str,
         digest: &str,
         byte_size: i64,
+        storage_key: &str,
     ) -> Result<bool> {
         self.store
-            .put_artifact_metadata_for_lease(claim, kind, digest, byte_size)
+            .put_artifact_metadata_for_lease(claim, kind, digest, byte_size, storage_key)
             .await
     }
 
@@ -2312,6 +2313,22 @@ impl Factory {
         let attempt = self.get_attempt(id).await?;
         let project = self.get_project(attempt.project_id).await?;
         self.repository.source_snapshot(&project, &attempt).await
+    }
+
+    /// Commits source produced by a worker through the control-plane
+    /// repository adapter. Worker services only upload archives and never
+    /// hold repository credentials.
+    pub async fn commit_worker_source(
+        &self,
+        id: AttemptId,
+        archive: &[u8],
+        max_bytes: usize,
+    ) -> Result<()> {
+        let attempt = self.get_attempt(id).await?;
+        let project = self.get_project(attempt.project_id).await?;
+        self.repository
+            .commit_generated_source(&project, &attempt, archive, max_bytes)
+            .await
     }
 
     pub async fn fail_worker_source_snapshot(

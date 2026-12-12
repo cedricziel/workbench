@@ -126,6 +126,94 @@ pub async fn create_repository_source_snapshot(
     result
 }
 
+/// Restores a validated worker source archive into a fresh repository checkout
+/// and publishes it through the repository adapter on the control plane.
+pub async fn commit_generated_source(
+    repository: &dyn Repository,
+    project: &Project,
+    attempt: &Attempt,
+    compressed: &[u8],
+    max_bytes: usize,
+) -> workbench_core::Result<()> {
+    let compressed = compressed.to_vec();
+    let expanded = tokio::task::spawn_blocking(move || {
+        validate_artifact_archive(&compressed, max_bytes, max_bytes)
+    })
+    .await
+    .map_err(|error| {
+        workbench_core::Error::Repository(format!("source validation task failed: {error}"))
+    })?
+    .map_err(|error| workbench_core::Error::Repository(error.to_string()))?;
+    let checkout = std::env::temp_dir().join(format!(
+        "workbench-worker-source-{}-{}",
+        attempt.id,
+        uuid::Uuid::new_v4()
+    ));
+    let result = async {
+        repository.checkout(project, &checkout).await?;
+        let extraction_checkout = checkout.clone();
+        tokio::task::spawn_blocking(move || extract_worker_source(&extraction_checkout, expanded))
+            .await
+            .map_err(|error| {
+                workbench_core::Error::Repository(format!("source extraction task failed: {error}"))
+            })??;
+        repository
+            .replace_attempt_branch(project, attempt.id, &checkout, "generated source")
+            .await
+    }
+    .await;
+    if let Err(error) = tokio::fs::remove_dir_all(&checkout).await {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(error = %error, "failed to remove worker source checkout");
+        }
+    }
+    result
+}
+
+fn extract_worker_source(checkout: &Path, expanded: Vec<u8>) -> workbench_core::Result<()> {
+    for entry in std::fs::read_dir(checkout)? {
+        let entry = entry?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let kind = std::fs::symlink_metadata(&path)?.file_type();
+        if kind.is_dir() {
+            std::fs::remove_dir_all(path)?;
+        } else {
+            std::fs::remove_file(path)?;
+        }
+    }
+
+    let mut archive = tar::Archive::new(Cursor::new(expanded));
+    for entry in archive
+        .entries()
+        .map_err(|error| workbench_core::Error::Repository(error.to_string()))?
+    {
+        let mut entry =
+            entry.map_err(|error| workbench_core::Error::Repository(error.to_string()))?;
+        let relative = entry
+            .path()
+            .map_err(|error| workbench_core::Error::Repository(error.to_string()))?
+            .into_owned();
+        if relative == Path::new("workbench-attempt.json") {
+            continue;
+        }
+        let destination = checkout.join(&relative);
+        if entry.header().entry_type().is_dir() {
+            std::fs::create_dir_all(&destination)?;
+        } else {
+            let parent = destination.parent().ok_or_else(|| {
+                workbench_core::Error::Repository("archive entry has no parent".into())
+            })?;
+            std::fs::create_dir_all(parent)?;
+            let mut file = std::fs::File::create(destination)?;
+            std::io::copy(&mut entry, &mut file)?;
+        }
+    }
+    Ok(())
+}
+
 /// Creates a gzip-compressed tar snapshot without repository metadata.
 pub fn create_source_snapshot<T: Serialize>(
     root: &Path,
