@@ -24,6 +24,7 @@ const PROBE_CPU_MILLIS: u32 = 100;
 const PROBE_MEMORY_MIB: u32 = 64;
 const PROBE_PROCESSES: i64 = 32;
 const PROBE_STORAGE_MIB: u32 = 64;
+const STOPPED_RETENTION_PER_PROJECT: usize = 3;
 
 /// Injectable Docker Engine API boundary. Tests can assert requests without a daemon.
 #[async_trait]
@@ -244,11 +245,7 @@ impl DockerDeployer {
     }
 
     async fn remove_container(&self, id: &str) -> Result<()> {
-        let path = format!("/containers/{}/stop", encode_path(id));
-        let _ = self
-            .api
-            .request(Method::POST, &path, &[("t", "2".into())], None, None)
-            .await;
+        self.stop_container(id).await.ok();
         let path = format!("/containers/{}", encode_path(id));
         self.api
             .request(
@@ -259,6 +256,71 @@ impl DockerDeployer {
                 None,
             )
             .await?;
+        Ok(())
+    }
+
+    async fn container_running(&self, id: &str) -> Result<bool> {
+        let path = format!("/containers/{}/json", encode_path(id));
+        let inspect = self
+            .api
+            .request(Method::GET, &path, &[], None, None)
+            .await?;
+        Ok(inspect.pointer("/State/Running") == Some(&Value::Bool(true)))
+    }
+
+    async fn stop_container(&self, id: &str) -> Result<()> {
+        if !self.container_running(id).await? {
+            return Ok(());
+        }
+        let path = format!("/containers/{}/stop", encode_path(id));
+        self.api
+            .request(Method::POST, &path, &[("t", "2".into())], None, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn start_container(&self, id: &str) -> Result<()> {
+        if self.container_running(id).await? {
+            return Ok(());
+        }
+        let path = format!("/containers/{}/start", encode_path(id));
+        self.api
+            .request(Method::POST, &path, &[], None, None)
+            .await?;
+        Ok(())
+    }
+
+    async fn retain_stopped_containers(&self, project_id: ProjectId) -> Result<()> {
+        let project_id = project_id.to_string();
+        let mut stopped = self
+            .list_managed_containers()
+            .await?
+            .into_iter()
+            .filter(|container| {
+                container
+                    .pointer(&format!("/Labels/{PROJECT_LABEL}"))
+                    .and_then(Value::as_str)
+                    == Some(project_id.as_str())
+                    && container.pointer("/State").and_then(Value::as_str) != Some("running")
+            })
+            .collect::<Vec<_>>();
+        stopped.sort_by_key(|container| {
+            std::cmp::Reverse(
+                container
+                    .get("Created")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            )
+        });
+        for container in stopped.into_iter().skip(STOPPED_RETENTION_PER_PROJECT) {
+            let Some(id) = container.get("Id").and_then(Value::as_str) else {
+                tracing::warn!(project = %project_id, "Docker container list omitted id during retention");
+                continue;
+            };
+            if let Err(error) = self.remove_container(id).await {
+                tracing::warn!(project = %project_id, container = %id, error = %error, "failed to remove expired stopped deployment");
+            }
+        }
         Ok(())
     }
 
@@ -553,6 +615,7 @@ impl Deployer for DockerDeployer {
                 image_digest: artifact.image.digest.clone(),
                 health_check: artifact.image.app_spec.health_check.clone(),
                 resources: (&artifact.image.app_spec.resources.limits).into(),
+                activated_at: None,
             }),
         })
     }
@@ -571,20 +634,20 @@ impl Deployer for DockerDeployer {
                 "Docker candidate labels do not match deployment".into(),
             ));
         }
-        let path = format!("/containers/{}/json", encode_path(&candidate.container_id));
-        let inspect = self
-            .api
-            .request(Method::GET, &path, &[], None, None)
-            .await?;
-        if inspect.pointer("/State/Running") != Some(&Value::Bool(true)) {
+        if !self.container_running(&candidate.container_id).await? {
             return Err(Error::Deploy(
                 "Docker candidate container is not running".into(),
             ));
+        }
+        let previous = self.active.lock().await.get(&project.id).cloned();
+        if let Some(previous) = previous.filter(|previous| previous != &candidate.container_id) {
+            self.stop_container(&previous).await?;
         }
         self.active
             .lock()
             .await
             .insert(project.id, candidate.container_id.clone());
+        self.retain_stopped_containers(project.id).await?;
         Ok(())
     }
 
@@ -601,18 +664,27 @@ impl Deployer for DockerDeployer {
             .map(|candidate| candidate.container_id.as_str())
             .unwrap_or(&rollback.failed_candidate.target);
         let remove_result = self.remove_container(id).await;
-        match rollback.previous.as_ref() {
+        let restore_result = match rollback.previous.as_ref() {
             Some(previous) => {
+                let previous_id = previous
+                    .deployment
+                    .candidate
+                    .as_ref()
+                    .map(|candidate| candidate.container_id.as_str())
+                    .unwrap_or(&previous.deployment.target);
+                self.start_container(previous_id).await?;
                 self.active
                     .lock()
                     .await
-                    .insert(project.id, previous.deployment.target.clone());
+                    .insert(project.id, previous_id.to_owned());
+                Ok(())
             }
             None => {
                 self.active.lock().await.remove(&project.id);
+                Ok(())
             }
-        }
-        remove_result
+        };
+        remove_result.and(restore_result)
     }
 
     async fn reconcile(&self, desired: &[DesiredDeployment]) -> Result<()> {
@@ -633,6 +705,7 @@ impl Deployer for DockerDeployer {
                     .map(|candidate| (deployment.project_id, candidate.container_id.clone()))
             })
             .collect::<BTreeMap<_, _>>();
+        let active_ids = active.values().cloned().collect::<BTreeSet<_>>();
         *self.active.lock().await = active;
         for container in self.list_managed_containers().await? {
             let id = container
@@ -640,8 +713,29 @@ impl Deployer for DockerDeployer {
                 .and_then(Value::as_str)
                 .ok_or_else(|| Error::Deploy("Docker container list omitted id".into()))?;
             if !keep.contains(id) {
-                self.remove_container(id).await?;
+                if let Err(error) = self.remove_container(id).await {
+                    tracing::warn!(container = %id, error = %error, "failed to remove stale deployment during reconciliation");
+                }
+            } else if !active_ids.contains(id) {
+                let pending_gate_candidate = desired.iter().any(|deployment| {
+                    deployment
+                        .deployment
+                        .candidate
+                        .as_ref()
+                        .is_some_and(|candidate| {
+                            candidate.container_id == id && candidate.activated_at.is_none()
+                        })
+                });
+                if !pending_gate_candidate {
+                    if let Err(error) = self.stop_container(id).await {
+                        tracing::warn!(container = %id, error = %error, "failed to stop inactive deployment during reconciliation");
+                    }
+                }
             }
+        }
+        for deployment in desired {
+            self.retain_stopped_containers(deployment.project_id)
+                .await?;
         }
         Ok(())
     }
@@ -1011,6 +1105,7 @@ mod tests {
                     .resources
                     .limits)
                     .into(),
+                activated_at: None,
             }),
         };
         let error = deployer
