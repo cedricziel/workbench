@@ -82,6 +82,23 @@ The Docker and `runsc` integration test is opt-in and ignored by default. Set
 image, network name, and allowed destination list, then run it with
 `cargo test -p workbench-adapters --test docker_sandbox -- --ignored`.
 
+Generated app containers use the Docker Engine API with `runsc`, a read-only
+root, no bind mounts, dropped capabilities, no-new-privileges, and per-project
+internal networks. Each staged image must be addressed by `repository@sha256`.
+Apply host firewall rules that deny the factory control-plane and worker
+subnets from every app network; Docker's internal network also blocks general
+egress.
+The runtime adapter's real-host test needs a disposable Docker host with runsc
+and a digest-pinned test image that serves `/health` on port 8080 and includes
+`sh` and `wget` for the network-denial probe. Set
+`WORKBENCH_RUNTIME_INTEGRATION_TESTS=1`,
+`WORKBENCH_RUNTIME_TEST_DOCKER_API_URL`, and
+`WORKBENCH_RUNTIME_TEST_IMAGE`; set `WORKBENCH_RUNTIME_TEST_REGISTRY_AUTH`
+when the registry requires Docker's encoded registry-auth value. Run
+`cargo test -p workbench-adapters --test docker_deployer_integration -- --ignored`.
+Without the opt-in flag or endpoint and image settings, the test prints a
+specific skip reason and returns without contacting Docker.
+
 ## Requirements
 
 - TrueNAS SCALE with the MCP control plane, reachable at
