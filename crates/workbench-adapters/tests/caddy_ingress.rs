@@ -215,13 +215,13 @@ async fn production_and_preview_routes_must_use_the_configured_base_domain() {
     let (url, _state) = server().await;
     let ingress = ingress(url);
     let production = route(
-        "shop.acme.apps.example.net",
+        "shop--acme.example.net",
         1,
         IngressRouteKind::Production,
         "http://10.1.0.2:8080",
     );
     let preview = route(
-        "attempt.shop.acme.example.net",
+        "attempt--shop--acme.example.net",
         1,
         IngressRouteKind::Preview,
         "http://10.1.0.2:8080",
@@ -336,7 +336,7 @@ async fn admin_fake_rejects_put_for_missing_ids_and_duplicate_route_ids() {
 
     let route = json!({"@id":"same-id","match":[],"handle":[]});
     assert!(client
-        .post(format!("{url}/{ROUTES_PATH}"))
+        .put(format!("{url}/{ROUTES_PATH}/0"))
         .json(&route)
         .send()
         .await
@@ -344,7 +344,7 @@ async fn admin_fake_rejects_put_for_missing_ids_and_duplicate_route_ids() {
         .status()
         .is_success());
     let duplicate = client
-        .post(format!("{url}/{ROUTES_PATH}"))
+        .put(format!("{url}/{ROUTES_PATH}/0"))
         .json(&route)
         .send()
         .await
@@ -368,19 +368,46 @@ async fn real_caddy_admin_integration_is_opt_in() {
         .unwrap_or_else(|_| "127.0.0.1:443".into())
         .parse::<SocketAddr>()
         .expect("WORKBENCH_APPS_PROXY_ADDRESS must be a socket address");
+    let backend_host = std::env::var("WORKBENCH_TEST_CADDY_BACKEND_HOST")
+        .expect("WORKBENCH_TEST_CADDY_BACKEND_HOST must be reachable from Caddy");
     let ingress =
         CaddyIngress::new(admin_url, routes_path, base_domain.clone(), proxy_address).unwrap();
+    let backend = Router::new().route(
+        "/",
+        axum::routing::get(|| async { "workbench-caddy-route-ok" }),
+    );
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let backend_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, backend).await.unwrap();
+    });
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let hostname = Hostname::parse(format!("caddytest-{}.{}", &suffix[..8], base_domain)).unwrap();
+    let hostname = Hostname::parse(format!("caddytest-{}.{}", &suffix[..12], base_domain)).unwrap();
     let route = IngressRoute {
         project_id: uuid::Uuid::new_v4(),
         hostname,
         kind: IngressRouteKind::Production,
         attempt_id: None,
-        target: "http://127.0.0.1:80".into(),
+        target: format!("http://{backend_host}:{backend_port}"),
     };
     ingress.switch(&route).await.unwrap();
     ingress.switch(&route).await.unwrap();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .resolve(route.hostname.as_str(), proxy_address)
+        .build()
+        .unwrap();
+    let response = match client
+        .get(format!("https://{}/", route.hostname))
+        .send()
+        .await
+    {
+        Ok(response) => Ok((response.status(), response.text().await)),
+        Err(error) => Err(error),
+    };
     ingress.remove(&route).await.unwrap();
     ingress.remove(&route).await.unwrap();
+    let (status, body) = response.expect("Caddy should route the request to the test backend");
+    assert!(status.is_success());
+    assert_eq!(body.unwrap(), "workbench-caddy-route-ok");
 }
