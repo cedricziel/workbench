@@ -630,6 +630,19 @@ pub trait Repository: Send + Sync {
             "source snapshots are not supported by this repository adapter".into(),
         ))
     }
+    /// Commits generated source received from a worker to `attempt/<id>`.
+    /// The control plane calls this method after validating and storing the
+    /// uploaded archive; worker processes never receive repository credentials.
+    async fn commit_generated_source(
+        &self,
+        _project: &Project,
+        _attempt: &Attempt,
+        _archive: &[u8],
+    ) -> Result<()> {
+        Err(crate::Error::Repository(
+            "generated source commits are not supported by this repository adapter".into(),
+        ))
+    }
     /// Current commit of a checkout.
     async fn head(&self, dir: &Path) -> Result<String>;
     /// Working-tree status and unified diff against the checkout's base.
@@ -1256,6 +1269,7 @@ pub trait Store: Send + Sync {
         _kind: &str,
         _digest: &str,
         _byte_size: i64,
+        _storage_key: &str,
     ) -> Result<bool> {
         Err(crate::Error::Store(
             "worker artifact storage unavailable".into(),

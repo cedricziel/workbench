@@ -193,6 +193,28 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
         .await
         .unwrap();
     assert_eq!(put.status(), StatusCode::ACCEPTED);
+    let project = server
+        .factory
+        .get_project(attempt.project_id)
+        .await
+        .unwrap();
+    let repo = project
+        .repository_url
+        .strip_prefix("file://")
+        .expect("local repository URL")
+        .to_string();
+    let branch = format!("refs/heads/attempt/{}", attempt.id);
+    let committed_source = std::process::Command::new("git")
+        .args(["--git-dir"])
+        .arg(&repo)
+        .args(["show", &format!("{branch}:index.html")])
+        .output()
+        .unwrap();
+    assert!(committed_source.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&committed_source.stdout),
+        "worker output"
+    );
     let get = request(
         &router,
         Method::GET,

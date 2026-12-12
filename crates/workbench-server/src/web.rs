@@ -1803,9 +1803,10 @@ async fn worker_put_artifact(
     };
     let _ = tokio::fs::remove_file(&temporary_path).await;
 
+    let storage_key = format!("artifacts/{attempt_id}/{digest}.tar.gz");
     if !state
         .factory
-        .put_artifact_metadata_for_lease(&claim, &kind, &digest, bytes.len() as i64)
+        .put_artifact_metadata_for_lease(&claim, &kind, &digest, bytes.len() as i64, &storage_key)
         .await?
     {
         if created_file {
@@ -1814,6 +1815,13 @@ async fn worker_put_artifact(
         return Err(ApiError::Conflict(
             "lease is foreign, expired, or stale".into(),
         ));
+    }
+    if kind == "source" {
+        state
+            .factory
+            .commit_worker_source(attempt_id, &bytes)
+            .await
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
     }
     Ok((
         StatusCode::ACCEPTED,

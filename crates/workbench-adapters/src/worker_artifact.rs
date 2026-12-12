@@ -108,6 +108,76 @@ pub async fn create_repository_source_snapshot(
     result
 }
 
+/// Restores a validated worker source archive into a fresh repository checkout
+/// and publishes it through the repository adapter on the control plane.
+pub async fn commit_generated_source(
+    repository: &dyn Repository,
+    project: &Project,
+    attempt: &Attempt,
+    compressed: &[u8],
+) -> workbench_core::Result<()> {
+    let expanded = validate_artifact_archive(compressed, compressed.len(), 512 * 1024 * 1024)
+        .map_err(|error| workbench_core::Error::Repository(error.to_string()))?;
+    let checkout = std::env::temp_dir().join(format!(
+        "workbench-worker-source-{}-{}",
+        attempt.id,
+        uuid::Uuid::new_v4()
+    ));
+    let result = async {
+        repository.checkout(project, &checkout).await?;
+        for entry in std::fs::read_dir(&checkout)? {
+            let entry = entry?;
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            let path = entry.path();
+            let kind = std::fs::symlink_metadata(&path)?.file_type();
+            if kind.is_dir() {
+                std::fs::remove_dir_all(path)?;
+            } else {
+                std::fs::remove_file(path)?;
+            }
+        }
+
+        let mut archive = tar::Archive::new(Cursor::new(expanded));
+        for entry in archive
+            .entries()
+            .map_err(|error| workbench_core::Error::Repository(error.to_string()))?
+        {
+            let mut entry =
+                entry.map_err(|error| workbench_core::Error::Repository(error.to_string()))?;
+            let relative = entry
+                .path()
+                .map_err(|error| workbench_core::Error::Repository(error.to_string()))?
+                .into_owned();
+            if relative == Path::new("workbench-attempt.json") {
+                continue;
+            }
+            let destination = checkout.join(&relative);
+            if entry.header().entry_type().is_dir() {
+                std::fs::create_dir_all(&destination)?;
+            } else {
+                let parent = destination.parent().ok_or_else(|| {
+                    workbench_core::Error::Repository("archive entry has no parent".into())
+                })?;
+                std::fs::create_dir_all(parent)?;
+                let mut file = std::fs::File::create(destination)?;
+                std::io::copy(&mut entry, &mut file)?;
+            }
+        }
+        repository
+            .commit_and_push(project, attempt.id, &checkout, "generated source")
+            .await
+    }
+    .await;
+    if let Err(error) = tokio::fs::remove_dir_all(&checkout).await {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(error = %error, "failed to remove worker source checkout");
+        }
+    }
+    result
+}
+
 /// Creates a gzip-compressed tar snapshot without repository metadata.
 pub fn create_source_snapshot<T: Serialize>(
     root: &Path,

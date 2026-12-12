@@ -3115,6 +3115,7 @@ impl Store for PostgresStore {
         kind: &str,
         digest: &str,
         byte_size: i64,
+        storage_key: &str,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let valid = sqlx::query_scalar::<_, bool>(
@@ -3144,7 +3145,7 @@ impl Store for PostgresStore {
         .bind(kind)
         .bind(digest)
         .bind(byte_size)
-        .bind(format!("metadata-only:{digest}"))
+        .bind(storage_key)
         .bind(crate::domain::now())
         .execute(&mut *tx)
         .await
@@ -7091,6 +7092,7 @@ mod tests {
                 "source",
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                 2048,
+                "artifacts/test/source.tar.gz",
             )
             .await
             .unwrap());
@@ -7102,6 +7104,15 @@ mod tests {
         assert_eq!(metadata.attempt_id, attempt.id);
         assert_eq!(metadata.kind, "source");
         assert_eq!(metadata.byte_size, 2048);
+        let storage_key: String = sqlx::query_scalar(
+            "SELECT storage_key FROM attempt_artifacts WHERE attempt_id=$1 AND kind='source' AND digest=$2",
+        )
+        .bind(attempt.id)
+        .bind(&metadata.digest)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(storage_key, "artifacts/test/source.tar.gz");
 
         sqlx::query("UPDATE attempt_artifacts SET created_at=now()-interval '1 hour' WHERE attempt_id=$1 AND kind='source' AND digest=$2")
             .bind(attempt.id)
@@ -7110,7 +7121,13 @@ mod tests {
             .await
             .unwrap();
         assert!(store
-            .put_artifact_metadata_for_lease(&claim, "source", &metadata.digest, 2048)
+            .put_artifact_metadata_for_lease(
+                &claim,
+                "source",
+                &metadata.digest,
+                2048,
+                "artifacts/test/source.tar.gz",
+            )
             .await
             .unwrap());
         let refreshed = store
@@ -7132,6 +7149,7 @@ mod tests {
                 "build",
                 "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
                 512,
+                "artifacts/test/build.tar.gz",
             )
             .await
             .unwrap());

@@ -249,6 +249,15 @@ impl Repository for ForgejoRepository {
         crate::worker_artifact::create_repository_source_snapshot(self, project, attempt).await
     }
 
+    async fn commit_generated_source(
+        &self,
+        project: &Project,
+        attempt: &workbench_core::Attempt,
+        archive: &[u8],
+    ) -> Result<()> {
+        crate::worker_artifact::commit_generated_source(self, project, attempt, archive).await
+    }
+
     async fn head(&self, dir: &std::path::Path) -> Result<String> {
         crate::git::head(&self.git, dir).await
     }
