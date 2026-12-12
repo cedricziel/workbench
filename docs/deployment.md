@@ -84,21 +84,31 @@ image, network name, and allowed destination list, then run it with
 `cargo test -p workbench-adapters --test docker_sandbox -- --ignored`.
 
 Generated app containers use the Docker Engine API with `runsc`, a read-only
-root, no bind mounts, dropped capabilities, no-new-privileges, and per-project
-internal networks. Each staged image must be addressed by `repository@sha256`.
+root, no bind mounts or published host ports, dropped capabilities,
+no-new-privileges, and per-instance project internal networks. Each staged
+image must be addressed by `repository@sha256`. Health checks run in a
+short-lived container using the operator-configured probe image pinned by
+digest. The probe runs on the candidate's internal network, makes one HTTP GET
+without redirects or proxies, or one TCP connection, then exits.
 Apply host firewall rules that deny the factory control-plane and worker
 subnets from every app network; Docker's internal network also blocks general
 egress.
+
 The runtime adapter's real-host test needs a disposable Docker host with runsc
 and a digest-pinned test image that serves `/health` on port 8080 and includes
-`sh` and `wget` for the network-denial probe. Set
+`sh` and `nc` for the network-denial probes. It also needs a digest-pinned
+health probe image. Set
 `WORKBENCH_RUNTIME_INTEGRATION_TESTS=1`,
-`WORKBENCH_RUNTIME_TEST_DOCKER_API_URL`, and
-`WORKBENCH_RUNTIME_TEST_IMAGE`; set `WORKBENCH_RUNTIME_TEST_REGISTRY_AUTH`
+`WORKBENCH_RUNTIME_TEST_DOCKER_API_URL`, `WORKBENCH_RUNTIME_TEST_IMAGE`, and
+`WORKBENCH_RUNTIME_TEST_PROBE_IMAGE`; set `WORKBENCH_RUNTIME_TEST_REGISTRY_AUTH`
 when the registry requires Docker's encoded registry-auth value. Run
 `cargo test -p workbench-adapters --test docker_deployer_integration -- --ignored`.
 Without the opt-in flag or endpoint and image settings, the test prints a
-specific skip reason and returns without contacting Docker.
+specific skip reason and returns without contacting Docker. Optional
+`WORKBENCH_RUNTIME_TEST_CONTROL_PLANE_ADDRESS` and
+`WORKBENCH_RUNTIME_TEST_METADATA_ADDRESS` values add TCP denial probes for
+those host addresses; the test always probes the bridge gateway, Docker API
+port, and a candidate on another project's network.
 
 ## Requirements
 
