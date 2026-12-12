@@ -50,24 +50,35 @@ curated log message. `stage` may remain unchanged to append a log, advance from
 The control plane timestamps accepted logs. Foreign, expired, stale, and
 illegal-transition reports return `409` without changing the attempt.
 
-## Artifact metadata
+## Artifact archives
 
-Artifact routes use `source` or `build` as `{kind}`. For now `PUT
-/api/workers/v1/leases/{lease_id}/artifacts/{kind}` accepts metadata only:
-`attempt_id`, `fencing_value`, a 64-character hexadecimal SHA-256 `digest`, and
-non-negative `byte_size`. It returns `202` with an acknowledgement. `GET` on
-the same route returns the latest metadata for that lease and requires
-`attempt_id` and `fencing_value` query parameters. Archive uploads are added in
-task group 5.2.
+Artifact uploads use `source` or `build` as `{kind}`. Send gzip tar bytes as
+the request body with `Content-Type: application/gzip` and these required
+headers:
 
-```json
-{
-  "attempt_id": "2f0cf0ad-ec83-4d54-8a46-0440a06f5521",
-  "fencing_value": 4,
-  "digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-  "byte_size": 2048
-}
+- `X-Workbench-Attempt-Id`
+- `X-Workbench-Fencing-Value`
+- `X-Workbench-SHA256` (hex SHA-256 of the compressed request body)
+
+The control plane checks the digest and limits both compressed and expanded
+archives to 512 MiB. It rejects absolute paths, `..`, `.git`, symbolic links,
+hard links, and special entries before storing the archive. Invalid archives
+return `400`; stale leases return `409`.
+
+```sh
+curl -X PUT \
+  -H 'Authorization: Bearer <worker-token>' \
+  -H 'Content-Type: application/gzip' \
+  -H 'X-Workbench-Attempt-Id: 2f0cf0ad-ec83-4d54-8a46-0440a06f5521' \
+  -H 'X-Workbench-Fencing-Value: 4' \
+  -H 'X-Workbench-SHA256: <sha256-of-compressed-archive>' \
+  --data-binary @artifact.tar.gz \
+  https://workbench.example/api/workers/v1/leases/<lease-id>/artifacts/source
 ```
+
+`GET` on the same route returns artifact metadata for the active lease and
+requires `attempt_id` and `fencing_value` query parameters. Accepted archive
+files are stored under the artifact directory by attempt and digest.
 
 ## Release and errors
 
@@ -78,5 +89,4 @@ operations return `409`; malformed payloads return `400`; missing artifact
 metadata returns `404`.
 
 Request and response component schemas are published in `/openapi.json` under
-`WorkerLeaseRef`, `WorkerReport`, `ArtifactMetadataInput`, and
-`AttemptArtifactMetadata`.
+`WorkerLeaseRef`, `WorkerReport`, and `AttemptArtifactMetadata`.

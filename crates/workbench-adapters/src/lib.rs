@@ -41,5 +41,5 @@ pub use spec_writer::{ModelSpecWriter, TemplateSpecWriter};
 pub use template::TemplateAgent;
 pub use webhook::{ForgejoWebhook, GithubWebhook};
 pub use worker::{WorkerApiClient, WorkerApiError, WorkerLoop, WorkerLoopConfig, WorkerProcessor};
-pub use worker_artifact::{create_source_snapshot, WorkerArtifactError};
+pub use worker_artifact::{create_source_snapshot, validate_artifact_archive, WorkerArtifactError};
 pub use workspace::GitWorkspace;
