@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use workbench_core::util::{copy_dir, copy_dir_excluding};
 use workbench_core::{
     AppSpec, Artifact, AttemptId, Builder, Deployer, Deployment, Error, GeneratedProject, Project,
@@ -38,14 +38,12 @@ impl Builder for StaticBuilder {
     }
 
     async fn build(&self, project: &GeneratedProject, app_spec: &AppSpec) -> Result<Artifact> {
-        let entry = safe_join(&project.dir, &project.manifest.entry).ok_or_else(|| {
-            Error::Build(format!("invalid entry path: {}", project.manifest.entry))
-        })?;
-        if !entry.is_file() {
-            return Err(Error::Build(format!(
-                "entry {} not found in generated project",
-                project.manifest.entry
-            )));
+        if app_spec.kind == workbench_core::RuntimeKind::Static
+            && !project.dir.join("index.html").is_file()
+        {
+            return Err(Error::Build(
+                "static app is missing required index.html".into(),
+            ));
         }
 
         let build_dir = self.artifact_dir(project);
@@ -235,38 +233,13 @@ impl Deployer for LocalDeployer {
     }
 }
 
-fn safe_join(base: &Path, relative: &str) -> Option<PathBuf> {
-    let relative = Path::new(relative);
-    if relative.is_absolute() {
-        return None;
-    }
-    if relative
-        .components()
-        .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return None;
-    }
-    Some(base.join(relative))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workbench_core::{AppKind, Manifest};
-
-    fn manifest() -> Manifest {
-        Manifest {
-            name: "demo".into(),
-            kind: AppKind::Static,
-            entry: "index.html".into(),
-            description: None,
-        }
-    }
 
     fn generated(dir: &Path) -> GeneratedProject {
         GeneratedProject {
             dir: dir.to_path_buf(),
-            manifest: manifest(),
             result: workbench_core::AgentResult::empty(),
         }
     }
@@ -292,15 +265,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_rejects_traversal_entries() {
+    async fn static_build_requires_index_html() {
         let dir = tempfile::tempdir().unwrap();
-        let mut project = generated(&dir.path().join("attempt"));
+        let project = generated(&dir.path().join("attempt"));
         tokio::fs::create_dir_all(&project.dir).await.unwrap();
-        project.manifest.entry = "../secret".into();
-        tokio::fs::write(project.dir.join("index.html"), "hi")
-            .await
-            .unwrap();
-
         let err = StaticBuilder::new(dir.path().join("builds"))
             .build(&project, &workbench_core::AppSpec::default())
             .await
@@ -482,7 +450,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_fails_loudly_when_the_entry_is_missing() {
+    async fn build_fails_loudly_when_static_index_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let attempt_dir = dir.path().join("attempt");
         tokio::fs::create_dir_all(&attempt_dir).await.unwrap();
@@ -499,7 +467,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, Error::Build(message) if message.contains("index.html not found")),
+            matches!(&err, Error::Build(message) if message.contains("missing required index.html")),
             "unexpected error: {err}"
         );
         assert!(!builds.join("attempt").exists());

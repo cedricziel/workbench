@@ -877,6 +877,18 @@ required = true
         assert_error_result(AppSpec::read_from(root.path()), "regular file");
     }
 
+    #[test]
+    fn app_json_only_project_has_no_runtime_contract() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("index.html"), "<h1>legacy</h1>").unwrap();
+        std::fs::write(
+            root.path().join("app.json"),
+            r#"{"name":"legacy","kind":"static","entry":"index.html"}"#,
+        )
+        .unwrap();
+        assert_error_result(AppSpec::read_from(root.path()), "workbench.app.toml");
+    }
+
     fn assert_error(source: &str, message: &str) {
         assert_error_result(AppSpec::parse(source), message);
     }
