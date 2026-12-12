@@ -37,22 +37,23 @@ async fn admin(
     if path == ROUTES_PATH {
         return match method.as_str() {
             "GET" => (StatusCode::OK, Json(Value::Array(state.routes.clone()))),
-            "POST" => {
-                let id = body.get("@id").and_then(Value::as_str).unwrap_or_default();
-                if state.routes.iter().any(|route| route["@id"] == id) {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({"error":"duplicate ID"})),
-                    );
-                }
-                state.routes.push(body);
-                (StatusCode::OK, Json(json!({"ok":true})))
-            }
             _ => (
                 StatusCode::METHOD_NOT_ALLOWED,
                 Json(json!({"error":"method"})),
             ),
         };
+    }
+
+    if path == format!("{ROUTES_PATH}/0") && method == axum::http::Method::PUT {
+        let id = body.get("@id").and_then(Value::as_str).unwrap_or_default();
+        if state.routes.iter().any(|route| route["@id"] == id) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"duplicate ID"})),
+            );
+        }
+        state.routes.insert(0, body);
+        return (StatusCode::OK, Json(json!({"ok":true})));
     }
 
     if let Some(id) = path.strip_prefix("id/") {
@@ -152,7 +153,7 @@ async fn creates_replaces_and_removes_routes_idempotently() {
         state.calls[1].0,
         "PATCH id/workbench-shop--acme.apps.example.net"
     );
-    assert_eq!(state.calls[2].0, format!("POST {ROUTES_PATH}"));
+    assert_eq!(state.calls[2].0, format!("PUT {ROUTES_PATH}/0"));
     assert_eq!(
         state.calls[3].0,
         "PATCH id/workbench-shop--acme.apps.example.net"
@@ -169,5 +170,5 @@ async fn creates_replaces_and_removes_routes_idempotently() {
         state.calls[5].0,
         "DELETE id/workbench-shop--acme.apps.example.net"
     );
-    assert!(!state.calls.iter().any(|(call, _)| call.starts_with("PUT ")));
+    assert!(state.calls.iter().any(|(call, _)| call.starts_with("PUT ")));
 }
