@@ -28,6 +28,8 @@ See [proposal.md](proposal.md) for the goal and the spec deltas for behavior.
 
 Add named `postgres` and `object-storage` entries under `services`, plus named secret references under `secrets`. Keep each declaration small: a service name and kind, or a secret name and explicit `org` or `project` scope. Names are unique within each list and map to stable environment variable names such as `WORKBENCH_SERVICE_DATABASE_DATABASE_URL` and `WORKBENCH_SERVICE_UPLOADS_BUCKET`. Reject unknown kinds, invalid names, duplicates, and unsupported fields before any provider call.
 
+Bound app declarations to 8 services and 32 secret references. Service names are at most 32 bytes and may use lowercase letters, digits, and one separator style (`-` or `_`), without doubled or trailing separators. The combined count of user environment variables, generated service bindings, and secret bindings is at most 64.
+
 One app may declare several named services. The first adapter supports Postgres and S3-compatible object storage only. The existing app spec owns the contract; do not infer dependencies from source code or add a second manifest.
 
 **Rejected:** Allow arbitrary key/value environment data in the app spec. Generated code could then supply credentials or runtime policy. Infer services from libraries or imports. Static analysis cannot prove which resources an app needs.

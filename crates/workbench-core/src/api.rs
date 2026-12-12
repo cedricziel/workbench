@@ -295,6 +295,12 @@ pub const OPERATIONS: &[Operation] = &[
     http_operation("create_worker", "Create a worker.", "POST", "/api/operators/workers", Some("CreateWorker"), "WorkerIdentity", &[201]),
     http_operation("issue_worker_token", "Issue a worker token.", "POST", "/api/operators/workers/{worker_id}/tokens", None, "CreatedWorkerToken", &[201]),
     http_operation("revoke_worker_token", "Revoke a worker token.", "DELETE", "/api/operators/workers/{worker_id}/tokens/{token_id}", None, "Deleted", &[200]),
+    http_operation("worker_lease", "Lease the next eligible attempt for this worker.", "POST", "/api/workers/v1/leases", None, "WorkerLeaseResponse", &[200]),
+    http_operation("worker_heartbeat", "Extend an active worker lease.", "POST", "/api/workers/v1/leases/{lease_id}/heartbeat", Some("WorkerLeaseRef"), "WorkerHeartbeatResponse", &[200]),
+    http_operation("worker_report", "Report a validated attempt stage and log entry.", "POST", "/api/workers/v1/leases/{lease_id}/reports", Some("WorkerReport"), "WorkerReportResponse", &[200]),
+    http_operation("worker_get_artifact", "Read artifact metadata for the active lease.", "GET", "/api/workers/v1/leases/{lease_id}/artifacts/{kind}", None, "AttemptArtifactMetadata", &[200]),
+    http_operation("worker_put_artifact", "Record artifact metadata for the active lease.", "PUT", "/api/workers/v1/leases/{lease_id}/artifacts/{kind}", Some("ArtifactMetadataInput"), "ArtifactMetadataAccepted", &[202]),
+    http_operation("worker_release", "Release an active worker lease.", "DELETE", "/api/workers/v1/leases/{lease_id}", Some("WorkerLeaseRef"), "WorkerReleased", &[200]),
     Operation {
         id: "create_project",
         summary: "Create a project under an organization.",
@@ -1381,7 +1387,9 @@ fn paths(path: &str) -> Vec<String> {
 }
 
 fn tag(path: &str) -> &'static str {
-    if path.starts_with("/api/attempts") {
+    if path.starts_with("/api/workers/v1") {
+        "workers"
+    } else if path.starts_with("/api/attempts") {
         "attempts"
     } else if path.starts_with("/api/deliveries") {
         "deliveries"
@@ -1411,7 +1419,7 @@ fn response_schema(name: &str) -> Value {
 
 fn operation_object(operation: &Operation) -> Value {
     let path = operation.path.expect("HTTP operations have a path");
-    let parameters: Vec<Value> = paths(path)
+    let mut parameters: Vec<Value> = paths(path)
         .into_iter()
         .map(|name| {
             json!({
@@ -1422,6 +1430,12 @@ fn operation_object(operation: &Operation) -> Value {
             })
         })
         .collect();
+    if operation.id == "worker_get_artifact" {
+        parameters.extend([
+            json!({"name":"attempt_id","in":"query","required":true,"schema":{"type":"string","format":"uuid"}}),
+            json!({"name":"fencing_value","in":"query","required":true,"schema":{"type":"integer","minimum":1}}),
+        ]);
+    }
 
     let mut responses = Map::new();
     for status in operation.success_statuses {
@@ -2669,6 +2683,16 @@ fn component_schemas() -> Value {
         json!({"type":"array","items":{"$ref":"#/components/schemas/WorkerRecord"}});
     schemas["CreateWorker"] = json!({"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}},"additionalProperties":false});
     schemas["CreatedWorkerToken"] = json!({"type":"object","required":["token","value"],"properties":{"token":{"$ref":"#/components/schemas/WorkerToken"},"value":{"type":"string"}},"additionalProperties":false});
+    schemas["WorkerLeaseRef"] = json!({"type":"object","required":["attempt_id","fencing_value"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"fencing_value":{"type":"integer","minimum":1}},"additionalProperties":false});
+    schemas["WorkerLeaseResponse"] = json!({"type":"object","required":["lease","attempt"],"properties":{"lease":{"oneOf":[{"$ref":"#/components/schemas/AttemptLease"},{"type":"null"}]},"attempt":{"oneOf":[{"$ref":"#/components/schemas/Attempt"},{"type":"null"}]}},"additionalProperties":false});
+    schemas["AttemptLease"] = json!({"type":"object","required":["id","attempt_id","worker_id","fencing_value","expires_at","released_at"],"properties":{"id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"worker_id":{"type":"string","format":"uuid"},"fencing_value":{"type":"integer","minimum":1},"expires_at":{"type":"string","format":"date-time"},"released_at":{"type":["string","null"],"format":"date-time"}},"additionalProperties":false});
+    schemas["WorkerHeartbeatResponse"] = json!({"type":"object","required":["lease"],"properties":{"lease":{"$ref":"#/components/schemas/AttemptLease"}},"additionalProperties":false});
+    schemas["WorkerReport"] = json!({"type":"object","required":["attempt_id","fencing_value","stage","message"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"fencing_value":{"type":"integer","minimum":1},"stage":{"type":"string","enum":["specifying","generating","building","failed"]},"message":{"type":"string","minLength":1,"maxLength":4000},"agent_result":{"oneOf":[{"$ref":"#/components/schemas/AgentResult"},{"type":"null"}]},"error":{"type":["string","null"]}},"additionalProperties":false});
+    schemas["WorkerReportResponse"] = json!({"type":"object","required":["attempt"],"properties":{"attempt":{"$ref":"#/components/schemas/Attempt"}},"additionalProperties":false});
+    schemas["AttemptArtifactMetadata"] = json!({"type":"object","required":["attempt_id","kind","digest","byte_size","created_at"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"kind":{"type":"string","enum":["source","build"]},"digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"byte_size":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"}},"additionalProperties":false});
+    schemas["ArtifactMetadataInput"] = json!({"type":"object","required":["attempt_id","fencing_value","digest","byte_size"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"fencing_value":{"type":"integer","minimum":1},"digest":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"byte_size":{"type":"integer","minimum":0}},"additionalProperties":false});
+    schemas["ArtifactMetadataAccepted"] = json!({"type":"object","required":["accepted","kind","digest","byte_size"],"properties":{"accepted":{"type":"boolean","const":true},"kind":{"type":"string","enum":["source","build"]},"digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"byte_size":{"type":"integer","minimum":0}},"additionalProperties":false});
+    schemas["WorkerReleased"] = json!({"type":"object","required":["released"],"properties":{"released":{"type":"boolean","const":true}},"additionalProperties":false});
     schemas
 }
 
@@ -2874,13 +2898,14 @@ mod tests {
                 assert!(schemas.contains_key(&name), "missing schema {name}");
             }
 
-            let expected_params = paths(path).len();
+            let expected_params =
+                paths(path).len() + usize::from(operation.id == "worker_get_artifact") * 2;
             assert_eq!(
                 entry[&method]["parameters"].as_array().unwrap().len(),
                 expected_params
             );
             for parameter in entry[&method]["parameters"].as_array().unwrap() {
-                assert_eq!(parameter["in"], "path");
+                assert!(matches!(parameter["in"].as_str(), Some("path" | "query")));
                 assert_eq!(parameter["required"], true);
             }
 

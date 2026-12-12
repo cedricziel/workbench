@@ -1788,6 +1788,71 @@ impl Factory {
         self.store.revoke_worker_token(worker_id, token_id).await
     }
 
+    pub async fn lease_next_attempt(
+        &self,
+        worker_id: crate::domain::WorkerId,
+        ttl_secs: i64,
+    ) -> Result<Option<(Attempt, crate::domain::AttemptLease)>> {
+        self.store
+            .lease_next_attempt(worker_id, ttl_secs, self.concurrency as i64)
+            .await
+    }
+
+    pub async fn heartbeat_lease(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        ttl_secs: i64,
+    ) -> Result<Option<crate::domain::AttemptLease>> {
+        self.store.heartbeat_lease(claim, ttl_secs).await
+    }
+
+    pub async fn update_attempt_for_lease(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        attempt: Attempt,
+    ) -> Result<bool> {
+        self.store.update_attempt_for_lease(claim, attempt).await
+    }
+
+    pub async fn report_for_lease(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        stage: Stage,
+        log_line: String,
+        agent_result: Option<crate::domain::AgentResult>,
+        error: Option<String>,
+    ) -> Result<Option<Attempt>> {
+        self.store
+            .report_for_lease(claim, stage, log_line, agent_result, error)
+            .await
+    }
+
+    pub async fn release_lease(&self, claim: &crate::domain::LeaseClaim) -> Result<bool> {
+        self.store.release_lease(claim).await
+    }
+
+    pub async fn put_artifact_metadata_for_lease(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        kind: &str,
+        digest: &str,
+        byte_size: i64,
+    ) -> Result<bool> {
+        self.store
+            .put_artifact_metadata_for_lease(claim, kind, digest, byte_size)
+            .await
+    }
+
+    pub async fn get_artifact_metadata_for_lease(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        kind: &str,
+    ) -> Result<Option<crate::domain::AttemptArtifactMetadata>> {
+        self.store
+            .get_artifact_metadata_for_lease(claim, kind)
+            .await
+    }
+
     /// Marks in-flight attempts failed and repairs deployment pointers. Startup
     /// calls this once before serving traffic.
     pub async fn recover(self: &Arc<Self>) -> Result<usize> {
@@ -5601,6 +5666,50 @@ mod tests {
         assert_eq!(finished.stage, Stage::Failed);
         assert_eq!(h.repository.commits(), 1);
         assert_eq!(h.builder.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_app_spec_fails_before_build_or_deployment() {
+        let h = harness().await;
+        let project = h.create_project(Some("invalid app spec")).await.unwrap();
+        for (source, reason) in [
+            (
+                "version = 1\nkind = \"web\"\nport = 8080\nextra = true\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
+                "extra",
+            ),
+            (
+                "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/../secret\"\n",
+                "safe absolute path",
+            ),
+            (
+                "version = 1\nkind = \"web\"\nport = 1023\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
+                "port must be between 1024 and 65535",
+            ),
+            (
+                "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"string\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"string\"\n",
+                "duplicate environment variable `TOKEN`",
+            ),
+            (
+                "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n\n[resources.limits]\ncpu_millis = 4001\n",
+                "CPU limit exceeds hard cap of 4000",
+            ),
+        ] {
+            h.agent.set_app_spec_source(source);
+            let queued = h
+                .factory
+                .submit_attempt(project.id, "generate an app")
+                .await
+                .unwrap();
+            let finished = wait_terminal(h.store.as_ref(), queued.id).await;
+            assert_eq!(finished.stage, Stage::Failed);
+            assert!(
+                finished.error.as_deref().unwrap_or_default().contains(reason),
+                "expected `{reason}` in {:?}",
+                finished.error
+            );
+        }
+        assert_eq!(h.builder.calls(), 0);
+        assert!(h.deployer.staged().is_empty());
     }
 
     #[tokio::test]
