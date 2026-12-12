@@ -653,6 +653,23 @@ pub trait Repository: Send + Sync {
 /// Persistence boundary for projects and attempts.
 #[async_trait]
 pub trait Store: Send + Sync {
+    async fn put_secret(
+        &self,
+        _: crate::store::SecretScopeIdentity,
+        _: &str,
+        _: crate::SecretValue,
+    ) -> Result<crate::store::SecretMetadata> {
+        Err(crate::Error::Store("secret storage unavailable".into()))
+    }
+    async fn list_secrets(
+        &self,
+        _: crate::store::SecretScopeIdentity,
+    ) -> Result<Vec<crate::store::SecretMetadata>> {
+        Err(crate::Error::Store("secret storage unavailable".into()))
+    }
+    async fn delete_secret(&self, _: crate::store::SecretScopeIdentity, _: &str) -> Result<bool> {
+        Err(crate::Error::Store("secret storage unavailable".into()))
+    }
     /// Lists customer contacts scoped to a project.
     async fn list_customer_contacts(
         &self,

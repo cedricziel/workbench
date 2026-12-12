@@ -116,6 +116,7 @@ pub use runner::{AgentRunner, RunInput};
 pub use secret_encryption::{SecretEncryptionKey, SecretValue};
 pub use skills::SkillFileContent;
 pub use store::PostgresStore;
+pub use store::{SecretMetadata, SecretScopeIdentity};
 pub use webhook::{
     hmac_sha256_hex, sha256_hex, verify_hmac_sha256_hex, Delivery, DeliveryStatus, Forge, RepoRef,
     WebhookEvent, WebhookEventKind, WebhookProvider, WebhookReceipt, WebhookRequest,
