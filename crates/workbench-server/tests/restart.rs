@@ -43,6 +43,12 @@ async fn restart_preserves_projects_attempts_and_the_served_page() {
     let server = Server::build_with_config(Config::local(dir.path(), db.url()))
         .await
         .expect("rebuild on the same data dir");
+    server
+        .factory
+        .recover()
+        .await
+        .expect("recover on serve startup");
+    server.factory.start_dispatch();
     let router = server.router();
 
     let projects = json(call(&router, Method::GET, "/api/projects", None).await).await;
