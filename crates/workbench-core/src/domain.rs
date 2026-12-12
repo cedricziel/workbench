@@ -1829,6 +1829,9 @@ pub struct DeploymentCandidate {
     pub image_digest: OciDigest,
     pub health_check: crate::HealthCheck,
     pub resources: RuntimeResources,
+    /// Ordering marker assigned immediately before activation and persisted
+    /// with the attempt for deterministic recovery.
+    pub activated_at: Option<DateTime<Utc>>,
 }
 
 /// Resource ceilings applied to a running app container.

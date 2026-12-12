@@ -20,9 +20,9 @@ pub async fn recover(store: &dyn Store, deployer: &dyn Deployer) -> Result<Vec<A
     Ok(failed)
 }
 
-/// Makes each project's current pointer agree with the database: the newest
-/// attempt that reports `deployed` wins, and projects without one lose their
-/// pointer. This heals a crash between the deployment row and the pointer.
+/// Makes each project's current pointer agree with the database: the most
+/// recently activated deployment wins, and projects without one lose their
+/// pointer. Staged candidates at workflow gates are retained but remain idle.
 pub async fn reconcile_deployments(store: &dyn Store, deployer: &dyn Deployer) -> Result<()> {
     let mut desired = Vec::new();
     for project in store.list_projects().await? {
@@ -38,7 +38,14 @@ pub async fn reconcile_deployments(store: &dyn Store, deployer: &dyn Deployer) -
                     .map(|deployment| (attempt, deployment))
             })
             .collect::<Vec<_>>();
-        deployed.sort_by_key(|(attempt, _)| std::cmp::Reverse(attempt.updated_at));
+        deployed.sort_by_key(|(attempt, deployment)| {
+            let activated_at = deployment
+                .candidate
+                .as_ref()
+                .and_then(|candidate| candidate.activated_at.clone())
+                .unwrap_or_else(|| attempt.created_at.clone());
+            std::cmp::Reverse((activated_at, attempt.id))
+        });
         if let Some((active, deployment)) = deployed.first() {
             deployer.activate(&project, active.id, deployment).await?;
         } else {
@@ -52,6 +59,29 @@ pub async fn reconcile_deployments(store: &dyn Store, deployer: &dyn Deployer) -
                 active: index == 0,
             });
         }
+        for attempt in store
+            .list_attempts(project.id)
+            .await?
+            .into_iter()
+            .filter(|attempt| {
+                matches!(
+                    attempt.stage,
+                    Stage::AwaitingPreview | Stage::AwaitingOperatorReview | Stage::AwaitingPromote
+                )
+            })
+        {
+            if let Some(deployment) = attempt
+                .gate_checkpoint
+                .and_then(|checkpoint| checkpoint.deployment)
+            {
+                desired.push(crate::domain::DesiredDeployment {
+                    project_id: project.id,
+                    attempt_id: attempt.id,
+                    deployment,
+                    active: false,
+                });
+            }
+        }
     }
     deployer.reconcile(&desired).await?;
     Ok(())
@@ -60,10 +90,12 @@ pub async fn reconcile_deployments(store: &dyn Store, deployer: &dyn Deployer) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Attempt, Deployment, Project};
+    use crate::domain::{
+        Attempt, Deployment, DeploymentCandidate, GateCheckpoint, Project, RuntimeResources,
+    };
     use crate::test_support::TestDatabase;
     use crate::testing::FakeDeployer;
-    use crate::{Error, PostgresStore};
+    use crate::{Error, HealthCheck, HealthCheckKind, PostgresStore};
     use std::sync::Arc;
 
     fn project(slug: &str) -> Project {
@@ -83,6 +115,37 @@ mod tests {
             target: "/data/deployments/x".into(),
             adapter: "local".into(),
             candidate: None,
+        }
+    }
+
+    fn candidate_deployment(
+        project_id: uuid::Uuid,
+        attempt_id: uuid::Uuid,
+        activated_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Deployment {
+        Deployment {
+            url: "/apps/test/notes/".into(),
+            target: format!("container-{attempt_id}"),
+            adapter: "docker-runsc".into(),
+            candidate: Some(DeploymentCandidate {
+                project_id,
+                attempt_id,
+                container_id: format!("container-{attempt_id}"),
+                network: "network-test".into(),
+                image_digest: crate::OciDigest::parse(format!("sha256:{}", "a".repeat(64)))
+                    .unwrap(),
+                health_check: HealthCheck {
+                    kind: HealthCheckKind::Tcp,
+                    path: None,
+                },
+                resources: RuntimeResources {
+                    cpu_millis: 1000,
+                    memory_mib: 512,
+                    processes: 128,
+                    storage_mib: 1024,
+                },
+                activated_at,
+            }),
         }
     }
 
@@ -191,6 +254,64 @@ mod tests {
         assert!(retained
             .iter()
             .all(|deployment| deployment.project_id == project.id));
+    }
+
+    #[tokio::test]
+    async fn recovery_orders_deployments_by_activation_time_instead_of_attempt_updates() {
+        let (_db, store) = setup().await;
+        let project = project("activation-order");
+        store.insert_project(project.clone()).await.unwrap();
+        let now = crate::domain::now();
+        let mut older = Attempt::new(&project, "activated first");
+        older.stage = Stage::Deployed;
+        older.deployment = Some(candidate_deployment(
+            project.id,
+            older.id,
+            Some(now - chrono::Duration::minutes(2)),
+        ));
+        older.updated_at = now + chrono::Duration::minutes(2);
+        let mut newer = Attempt::new(&project, "activated second");
+        newer.stage = Stage::Deployed;
+        newer.deployment = Some(candidate_deployment(
+            project.id,
+            newer.id,
+            Some(now - chrono::Duration::minutes(1)),
+        ));
+        newer.updated_at = now - chrono::Duration::minutes(2);
+        store.insert_attempt(older).await.unwrap();
+        store.insert_attempt(newer.clone()).await.unwrap();
+
+        let deployer = FakeDeployer::new();
+        reconcile_deployments(store.as_ref(), deployer.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(deployer.activated(), vec![newer.id]);
+        assert_eq!(deployer.reconciled()[0].attempt_id, newer.id);
+    }
+
+    #[tokio::test]
+    async fn reconciliation_retains_staged_gate_candidates_without_marking_them_active() {
+        let (_db, store) = setup().await;
+        let project = project("gate-candidate");
+        store.insert_project(project.clone()).await.unwrap();
+        let mut waiting = Attempt::new(&project, "preview candidate");
+        waiting.stage = Stage::AwaitingPreview;
+        waiting.gate_checkpoint = Some(GateCheckpoint {
+            resume_stage: Stage::AwaitingPreview,
+            deployment: Some(candidate_deployment(project.id, waiting.id, None)),
+            spec_snapshot: None,
+        });
+        store.insert_attempt(waiting.clone()).await.unwrap();
+
+        let deployer = FakeDeployer::new();
+        reconcile_deployments(store.as_ref(), deployer.as_ref())
+            .await
+            .unwrap();
+        let desired = deployer.reconciled();
+        assert_eq!(desired.len(), 1);
+        assert_eq!(desired[0].attempt_id, waiting.id);
+        assert!(!desired[0].active);
+        assert!(deployer.activated().is_empty());
     }
 
     #[tokio::test]

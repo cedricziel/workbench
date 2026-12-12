@@ -58,14 +58,15 @@ provider, and other hosts. Docker network isolation by itself does not filter
 egress by destination. Keep the allowed-destination list in
 `WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS` aligned with the firewall rules.
 
-The Docker storage driver must honor per-container `StorageOpt.size` for the
-configured disk limit. The adapter fails container creation if the host cannot
-apply that limit. The adapter also sets CPU, memory, process, and disk limits
-for each session. The wall-clock limit is 600 seconds. The attempt credential
-lasts 660 seconds, including a 60-second margin for credential startup. The
-gateway revokes that credential as soon as the attempt leaves `Generating`.
-Each `execute` call has a wall-clock timeout. A container-level `sleep` process
-ends the session at the session deadline plus a 15-second cleanup margin.
+The Docker storage driver must honor per-container `StorageOpt.size` for both
+app containers and sandbox disk limits. The adapters fail container creation
+if the host cannot apply the configured limit. They also set CPU, memory,
+process, and disk limits for each container. The sandbox wall-clock limit is
+600 seconds. The attempt credential lasts 660 seconds, including a 60-second
+margin for credential startup. The gateway revokes that credential as soon as
+the attempt leaves `Generating`. Each `execute` call has a wall-clock timeout.
+A container-level `sleep` process ends the session at the session deadline
+plus a 15-second cleanup margin.
 
 At factory startup, the adapter removes every container on the configured
 Docker host labelled `workbench.sandbox=true`. Do not share that Docker host

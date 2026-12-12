@@ -3,10 +3,11 @@ use reqwest::{Client, Method, Url};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
     sync::Arc,
     time::Duration,
 };
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::timeout;
 use workbench_core::{
     Artifact, Deployer, Deployment, DeploymentCandidate, DeploymentRollback, DesiredDeployment,
     Error, Project, ProjectId, Result,
@@ -16,8 +17,13 @@ const MANAGED_LABEL: &str = "com.workbench.managed";
 const PROJECT_LABEL: &str = "com.workbench.project";
 const ATTEMPT_LABEL: &str = "com.workbench.attempt";
 const DIGEST_LABEL: &str = "com.workbench.digest";
+const INSTANCE_LABEL: &str = "workbench.instance";
 const RUNTIME_NAME: &str = "docker-runsc";
-const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_CPU_MILLIS: u32 = 100;
+const PROBE_MEMORY_MIB: u32 = 64;
+const PROBE_PROCESSES: i64 = 32;
+const PROBE_STORAGE_MIB: u32 = 64;
 
 /// Injectable Docker Engine API boundary. Tests can assert requests without a daemon.
 #[async_trait]
@@ -41,6 +47,7 @@ pub struct DockerHttpClient {
 
 impl DockerHttpClient {
     pub fn new(endpoint: &str, registry_auth: Option<String>) -> Result<Arc<Self>> {
+        crate::crypto::install_provider();
         let endpoint = Url::parse(endpoint)
             .map_err(|error| Error::InvalidRequest(format!("Docker API endpoint: {error}")))?;
         if !matches!(endpoint.scheme(), "http" | "https") || endpoint.host_str().is_none() {
@@ -48,9 +55,16 @@ impl DockerHttpClient {
                 "Docker API endpoint must be an HTTP(S) URL".into(),
             ));
         }
+        if endpoint.scheme() == "http" && !endpoint.host_str().is_some_and(is_loopback_host) {
+            return Err(Error::InvalidRequest(
+                "plain HTTP Docker API endpoints must use a loopback host".into(),
+            ));
+        }
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| Error::Deploy(format!("Docker client: {error}")))?;
         Ok(Arc::new(Self {
@@ -108,7 +122,26 @@ impl DockerEngine for DockerHttpClient {
                 "Docker API rejected request: {detail}"
             )));
         }
-        if path == "/images/create" || bytes.is_empty() {
+        if path == "/images/create" {
+            for line in bytes.split(|byte| *byte == b'\n') {
+                if line.is_empty() {
+                    continue;
+                }
+                let event: Value = serde_json::from_slice(line).map_err(|error| {
+                    Error::Deploy(format!("invalid Docker image pull response: {error}"))
+                })?;
+                if let Some(message) = event.get("error").and_then(Value::as_str).or_else(|| {
+                    event
+                        .pointer("/errorDetail/message")
+                        .and_then(Value::as_str)
+                }) {
+                    return Err(Error::Deploy(format!(
+                        "Docker image pull failed: {message}"
+                    )));
+                }
+            }
+            Ok(Value::Null)
+        } else if bytes.is_empty() {
             Ok(Value::Null)
         } else {
             serde_json::from_slice(&bytes)
@@ -121,16 +154,37 @@ impl DockerEngine for DockerHttpClient {
 pub struct DockerDeployer {
     api: Arc<dyn DockerEngine>,
     health_timeout: Duration,
+    probe_image: String,
+    instance_id: String,
     active: tokio::sync::Mutex<BTreeMap<ProjectId, String>>,
 }
 
 impl DockerDeployer {
-    pub fn new(api: Arc<dyn DockerEngine>, health_timeout: Duration) -> Self {
-        Self {
+    pub fn new(
+        api: Arc<dyn DockerEngine>,
+        health_timeout: Duration,
+        probe_image: impl Into<String>,
+        instance_id: impl Into<String>,
+    ) -> Result<Self> {
+        let probe_image = probe_image.into();
+        let instance_id = instance_id.into();
+        if !valid_digest_reference(&probe_image) {
+            return Err(Error::InvalidRequest(
+                "health probe image must be pinned by sha256 digest".into(),
+            ));
+        }
+        if !valid_instance_id(&instance_id) {
+            return Err(Error::InvalidRequest(
+                "Docker instance id must use 1 to 128 ASCII letters, numbers, dots, underscores, or hyphens".into(),
+            ));
+        }
+        Ok(Self {
             api,
             health_timeout,
+            probe_image,
+            instance_id,
             active: tokio::sync::Mutex::new(BTreeMap::new()),
-        }
+        })
     }
 
     async fn ensure_runtime(&self) -> Result<()> {
@@ -147,8 +201,12 @@ impl DockerDeployer {
     }
 
     async fn ensure_network(&self, project_id: ProjectId) -> Result<String> {
-        let name = network_name(project_id);
-        let labels = json!({MANAGED_LABEL: "true", PROJECT_LABEL: project_id.to_string()});
+        let name = network_name(&self.instance_id, project_id);
+        let labels = json!({
+            MANAGED_LABEL: "true",
+            PROJECT_LABEL: project_id.to_string(),
+            INSTANCE_LABEL: self.instance_id,
+        });
         self.api
             .request(
                 Method::POST,
@@ -172,6 +230,16 @@ impl DockerDeployer {
                     Err(error)
                 }
             })?;
+        let inspect_path = format!("/networks/{}", encode_path(&name));
+        let network = self
+            .api
+            .request(Method::GET, &inspect_path, &[], None, None)
+            .await?;
+        if network.get("Internal") != Some(&Value::Bool(true)) {
+            return Err(Error::Deploy(format!(
+                "Docker network {name} must be internal"
+            )));
+        }
         Ok(name)
     }
 
@@ -186,7 +254,7 @@ impl DockerDeployer {
             .request(
                 Method::DELETE,
                 &path,
-                &[("force", "true".into()), ("v", "false".into())],
+                &[("force", "true".into()), ("v", "true".into())],
                 None,
                 None,
             )
@@ -194,59 +262,169 @@ impl DockerDeployer {
         Ok(())
     }
 
+    async fn pull_image(&self, image: &str) -> Result<()> {
+        self.api
+            .request(
+                Method::POST,
+                "/images/create",
+                &[("fromImage", image.to_owned())],
+                None,
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn reject_image_volumes(&self, image: &str) -> Result<()> {
+        let path = format!("/images/{}/json", encode_path(image));
+        let inspect = self
+            .api
+            .request(Method::GET, &path, &[], None, None)
+            .await?;
+        if inspect
+            .pointer("/Config/Volumes")
+            .and_then(Value::as_object)
+            .is_some_and(|volumes| !volumes.is_empty())
+        {
+            return Err(Error::Deploy(
+                "Docker image declares VOLUME paths; generated app images must not declare volumes"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn wait_healthy(
         &self,
-        container_id: &str,
-        host_port: u16,
+        candidate_id: &str,
+        network: &str,
+        container_name: &str,
         artifact: &Artifact,
+        project_id: ProjectId,
+        attempt: workbench_core::AttemptId,
     ) -> Result<()> {
-        let deadline = Instant::now() + self.health_timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let healthy = match artifact.image.app_spec.health_check.kind {
-                workbench_core::HealthCheckKind::Http => {
-                    let path = artifact
-                        .image
-                        .app_spec
-                        .health_check
-                        .path
-                        .as_deref()
-                        .unwrap_or("/");
-                    timeout(
-                        remaining,
-                        reqwest::get(format!("http://127.0.0.1:{host_port}{path}")),
-                    )
-                    .await
-                    .is_ok_and(|response| {
-                        response.is_ok_and(|response| response.status().is_success())
-                    })
-                }
-                workbench_core::HealthCheckKind::Tcp => timeout(
-                    remaining,
-                    tokio::net::TcpStream::connect(("127.0.0.1", host_port)),
-                )
-                .await
-                .is_ok_and(|result| result.is_ok()),
-            };
-            if healthy {
-                return Ok(());
+        self.pull_image(&self.probe_image).await?;
+        let probe_name = format!("workbench-probe-{}-{attempt}", project_id.simple());
+        let labels = json!({
+            MANAGED_LABEL: "true",
+            PROJECT_LABEL: project_id.to_string(),
+            ATTEMPT_LABEL: attempt.to_string(),
+            INSTANCE_LABEL: self.instance_id,
+        });
+        let port = artifact.image.app_spec.port;
+        let timeout_seconds = PROBE_TIMEOUT
+            .as_secs()
+            .min(self.health_timeout.as_secs())
+            .max(1);
+        let cmd = match artifact.image.app_spec.health_check.kind {
+            workbench_core::HealthCheckKind::Http => {
+                let path = artifact
+                    .image
+                    .app_spec
+                    .health_check
+                    .path
+                    .as_deref()
+                    .unwrap_or("/");
+                vec![
+                    "wget".to_owned(),
+                    "-q".to_owned(),
+                    "--no-proxy".to_owned(),
+                    "--max-redirect=0".to_owned(),
+                    "-T".to_owned(),
+                    timeout_seconds.to_string(),
+                    "-O".to_owned(),
+                    "/dev/null".to_owned(),
+                    format!("http://{container_name}:{port}{path}"),
+                ]
             }
-            if Instant::now() >= deadline {
-                self.remove_container(container_id).await.map_err(|error| {
-                    Error::Deploy(format!(
-                        "candidate health check timed out and cleanup failed: {error}"
-                    ))
-                })?;
-                return Err(Error::Deploy("candidate health check timed out".into()));
+            workbench_core::HealthCheckKind::Tcp => vec![
+                "nc".to_owned(),
+                "-z".to_owned(),
+                "-w".to_owned(),
+                timeout_seconds.to_string(),
+                container_name.to_owned(),
+                port.to_string(),
+            ],
+        };
+        let probe_config = json!({
+            "Image": self.probe_image,
+            "User": "65532:65532",
+            "Cmd": cmd,
+            "Env": ["HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=", "http_proxy=", "https_proxy=", "all_proxy="],
+            "Labels": labels,
+            "HostConfig": {
+                "Runtime": "runsc",
+                "ReadonlyRootfs": true,
+                "Privileged": false,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "Tmpfs": {"/tmp": "rw,noexec,nosuid,size=16m"},
+                "Memory": PROBE_MEMORY_MIB as u64 * 1024 * 1024,
+                "NanoCpus": PROBE_CPU_MILLIS as i64 * 1_000_000,
+                "PidsLimit": PROBE_PROCESSES,
+                "StorageOpt": {"size": format!("{PROBE_STORAGE_MIB}m")},
+                "NetworkMode": network,
+            },
+            "NetworkingConfig": {"EndpointsConfig": {network: {"Aliases": [probe_name]}}},
+        });
+        let created = self
+            .api
+            .request(
+                Method::POST,
+                "/containers/create",
+                &[("name", probe_name)],
+                Some(probe_config),
+                None,
+            )
+            .await?;
+        let probe_id = created
+            .get("Id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Deploy("Docker did not return a probe container id".into()))?
+            .to_owned();
+        let result = async {
+            let start_path = format!("/containers/{}/start", encode_path(&probe_id));
+            self.api
+                .request(Method::POST, &start_path, &[], None, None)
+                .await?;
+            let wait_path = format!("/containers/{}/wait", encode_path(&probe_id));
+            let wait = timeout(
+                self.health_timeout,
+                self.api.request(
+                    Method::POST,
+                    &wait_path,
+                    &[("condition", "not-running".into())],
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .map_err(|_| Error::Deploy("candidate health check timed out".into()))??;
+            if wait.get("StatusCode").and_then(Value::as_i64) == Some(0) {
+                Ok(())
+            } else {
+                Err(Error::Deploy("candidate health check failed".into()))
             }
-            sleep(HEALTH_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())))
-                .await;
         }
+        .await;
+        let cleanup = self.remove_container(&probe_id).await;
+        if let Err(cleanup) = cleanup {
+            tracing::warn!(container = %probe_id, error = %cleanup, "failed to remove health probe container");
+        }
+        if result.is_err() {
+            if let Err(cleanup) = self.remove_container(candidate_id).await {
+                tracing::warn!(container = %candidate_id, error = %cleanup, "failed to remove unhealthy candidate container");
+            }
+        }
+        result
     }
 
     async fn list_managed_containers(&self) -> Result<Vec<Value>> {
-        let filters = serde_json::to_string(&json!({"label": [format!("{MANAGED_LABEL}=true")]}))
-            .map_err(|error| Error::Deploy(error.to_string()))?;
+        let filters = serde_json::to_string(&json!({"label": [
+            format!("{MANAGED_LABEL}=true"),
+            format!("{INSTANCE_LABEL}={}", self.instance_id),
+        ]}))
+        .map_err(|error| Error::Deploy(error.to_string()))?;
         let value = self
             .api
             .request(
@@ -278,26 +456,21 @@ impl Deployer for DockerDeployer {
     ) -> Result<Deployment> {
         self.ensure_runtime().await?;
         let network = self.ensure_network(project.id).await?;
+        validate_repository(&artifact.image.repository)?;
         let image = format!(
             "{}@{}",
             artifact.image.repository,
             artifact.image.digest.as_str()
         );
-        self.api
-            .request(
-                Method::POST,
-                "/images/create",
-                &[("fromImage", image.clone())],
-                None,
-                None,
-            )
-            .await?;
-        let container_name = format!("workbench-{}-{attempt}", project.id);
+        self.pull_image(&image).await?;
+        self.reject_image_volumes(&image).await?;
+        let container_name = format!("workbench-{}-{}-{attempt}", self.instance_id, project.id);
         let labels = json!({
             MANAGED_LABEL: "true",
             PROJECT_LABEL: project.id.to_string(),
             ATTEMPT_LABEL: attempt.to_string(),
             DIGEST_LABEL: artifact.image.digest.as_str(),
+            INSTANCE_LABEL: self.instance_id,
         });
         let container_config = json!({
             "Image": image,
@@ -311,14 +484,12 @@ impl Deployer for DockerDeployer {
                 "Privileged": false,
                 "CapDrop": ["ALL"],
                 "SecurityOpt": ["no-new-privileges:true"],
-                "Binds": [],
                 "Tmpfs": {"/tmp": format!("rw,noexec,nosuid,size={}m", artifact.image.app_spec.resources.limits.storage_mib)},
                 "Memory": artifact.image.app_spec.resources.limits.memory_mib as u64 * 1024 * 1024,
                 "NanoCpus": artifact.image.app_spec.resources.limits.cpu_millis as i64 * 1_000_000,
                 "PidsLimit": artifact.image.app_spec.resources.limits.processes,
                 "StorageOpt": {"size": format!("{}m", artifact.image.app_spec.resources.limits.storage_mib)},
                 "NetworkMode": network,
-                "PortBindings": {format!("{}/tcp", artifact.image.app_spec.port): [{"HostIp": "127.0.0.1", "HostPort": "0"}]},
             },
             "NetworkingConfig": {"EndpointsConfig": {network.clone(): {"Aliases": [container_name]}}},
         });
@@ -327,7 +498,7 @@ impl Deployer for DockerDeployer {
             .request(
                 Method::POST,
                 "/containers/create",
-                &[("name", container_name)],
+                &[("name", container_name.clone())],
                 Some(container_config),
                 None,
             )
@@ -350,24 +521,26 @@ impl Deployer for DockerDeployer {
                 return Err(error);
             }
         };
-        let binding = format!("{}/tcp", artifact.image.app_spec.port);
-        let binding_pointer = binding.replace('/', "~1");
-        let host_port = inspect
-            .pointer(&format!(
-                "/NetworkSettings/Ports/{binding_pointer}/0/HostPort"
-            ))
-            .and_then(Value::as_str)
-            .and_then(|port| port.parse::<u16>().ok())
-            .ok_or_else(|| Error::Deploy("Docker did not publish the health-check port".into()));
-        let host_port = match host_port {
-            Ok(host_port) => host_port,
-            Err(error) => {
-                let _ = self.remove_container(&container_id).await;
-                return Err(error);
-            }
-        };
-        self.wait_healthy(&container_id, host_port, artifact)
-            .await?;
+        if inspect.pointer("/State/Running") != Some(&Value::Bool(true)) {
+            let _ = self.remove_container(&container_id).await;
+            return Err(Error::Deploy(
+                "Docker candidate exited before health checking".into(),
+            ));
+        }
+        if let Err(error) = self
+            .wait_healthy(
+                &container_id,
+                &network,
+                &container_name,
+                artifact,
+                project.id,
+                attempt,
+            )
+            .await
+        {
+            let _ = self.remove_container(&container_id).await;
+            return Err(error);
+        }
         Ok(Deployment {
             url: project.url.clone(),
             target: container_id.clone(),
@@ -396,6 +569,16 @@ impl Deployer for DockerDeployer {
         if candidate.project_id != project.id || candidate.attempt_id != attempt {
             return Err(Error::Deploy(
                 "Docker candidate labels do not match deployment".into(),
+            ));
+        }
+        let path = format!("/containers/{}/json", encode_path(&candidate.container_id));
+        let inspect = self
+            .api
+            .request(Method::GET, &path, &[], None, None)
+            .await?;
+        if inspect.pointer("/State/Running") != Some(&Value::Bool(true)) {
+            return Err(Error::Deploy(
+                "Docker candidate container is not running".into(),
             ));
         }
         self.active
@@ -464,8 +647,46 @@ impl Deployer for DockerDeployer {
     }
 }
 
-fn network_name(project_id: ProjectId) -> String {
-    format!("workbench-project-{}", project_id.simple())
+fn network_name(instance_id: &str, project_id: ProjectId) -> String {
+    format!("workbench-{instance_id}-project-{}", project_id.simple())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn valid_instance_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn valid_digest_reference(image: &str) -> bool {
+    image.rsplit_once("@sha256:").is_some_and(|(name, digest)| {
+        !name.is_empty()
+            && !name.contains('@')
+            && digest.len() == 64
+            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+fn validate_repository(repository: &str) -> Result<()> {
+    let last = repository.rsplit('/').next().unwrap_or_default();
+    if repository.is_empty() || repository.contains('@') || last.contains(':') {
+        return Err(Error::InvalidRequest(
+            "OCI repository must not contain a tag or digest".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn encode_path(value: &str) -> String {
@@ -474,4 +695,376 @@ fn encode_path(value: &str) -> String {
 
 #[cfg(test)]
 #[path = "docker_deployer_tests.rs"]
-mod tests;
+mod lifecycle_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Mutex, time::Duration};
+    use workbench_core::{AppSpec, Artifact, OciDigest, OciImageDescriptor};
+
+    #[derive(Clone, Debug)]
+    struct RecordedRequest {
+        method: Method,
+        path: String,
+        query: Vec<(String, String)>,
+        body: Option<Value>,
+    }
+
+    #[derive(Default)]
+    struct FakeDocker {
+        requests: Mutex<Vec<RecordedRequest>>,
+        create_count: Mutex<usize>,
+        image_volumes: Mutex<Option<Value>>,
+        network_internal: Mutex<Option<bool>>,
+        container_running: Mutex<bool>,
+    }
+
+    impl FakeDocker {
+        fn requests(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl DockerEngine for FakeDocker {
+        async fn request(
+            &self,
+            method: Method,
+            path: &str,
+            query: &[(&str, String)],
+            body: Option<Value>,
+            _registry_auth: Option<&str>,
+        ) -> Result<Value> {
+            self.requests.lock().unwrap().push(RecordedRequest {
+                method: method.clone(),
+                path: path.into(),
+                query: query
+                    .iter()
+                    .map(|(key, value)| ((*key).into(), value.clone()))
+                    .collect(),
+                body: body.clone(),
+            });
+            match (method, path) {
+                (Method::GET, "/info") => Ok(json!({"Runtimes": {"runsc": {}}})),
+                (Method::POST, "/networks/create") => Ok(json!({"Id": "network-id"})),
+                (Method::GET, path) if path.starts_with("/networks/") => Ok(json!({
+                    "Internal": self.network_internal.lock().unwrap().unwrap_or(true)
+                })),
+                (Method::POST, "/images/create") => Ok(Value::Null),
+                (Method::GET, "/containers/json") => Ok(json!([])),
+                (Method::GET, path) if path.starts_with("/images/") => {
+                    let volumes = self.image_volumes.lock().unwrap().clone();
+                    Ok(json!({"Config": {"Volumes": volumes}}))
+                }
+                (Method::POST, "/containers/create") => {
+                    let mut count = self.create_count.lock().unwrap();
+                    *count += 1;
+                    Ok(json!({"Id": format!("container-{}", *count)}))
+                }
+                (Method::GET, path) if path.starts_with("/containers/") => Ok(json!({
+                    "State": {"Running": *self.container_running.lock().unwrap()}
+                })),
+                (Method::POST, path) if path.ends_with("/wait") => Ok(json!({"StatusCode": 0})),
+                _ => Ok(Value::Null),
+            }
+        }
+    }
+
+    fn artifact(repository: &str) -> Artifact {
+        Artifact {
+            dir: std::path::PathBuf::new(),
+            image: OciImageDescriptor {
+                repository: repository.into(),
+                digest: OciDigest::parse(format!("sha256:{}", "a".repeat(64))).unwrap(),
+                app_spec: AppSpec::default(),
+            },
+        }
+    }
+
+    fn deployer(api: Arc<FakeDocker>) -> DockerDeployer {
+        *api.container_running.lock().unwrap() = true;
+        DockerDeployer::new(
+            api,
+            Duration::from_secs(3),
+            format!("probe@sha256:{}", "b".repeat(64)),
+            "factory-one",
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn stage_uses_digest_pinned_hardened_probe_without_host_ports() {
+        let api = Arc::new(FakeDocker::default());
+        let deployer = deployer(api.clone());
+        let project = Project::new("probe-test", "Probe Test", "file:///probe.git");
+        let attempt = uuid::Uuid::new_v4();
+
+        let deployment = deployer
+            .stage(&artifact("registry.local/org/app"), &project, attempt)
+            .await
+            .unwrap();
+
+        let requests = api.requests();
+        let image_pulls = requests
+            .iter()
+            .filter(|request| request.path == "/images/create")
+            .collect::<Vec<_>>();
+        assert_eq!(image_pulls.len(), 2);
+        assert_eq!(
+            image_pulls[0].query,
+            vec![(
+                "fromImage".into(),
+                format!("registry.local/org/app@sha256:{}", "a".repeat(64))
+            )]
+        );
+        assert_eq!(
+            image_pulls[1].query,
+            vec![(
+                "fromImage".into(),
+                format!("probe@sha256:{}", "b".repeat(64))
+            )]
+        );
+
+        let candidate = requests
+            .iter()
+            .find(|request| {
+                request.path == "/containers/create"
+                    && request.body.as_ref().unwrap().pointer("/Cmd").is_none()
+            })
+            .unwrap();
+        let config = candidate.body.as_ref().unwrap();
+        assert_eq!(
+            config["Image"],
+            format!("registry.local/org/app@sha256:{}", "a".repeat(64))
+        );
+        assert_eq!(config["User"], "65532:65532");
+        assert_eq!(config["HostConfig"]["Runtime"], "runsc");
+        assert_eq!(config["HostConfig"]["ReadonlyRootfs"], true);
+        assert_eq!(
+            config["HostConfig"]["Tmpfs"]["/tmp"],
+            format!(
+                "rw,noexec,nosuid,size={}m",
+                config["HostConfig"]["StorageOpt"]["size"]
+                    .as_str()
+                    .unwrap()
+                    .trim_end_matches('m')
+            )
+        );
+        assert_eq!(config["HostConfig"]["CapDrop"], json!(["ALL"]));
+        assert_eq!(
+            config["HostConfig"]["SecurityOpt"],
+            json!(["no-new-privileges:true"])
+        );
+        assert_eq!(config["HostConfig"]["Privileged"], false);
+        assert!(config["HostConfig"].get("Binds").is_none());
+        assert!(config["HostConfig"].get("Mounts").is_none());
+        assert!(config["HostConfig"].get("PortBindings").is_none());
+        assert!(config["HostConfig"]["Memory"].as_u64().unwrap() > 0);
+        assert!(config["HostConfig"]["NanoCpus"].as_i64().unwrap() > 0);
+        assert!(config["HostConfig"]["PidsLimit"].as_i64().unwrap() > 0);
+        assert_eq!(config["Labels"][INSTANCE_LABEL], "factory-one");
+
+        let probe = requests
+            .iter()
+            .find(|request| {
+                request.path == "/containers/create"
+                    && request.body.as_ref().unwrap().pointer("/Cmd").is_some()
+            })
+            .unwrap();
+        let probe_config = probe.body.as_ref().unwrap();
+        assert_eq!(probe_config["HostConfig"]["Runtime"], "runsc");
+        assert_eq!(probe_config["HostConfig"]["ReadonlyRootfs"], true);
+        assert_eq!(probe_config["HostConfig"]["CapDrop"], json!(["ALL"]));
+        assert_eq!(
+            probe_config["HostConfig"]["SecurityOpt"],
+            json!(["no-new-privileges:true"])
+        );
+        assert_eq!(probe_config["User"], "65532:65532");
+        assert!(probe_config["HostConfig"].get("Binds").is_none());
+        assert!(probe_config["HostConfig"].get("Mounts").is_none());
+        assert!(probe_config["HostConfig"].get("PortBindings").is_none());
+        assert!(probe_config["Cmd"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--no-proxy"));
+        assert!(probe_config["Cmd"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "--max-redirect=0"));
+        assert!(probe_config["Env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg == "HTTP_PROXY="));
+
+        let network_create = requests
+            .iter()
+            .find(|request| request.path == "/networks/create")
+            .unwrap();
+        assert_eq!(network_create.body.as_ref().unwrap()["Internal"], true);
+        assert_eq!(
+            network_create.body.as_ref().unwrap()["Labels"][INSTANCE_LABEL],
+            "factory-one"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.starts_with("/networks/")
+                    && request.method == Method::GET)
+        );
+        assert!(deployment.candidate.is_some());
+
+        deployer.reconcile(&[]).await.unwrap();
+        let listing = api
+            .requests()
+            .into_iter()
+            .find(|request| request.path == "/containers/json")
+            .unwrap();
+        let filters: Value = serde_json::from_str(
+            &listing
+                .query
+                .iter()
+                .find(|(key, _)| key == "filters")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert!(filters["label"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("{MANAGED_LABEL}=true"))));
+        assert!(filters["label"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("{INSTANCE_LABEL}=factory-one"))));
+    }
+
+    #[tokio::test]
+    async fn stage_rejects_image_declared_volumes() {
+        let api = Arc::new(FakeDocker::default());
+        *api.image_volumes.lock().unwrap() = Some(json!({"/data": {}}));
+        let deployer = deployer(api.clone());
+        let project = Project::new("volume-test", "Volume Test", "file:///volume.git");
+        let error = deployer
+            .stage(
+                &artifact("registry.local/org/app"),
+                &project,
+                uuid::Uuid::new_v4(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("declares VOLUME"));
+        assert!(!api
+            .requests()
+            .iter()
+            .any(|request| request.path == "/containers/create"));
+    }
+
+    #[tokio::test]
+    async fn stage_rejects_a_non_internal_existing_network() {
+        let api = Arc::new(FakeDocker::default());
+        *api.network_internal.lock().unwrap() = Some(false);
+        let deployer = deployer(api.clone());
+        let project = Project::new("network-test", "Network Test", "file:///network.git");
+        let error = deployer
+            .stage(
+                &artifact("registry.local/org/app"),
+                &project,
+                uuid::Uuid::new_v4(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("must be internal"));
+        assert!(!api
+            .requests()
+            .iter()
+            .any(|request| request.path == "/images/create"));
+    }
+
+    #[tokio::test]
+    async fn activation_rejects_a_candidate_that_is_not_running() {
+        let api = Arc::new(FakeDocker::default());
+        let deployer = deployer(api.clone());
+        *api.container_running.lock().unwrap() = false;
+        let project = Project::new("stopped-test", "Stopped Test", "file:///stopped.git");
+        let attempt = uuid::Uuid::new_v4();
+        let deployment = Deployment {
+            url: project.url.clone(),
+            target: "container-1".into(),
+            adapter: RUNTIME_NAME.into(),
+            candidate: Some(DeploymentCandidate {
+                project_id: project.id,
+                attempt_id: attempt,
+                container_id: "container-1".into(),
+                network: "network-one".into(),
+                image_digest: OciDigest::parse(format!("sha256:{}", "a".repeat(64))).unwrap(),
+                health_check: artifact("registry.local/org/app")
+                    .image
+                    .app_spec
+                    .health_check,
+                resources: (&artifact("registry.local/org/app")
+                    .image
+                    .app_spec
+                    .resources
+                    .limits)
+                    .into(),
+            }),
+        };
+        let error = deployer
+            .activate(&project, attempt, &deployment)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not running"));
+    }
+
+    #[test]
+    fn rejects_remote_plain_http_docker_endpoints_and_unpinned_probe_images() {
+        assert!(DockerHttpClient::new("http://docker.example", None).is_err());
+        assert!(DockerHttpClient::new("http://127.0.0.1:2375", None).is_ok());
+        assert!(DockerDeployer::new(
+            Arc::new(FakeDocker::default()),
+            Duration::from_secs(3),
+            "probe:latest",
+            "factory-one",
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn docker_image_pull_stream_errors_are_returned() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            let body = format!("{}\n", r#"{"error":"registry denied pull"}"#);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = DockerHttpClient::new(&format!("http://{address}"), None).unwrap();
+        let error = client
+            .request(
+                Method::POST,
+                "/images/create",
+                &[("fromImage", "image@sha256:abc".into())],
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(error.to_string().contains("registry denied pull"));
+    }
+}
