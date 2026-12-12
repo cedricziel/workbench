@@ -42,8 +42,8 @@ pub async fn reconcile_deployments(store: &dyn Store, deployer: &dyn Deployer) -
             let activated_at = deployment
                 .candidate
                 .as_ref()
-                .and_then(|candidate| candidate.activated_at.clone())
-                .unwrap_or_else(|| attempt.created_at.clone());
+                .and_then(|candidate| candidate.activated_at)
+                .unwrap_or(attempt.created_at);
             std::cmp::Reverse((activated_at, attempt.id))
         });
         if let Some((active, deployment)) = deployed.first() {
