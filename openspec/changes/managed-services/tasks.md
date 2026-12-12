@@ -12,9 +12,9 @@ Each group is one reviewable PR. Keep each PR below 500 changed lines; split a g
 ## 2. PR 2: Persistence and encryption
 
 - [ ] 2.1 Add fresh-schema tables for scoped service bindings, encrypted binding credentials, secrets, and deletion state; verify store tests cover tenant and environment isolation.
-- [ ] 2.2 Implement authenticated encryption with a 32-byte configured key, random nonce, versioned envelope, and scope-bound associated data; verify round-trip, tamper, wrong-scope, and missing-key tests.
+- [x] 2.2 Implement authenticated encryption with a 32-byte configured key, random nonce, versioned envelope, and scope-bound associated data; verify round-trip, tamper, wrong-scope, and missing-key tests.
 - [ ] 2.3 Add secret writes, metadata listing, deletion, and deployment-only resolution to the store boundary; verify sentinel plaintext never appears in stored rows or debug output.
-- [ ] 2.4 Document key configuration and the no-rotation v1 limit; verify the documented key format matches configuration validation.
+- [x] 2.4 Document key configuration and the no-rotation v1 limit; verify the documented key format matches configuration validation.
 
 ## 3. PR 3: Shared Postgres adapter
 
