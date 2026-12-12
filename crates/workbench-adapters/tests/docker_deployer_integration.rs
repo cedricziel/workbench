@@ -2,7 +2,7 @@ use reqwest::{Method, Url};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::{sleep, Instant};
-use workbench_adapters::{DockerDeployer, DockerEngine, DockerHttpClient};
+use workbench_adapters::{DockerDeployer, DockerEngine, DockerHttpClient, DockerRegistryAuth};
 use workbench_core::{
     AppSpec, Artifact, Deployer, HealthCheck, HealthCheckKind, OciDigest, OciImageDescriptor,
     Project, RuntimeKind,
@@ -90,7 +90,7 @@ async fn runsc_limits_health_network_isolation_and_cleanup() {
             &format!("/containers/{container_id}/json"),
             &[],
             None,
-            None,
+            DockerRegistryAuth::Configured,
         )
         .await
         .unwrap();
@@ -141,7 +141,7 @@ async fn runsc_limits_health_network_isolation_and_cleanup() {
             &format!("/networks/{network_name}"),
             &[],
             None,
-            None,
+            DockerRegistryAuth::Configured,
         )
         .await
         .unwrap();
@@ -153,7 +153,7 @@ async fn runsc_limits_health_network_isolation_and_cleanup() {
             &format!("/networks/{network_name}"),
             &[],
             None,
-            None,
+            DockerRegistryAuth::Configured,
         )
         .await
         .unwrap();
@@ -206,7 +206,7 @@ async fn runsc_limits_health_network_isolation_and_cleanup() {
             &format!("/containers/{other_container_id}/json"),
             &[],
             None,
-            None,
+            DockerRegistryAuth::Configured,
         )
         .await
         .unwrap();
@@ -244,7 +244,7 @@ async fn runsc_limits_health_network_isolation_and_cleanup() {
             &format!("/containers/{container_id}"),
             &[],
             None,
-            None,
+            DockerRegistryAuth::Configured,
         )
         .await;
     assert!(after_cleanup.is_err());
@@ -307,13 +307,21 @@ async fn cleanup_runtime_resources(
                 &path,
                 &[("force", "true".into()), ("v", "true".into())],
                 None,
-                None,
+                DockerRegistryAuth::Configured,
             )
             .await;
     }
     if let Some(network_name) = network_name {
         let path = format!("/networks/{network_name}");
-        let _ = client.request(Method::DELETE, &path, &[], None, None).await;
+        let _ = client
+            .request(
+                Method::DELETE,
+                &path,
+                &[],
+                None,
+                DockerRegistryAuth::Configured,
+            )
+            .await;
     }
 }
 
@@ -333,7 +341,7 @@ async fn assert_tcp_unreachable(
                 "AttachStderr": true,
                 "Cmd": ["nc", "-z", "-w", "2", host, port]
             })),
-            None,
+            DockerRegistryAuth::Configured,
         )
         .await
         .unwrap();
@@ -344,7 +352,7 @@ async fn assert_tcp_unreachable(
             &format!("/exec/{exec_id}/start"),
             &[],
             Some(json!({"Detach": true, "Tty": false})),
-            None,
+            DockerRegistryAuth::Configured,
         )
         .await
         .unwrap();
@@ -356,7 +364,7 @@ async fn assert_tcp_unreachable(
                 &format!("/exec/{exec_id}/json"),
                 &[],
                 None,
-                None,
+                DockerRegistryAuth::Configured,
             )
             .await
             .unwrap();
