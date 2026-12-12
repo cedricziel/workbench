@@ -325,6 +325,7 @@ async fn admin_request_errors_do_not_include_the_admin_url() {
 #[tokio::test]
 async fn admin_fake_rejects_put_for_missing_ids_and_duplicate_route_ids() {
     let (url, _) = server().await;
+    let _ingress = ingress(url.clone());
     let client = reqwest::Client::new();
     let missing = client
         .put(format!("{url}/id/missing"))
