@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout, Instant};
 use workbench_core::{
     Artifact, Deployer, Deployment, DeploymentCandidate, DeploymentRollback, DesiredDeployment,
     Error, Project, ProjectId, Result,
@@ -19,6 +19,7 @@ const ATTEMPT_LABEL: &str = "com.workbench.attempt";
 const DIGEST_LABEL: &str = "com.workbench.digest";
 const INSTANCE_LABEL: &str = "workbench.instance";
 const RUNTIME_NAME: &str = "docker-runsc";
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_CPU_MILLIS: u32 = 100;
 const PROBE_MEMORY_MIB: u32 = 64;
@@ -89,10 +90,8 @@ impl DockerEngine for DockerHttpClient {
         url.query_pairs_mut()
             .extend_pairs(query.iter().map(|(key, value)| (*key, value)));
         let mut request = self.client.request(method, url);
-        let request_timeout = if path == "/images/create" {
+        let request_timeout = if path == "/images/create" || path.ends_with("/wait") {
             None
-        } else if path.ends_with("/wait") {
-            Some(Duration::from_secs(24 * 60 * 60))
         } else {
             Some(Duration::from_secs(30))
         };
@@ -100,7 +99,12 @@ impl DockerEngine for DockerHttpClient {
             request = request.timeout(request_timeout);
         }
         if path == "/images/create" {
-            if let Some(auth) = registry_auth.or(self.registry_auth.as_deref()) {
+            let auth = match registry_auth {
+                Some("") => None,
+                Some(auth) => Some(auth),
+                None => self.registry_auth.as_deref(),
+            };
+            if let Some(auth) = auth {
                 request = request.header("X-Registry-Auth", auth);
             }
         }
@@ -270,14 +274,14 @@ impl DockerDeployer {
         Ok(())
     }
 
-    async fn pull_image(&self, image: &str) -> Result<()> {
+    async fn pull_image(&self, image: &str, use_registry_auth: bool) -> Result<()> {
         self.api
             .request(
                 Method::POST,
                 "/images/create",
                 &[("fromImage", image.to_owned())],
                 None,
-                None,
+                (!use_registry_auth).then_some(""),
             )
             .await?;
         Ok(())
@@ -311,7 +315,11 @@ impl DockerDeployer {
         project_id: ProjectId,
         attempt: workbench_core::AttemptId,
     ) -> Result<()> {
-        self.pull_image(&self.probe_image).await?;
+        let deadline = Instant::now() + self.health_timeout;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        timeout(remaining, self.pull_image(&self.probe_image, false))
+            .await
+            .map_err(|_| Error::Deploy("candidate health check timed out".into()))??;
         let probe_name = format!("workbench-probe-{}-{attempt}", project_id.simple());
         let labels = json!({
             MANAGED_LABEL: "true",
@@ -375,56 +383,69 @@ impl DockerDeployer {
             },
             "NetworkingConfig": {"EndpointsConfig": {network: {"Aliases": [probe_name]}}},
         });
-        let created = self
-            .api
-            .request(
-                Method::POST,
-                "/containers/create",
-                &[("name", probe_name)],
-                Some(probe_config),
-                None,
-            )
-            .await?;
-        let probe_id = created
-            .get("Id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::Deploy("Docker did not return a probe container id".into()))?
-            .to_owned();
-        let result = async {
-            let start_path = format!("/containers/{}/start", encode_path(&probe_id));
-            self.api
-                .request(Method::POST, &start_path, &[], None, None)
-                .await?;
-            let wait_path = format!("/containers/{}/wait", encode_path(&probe_id));
-            let wait = timeout(
-                self.health_timeout,
-                self.api.request(
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = self.remove_container(candidate_id).await;
+                return Err(Error::Deploy("candidate health check timed out".into()));
+            }
+            let created = self
+                .api
+                .request(
                     Method::POST,
-                    &wait_path,
-                    &[("condition", "not-running".into())],
+                    "/containers/create",
+                    &[("name", probe_name.clone())],
+                    Some(probe_config.clone()),
                     None,
-                    None,
-                ),
-            )
-            .await
-            .map_err(|_| Error::Deploy("candidate health check timed out".into()))??;
-            if wait.get("StatusCode").and_then(Value::as_i64) == Some(0) {
-                Ok(())
-            } else {
-                Err(Error::Deploy("candidate health check failed".into()))
+                )
+                .await?;
+            let probe_id = created
+                .get("Id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Deploy("Docker did not return a probe container id".into()))?
+                .to_owned();
+            let probe_result = async {
+                let start_path = format!("/containers/{}/start", encode_path(&probe_id));
+                self.api
+                    .request(Method::POST, &start_path, &[], None, None)
+                    .await?;
+                let wait_path = format!("/containers/{}/wait", encode_path(&probe_id));
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let wait = timeout(
+                    remaining,
+                    self.api.request(
+                        Method::POST,
+                        &wait_path,
+                        &[("condition", "not-running".into())],
+                        None,
+                        None,
+                    ),
+                )
+                .await
+                .map_err(|_| Error::Deploy("candidate health check timed out".into()))??;
+                Ok::<bool, Error>(wait.get("StatusCode").and_then(Value::as_i64) == Some(0))
             }
-        }
-        .await;
-        let cleanup = self.remove_container(&probe_id).await;
-        if let Err(cleanup) = cleanup {
-            tracing::warn!(container = %probe_id, error = %cleanup, "failed to remove health probe container");
-        }
-        if result.is_err() {
-            if let Err(cleanup) = self.remove_container(candidate_id).await {
-                tracing::warn!(container = %candidate_id, error = %cleanup, "failed to remove unhealthy candidate container");
+            .await;
+            if let Err(cleanup) = self.remove_container(&probe_id).await {
+                tracing::warn!(container = %probe_id, error = %cleanup, "failed to remove health probe container");
             }
+            match probe_result {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => {
+                    if error.to_string().contains("health check timed out") {
+                        let _ = self.remove_container(candidate_id).await;
+                    }
+                    return Err(error);
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = self.remove_container(candidate_id).await;
+                return Err(Error::Deploy("candidate health check timed out".into()));
+            }
+            sleep(HEALTH_POLL_INTERVAL.min(remaining)).await;
         }
-        result
     }
 
     async fn list_managed_containers(&self) -> Result<Vec<Value>> {
@@ -470,7 +491,7 @@ impl Deployer for DockerDeployer {
             artifact.image.repository,
             artifact.image.digest.as_str()
         );
-        self.pull_image(&image).await?;
+        self.pull_image(&image, true).await?;
         self.reject_image_volumes(&image).await?;
         let container_name = format!("workbench-{}-{}-{attempt}", self.instance_id, project.id);
         let labels = json!({
