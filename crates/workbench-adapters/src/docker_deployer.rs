@@ -160,6 +160,77 @@ pub struct DockerDeployer {
     active: tokio::sync::Mutex<BTreeMap<ProjectId, String>>,
 }
 
+struct StageCleanupGuard {
+    api: Arc<dyn DockerEngine>,
+    container_id: Option<String>,
+    network_name: Option<String>,
+}
+
+impl StageCleanupGuard {
+    fn new(api: Arc<dyn DockerEngine>, network_name: String, remove_network: bool) -> Self {
+        Self {
+            api,
+            container_id: None,
+            network_name: remove_network.then_some(network_name),
+        }
+    }
+
+    fn container(&mut self, id: String) {
+        self.container_id = Some(id);
+    }
+
+    fn disarm(&mut self) {
+        self.container_id = None;
+        self.network_name = None;
+    }
+}
+
+impl Drop for StageCleanupGuard {
+    fn drop(&mut self) {
+        let container_id = self.container_id.take();
+        let network_name = self.network_name.take();
+        if container_id.is_none() && network_name.is_none() {
+            return;
+        }
+        let api = self.api.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Some(id) = container_id {
+                    let stop_path = format!("/containers/{}/stop", encode_path(&id));
+                    let _ = api
+                        .request(
+                            Method::POST,
+                            &stop_path,
+                            &[("t", "2".into())],
+                            None,
+                            None,
+                        )
+                        .await;
+                    let path = format!("/containers/{}", encode_path(&id));
+                    if let Err(error) = api
+                        .request(
+                            Method::DELETE,
+                            &path,
+                            &[("force", "true".into()), ("v", "true".into())],
+                            None,
+                            None,
+                        )
+                        .await
+                    {
+                        tracing::warn!(container = %id, error = %error, "failed to clean up staged Docker candidate");
+                    }
+                }
+                if let Some(name) = network_name {
+                    let path = format!("/networks/{}", encode_path(&name));
+                    if let Err(error) = api.request(Method::DELETE, &path, &[], None, None).await {
+                        tracing::warn!(network = %name, error = %error, "failed to clean up staged Docker network");
+                    }
+                }
+            });
+        }
+    }
+}
+
 impl DockerDeployer {
     pub fn new(
         api: Arc<dyn DockerEngine>,
@@ -201,14 +272,15 @@ impl DockerDeployer {
         Ok(())
     }
 
-    async fn ensure_network(&self, project_id: ProjectId) -> Result<String> {
+    async fn ensure_network(&self, project_id: ProjectId) -> Result<(String, bool)> {
         let name = network_name(&self.instance_id, project_id);
         let labels = json!({
             MANAGED_LABEL: "true",
             PROJECT_LABEL: project_id.to_string(),
             INSTANCE_LABEL: self.instance_id,
         });
-        self.api
+        let created = match self
+            .api
             .request(
                 Method::POST,
                 "/networks/create",
@@ -224,24 +296,40 @@ impl DockerDeployer {
                 None,
             )
             .await
-            .or_else(|error| {
-                if error.to_string().contains("already exists") {
-                    Ok(Value::Null)
-                } else {
-                    Err(error)
-                }
-            })?;
+        {
+            Ok(_) => true,
+            Err(error) if error.to_string().contains("already exists") => false,
+            Err(error) => return Err(error),
+        };
         let inspect_path = format!("/networks/{}", encode_path(&name));
-        let network = self
+        let network = match self
             .api
             .request(Method::GET, &inspect_path, &[], None, None)
-            .await?;
+            .await
+        {
+            Ok(network) => network,
+            Err(error) => {
+                if created {
+                    let _ = self
+                        .api
+                        .request(Method::DELETE, &inspect_path, &[], None, None)
+                        .await;
+                }
+                return Err(error);
+            }
+        };
         if network.get("Internal") != Some(&Value::Bool(true)) {
+            if created {
+                let _ = self
+                    .api
+                    .request(Method::DELETE, &inspect_path, &[], None, None)
+                    .await;
+            }
             return Err(Error::Deploy(format!(
                 "Docker network {name} must be internal"
             )));
         }
-        Ok(name)
+        Ok((name, created))
     }
 
     async fn remove_container(&self, id: &str) -> Result<()> {
@@ -358,7 +446,6 @@ impl DockerDeployer {
 
     async fn wait_healthy(
         &self,
-        candidate_id: &str,
         network: &str,
         container_name: &str,
         artifact: &Artifact,
@@ -473,11 +560,6 @@ impl DockerDeployer {
         if let Err(cleanup) = cleanup {
             tracing::warn!(container = %probe_id, error = %cleanup, "failed to remove health probe container");
         }
-        if result.is_err() {
-            if let Err(cleanup) = self.remove_container(candidate_id).await {
-                tracing::warn!(container = %candidate_id, error = %cleanup, "failed to remove unhealthy candidate container");
-            }
-        }
         result
     }
 
@@ -517,8 +599,10 @@ impl Deployer for DockerDeployer {
         attempt: workbench_core::AttemptId,
     ) -> Result<Deployment> {
         self.ensure_runtime().await?;
-        let network = self.ensure_network(project.id).await?;
         validate_repository(&artifact.image.repository)?;
+        let (network, network_created) = self.ensure_network(project.id).await?;
+        let mut cleanup =
+            StageCleanupGuard::new(self.api.clone(), network.clone(), network_created);
         let image = format!(
             "{}@{}",
             artifact.image.repository,
@@ -570,39 +654,28 @@ impl Deployer for DockerDeployer {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Deploy("Docker did not return a container id".into()))?
             .to_owned();
+        cleanup.container(container_id.clone());
         let path = format!("/containers/{}/start", encode_path(&container_id));
         if let Err(error) = self.api.request(Method::POST, &path, &[], None, None).await {
-            let _ = self.remove_container(&container_id).await;
             return Err(error);
         }
         let path = format!("/containers/{}", encode_path(&container_id));
         let inspect = match self.api.request(Method::GET, &path, &[], None, None).await {
             Ok(inspect) => inspect,
-            Err(error) => {
-                let _ = self.remove_container(&container_id).await;
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
         if inspect.pointer("/State/Running") != Some(&Value::Bool(true)) {
-            let _ = self.remove_container(&container_id).await;
             return Err(Error::Deploy(
                 "Docker candidate exited before health checking".into(),
             ));
         }
         if let Err(error) = self
-            .wait_healthy(
-                &container_id,
-                &network,
-                &container_name,
-                artifact,
-                project.id,
-                attempt,
-            )
+            .wait_healthy(&network, &container_name, artifact, project.id, attempt)
             .await
         {
-            let _ = self.remove_container(&container_id).await;
             return Err(error);
         }
+        cleanup.disarm();
         Ok(Deployment {
             url: project.url.clone(),
             target: container_id.clone(),

@@ -248,10 +248,24 @@ async fn unhealthy_candidate_is_removed_before_stage_returns_error() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("health check failed"));
-    let calls = api.calls.lock().unwrap();
-    assert!(calls
-        .iter()
-        .any(|(method, path, _, _)| method == Method::DELETE && path == "/containers/container-1"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if api
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, path, _, _)| {
+                    *method == Method::DELETE && path == "/containers/container-1"
+                })
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("candidate cleanup guard did not remove the failed container");
 }
 
 #[tokio::test]
