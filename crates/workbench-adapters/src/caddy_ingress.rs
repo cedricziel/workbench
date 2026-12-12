@@ -1,0 +1,314 @@
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{json, Value};
+use std::{net::SocketAddr, time::Duration};
+use tokio::sync::OnceCell;
+use workbench_core::{Error, Hostname, Ingress, IngressRoute, Result};
+
+pub const APPS_BASE_DOMAIN_ENV: &str = "WORKBENCH_APPS_BASE_DOMAIN";
+pub const CADDY_ROUTES_PATH_ENV: &str = "WORKBENCH_CADDY_ROUTES_PATH";
+pub const APPS_PROXY_ADDRESS_ENV: &str = "WORKBENCH_APPS_PROXY_ADDRESS";
+const DEFAULT_CADDY_ROUTES_PATH: &str = "/config/apps/http/servers/srv0/routes";
+const TLS_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct CaddyIngress {
+    client: Client,
+    admin_url: String,
+    routes_path: String,
+    base_domain: Hostname,
+    proxy_address: SocketAddr,
+    routes_path_checked: std::sync::Arc<OnceCell<()>>,
+}
+
+impl CaddyIngress {
+    pub fn new(
+        admin_url: impl Into<String>,
+        routes_path: impl Into<String>,
+        base_domain: impl Into<String>,
+        proxy_address: SocketAddr,
+    ) -> Result<Self> {
+        crate::crypto::install_provider();
+        let admin_url = admin_url.into().trim_end_matches('/').to_string();
+        let url = url::Url::parse(&admin_url)
+            .map_err(|_| Error::Config("Caddy admin URL must be an HTTP URL".into()))?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return Err(Error::Config("Caddy admin URL must be an HTTP URL".into()));
+        }
+        let routes_path = validate_routes_path(&routes_path.into())?;
+        let base_domain = validate_domain(&base_domain.into())?;
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| Error::Config("could not create Caddy admin client".into()))?;
+        Ok(Self {
+            client,
+            admin_url,
+            routes_path,
+            base_domain,
+            proxy_address,
+            routes_path_checked: std::sync::Arc::new(OnceCell::new()),
+        })
+    }
+
+    pub fn from_env(admin_url: impl Into<String>) -> Result<Self> {
+        let domain = std::env::var(APPS_BASE_DOMAIN_ENV)
+            .map_err(|_| Error::Config(format!("{APPS_BASE_DOMAIN_ENV} must be set")))?;
+        let routes_path = std::env::var(CADDY_ROUTES_PATH_ENV)
+            .unwrap_or_else(|_| DEFAULT_CADDY_ROUTES_PATH.to_string());
+        let proxy_address = std::env::var(APPS_PROXY_ADDRESS_ENV)
+            .map_err(|_| Error::Config(format!("{APPS_PROXY_ADDRESS_ENV} must be set")))?
+            .parse::<SocketAddr>()
+            .map_err(|_| {
+                Error::Config(format!("{APPS_PROXY_ADDRESS_ENV} must be a socket address"))
+            })?;
+        Self::new(admin_url, routes_path, domain, proxy_address)
+    }
+
+    pub fn base_domain(&self) -> &str {
+        self.base_domain.as_str()
+    }
+
+    async fn ensure_routes_path(&self) -> Result<()> {
+        self.routes_path_checked
+            .get_or_try_init(|| async {
+                let response = self.request(Method::GET, &self.routes_path, None).await?;
+                if !response.status().is_success() {
+                    return Err(Error::Config(
+                        "Caddy routes path is unavailable; check WORKBENCH_CADDY_ROUTES_PATH"
+                            .into(),
+                    ));
+                }
+                let routes: Value = response.json().await.map_err(|_| {
+                    Error::Config("Caddy routes path did not return a JSON array".into())
+                })?;
+                if !routes.is_array() {
+                    return Err(Error::Config(
+                        "Caddy routes path did not return a JSON array".into(),
+                    ));
+                }
+                Ok(())
+            })
+            .await
+            .map(|_| ())
+    }
+
+    fn route_id(&self, hostname: &Hostname) -> String {
+        format!("workbench-{hostname}")
+    }
+
+    fn route_config(&self, route: &IngressRoute, target: &str) -> Value {
+        let id = self.route_id(&route.hostname);
+        json!({
+            "@id": id,
+            "match": [{"host": [route.hostname.as_str()]}],
+            "handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": target}]}],
+            "terminal": true
+        })
+    }
+
+    fn validate_route_hostname(&self, route: &IngressRoute) -> Result<()> {
+        let suffix = format!(".{}", self.base_domain.as_str());
+        if matches!(
+            route.kind,
+            workbench_core::IngressRouteKind::Production
+                | workbench_core::IngressRouteKind::Preview
+        ) && !route.hostname.as_str().ends_with(&suffix)
+        {
+            return Err(Error::Deploy(
+                "production and preview ingress hostnames must be under the configured apps base domain".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn target(&self, target: &str) -> Result<String> {
+        let parsed = url::Url::parse(target)
+            .map_err(|_| Error::Deploy("invalid ingress target URL".into()))?;
+        if parsed.scheme() != "http"
+            || parsed.username() != ""
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || parsed.path() != "/"
+            || parsed.host_str().is_none()
+            || parsed.port_or_known_default().is_none()
+        {
+            return Err(Error::Deploy(
+                "ingress target must be an http origin with a port".into(),
+            ));
+        }
+        let host = parsed.host_str().expect("host checked above");
+        let host = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        Ok(format!(
+            "{host}:{}",
+            parsed.port_or_known_default().expect("port checked above")
+        ))
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<reqwest::Response> {
+        let mut request = self
+            .client
+            .request(method, format!("{}{path}", self.admin_url));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        request.send().await.map_err(|error| {
+            Error::Deploy(format!(
+                "Caddy admin API request failed: {}",
+                error.without_url()
+            ))
+        })
+    }
+
+    async fn tls_client(&self, hostname: &str) -> Result<Client> {
+        Client::builder()
+            .timeout(TLS_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(hostname, self.proxy_address)
+            .build()
+            .map_err(|_| Error::Deploy("could not create TLS readiness client".into()))
+    }
+}
+
+#[async_trait::async_trait]
+impl Ingress for CaddyIngress {
+    fn name(&self) -> &'static str {
+        "caddy"
+    }
+
+    async fn switch(&self, route: &IngressRoute) -> Result<Hostname> {
+        self.ensure_routes_path().await?;
+        self.validate_route_hostname(route)?;
+        let target = self.target(&route.target)?;
+        let id = self.route_id(&route.hostname);
+        let config = self.route_config(route, &target);
+        let id_path = format!("/id/{id}");
+
+        let response = self
+            .request(Method::PATCH, &id_path, Some(config.clone()))
+            .await?;
+        if response.status().is_success() {
+            return Ok(route.hostname.clone());
+        }
+        if response.status() != StatusCode::NOT_FOUND || !unknown_id_response(response).await {
+            return Err(Error::Deploy("Caddy route update failed".into()));
+        }
+
+        let response = self
+            .request(
+                Method::PUT,
+                &format!("{}/0", self.routes_path),
+                Some(config.clone()),
+            )
+            .await?;
+        if response.status().is_success() {
+            return Ok(route.hostname.clone());
+        }
+        if !duplicate_id_response(response).await {
+            return Err(Error::Deploy("Caddy route creation failed".into()));
+        }
+
+        let response = self.request(Method::PATCH, &id_path, Some(config)).await?;
+        if response.status().is_success() {
+            Ok(route.hostname.clone())
+        } else {
+            Err(Error::Deploy(
+                "Caddy route update failed after concurrent creation".into(),
+            ))
+        }
+    }
+
+    async fn remove(&self, route: &IngressRoute) -> Result<()> {
+        self.ensure_routes_path().await?;
+        let id_path = format!("/id/{}", self.route_id(&route.hostname));
+        let response = self.request(Method::DELETE, &id_path, None).await?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        if response.status() == StatusCode::NOT_FOUND && unknown_id_response(response).await {
+            return Ok(());
+        }
+        Err(Error::Deploy("Caddy route removal failed".into()))
+    }
+
+    async fn tls_ready(&self, hostname: &str) -> Result<bool> {
+        let hostname = match Hostname::parse(hostname) {
+            Ok(hostname) => hostname,
+            Err(_) => return Ok(false),
+        };
+        let client = self.tls_client(hostname.as_str()).await?;
+        let url = format!("https://{hostname}/");
+        Ok(client.get(url).send().await.is_ok())
+    }
+}
+
+async fn unknown_id_response(response: reqwest::Response) -> bool {
+    if response.status() != StatusCode::NOT_FOUND {
+        return false;
+    }
+    response
+        .text()
+        .await
+        .is_ok_and(|body| body.contains("unknown object ID"))
+}
+
+async fn duplicate_id_response(response: reqwest::Response) -> bool {
+    let status = response.status();
+    if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
+        return false;
+    }
+    response
+        .text()
+        .await
+        .is_ok_and(|body| body.contains("duplicate ID"))
+}
+
+fn validate_routes_path(path: &str) -> Result<String> {
+    let server = path
+        .strip_prefix("/config/apps/http/servers/")
+        .and_then(|path| path.strip_suffix("/routes"));
+    if !path.starts_with("/config/apps/http/servers/")
+        || !path.ends_with("/routes")
+        || server.is_none_or(|name| {
+            name.is_empty()
+                || name.contains('/')
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        || path.contains("..")
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains("//")
+    {
+        return Err(Error::Config(
+            "Caddy routes path must name a server routes array under /config/apps/http/servers"
+                .into(),
+        ));
+    }
+    Ok(path.trim_end_matches('/').to_string())
+}
+
+fn validate_domain(domain: &str) -> Result<Hostname> {
+    let domain = domain
+        .strip_suffix('.')
+        .unwrap_or(domain)
+        .to_ascii_lowercase();
+    let hostname = Hostname::parse(domain)
+        .map_err(|_| Error::Config(format!("{APPS_BASE_DOMAIN_ENV} must be a DNS hostname")))?;
+    if !hostname.as_str().contains('.') {
+        return Err(Error::Config(format!(
+            "{APPS_BASE_DOMAIN_ENV} must contain at least two labels"
+        )));
+    }
+    Ok(hostname)
+}

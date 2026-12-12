@@ -23,6 +23,11 @@ mod worker;
 mod worker_artifact;
 mod workspace;
 
+mod caddy_ingress;
+pub use caddy_ingress::{
+    CaddyIngress, APPS_BASE_DOMAIN_ENV, APPS_PROXY_ADDRESS_ENV, CADDY_ROUTES_PATH_ENV,
+};
+
 #[cfg(test)]
 mod docker_deployer_probe_retry_tests;
 
