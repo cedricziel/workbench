@@ -117,9 +117,9 @@ interrupted during active stages still fail during startup recovery.
 | `Board`             | Ordered stages with their ordered items and each item's latest linked attempt.                           |
 | `CodeWorkspace`     | Thread-scoped checkout of a project repository: base commit, branch, pull-request URL, open/closed.      |
 | `GenerationRequest` | `prompt` plus the project `name` passed to the agent.                                                    |
-| `Manifest`          | Standard app contract written by the agent (`app.json`).                                                 |
-| `GeneratedProject`  | Agent output: directory + manifest.                                                                      |
-| `Artifact`          | Build output: immutable directory + manifest.                                                            |
+| `AppSpec`           | Validated runtime contract written by the agent (`workbench.app.toml`).                                   |
+| `GeneratedProject`  | Agent output: source directory and validated app spec.                                                    |
+| `Artifact`          | Build output: immutable directory and OCI image descriptor with the validated app spec.                   |
 | `Deployment`        | URL, adapter-specific target, adapter name.                                                              |
 
 A project's `url` is assigned at creation as
@@ -238,20 +238,21 @@ discovery snapshot, its digest, and the pinned persona versions.
 
 ### App contract
 
-Every generated project contains `app.json`:
+Every generated project contains `workbench.app.toml`:
 
-```json
-{
-  "name": "coffee-shop",
-  "kind": "static",
-  "entry": "index.html",
-  "description": "A landing page for a coffee shop"
-}
+```toml
+version = 1
+kind = "static"
+port = 8080
+
+[health_check]
+kind = "http"
+path = "/"
 ```
 
-Builders and deployers validate the contract (entry exists, path stays inside
-the project) instead of guessing from file names. New runtimes add a `kind`
-(e.g. `server`) with their own builder.
+The TOML file is the only runtime contract. The factory validates it before
+building; static projects use `index.html` as their document root. There is no
+separate kind or entry manifest.
 
 ### Sandboxed coding agent and model gateway
 
@@ -381,7 +382,7 @@ Current adapters:
 | `SpecWriter`      | `ModelSpecWriter`                  | Uses the configured chat model to write requirements after Product intent. |
 | `SpecWriter`      | `TemplateSpecWriter`               | Writes the request as requirements when no model is configured.            |
 | `Reconciler`      | `DeterministicReconciler`          | Compares `workbench:required-file <relative-path>` markers in `SPEC.md` with the generated file inventory; semantic signal pairs are unsupported. |
-| `Builder`         | `StaticBuilder`                   | Copies to a clean artifact tree, validates `app.json` + entry.             |
+| `Builder`         | `StaticBuilder`                   | Copies to a clean artifact tree using the validated app spec.              |
 | `Deployer`        | `LocalDeployer`                   | Stages `$DATA/deployments/<project-id>/<attempt-id>/`, switches `current`. |
 | `ChatModel`       | `OpenAiChatModel`                 | OpenAI-compatible streaming chat completions with tool calls.              |
 | `AuthProvider`    | `OidcProvider`                    | Discovery, PKCE, code exchange, ID token validation, RP logout.            |

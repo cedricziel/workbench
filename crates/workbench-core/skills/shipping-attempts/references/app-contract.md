@@ -1,33 +1,16 @@
 # App contract
 
-Every generated project contains `app.json` at its root. Builders and deployers
-read it instead of guessing from file names.
-
-```json
-{
-  "name": "coffee-shop",
-  "kind": "static",
-  "entry": "index.html",
-  "description": "A landing page for a coffee shop"
-}
-```
-
-| Field         | Required | Meaning                                              |
-| ------------- | -------- | ---------------------------------------------------- |
-| `name`        | yes      | App name.                                            |
-| `kind`        | yes      | Runtime. `static` is the only value today.           |
-| `entry`       | yes      | File to serve, relative to the project root.         |
-| `description` | no       | Free text.                                           |
-
-Every generated project also contains a root `workbench.app.toml` file. It is
-version 1 and declares the runtime port and health check. `kind` is `static` or
-`web`; an HTTP health check includes a safe absolute `path`, while a TCP check
-does not. Optional `env` entries declare uppercase environment names and their
-`string`, `integer`, or `boolean` type. Use `[[secrets]]` for secret values.
+Every generated project contains a root `workbench.app.toml` file. It is the
+only runtime contract; do not write `app.json` or a separate kind or entry
+field. Version 1 declares the runtime kind, port, and health check. `kind` is
+`static` or `web`; an HTTP health check includes a safe absolute `path`, while
+a TCP check does not. Optional `env` entries declare uppercase environment
+names and their `string`, `integer`, or `boolean` type. Use `[[secrets]]` for
+secret values.
 
 ```toml
 version = 1
-kind = "web"
+kind = "static"
 port = 8080
 
 [health_check]
@@ -35,6 +18,8 @@ kind = "http"
 path = "/health"
 
 ```
+
+For `kind = "static"`, a root `index.html` is required.
 
 Services and secrets are optional. To request managed resources, add entries
 like these:
@@ -89,13 +74,8 @@ back to an org secret.
 
 ## What the build checks
 
-The static builder, in the `building` stage:
-
-- `entry` must be a relative path with plain components. An absolute path, `..`,
-  or `.` fails with `invalid entry path: <entry>`.
-- `entry` must be an existing file. Otherwise it fails with
-  `entry <entry> not found in generated project`.
-- It copies the project to a clean artifact tree and drops `.git`.
+For `kind = "static"`, the project must contain a root `index.html`. The
+builder copies the project to a clean artifact tree and drops `.git`.
 
 A build failure ends the attempt `failed`. The live app is not touched.
 
@@ -107,8 +87,8 @@ version directory are rejected. A missing file is a `404`.
 
 ## Limits of the current agent
 
-The built-in agent is deterministic. It writes `index.html`, `app.json`, and
-`README.md`, and shows the prompt text on the page. It does not interpret the
+The built-in agent is deterministic. It writes `index.html`,
+`workbench.app.toml`, and `README.md`, and shows the prompt text on the page. It does not interpret the
 prompt as a design brief. Planned model-backed generation will use the same
 contract. Do not promise features the page cannot have: `static` means no
 server code.

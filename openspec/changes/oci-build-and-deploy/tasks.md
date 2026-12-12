@@ -7,14 +7,14 @@ Each group is one reviewable PR. Keep each implementation PR below 500 changed l
 - [x] 1.1 Add versioned app spec types and strict TOML parsing for runtime kind, port, health check, env schema, and resource requests and caps; verify parsing and validation with core tests.
 - [x] 1.2 Replace `Artifact` metadata with a typed OCI image descriptor at the `Builder` boundary; verify fake builder and factory tests cover digest and app spec propagation.
 - [x] 1.3 Add invalid spec cases for unknown fields, unsafe paths, invalid ports, duplicate env names, and values above hard caps; verify the attempt fails before any registry or deployer call.
-- [ ] 1.4 Remove the `app.json` kind and entry contract so `workbench.app.toml` is the only runtime contract.
+- [x] 1.4 Remove the `app.json` kind and entry contract so `workbench.app.toml` is the only runtime contract; verify TOML-only projects build and app.json-only projects are rejected.
 
 ## 2. PR 2: Registry port and Forgejo adapter
 
 - [x] 2.1 Add the `Registry` port for push-by-digest, lookup, and reference-aware deletion; verify contract tests use a fake registry.
-- [ ] 2.2 Implement the Forgejo OCI registry adapter with credentials held by the control plane; verify adapter tests cover auth rejection, digest mismatch, retry, and sanitized errors.
+- [x] 2.2 Implement the Forgejo OCI registry adapter with credentials held by the control plane; verify adapter tests cover auth rejection, digest mismatch, retry, and sanitized errors.
 - [x] 2.3 Add active, preview, and last-ten image retention records and bounded cleanup; verify cleanup never removes a referenced digest.
-- [ ] 2.4 Add opt-in registry integration tests and configuration documentation; verify ordinary CI skips them without registry credentials.
+- [x] 2.4 Add opt-in registry integration tests and configuration documentation; verify ordinary CI skips them without registry credentials.
 
 ## 3. PR 3: Sandboxed OCI builder
 

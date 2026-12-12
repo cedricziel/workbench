@@ -302,74 +302,92 @@ MCP clients can read effective settings with `get_workflow_gates`, passing
 
 ## Configuration
 
-| Variable                                  | Default                       | Purpose                                                                                                         |
-| ----------------------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `WORKBENCH_ADDR`                          | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                                    |
-| `WORKBENCH_DATABASE_URL`                  | —                             | Postgres URL holding projects, attempts, threads, work items, deliveries, agents, triggers, and runs. Required. |
-| `WORKBENCH_DATA_DIR`                      | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                                  |
-| `WORKBENCH_CUSTOMER_LINK_SECRET`          | unset                         | HMAC key for customer sheet links; at least 32 bytes. When unset, link issuance and replacement return `503`. The key is never logged or returned. |
+`WORKBENCH_REGISTRY_URL`, `WORKBENCH_REGISTRY_USERNAME`, and
+`WORKBENCH_REGISTRY_TOKEN` are not wired into factory startup until task group
+7. `WORKBENCH_REGISTRY_INTEGRATION_TESTS` is read by the ignored integration
+test.
+
+| Variable                                       | Default                       | Purpose                                                                                                                                            |
+| ---------------------------------------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `WORKBENCH_ADDR`                               | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                                                                       |
+| `WORKBENCH_DATABASE_URL`                       | —                             | Postgres URL holding projects, attempts, threads, work items, deliveries, agents, triggers, and runs. Required.                                    |
+| `WORKBENCH_DATA_DIR`                           | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                                                                     |
+| `WORKBENCH_CUSTOMER_LINK_SECRET`               | unset                         | HMAC key for customer sheet links; at least 32 bytes. When unset, link issuance and replacement return `503`. The key is never logged or returned. |
 | `WORKBENCH_SECRET_ENCRYPTION_KEY`         | unset                         | Standard base64 encoding of exactly 32 random bytes. Required when managed services or stored secrets are enabled; never logged. Key rotation is not supported in v1. |
-| `WORKBENCH_MAX_PERSONAS_PER_ORG`          | `50`                          | Maximum number of live personas in one org.                                                                     |
-| `WORKBENCH_MAX_STORIES_PER_PROJECT`       | `100`                         | Maximum number of live stories in one project.                                                                  |
-| `WORKBENCH_MAX_JOBS_PER_PROJECT`          | `40`                          | Maximum number of live jobs in one project.                                                                     |
-| `WORKBENCH_FACTORY_REPOSITORY`            | unset                         | `owner/repo` or URL of the repository workbench is built from; attaching it is refused. Unset refuses nothing. |
-| `WORKBENCH_FORGEJO_HOST`                  | unset                         | Forgejo base URL reachable for API and git; unset selects local bare repositories.                              |
-| `WORKBENCH_FORGEJO_PUBLIC_HOST`           | unset                         | Public Forgejo base URL shown to clients as the repository link; presentation only, never used for git or API.  |
-| `WORKBENCH_FORGEJO_OWNER`                 | —                             | Organization that owns generated repositories; it must already exist. Required with host.                       |
-| `WORKBENCH_FORGEJO_REPO_PREFIX`           | `workbench-`                  | Repository name prefix; the final name is `<prefix><slug>`.                                                     |
-| `WORKBENCH_FORGEJO_TOKEN`                 | —                             | Forgejo API and push token. Required with host; never logged.                                                   |
-| `WORKBENCH_FORGEJO_WEBHOOK_SECRET`        | unset                         | Enables `/webhooks/forgejo`; requires the Forgejo host, owner, and token. Never logged.                         |
-| `WORKBENCH_GITHUB_WEBHOOK_SECRET`         | unset                         | Enables `/webhooks/github`; requires `WORKBENCH_GITHUB_OWNER` and `WORKBENCH_GITHUB_TOKEN`.                     |
-| `WORKBENCH_GITHUB_OWNER`                  | —                             | GitHub owner or organization whose deliveries are accepted.                                                     |
-| `WORKBENCH_GITHUB_TOKEN`                  | —                             | GitHub API and clone token; never logged.                                                                       |
-| `WORKBENCH_GITHUB_API_URL`                | `https://api.github.com`      | GitHub API base URL, for GitHub Enterprise.                                                                     |
-| `WORKBENCH_GITHUB_CLONE_URL`              | `https://github.com`          | GitHub clone base URL, for GitHub Enterprise.                                                                   |
-| `WORKBENCH_RUN_TIMEOUT`                   | `600`                         | Wall-clock budget for one event-agent run, in seconds.                                                          |
-| `WORKBENCH_MODEL_BASE_URL`                | unset                         | OpenAI-compatible base URL, e.g. `https://ai.example.com/v1`.                                                   |
-| `WORKBENCH_MODEL`                         | —                             | Model ID that supports tool calling.                                                                            |
-| `WORKBENCH_MODEL_API_KEY`                 | —                             | Model API key; kept server-side and never logged.                                                               |
-| `WORKBENCH_MODEL_TIMEOUT`                 | `60`                          | Model request timeout in seconds.                                                                               |
-| `WORKBENCH_MODEL_MAX_TOKENS_PER_ATTEMPT`      | unset                         | Maximum reserved input and output tokens for one attempt.                                                       |
-| `WORKBENCH_MODEL_MAX_TOKENS_PER_PROJECT_MONTH` | unset                        | Maximum input and output tokens plus active reservations for one project in a UTC month.                       |
-| `WORKBENCH_MODEL_MAX_TOKENS_PER_ORG_MONTH`     | unset                         | Maximum input and output tokens plus active reservations for one org in a UTC month.                           |
-| `WORKBENCH_MODEL_GATEWAY_ENABLED`          | `false`                       | Enables `POST /model-gateway/v1/chat/completions`; gateway settings and all three budget ceilings then become required. |
-| `WORKBENCH_MODEL_GATEWAY_PROVIDER`         | —                             | Operator label for the single upstream provider; no provider is selected by default.                         |
-| `WORKBENCH_MODEL_GATEWAY_MODEL`            | —                             | Fixed model ID forwarded upstream; no model is selected by default.                                           |
-| `WORKBENCH_MODEL_GATEWAY_BASE_URL`          | —                             | Absolute HTTP(S) OpenAI-compatible base URL, such as `https://api.example.com/v1`.                            |
-| `WORKBENCH_MODEL_GATEWAY_API_KEY`           | —                             | Upstream credential; held by the gateway and never returned or logged.                                        |
-| `WORKBENCH_MODEL_GATEWAY_SIGNING_SECRET`    | —                             | HMAC key for attempt credentials; at least 32 bytes, held by the factory and never returned or logged.       |
-| `WORKBENCH_MODEL_GATEWAY_TIMEOUT_SECS`     | `300`                         | Maximum duration of one upstream gateway request, in seconds.                                                 |
-| `WORKBENCH_CODING_AGENT_MODE`             | `template`                    | `template` or `sandboxed`; sandboxed mode requires gateway, Docker, runtime, image, network, and egress settings. |
-| `WORKBENCH_DOCKER_API_URL`               | unset                         | Docker API endpoint for coding-agent sandboxes. Required when sandboxed generation is enabled.                |
-| `WORKBENCH_SANDBOX_RUNTIME`              | unset                         | Docker runtime name, normally `runsc`. Production requires `runsc`.                                           |
-| `WORKBENCH_SANDBOX_MODE`                 | `production`                  | `production`, `development`, or `test`. Only development and test modes permit `runc`.                        |
-| `WORKBENCH_SANDBOX_IMAGE`                | unset                         | Digest-pinned opencode image used for sandbox sessions.                                                       |
-| `WORKBENCH_SANDBOX_NETWORK`              | unset                         | Pre-created dedicated Docker network attached to each sandbox.                                                |
-| `WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS`  | unset                         | Comma-separated gateway and Forge hosts allowed by the Docker host's egress policy.                           |
-| `WORKBENCH_INSTANCE_ID`                   | random per process            | Optional unique factory instance label. An explicitly empty value fails startup. |
-| `WORKBENCH_AUTH`                          | `disabled`                    | `disabled` or `oidc`. Any other auth variable requires `oidc`.                                                  |
-| `WORKBENCH_AUTH_ISSUER`                   | —                             | OIDC issuer, e.g. `https://idm.example.com/oauth2/openid/workbench`. Do not append the discovery path.          |
-| `WORKBENCH_AUTH_CLIENT_ID`                | —                             | OIDC client id.                                                                                                 |
-| `WORKBENCH_AUTH_CLIENT_SECRET`            | —                             | OIDC client secret; kept server-side and never logged.                                                          |
-| `WORKBENCH_AUTH_REDIRECT_URL`             | —                             | Callback URL registered with the provider, e.g. `https://workbench.example.com/auth/callback`.                  |
-| `WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL` | —                             | Optional post-logout URL registered with the provider.                                                          |
-| `WORKBENCH_AUTH_SCOPES`                   | `openid profile email groups` | Space- or comma-separated scopes.                                                                               |
-| `WORKBENCH_AUTH_SESSION_TTL`              | `28800`                       | Session lifetime in seconds.                                                                                    |
-| `WORKBENCH_AUTH_COOKIE_SECURE`            | `true`                        | Set `false` only for plain-HTTP development; production must keep `Secure`.                                     |
-| `WORKBENCH_OPERATOR_GROUP`                | unset                         | OIDC `groups` claim allowed to manage workers. Unset disables worker management.                                |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`             | unset                         | OTLP/HTTP base URL. Setting it turns telemetry on; `/v1/traces`, `/v1/logs`, `/v1/metrics` are appended.        |
-| `OTEL_EXPORTER_OTLP_PROTOCOL`             | `http/protobuf`               | `http/protobuf` or `http/json`. `grpc` and anything else fail startup.                                          |
-| `OTEL_EXPORTER_OTLP_HEADERS`              | unset                         | `key=value` pairs, comma-separated, percent-decoded, e.g. `authorization=Bearer%20token`.                       |
-| `OTEL_{TRACES,LOGS,METRICS}_EXPORTER`     | `otlp`                        | `otlp` or `none`, per signal. Any other value fails startup.                                                    |
-| `OTEL_SDK_DISABLED`                       | `false`                       | `true` turns every signal off even when an endpoint is set.                                                     |
-| `OTEL_SERVICE_NAME`                       | `workbench`                   | `service.name`; falls back to `service.name` in `OTEL_RESOURCE_ATTRIBUTES`.                                     |
-| `OTEL_RESOURCE_ATTRIBUTES`                | unset                         | Extra resource attributes as `key=value` pairs. `service.version` is the crate version.                         |
-| `RUST_LOG`                                | `info`                        | Log filter for stderr and exported logs and spans.                                                              |
+| `WORKBENCH_MAX_PERSONAS_PER_ORG`               | `50`                          | Maximum number of live personas in one org.                                                                                                        |
+| `WORKBENCH_MAX_STORIES_PER_PROJECT`            | `100`                         | Maximum number of live stories in one project.                                                                                                     |
+| `WORKBENCH_MAX_JOBS_PER_PROJECT`               | `40`                          | Maximum number of live jobs in one project.                                                                                                        |
+| `WORKBENCH_FACTORY_REPOSITORY`                 | unset                         | `owner/repo` or URL of the repository workbench is built from; attaching it is refused. Unset refuses nothing.                                     |
+| `WORKBENCH_FORGEJO_HOST`                       | unset                         | Forgejo base URL reachable for API and git; unset selects local bare repositories.                                                                 |
+| `WORKBENCH_FORGEJO_PUBLIC_HOST`                | unset                         | Public Forgejo base URL shown to clients as the repository link; presentation only, never used for git or API.                                     |
+| `WORKBENCH_FORGEJO_OWNER`                      | —                             | Organization that owns generated repositories; it must already exist. Required with host.                                                          |
+| `WORKBENCH_FORGEJO_REPO_PREFIX`                | `workbench-`                  | Repository name prefix; the final name is `<prefix><slug>`.                                                                                        |
+| `WORKBENCH_FORGEJO_TOKEN`                      | —                             | Forgejo API and push token. Required with host; never logged.                                                                                      |
+| `WORKBENCH_REGISTRY_URL`                       | —                             | OCI registry base URL used by the Forgejo registry adapter, such as `https://forgejo.example`.                                                     |
+| `WORKBENCH_REGISTRY_USERNAME`                  | —                             | Control-plane username for registry authentication. Required with registry URL and token.                                                          |
+| `WORKBENCH_REGISTRY_TOKEN`                     | —                             | Control-plane OCI registry credential; never sent to builders or included in errors.                                                               |
+| `WORKBENCH_REGISTRY_INTEGRATION_TESTS`         | unset                         | Set to `1` to opt in to the real Forgejo registry round-trip test.                                                                                 |
+| `WORKBENCH_FORGEJO_WEBHOOK_SECRET`             | unset                         | Enables `/webhooks/forgejo`; requires the Forgejo host, owner, and token. Never logged.                                                            |
+| `WORKBENCH_GITHUB_WEBHOOK_SECRET`              | unset                         | Enables `/webhooks/github`; requires `WORKBENCH_GITHUB_OWNER` and `WORKBENCH_GITHUB_TOKEN`.                                                        |
+| `WORKBENCH_GITHUB_OWNER`                       | —                             | GitHub owner or organization whose deliveries are accepted.                                                                                        |
+| `WORKBENCH_GITHUB_TOKEN`                       | —                             | GitHub API and clone token; never logged.                                                                                                          |
+| `WORKBENCH_GITHUB_API_URL`                     | `https://api.github.com`      | GitHub API base URL, for GitHub Enterprise.                                                                                                        |
+| `WORKBENCH_GITHUB_CLONE_URL`                   | `https://github.com`          | GitHub clone base URL, for GitHub Enterprise.                                                                                                      |
+| `WORKBENCH_RUN_TIMEOUT`                        | `600`                         | Wall-clock budget for one event-agent run, in seconds.                                                                                             |
+| `WORKBENCH_MODEL_BASE_URL`                     | unset                         | OpenAI-compatible base URL, e.g. `https://ai.example.com/v1`.                                                                                      |
+| `WORKBENCH_MODEL`                              | —                             | Model ID that supports tool calling.                                                                                                               |
+| `WORKBENCH_MODEL_API_KEY`                      | —                             | Model API key; kept server-side and never logged.                                                                                                  |
+| `WORKBENCH_MODEL_TIMEOUT`                      | `60`                          | Model request timeout in seconds.                                                                                                                  |
+| `WORKBENCH_MODEL_MAX_TOKENS_PER_ATTEMPT`       | unset                         | Maximum reserved input and output tokens for one attempt.                                                                                          |
+| `WORKBENCH_MODEL_MAX_TOKENS_PER_PROJECT_MONTH` | unset                         | Maximum input and output tokens plus active reservations for one project in a UTC month.                                                           |
+| `WORKBENCH_MODEL_MAX_TOKENS_PER_ORG_MONTH`     | unset                         | Maximum input and output tokens plus active reservations for one org in a UTC month.                                                               |
+| `WORKBENCH_MODEL_GATEWAY_ENABLED`              | `false`                       | Enables `POST /model-gateway/v1/chat/completions`; gateway settings and all three budget ceilings then become required.                            |
+| `WORKBENCH_MODEL_GATEWAY_PROVIDER`             | —                             | Operator label for the single upstream provider; no provider is selected by default.                                                               |
+| `WORKBENCH_MODEL_GATEWAY_MODEL`                | —                             | Fixed model ID forwarded upstream; no model is selected by default.                                                                                |
+| `WORKBENCH_MODEL_GATEWAY_BASE_URL`             | —                             | Absolute HTTP(S) OpenAI-compatible base URL, such as `https://api.example.com/v1`.                                                                 |
+| `WORKBENCH_MODEL_GATEWAY_API_KEY`              | —                             | Upstream credential; held by the gateway and never returned or logged.                                                                             |
+| `WORKBENCH_MODEL_GATEWAY_SIGNING_SECRET`       | —                             | HMAC key for attempt credentials; at least 32 bytes, held by the factory and never returned or logged.                                             |
+| `WORKBENCH_MODEL_GATEWAY_TIMEOUT_SECS`         | `300`                         | Maximum duration of one upstream gateway request, in seconds.                                                                                      |
+| `WORKBENCH_CODING_AGENT_MODE`                  | `template`                    | `template` or `sandboxed`; sandboxed mode requires gateway, Docker, runtime, image, network, and egress settings.                                  |
+| `WORKBENCH_DOCKER_API_URL`                     | unset                         | Docker API endpoint for coding-agent sandboxes. Required when sandboxed generation is enabled.                                                     |
+| `WORKBENCH_SANDBOX_RUNTIME`                    | unset                         | Docker runtime name, normally `runsc`. Production requires `runsc`.                                                                                |
+| `WORKBENCH_SANDBOX_MODE`                       | `production`                  | `production`, `development`, or `test`. Only development and test modes permit `runc`.                                                             |
+| `WORKBENCH_SANDBOX_IMAGE`                      | unset                         | Digest-pinned opencode image used for sandbox sessions.                                                                                            |
+| `WORKBENCH_SANDBOX_NETWORK`                    | unset                         | Pre-created dedicated Docker network attached to each sandbox.                                                                                     |
+| `WORKBENCH_SANDBOX_ALLOWED_DESTINATIONS`       | unset                         | Comma-separated gateway and Forge hosts allowed by the Docker host's egress policy.                                                                |
+| `WORKBENCH_INSTANCE_ID`                        | random per process            | Optional unique factory instance label. An explicitly empty value fails startup.                                                                   |
+| `WORKBENCH_AUTH`                               | `disabled`                    | `disabled` or `oidc`. Any other auth variable requires `oidc`.                                                                                     |
+| `WORKBENCH_AUTH_ISSUER`                        | —                             | OIDC issuer, e.g. `https://idm.example.com/oauth2/openid/workbench`. Do not append the discovery path.                                             |
+| `WORKBENCH_AUTH_CLIENT_ID`                     | —                             | OIDC client id.                                                                                                                                    |
+| `WORKBENCH_AUTH_CLIENT_SECRET`                 | —                             | OIDC client secret; kept server-side and never logged.                                                                                             |
+| `WORKBENCH_AUTH_REDIRECT_URL`                  | —                             | Callback URL registered with the provider, e.g. `https://workbench.example.com/auth/callback`.                                                     |
+| `WORKBENCH_AUTH_POST_LOGOUT_REDIRECT_URL`      | —                             | Optional post-logout URL registered with the provider.                                                                                             |
+| `WORKBENCH_AUTH_SCOPES`                        | `openid profile email groups` | Space- or comma-separated scopes.                                                                                                                  |
+| `WORKBENCH_AUTH_SESSION_TTL`                   | `28800`                       | Session lifetime in seconds.                                                                                                                       |
+| `WORKBENCH_AUTH_COOKIE_SECURE`                 | `true`                        | Set `false` only for plain-HTTP development; production must keep `Secure`.                                                                        |
+| `WORKBENCH_OPERATOR_GROUP`                     | unset                         | OIDC `groups` claim allowed to manage workers. Unset disables worker management.                                                                   |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`                  | unset                         | OTLP/HTTP base URL. Setting it turns telemetry on; `/v1/traces`, `/v1/logs`, `/v1/metrics` are appended.                                           |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`                  | `http/protobuf`               | `http/protobuf` or `http/json`. `grpc` and anything else fail startup.                                                                             |
+| `OTEL_EXPORTER_OTLP_HEADERS`                   | unset                         | `key=value` pairs, comma-separated, percent-decoded, e.g. `authorization=Bearer%20token`.                                                          |
+| `OTEL_{TRACES,LOGS,METRICS}_EXPORTER`          | `otlp`                        | `otlp` or `none`, per signal. Any other value fails startup.                                                                                       |
+| `OTEL_SDK_DISABLED`                            | `false`                       | `true` turns every signal off even when an endpoint is set.                                                                                        |
+| `OTEL_SERVICE_NAME`                            | `workbench`                   | `service.name`; falls back to `service.name` in `OTEL_RESOURCE_ATTRIBUTES`.                                                                        |
+| `OTEL_RESOURCE_ATTRIBUTES`                     | unset                         | Extra resource attributes as `key=value` pairs. `service.version` is the crate version.                                                            |
+| `RUST_LOG`                                     | `info`                        | Log filter for stderr and exported logs and spans.                                                                                                 |
 
 When `WORKBENCH_MODEL_GATEWAY_ENABLED=true` while
 `WORKBENCH_CODING_AGENT_MODE=template` (the default), the template agent makes
 no gateway calls and receives no gateway credentials. Token ceilings reserve
 budget at queue admission only in `sandboxed` mode; template mode ignores them.
+
+The Forgejo registry adapter accepts its URL, username, and token from the
+control plane, but factory startup does not wire those settings until task
+group 7. Its integration test is ignored by default with a message that names
+the required settings. Run it with
+`WORKBENCH_REGISTRY_INTEGRATION_TESTS=1`, all three registry settings, and
+`cargo test -p workbench-adapters --test forgejo_registry_integration -- --ignored`.
+If the opt-in flag or credentials are missing, it prints a skip reason and
+returns without contacting a registry.
 
 ### Sandboxed coding agent and gateway settings
 

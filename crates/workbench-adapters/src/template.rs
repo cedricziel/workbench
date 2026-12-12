@@ -1,8 +1,6 @@
 use async_trait::async_trait;
 use std::path::Path;
-use workbench_core::{
-    slugify, Agent, AppKind, AttemptScope, GeneratedProject, GenerationRequest, Manifest, Result,
-};
+use workbench_core::{slugify, Agent, AttemptScope, GeneratedProject, GenerationRequest, Result};
 
 /// Deterministic placeholder for a real LLM agent. It produces a static page
 /// from the prompt so the pipeline is runnable end to end without credentials.
@@ -42,17 +40,7 @@ impl Agent for TemplateAgent {
 
         tokio::fs::create_dir_all(dir).await?;
 
-        let manifest = Manifest {
-            name: name.clone(),
-            kind: AppKind::Static,
-            entry: "index.html".to_string(),
-            description: Some(request.prompt.clone()),
-        };
-
-        let manifest_json = serde_json::to_vec_pretty(&manifest)
-            .map_err(|err| workbench_core::Error::Agent(err.to_string()))?;
         tokio::fs::write(dir.join("index.html"), render_page(title, &request.prompt)).await?;
-        tokio::fs::write(dir.join("app.json"), manifest_json).await?;
         tokio::fs::write(
             dir.join("workbench.app.toml"),
             "version = 1\nkind = \"static\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
@@ -69,7 +57,6 @@ impl Agent for TemplateAgent {
 
         Ok(GeneratedProject {
             dir: dir.to_path_buf(),
-            manifest,
             result: workbench_core::AgentResult::empty(),
         })
     }
@@ -118,10 +105,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn writes_manifest_and_escapes_prompt() {
+    async fn writes_toml_contract_and_escapes_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let agent = TemplateAgent;
-        let project = agent
+        agent
             .generate(
                 &GenerationRequest {
                     prompt: "<script>alert('x')</script>".into(),
@@ -138,8 +125,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(project.manifest.name, "my-app");
-        assert!(dir.path().join("app.json").exists());
+        assert!(!dir.path().join("app.json").exists());
+        assert!(dir.path().join("workbench.app.toml").exists());
 
         let html = tokio::fs::read_to_string(dir.path().join("index.html"))
             .await

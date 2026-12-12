@@ -1,17 +1,12 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::Deserialize;
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tracing::Instrument;
 use workbench_core::{
-    Agent, AgentResult, AppKind, AttemptCredentialClaims, AttemptCredentialVerifier, AttemptScope,
-    Error, GeneratedProject, GenerationRequest, Manifest, Sandbox, SandboxCommand, SandboxError,
-    SandboxFile, SandboxLimits, SandboxRequest,
+    Agent, AgentResult, AppSpec, AttemptCredentialClaims, AttemptCredentialVerifier, AttemptScope,
+    Error, GeneratedProject, GenerationRequest, Sandbox, SandboxCommand, SandboxError, SandboxFile,
+    SandboxLimits, SandboxRequest,
 };
 
 const PROMPT_PATH: &str = ".workbench/prompt.txt";
@@ -400,16 +395,6 @@ struct OutputIndex {
     agent_result: AgentResult,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StrictManifest {
-    name: String,
-    kind: AppKind,
-    entry: String,
-    #[serde(default)]
-    description: Option<String>,
-}
-
 fn install_output(
     dir: &Path,
     files: Vec<SandboxFile>,
@@ -442,28 +427,20 @@ fn install_output(
             .next()
             .is_none_or(|part| part.as_os_str() != ".opencode")
     });
-    let manifest_file = by_path
-        .get(Path::new("app.json"))
-        .ok_or_else(|| Error::Agent("sandbox output is missing app.json".into()))?;
-    let strict: StrictManifest = serde_json::from_slice(manifest_file.contents())
-        .map_err(|error| Error::Agent(format!("invalid app.json: {error}")))?;
-    let entry = safe_relative_path(&strict.entry)
-        .ok_or_else(|| Error::Agent("app.json entry must be a safe relative path".into()))?;
-    if !by_path.contains_key(&entry) {
-        return Err(Error::Agent(format!(
-            "app.json entry {} is missing",
-            strict.entry
-        )));
+    let app_spec_file = by_path
+        .get(Path::new("workbench.app.toml"))
+        .ok_or_else(|| Error::Agent("sandbox output is missing workbench.app.toml".into()))?;
+    let app_spec_source = std::str::from_utf8(app_spec_file.contents())
+        .map_err(|error| Error::Agent(format!("workbench.app.toml is not UTF-8: {error}")))?;
+    let app_spec = AppSpec::parse(app_spec_source)
+        .map_err(|error| Error::Agent(format!("invalid workbench.app.toml: {error}")))?;
+    if app_spec.kind == workbench_core::RuntimeKind::Static
+        && !by_path.contains_key(Path::new("index.html"))
+    {
+        return Err(Error::Agent(
+            "static app is missing required index.html".into(),
+        ));
     }
-    if strict.name.trim().is_empty() {
-        return Err(Error::Agent("app.json name must not be empty".into()));
-    }
-    let manifest = Manifest {
-        name: strict.name,
-        kind: strict.kind,
-        entry: strict.entry,
-        description: strict.description,
-    };
 
     let original_files = read_project_tree(dir, limits)?
         .into_iter()
@@ -501,23 +478,8 @@ fn install_output(
     }
     Ok(GeneratedProject {
         dir: dir.to_path_buf(),
-        manifest,
         result: index.agent_result,
     })
-}
-
-fn safe_relative_path(value: &str) -> Option<PathBuf> {
-    let path = Path::new(value);
-    if value.is_empty()
-        || path.is_absolute()
-        || path
-            .components()
-            .any(|part| !matches!(part, std::path::Component::Normal(_)))
-    {
-        None
-    } else {
-        Some(path.to_path_buf())
-    }
 }
 
 #[cfg(unix)]
@@ -537,7 +499,7 @@ mod tests {
     use std::{path::Path, sync::Arc, time::Duration};
     use uuid::Uuid;
     use workbench_core::{
-        testing::FakeSandbox, Agent, AgentResult, AppKind, AttemptCredentialClaims,
+        testing::FakeSandbox, Agent, AgentResult, AttemptCredentialClaims,
         AttemptCredentialVerifier, AttemptScope, GenerationRequest, HmacAttemptCredentialVerifier,
         SandboxError, SandboxFile, SandboxLimits,
     };
@@ -574,18 +536,14 @@ mod tests {
     }
 
     fn output_files() -> Vec<SandboxFile> {
-        output_files_with_manifest(
-            br#"{"name":"demo","kind":"static","entry":"index.html","description":null}"#,
+        output_files_with_app_spec(
+            b"version = 1\nkind = \"static\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
         )
     }
 
-    fn output_files_with_manifest(manifest: &[u8]) -> Vec<SandboxFile> {
+    fn output_files_with_app_spec(app_spec: &[u8]) -> Vec<SandboxFile> {
         let project_files = vec![
-            ("app.json", manifest.to_vec()),
-            (
-                "workbench.app.toml",
-                b"version = 1\nkind = \"static\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n".to_vec(),
-            ),
+            ("workbench.app.toml", app_spec.to_vec()),
             ("index.html", b"<!doctype html><title>ok</title>".to_vec()),
             (
                 "extra.txt",
@@ -703,8 +661,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(output.manifest.name, "demo");
-        assert_eq!(output.manifest.kind, AppKind::Static);
+        assert!(!root.path().join("app.json").exists());
         assert_eq!(output.result, AgentResult::empty());
         assert_eq!(
             tokio::fs::read(root.path().join("index.html"))
@@ -764,10 +721,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_manifest_is_rejected_without_writing_output() {
-        let files = output_files_with_manifest(
-            br#"{"name":"demo","kind":"static","entry":"../outside","description":null}"#,
-        );
+    async fn invalid_app_spec_is_rejected_without_writing_output() {
+        let files = output_files_with_app_spec(b"version = 1\nkind = \"static\"\nextra = true\n");
         let sandbox = sandbox_with_files(files);
         let root = tempfile::tempdir().unwrap();
         let result = agent(Arc::clone(&sandbox))
