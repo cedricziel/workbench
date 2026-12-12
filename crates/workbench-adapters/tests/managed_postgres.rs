@@ -57,7 +57,7 @@ async fn local_postgres_provisions_reuses_isolates_and_removes_bindings() {
     let preview = DeploymentIdentity::Preview {
         org_id,
         project_id,
-        attempt_id: Uuid::new_v4().into(),
+        attempt_id: Uuid::new_v4(),
     };
     let service = ServiceDeclaration {
         name: "database".into(),
