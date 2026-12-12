@@ -14,7 +14,10 @@ empty. The lease includes its UUID, worker UUID, expiry, and monotonically
 increasing fencing value.
 
 The full response follows the `WorkerLeaseResponse` schema in `/openapi.json`;
-its `attempt` value is a complete `Attempt` object. Heartbeat every 20
+its `attempt` value is a complete `Attempt` object. The response also includes
+`source_archive`, a base64-encoded gzip tar snapshot without `.git`, and
+`source_digest`, the SHA-256 digest of the compressed snapshot. The archive
+contains `workbench-attempt.json` with the attempt input. Heartbeat every 20
 seconds with `POST /api/workers/v1/leases/{lease_id}/heartbeat` and a JSON body
 containing `attempt_id` and `fencing_value`. The control plane extends the
 90-second lease and returns the lease. A lease that has expired, been replaced,
@@ -54,12 +57,8 @@ Artifact routes use `source` or `build` as `{kind}`. For now `PUT
 `attempt_id`, `fencing_value`, a 64-character hexadecimal SHA-256 `digest`, and
 non-negative `byte_size`. It returns `202` with an acknowledgement. `GET` on
 the same route returns the latest metadata for that lease and requires
-`attempt_id` and `fencing_value` query parameters. Archive bytes, archive
-validation, and restore are deferred to task group 5.
-
-Metadata-only rows do not count as accepted artifacts. Task group 5 must replace
-them with validated archive storage before the control plane uses an artifact
-for a stage checkpoint or deployment.
+`attempt_id` and `fencing_value` query parameters. Archive uploads are added in
+task group 5.2.
 
 ```json
 {

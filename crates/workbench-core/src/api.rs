@@ -2684,13 +2684,13 @@ fn component_schemas() -> Value {
     schemas["CreateWorker"] = json!({"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}},"additionalProperties":false});
     schemas["CreatedWorkerToken"] = json!({"type":"object","required":["token","value"],"properties":{"token":{"$ref":"#/components/schemas/WorkerToken"},"value":{"type":"string"}},"additionalProperties":false});
     schemas["WorkerLeaseRef"] = json!({"type":"object","required":["attempt_id","fencing_value"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"fencing_value":{"type":"integer","minimum":1}},"additionalProperties":false});
-    schemas["WorkerLeaseResponse"] = json!({"type":"object","required":["lease","attempt"],"properties":{"lease":{"oneOf":[{"$ref":"#/components/schemas/AttemptLease"},{"type":"null"}]},"attempt":{"oneOf":[{"$ref":"#/components/schemas/Attempt"},{"type":"null"}]}},"additionalProperties":false});
+    schemas["WorkerLeaseResponse"] = json!({"type":"object","required":["lease","attempt","source_archive","source_digest"],"properties":{"lease":{"oneOf":[{"$ref":"#/components/schemas/AttemptLease"},{"type":"null"}]},"attempt":{"oneOf":[{"$ref":"#/components/schemas/Attempt"},{"type":"null"}]},"source_archive":{"oneOf":[{"type":"string","contentEncoding":"base64"},{"type":"null"}]},"source_digest":{"oneOf":[{"type":"string","pattern":"^[0-9a-f]{64}$"},{"type":"null"}]}},"additionalProperties":false});
     schemas["AttemptLease"] = json!({"type":"object","required":["id","attempt_id","worker_id","fencing_value","expires_at","released_at"],"properties":{"id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"worker_id":{"type":"string","format":"uuid"},"fencing_value":{"type":"integer","minimum":1},"expires_at":{"type":"string","format":"date-time"},"released_at":{"type":["string","null"],"format":"date-time"}},"additionalProperties":false});
     schemas["WorkerHeartbeatResponse"] = json!({"type":"object","required":["lease"],"properties":{"lease":{"$ref":"#/components/schemas/AttemptLease"}},"additionalProperties":false});
     schemas["WorkerReport"] = json!({"type":"object","required":["attempt_id","fencing_value","stage","message"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"fencing_value":{"type":"integer","minimum":1},"stage":{"type":"string","enum":["specifying","generating","building","failed"]},"message":{"type":"string","minLength":1,"maxLength":4000},"agent_result":{"oneOf":[{"$ref":"#/components/schemas/AgentResult"},{"type":"null"}]},"error":{"type":["string","null"]}},"additionalProperties":false});
     schemas["WorkerReportResponse"] = json!({"type":"object","required":["attempt"],"properties":{"attempt":{"$ref":"#/components/schemas/Attempt"}},"additionalProperties":false});
-    schemas["AttemptArtifactMetadata"] = json!({"type":"object","required":["attempt_id","kind","digest","byte_size","created_at"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"kind":{"type":"string","enum":["source","build"]},"digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"byte_size":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"}},"additionalProperties":false});
     schemas["ArtifactMetadataInput"] = json!({"type":"object","required":["attempt_id","fencing_value","digest","byte_size"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"fencing_value":{"type":"integer","minimum":1},"digest":{"type":"string","pattern":"^[0-9a-fA-F]{64}$"},"byte_size":{"type":"integer","minimum":0}},"additionalProperties":false});
+    schemas["AttemptArtifactMetadata"] = json!({"type":"object","required":["attempt_id","kind","digest","byte_size","created_at"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"kind":{"type":"string","enum":["source","build"]},"digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"byte_size":{"type":"integer","minimum":0},"created_at":{"type":"string","format":"date-time"}},"additionalProperties":false});
     schemas["ArtifactMetadataAccepted"] = json!({"type":"object","required":["accepted","kind","digest","byte_size"],"properties":{"accepted":{"type":"boolean","const":true},"kind":{"type":"string","enum":["source","build"]},"digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"byte_size":{"type":"integer","minimum":0}},"additionalProperties":false});
     schemas["WorkerReleased"] = json!({"type":"object","required":["released"],"properties":{"released":{"type":"boolean","const":true}},"additionalProperties":false});
     schemas
@@ -2905,7 +2905,10 @@ mod tests {
                 expected_params
             );
             for parameter in entry[&method]["parameters"].as_array().unwrap() {
-                assert!(matches!(parameter["in"].as_str(), Some("path" | "query")));
+                assert!(matches!(
+                    parameter["in"].as_str(),
+                    Some("path" | "query" | "header")
+                ));
                 assert_eq!(parameter["required"], true);
             }
 

@@ -18,6 +18,7 @@ mod spec_writer;
 mod template;
 mod webhook;
 mod worker;
+mod worker_artifact;
 mod workspace;
 
 pub use checks::{CargoChecker, DEFAULT_CHECK_TIMEOUT};
@@ -40,4 +41,5 @@ pub use spec_writer::{ModelSpecWriter, TemplateSpecWriter};
 pub use template::TemplateAgent;
 pub use webhook::{ForgejoWebhook, GithubWebhook};
 pub use worker::{WorkerApiClient, WorkerApiError, WorkerLoop, WorkerLoopConfig, WorkerProcessor};
+pub use worker_artifact::{create_source_snapshot, WorkerArtifactError};
 pub use workspace::GitWorkspace;

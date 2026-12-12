@@ -2304,6 +2304,12 @@ impl Factory {
             .ok_or(Error::AttemptNotFound(id))
     }
 
+    pub async fn worker_source_snapshot(&self, id: AttemptId) -> Result<Vec<u8>> {
+        let attempt = self.get_attempt(id).await?;
+        let project = self.get_project(attempt.project_id).await?;
+        self.repository.source_snapshot(&project, &attempt).await
+    }
+
     pub async fn get_attempt_for_subject(&self, id: AttemptId, subject: &str) -> Result<Attempt> {
         let attempt = self.get_attempt(id).await?;
         self.get_project_for_subject(attempt.project_id, subject)

@@ -8,9 +8,11 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Json, Router};
+use base64::Engine as _;
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -1625,10 +1627,22 @@ async fn worker_lease(
         .factory
         .lease_next_attempt(worker.id, WORKER_LEASE_TTL_SECS)
         .await?;
-    Ok(Json(match leased {
-        Some((attempt, lease)) => json!({"lease": lease, "attempt": attempt}),
-        None => json!({"lease": null, "attempt": null}),
-    }))
+    let response = match leased {
+        Some((attempt, lease)) => {
+            let source = state.factory.worker_source_snapshot(attempt.id).await?;
+            let digest = hex::encode(Sha256::digest(&source));
+            json!({
+                "lease": lease,
+                "attempt": attempt,
+                "source_archive": base64::engine::general_purpose::STANDARD.encode(source),
+                "source_digest": digest
+            })
+        }
+        None => {
+            json!({"lease": null, "attempt": null, "source_archive": null, "source_digest": null})
+        }
+    };
+    Ok(Json(response))
 }
 
 async fn worker_heartbeat(

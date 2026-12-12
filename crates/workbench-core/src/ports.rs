@@ -623,6 +623,13 @@ pub trait Repository: Send + Sync {
     fn validate_attached(&self, url: &str) -> Result<String>;
     /// Clones the project repository into a fresh directory.
     async fn checkout(&self, project: &Project, dir: &Path) -> Result<()>;
+    /// Builds a bounded worker input snapshot for an attempt. The snapshot
+    /// contains source files and attempt input, never repository metadata.
+    async fn source_snapshot(&self, _project: &Project, _attempt: &Attempt) -> Result<Vec<u8>> {
+        Err(crate::Error::Repository(
+            "source snapshots are not supported by this repository adapter".into(),
+        ))
+    }
     /// Current commit of a checkout.
     async fn head(&self, dir: &Path) -> Result<String>;
     /// Working-tree status and unified diff against the checkout's base.
