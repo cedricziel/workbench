@@ -1106,11 +1106,18 @@ pub trait Store: Send + Sync {
         now: chrono::DateTime<chrono::Utc>,
         limit: usize,
     ) -> Result<Vec<(String, crate::OciDigest)>>;
-    async fn forget_registry_image(
+    async fn claim_registry_image_for_cleanup(
         &self,
+        now: chrono::DateTime<chrono::Utc>,
         repository: &str,
         digest: &crate::OciDigest,
-    ) -> Result<()>;
+    ) -> Result<bool>;
+    async fn forget_registry_image(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        repository: &str,
+        digest: &crate::OciDigest,
+    ) -> Result<bool>;
     async fn reserve_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool>;
     async fn release_model_tokens(&self, attempt_id: AttemptId, tokens: i64) -> Result<bool>;
     async fn model_usage_totals(
