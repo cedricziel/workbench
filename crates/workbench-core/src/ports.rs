@@ -1228,6 +1228,11 @@ pub trait Store: Send + Sync {
             "worker lease storage unavailable".into(),
         ))
     }
+    async fn validate_worker_lease(&self, _claim: &crate::domain::LeaseClaim) -> Result<bool> {
+        Err(crate::Error::Store(
+            "worker lease storage unavailable".into(),
+        ))
+    }
     async fn heartbeat_lease(
         &self,
         _claim: &crate::domain::LeaseClaim,

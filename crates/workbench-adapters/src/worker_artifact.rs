@@ -1,10 +1,13 @@
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use tar::{Builder, EntryType, Header};
+
+pub const MAX_SOURCE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 use workbench_core::{Attempt, Project, Repository};
 
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +47,7 @@ pub fn validate_artifact_archive(
         .entries()
         .map_err(|error| WorkerArtifactError::InvalidArchive(error.to_string()))?;
     let mut expanded_files = 0u64;
+    let mut paths = HashSet::new();
     for entry in entries {
         let entry =
             entry.map_err(|error| WorkerArtifactError::InvalidArchive(error.to_string()))?;
@@ -60,6 +64,15 @@ pub fn validate_artifact_archive(
         {
             return Err(WorkerArtifactError::InvalidArchive(
                 "absolute paths, parent traversal, and .git entries are not allowed".into(),
+            ));
+        }
+        let normalized_path = path
+            .components()
+            .filter(|component| *component != Component::CurDir)
+            .collect::<PathBuf>();
+        if !paths.insert(normalized_path) {
+            return Err(WorkerArtifactError::InvalidArchive(
+                "duplicate archive paths are not allowed".into(),
             ));
         }
         let kind = entry.header().entry_type();
@@ -95,7 +108,12 @@ pub async fn create_repository_source_snapshot(
             "prompt": attempt.prompt,
             "stage": attempt.stage,
         });
-        create_source_snapshot(&checkout, &input)
+        let checkout = checkout.clone();
+        tokio::task::spawn_blocking(move || create_source_snapshot(&checkout, &input))
+            .await
+            .map_err(|error| {
+                workbench_core::Error::Repository(format!("source snapshot task failed: {error}"))
+            })?
             .map_err(|error| workbench_core::Error::Repository(error.to_string()))
     }
     .await;
@@ -185,10 +203,12 @@ pub fn create_source_snapshot<T: Serialize>(
 ) -> Result<Vec<u8>, WorkerArtifactError> {
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
     let mut archive = Builder::new(encoder);
-    append_snapshot_dir(&mut archive, root, root)?;
+    let mut expanded_bytes = 0;
+    append_snapshot_dir(&mut archive, root, root, &mut expanded_bytes)?;
 
     let attempt_json = serde_json::to_vec(attempt_input)
         .map_err(|error| WorkerArtifactError::InvalidSnapshot(error.to_string()))?;
+    add_snapshot_size(&mut expanded_bytes, attempt_json.len() as u64)?;
     append_file(&mut archive, "workbench-attempt.json", &attempt_json)?;
 
     let encoder = archive.into_inner().map_err(WorkerArtifactError::Io)?;
@@ -199,6 +219,7 @@ fn append_snapshot_dir(
     archive: &mut Builder<GzEncoder<Vec<u8>>>,
     root: &Path,
     dir: &Path,
+    expanded_bytes: &mut u64,
 ) -> Result<(), WorkerArtifactError> {
     let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|entry| entry.file_name());
@@ -216,11 +237,17 @@ fn append_snapshot_dir(
             )));
         }
         if metadata.is_dir() {
-            append_snapshot_dir(archive, root, &path)?;
+            append_snapshot_dir(archive, root, &path, expanded_bytes)?;
         } else if metadata.is_file() {
             let relative = path
                 .strip_prefix(root)
                 .map_err(|error| WorkerArtifactError::InvalidSnapshot(error.to_string()))?;
+            if relative == Path::new("workbench-attempt.json") {
+                return Err(WorkerArtifactError::InvalidSnapshot(
+                    "repository contains the reserved workbench-attempt.json path".into(),
+                ));
+            }
+            add_snapshot_size(expanded_bytes, metadata.len())?;
             append_file(archive, relative, &fs::read(&path)?)?;
         } else {
             return Err(WorkerArtifactError::InvalidSnapshot(format!(
@@ -228,6 +255,16 @@ fn append_snapshot_dir(
                 path.display()
             )));
         }
+    }
+    Ok(())
+}
+
+fn add_snapshot_size(total: &mut u64, bytes: u64) -> Result<(), WorkerArtifactError> {
+    *total = total.saturating_add(bytes);
+    if *total > MAX_SOURCE_SNAPSHOT_BYTES {
+        return Err(WorkerArtifactError::InvalidSnapshot(format!(
+            "source snapshot exceeds the {MAX_SOURCE_SNAPSHOT_BYTES} byte expanded size limit"
+        )));
     }
     Ok(())
 }
@@ -249,12 +286,13 @@ fn append_file(
 
 #[cfg(test)]
 mod tests {
+    use super::WorkerArtifactError;
     use super::{create_source_snapshot, validate_artifact_archive};
     use flate2::read::GzDecoder;
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use std::fs;
-    use std::io::Read;
+    use std::io::{Cursor, Read};
     use tar::{Archive, Builder, EntryType, Header};
 
     fn archive(path: &str, kind: EntryType, bytes: &[u8]) -> Vec<u8> {
@@ -267,6 +305,21 @@ mod tests {
         header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
         header.set_cksum();
         builder.append(&header, bytes).unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn duplicate_archive(path: &str) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = Builder::new(encoder);
+        for bytes in [b"first".as_slice(), b"second".as_slice()] {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(EntryType::Regular);
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            builder
+                .append_data(&mut header, path, Cursor::new(bytes))
+                .unwrap();
+        }
         builder.into_inner().unwrap().finish().unwrap()
     }
 
@@ -328,5 +381,39 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn archive_validator_rejects_duplicate_normalized_paths() {
+        let duplicate = duplicate_archive("nested/./index.html");
+        assert!(validate_artifact_archive(&duplicate, 20_000, 20_000).is_err());
+    }
+
+    #[test]
+    fn source_snapshot_rejects_reserved_attempt_input_path() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("workbench-attempt.json"), "customer source").unwrap();
+
+        let result = create_source_snapshot(dir.path(), &serde_json::json!({"id":"a"}));
+
+        assert!(
+            matches!(result, Err(WorkerArtifactError::InvalidSnapshot(message)) if message.contains("reserved"))
+        );
+    }
+
+    #[test]
+    fn source_snapshot_enforces_uncompressed_size_limit_while_building() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("large.bin"),
+            vec![0_u8; super::MAX_SOURCE_SNAPSHOT_BYTES as usize + 1],
+        )
+        .unwrap();
+
+        let result = create_source_snapshot(dir.path(), &serde_json::json!({"id":"a"}));
+
+        assert!(
+            matches!(result, Err(WorkerArtifactError::InvalidSnapshot(message)) if message.contains("exceeds"))
+        );
     }
 }

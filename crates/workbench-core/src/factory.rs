@@ -1736,6 +1736,10 @@ impl Factory {
             .await
     }
 
+    pub async fn validate_worker_lease(&self, claim: &crate::domain::LeaseClaim) -> Result<bool> {
+        self.store.validate_worker_lease(claim).await
+    }
+
     pub async fn heartbeat_lease(
         &self,
         claim: &crate::domain::LeaseClaim,
@@ -2320,6 +2324,25 @@ impl Factory {
         self.repository
             .commit_generated_source(&project, &attempt, archive)
             .await
+    }
+
+    pub async fn fail_worker_source_snapshot(
+        self: &Arc<Self>,
+        claim: &crate::domain::LeaseClaim,
+        message: String,
+    ) -> Result<bool> {
+        let error = format!("source snapshot failed: {message}");
+        let Some(attempt) = self
+            .store
+            .report_for_lease(claim, Stage::Failed, error.clone(), None, Some(error))
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.store.release_lease(claim).await?;
+        self.settle_attempt(&attempt).await?;
+        self.touch_project(attempt.project_id).await?;
+        Ok(true)
     }
 
     pub async fn get_attempt_for_subject(&self, id: AttemptId, subject: &str) -> Result<Attempt> {
