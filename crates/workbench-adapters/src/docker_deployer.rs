@@ -50,7 +50,6 @@ impl DockerHttpClient {
         }
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(30))
             .build()
             .map_err(|error| Error::Deploy(format!("Docker client: {error}")))?;
         Ok(Arc::new(Self {
@@ -77,6 +76,16 @@ impl DockerEngine for DockerHttpClient {
         url.query_pairs_mut()
             .extend_pairs(query.iter().map(|(key, value)| (*key, value)));
         let mut request = self.client.request(method, url);
+        let request_timeout = if path == "/images/create" {
+            None
+        } else if path.ends_with("/wait") {
+            Some(Duration::from_secs(24 * 60 * 60))
+        } else {
+            Some(Duration::from_secs(30))
+        };
+        if let Some(request_timeout) = request_timeout {
+            request = request.timeout(request_timeout);
+        }
         if path == "/images/create" {
             if let Some(auth) = registry_auth.or(self.registry_auth.as_deref()) {
                 request = request.header("X-Registry-Auth", auth);
@@ -471,4 +480,3 @@ fn network_name(project_id: ProjectId) -> String {
 fn encode_path(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
-
