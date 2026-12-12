@@ -332,28 +332,28 @@ fn validate_domain(domain: &str) -> Result<Hostname> {
 #[cfg(test)]
 mod tls_tests {
     use super::*;
-    use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, Issuer, KeyPair};
+    use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::TlsAcceptor;
 
     const HOSTNAME: &str = "shop--acme.apps.example.net";
 
-    fn new_ca() -> (Certificate, Issuer<'static, KeyPair>) {
+    fn new_ca() -> (Certificate, KeyPair) {
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let key = KeyPair::generate().unwrap();
-        let certificate = params.self_signed(&key).unwrap();
-        (certificate, Issuer::new(params, key))
+        (params.self_signed(&key).unwrap(), key)
     }
 
     fn signed_server_certificate(
         hostname: &str,
-        issuer: &Issuer<'_, KeyPair>,
+        ca: &Certificate,
+        ca_key: &KeyPair,
     ) -> (Vec<u8>, Vec<u8>) {
         let params = CertificateParams::new(vec![hostname.into()]).unwrap();
         let key = KeyPair::generate().unwrap();
-        let certificate = params.signed_by(&key, issuer).unwrap();
+        let certificate = params.signed_by(&key, ca, ca_key).unwrap();
         (certificate.der().to_vec(), key.serialize_der())
     }
 
@@ -407,9 +407,9 @@ mod tls_tests {
 
     #[tokio::test]
     async fn tls_readiness_requires_a_trusted_chain_and_matching_hostname() {
-        let (ca, issuer) = new_ca();
+        let (ca, ca_key) = new_ca();
         let root = reqwest::Certificate::from_der(ca.der().as_ref()).unwrap();
-        let (valid_certificate, valid_key) = signed_server_certificate(HOSTNAME, &issuer);
+        let (valid_certificate, valid_key) = signed_server_certificate(HOSTNAME, &ca, &ca_key);
         let valid_address = serve_certificate(valid_certificate, valid_key).await;
         assert!(ingress(valid_address)
             .tls_probe(HOSTNAME, Some(root.clone()))
@@ -424,7 +424,7 @@ mod tls_tests {
             .unwrap());
 
         let (wrong_name_certificate, wrong_name_key) =
-            signed_server_certificate("wrong.apps.example.net", &issuer);
+            signed_server_certificate("wrong.apps.example.net", &ca, &ca_key);
         let wrong_name_address = serve_certificate(wrong_name_certificate, wrong_name_key).await;
         assert!(!ingress(wrong_name_address)
             .tls_probe(HOSTNAME, Some(root))
