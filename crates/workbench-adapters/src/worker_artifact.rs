@@ -1,9 +1,10 @@
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
-use std::io::Cursor;
-use std::path::Path;
+use std::io::{Cursor, Read};
+use std::path::{Component, Path, PathBuf};
 use tar::{Builder, EntryType, Header};
 
 pub const MAX_SOURCE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
@@ -15,6 +16,77 @@ pub enum WorkerArtifactError {
     InvalidSnapshot(String),
     #[error("source snapshot I/O failed: {0}")]
     Io(#[from] std::io::Error),
+    #[error("artifact archive exceeds the compressed size limit")]
+    CompressedLimit,
+    #[error("artifact archive exceeds the expanded size limit")]
+    ExpandedLimit,
+    #[error("invalid artifact archive: {0}")]
+    InvalidArchive(String),
+}
+
+/// Validates a gzip tar archive and returns its uncompressed tar stream.
+pub fn validate_artifact_archive(
+    compressed: &[u8],
+    compressed_limit: usize,
+    expanded_limit: usize,
+) -> Result<Vec<u8>, WorkerArtifactError> {
+    if compressed.len() > compressed_limit {
+        return Err(WorkerArtifactError::CompressedLimit);
+    }
+    let decoder = flate2::read::GzDecoder::new(compressed);
+    let mut expanded = Vec::new();
+    decoder
+        .take(expanded_limit.saturating_add(1) as u64)
+        .read_to_end(&mut expanded)?;
+    if expanded.len() > expanded_limit {
+        return Err(WorkerArtifactError::ExpandedLimit);
+    }
+
+    let mut archive = tar::Archive::new(Cursor::new(&expanded));
+    let entries = archive
+        .entries()
+        .map_err(|error| WorkerArtifactError::InvalidArchive(error.to_string()))?;
+    let mut expanded_files = 0u64;
+    let mut paths = HashSet::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| WorkerArtifactError::InvalidArchive(error.to_string()))?;
+        let path = entry
+            .path()
+            .map_err(|error| WorkerArtifactError::InvalidArchive(error.to_string()))?;
+        if path.is_absolute()
+            || path.components().any(|component| {
+                matches!(
+                    component,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                ) || component.as_os_str() == ".git"
+            })
+        {
+            return Err(WorkerArtifactError::InvalidArchive(
+                "absolute paths, parent traversal, and .git entries are not allowed".into(),
+            ));
+        }
+        let normalized_path = path
+            .components()
+            .filter(|component| *component != Component::CurDir)
+            .collect::<PathBuf>();
+        if !paths.insert(normalized_path) {
+            return Err(WorkerArtifactError::InvalidArchive(
+                "duplicate archive paths are not allowed".into(),
+            ));
+        }
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_dir()) {
+            return Err(WorkerArtifactError::InvalidArchive(
+                "links and special entries are not allowed".into(),
+            ));
+        }
+        expanded_files = expanded_files.saturating_add(entry.size());
+        if expanded_files > expanded_limit as u64 {
+            return Err(WorkerArtifactError::ExpandedLimit);
+        }
+    }
+    Ok(expanded)
 }
 
 pub async fn create_repository_source_snapshot(
@@ -144,11 +216,42 @@ fn append_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{create_source_snapshot, WorkerArtifactError};
+    use super::WorkerArtifactError;
+    use super::{create_source_snapshot, validate_artifact_archive};
     use flate2::read::GzDecoder;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
     use std::fs;
-    use std::io::Read;
-    use tar::Archive;
+    use std::io::{Cursor, Read};
+    use tar::{Archive, Builder, EntryType, Header};
+
+    fn archive(path: &str, kind: EntryType, bytes: &[u8]) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = Builder::new(encoder);
+        let mut header = Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+        header.set_cksum();
+        builder.append(&header, bytes).unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn duplicate_archive(path: &str) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = Builder::new(encoder);
+        for bytes in [b"first".as_slice(), b"second".as_slice()] {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(EntryType::Regular);
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            builder
+                .append_data(&mut header, path, Cursor::new(bytes))
+                .unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
 
     #[test]
     fn source_snapshot_excludes_git_and_includes_attempt_input() {
@@ -180,6 +283,40 @@ mod tests {
         assert!(files.iter().all(|(path, content)| {
             !path.starts_with(".git/") && !content.contains("credential=secret")
         }));
+    }
+
+    #[test]
+    fn archive_validator_checks_size_paths_and_links() {
+        let valid = archive("index.html", EntryType::Regular, b"page");
+        assert!(validate_artifact_archive(&valid, 20_000, 20_000).is_ok());
+        assert!(validate_artifact_archive(&valid, 4, 20_000).is_err());
+        assert!(validate_artifact_archive(&valid, 20_000, 128).is_err());
+
+        for path in [
+            "../escape",
+            "/absolute",
+            "nested/../../escape",
+            ".git/config",
+        ] {
+            let bad = archive(path, EntryType::Regular, b"bad");
+            assert!(
+                validate_artifact_archive(&bad, 20_000, 20_000).is_err(),
+                "{path}"
+            );
+        }
+        for kind in [EntryType::Symlink, EntryType::Link] {
+            let bad = archive("link", kind, b"target");
+            assert!(
+                validate_artifact_archive(&bad, 20_000, 20_000).is_err(),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_validator_rejects_duplicate_normalized_paths() {
+        let duplicate = duplicate_archive("nested/./index.html");
+        assert!(validate_artifact_archive(&duplicate, 20_000, 20_000).is_err());
     }
 
     #[test]

@@ -39,6 +39,7 @@ const INDEX_HTML: &str = include_str!("../static/index.html");
 static UI_ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
 /// Stable-named files must revalidate so a deploy is picked up immediately.
 const REVALIDATE: &str = "no-cache";
+const MAX_WORKER_ARTIFACT_BYTES: usize = 512 * 1024 * 1024;
 /// Vite content-hashes everything under `assets/`; `private` because it sits behind auth.
 const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 const MAX_WEBHOOK_BODY: usize = 1024 * 1024;
@@ -1587,15 +1588,6 @@ struct WorkerReport {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ArtifactMetadataInput {
-    attempt_id: Uuid,
-    fencing_value: i64,
-    digest: String,
-    byte_size: i64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ArtifactMetadataQuery {
     attempt_id: Uuid,
     fencing_value: i64,
@@ -1642,6 +1634,19 @@ async fn worker_lease(
                     )));
                 }
             };
+            let validation_source = source.clone();
+            tokio::task::spawn_blocking(move || {
+                workbench_adapters::validate_artifact_archive(
+                    &validation_source,
+                    MAX_WORKER_ARTIFACT_BYTES,
+                    MAX_WORKER_ARTIFACT_BYTES,
+                )
+            })
+            .await
+            .map_err(|error| {
+                ApiError::Internal(format!("source archive validation task failed: {error}"))
+            })?
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
             let digest = hex::encode(Sha256::digest(&source));
             json!({
                 "lease": lease,
@@ -1737,34 +1742,94 @@ async fn worker_put_artifact(
     State(state): State<AppState>,
     Extension(worker): Extension<WorkerIdentity>,
     AxumPath((lease_id, kind)): AxumPath<(String, String)>,
-    body: Result<Json<ArtifactMetadataInput>, JsonRejection>,
+    headers: HeaderMap,
+    body: Body,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     validate_artifact_kind(&kind)?;
-    let input = extract_typed_body(body)?;
-    if input.byte_size < 0
-        || input.digest.len() != 64
-        || !input.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        != Some("application/gzip")
     {
         return Err(ApiError::BadRequest(
-            "digest must be 64 hexadecimal characters and byte_size non-negative".into(),
+            "artifact uploads must use application/gzip".into(),
         ));
     }
+    let attempt_id = headers
+        .get("x-workbench-attempt-id")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::BadRequest("x-workbench-attempt-id is required".into()))?;
+    let attempt_id = parse_uuid(attempt_id, "attempt")?;
+    let fencing_value = headers
+        .get("x-workbench-fencing-value")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .ok_or_else(|| ApiError::BadRequest("x-workbench-fencing-value must be positive".into()))?;
+    let digest = headers
+        .get("x-workbench-sha256")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_ascii_lowercase)
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            ApiError::BadRequest("x-workbench-sha256 must be a SHA-256 digest".into())
+        })?;
     let claim = worker_claim(
         &lease_id,
         &WorkerLeaseRef {
-            attempt_id: input.attempt_id,
-            fencing_value: input.fencing_value,
+            attempt_id,
+            fencing_value,
         },
         &worker,
     )?;
+    if !state.factory.validate_worker_lease(&claim).await? {
+        return Err(ApiError::Conflict(
+            "lease is foreign, expired, or stale".into(),
+        ));
+    }
+    let bytes = to_bytes(body, MAX_WORKER_ARTIFACT_BYTES)
+        .await
+        .map_err(|_| {
+            ApiError::BadRequest("artifact archive exceeds the compressed size limit".into())
+        })?;
+    if digest != hex::encode(Sha256::digest(&bytes)) {
+        return Err(ApiError::BadRequest(
+            "artifact SHA-256 digest does not match the request body".into(),
+        ));
+    }
+    let validation_bytes = bytes.clone();
+    tokio::task::spawn_blocking(move || {
+        workbench_adapters::validate_artifact_archive(
+            &validation_bytes,
+            MAX_WORKER_ARTIFACT_BYTES,
+            MAX_WORKER_ARTIFACT_BYTES,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::Internal(format!("artifact validation task failed: {error}")))?
+    .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    let data_dir = state
+        .deployments_dir
+        .parent()
+        .unwrap_or(&state.deployments_dir);
+    let artifact_dir = data_dir.join("artifacts").join(attempt_id.to_string());
+    tokio::fs::create_dir_all(&artifact_dir)
+        .await
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let final_path = artifact_dir.join(format!("{digest}.tar.gz"));
+    let temporary_path = artifact_dir.join(format!(".{digest}-{}.tmp", Uuid::new_v4()));
+    if let Err(error) = tokio::fs::write(&temporary_path, &bytes).await {
+        let _ = tokio::fs::remove_file(&temporary_path).await;
+        return Err(ApiError::Internal(error.to_string()));
+    }
+    if let Err(error) = tokio::fs::rename(&temporary_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&temporary_path).await;
+        return Err(ApiError::Internal(error.to_string()));
+    }
+
     if !state
         .factory
-        .put_artifact_metadata_for_lease(
-            &claim,
-            &kind,
-            &input.digest.to_ascii_lowercase(),
-            input.byte_size,
-        )
+        .put_artifact_metadata_for_lease(&claim, &kind, &digest, bytes.len() as i64)
         .await?
     {
         return Err(ApiError::Conflict(
@@ -1773,9 +1838,7 @@ async fn worker_put_artifact(
     }
     Ok((
         StatusCode::ACCEPTED,
-        Json(
-            json!({"accepted": true, "kind": kind, "digest": input.digest.to_ascii_lowercase(), "byte_size": input.byte_size}),
-        ),
+        Json(json!({"accepted": true, "kind": kind, "digest": digest, "byte_size": bytes.len()})),
     ))
 }
 

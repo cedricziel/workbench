@@ -2991,6 +2991,27 @@ impl Store for PostgresStore {
         PostgresStore::authenticate_worker_token(self, token).await
     }
 
+    async fn validate_worker_lease(&self, claim: &LeaseClaim) -> Result<bool> {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM attempt_leases l
+                JOIN workers w ON w.id = l.worker_id
+                WHERE l.id = $1 AND l.attempt_id = $2 AND l.worker_id = $3
+                  AND l.fencing_value = $4 AND l.released_at IS NULL
+                  AND l.expires_at > $5 AND w.disabled_at IS NULL
+            )",
+        )
+        .bind(claim.id)
+        .bind(claim.attempt_id)
+        .bind(claim.worker_id)
+        .bind(claim.fencing_value)
+        .bind(crate::domain::now())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(valid)
+    }
+
     async fn lease_next_attempt(
         &self,
         worker_id: WorkerId,
@@ -7387,6 +7408,31 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_lease_preflight_checks_owner_fencing_and_expiry() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "lease-preflight-worker").await;
+        let project = new_project("worker-lease-preflight");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "upload");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = LeaseClaim::from(&lease);
+        assert!(store.validate_worker_lease(&claim).await.unwrap());
+
+        let stale_claim = LeaseClaim {
+            fencing_value: claim.fencing_value + 1,
+            ..claim.clone()
+        };
+        assert!(!store.validate_worker_lease(&stale_claim).await.unwrap());
+        assert!(store.release_lease(&claim).await.unwrap());
+        assert!(!store.validate_worker_lease(&claim).await.unwrap());
     }
 
     #[tokio::test]
