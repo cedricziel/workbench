@@ -1622,12 +1622,32 @@ async fn worker_lease(
         .await?;
     let response = match leased {
         Some((attempt, lease)) => {
-            let source = state.factory.worker_source_snapshot(attempt.id).await?;
-            workbench_adapters::validate_artifact_archive(
-                &source,
-                state.artifact_max_bytes,
-                state.artifact_max_bytes,
-            )
+            let source = match state.factory.worker_source_snapshot(attempt.id).await {
+                Ok(source) => source,
+                Err(error) => {
+                    let claim = LeaseClaim::from(&lease);
+                    state
+                        .factory
+                        .fail_worker_source_snapshot(&claim, error.to_string())
+                        .await?;
+                    return Err(ApiError::Internal(format!(
+                        "source snapshot failed and the attempt was marked failed: {error}"
+                    )));
+                }
+            };
+            let validation_source = source.clone();
+            let artifact_max_bytes = state.artifact_max_bytes;
+            tokio::task::spawn_blocking(move || {
+                workbench_adapters::validate_artifact_archive(
+                    &validation_source,
+                    artifact_max_bytes,
+                    artifact_max_bytes,
+                )
+            })
+            .await
+            .map_err(|error| {
+                ApiError::Internal(format!("source archive validation task failed: {error}"))
+            })?
             .map_err(|error| ApiError::Internal(error.to_string()))?;
             let digest = hex::encode(Sha256::digest(&source));
             json!({
@@ -1756,6 +1776,19 @@ async fn worker_put_artifact(
         .ok_or_else(|| {
             ApiError::BadRequest("x-workbench-sha256 must be a SHA-256 digest".into())
         })?;
+    let claim = worker_claim(
+        &lease_id,
+        &WorkerLeaseRef {
+            attempt_id,
+            fencing_value,
+        },
+        &worker,
+    )?;
+    if !state.factory.validate_worker_lease(&claim).await? {
+        return Err(ApiError::Conflict(
+            "lease is foreign, expired, or stale".into(),
+        ));
+    }
     let bytes = to_bytes(body, state.artifact_max_bytes)
         .await
         .map_err(|_| {
@@ -1766,39 +1799,32 @@ async fn worker_put_artifact(
             "artifact SHA-256 digest does not match the request body".into(),
         ));
     }
-    workbench_adapters::validate_artifact_archive(
-        &bytes,
-        state.artifact_max_bytes,
-        state.artifact_max_bytes,
-    )
+    let validation_bytes = bytes.clone();
+    let artifact_max_bytes = state.artifact_max_bytes;
+    tokio::task::spawn_blocking(move || {
+        workbench_adapters::validate_artifact_archive(
+            &validation_bytes,
+            artifact_max_bytes,
+            artifact_max_bytes,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::Internal(format!("artifact validation task failed: {error}")))?
     .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-
-    let claim = worker_claim(
-        &lease_id,
-        &WorkerLeaseRef {
-            attempt_id,
-            fencing_value,
-        },
-        &worker,
-    )?;
     let artifact_dir = state.artifact_dir.join(attempt_id.to_string());
     tokio::fs::create_dir_all(&artifact_dir)
         .await
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     let final_path = artifact_dir.join(format!("{digest}.tar.gz"));
     let temporary_path = artifact_dir.join(format!(".{digest}-{}.tmp", Uuid::new_v4()));
-    tokio::fs::write(&temporary_path, &bytes)
-        .await
-        .map_err(|error| ApiError::Internal(error.to_string()))?;
-    let created_file = match tokio::fs::hard_link(&temporary_path, &final_path).await {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&temporary_path).await;
-            return Err(ApiError::Internal(error.to_string()));
-        }
-    };
-    let _ = tokio::fs::remove_file(&temporary_path).await;
+    if let Err(error) = tokio::fs::write(&temporary_path, &bytes).await {
+        let _ = tokio::fs::remove_file(&temporary_path).await;
+        return Err(ApiError::Internal(error.to_string()));
+    }
+    if let Err(error) = tokio::fs::rename(&temporary_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&temporary_path).await;
+        return Err(ApiError::Internal(error.to_string()));
+    }
 
     let storage_key = format!("artifacts/{attempt_id}/{digest}.tar.gz");
     if !state
@@ -1806,9 +1832,6 @@ async fn worker_put_artifact(
         .put_artifact_metadata_for_lease(&claim, &kind, &digest, bytes.len() as i64, &storage_key)
         .await?
     {
-        if created_file {
-            let _ = tokio::fs::remove_file(&final_path).await;
-        }
         return Err(ApiError::Conflict(
             "lease is foreign, expired, or stale".into(),
         ));
@@ -1816,7 +1839,7 @@ async fn worker_put_artifact(
     if kind == "source" {
         state
             .factory
-            .commit_worker_source(attempt_id, &bytes)
+            .commit_worker_source(attempt_id, &bytes, state.artifact_max_bytes)
             .await
             .map_err(|error| ApiError::Internal(error.to_string()))?;
     }
@@ -1847,64 +1870,55 @@ async fn worker_release(
         .factory
         .get_artifact_metadata_for_lease(&claim, "build")
         .await?;
-    let restored = if let Some(metadata) = build_metadata {
+    let mut restored = None;
+    let mut artifact_error = None;
+    if let Some(metadata) = build_metadata {
         let archive_path = state
             .artifact_dir
             .join(claim.attempt_id.to_string())
             .join(format!("{}.tar.gz", metadata.digest));
-        let bytes = tokio::fs::read(&archive_path)
-            .await
-            .map_err(|error| ApiError::Internal(error.to_string()))?;
-        let artifact_dir = std::env::temp_dir().join(format!(
-            "workbench-worker-build-{}-{}",
-            claim.attempt_id,
-            Uuid::new_v4()
-        ));
-        let artifact = match workbench_adapters::restore_build_artifact(
-            &bytes,
-            &artifact_dir,
-            &metadata.digest,
-            state.artifact_max_bytes,
-        ) {
-            Ok(artifact) => artifact,
+        match tokio::fs::read(&archive_path).await {
+            Ok(bytes) => {
+                let artifact_dir = tempfile::Builder::new()
+                    .prefix("workbench-worker-build-")
+                    .tempdir()
+                    .map_err(|error| ApiError::Internal(error.to_string()))?;
+                let restore_path = artifact_dir.path().to_path_buf();
+                let digest = metadata.digest;
+                let artifact_max_bytes = state.artifact_max_bytes;
+                match tokio::task::spawn_blocking(move || {
+                    workbench_adapters::restore_build_artifact(
+                        &bytes,
+                        &restore_path,
+                        &digest,
+                        artifact_max_bytes,
+                    )
+                    .map(|artifact| (artifact, artifact_dir))
+                })
+                .await
+                {
+                    Ok(Ok(artifact)) => restored = Some(artifact),
+                    Ok(Err(error)) => artifact_error = Some(error.to_string()),
+                    Err(error) => {
+                        artifact_error = Some(format!("artifact restore task failed: {error}"))
+                    }
+                }
+            }
             Err(error) => {
-                let _ = tokio::fs::remove_dir_all(&artifact_dir).await;
-                return Err(ApiError::BadRequest(error.to_string()));
+                artifact_error = Some(format!(
+                    "accepted build artifact could not be read: {error}"
+                ))
             }
-        };
-        Some((artifact_dir, artifact))
-    } else {
-        None
-    };
-    let released = match state.factory.release_lease(&claim).await {
-        Ok(released) => released,
-        Err(error) => {
-            if let Some((artifact_dir, _)) = &restored {
-                let _ = tokio::fs::remove_dir_all(artifact_dir).await;
-            }
-            return Err(ApiError::from(error));
         }
-    };
-    if !released {
-        if let Some((artifact_dir, _)) = &restored {
-            let _ = tokio::fs::remove_dir_all(artifact_dir).await;
-        }
+    }
+    if !state
+        .factory
+        .release_worker_lease(&claim, restored, artifact_error)
+        .await?
+    {
         return Err(ApiError::Conflict(
             "lease is foreign, expired, or stale".into(),
         ));
-    }
-    if let Some((artifact_dir, artifact)) = restored {
-        let deployment = state
-            .factory
-            .deploy_worker_artifact(claim.attempt_id, artifact)
-            .await;
-        let cleanup = tokio::fs::remove_dir_all(&artifact_dir).await;
-        if let Err(error) = cleanup {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(error = %error, "failed to remove worker build artifact directory");
-            }
-        }
-        deployment?;
     }
     Ok(Json(json!({"released": true})))
 }
