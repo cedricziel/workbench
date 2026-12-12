@@ -3175,22 +3175,27 @@ impl Store for PostgresStore {
         .await
         .map_err(db_err)?;
 
-        let query = if build_accepted {
-            format!(
-                "UPDATE attempts a SET stage='deploying',
-                 logs=a.logs || jsonb_build_array(jsonb_build_object('at', $1, 'message', 'worker released build artifact; deployment started')),
-                 updated_at=$1 WHERE a.id=$2 RETURNING {ATTEMPT_COLUMNS_A}"
-            )
-        } else {
-            format!(
-                "UPDATE attempts a SET stage='queued', updated_at=$1
-                 WHERE a.id=$2 AND a.stage IN ('specifying', 'generating', 'building')
-                 RETURNING {ATTEMPT_COLUMNS_A}"
-            )
-        };
-        let row = sqlx::query(AssertSqlSafe(query))
+        let row = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE attempts a SET
+               stage=CASE
+                 WHEN $3 AND a.stage='building' THEN 'deploying'
+                 WHEN a.stage NOT IN ('deployed', 'failed') THEN 'queued'
+                 ELSE a.stage
+               END,
+               logs=CASE
+                 WHEN $3 AND a.stage='building' THEN a.logs || jsonb_build_array(
+                   jsonb_build_object('at', $1, 'message', 'worker released build artifact; deployment started'))
+                 ELSE a.logs
+               END,
+               updated_at=CASE
+                 WHEN a.stage NOT IN ('deployed', 'failed') THEN $1
+                 ELSE a.updated_at
+               END
+             WHERE a.id=$2 RETURNING {ATTEMPT_COLUMNS_A}"
+        )))
             .bind(at)
             .bind(claim.attempt_id)
+            .bind(build_accepted)
             .fetch_optional(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -7275,6 +7280,110 @@ mod tests {
             store.get_attempt(attempt.id).await.unwrap().unwrap().stage,
             Stage::Deploying
         );
+    }
+
+    #[tokio::test]
+    async fn releasing_after_a_failed_report_frees_the_lease_without_requeueing() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "release-failed-worker").await;
+        let project = new_project("worker-release-failed");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "failed release");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = LeaseClaim::from(&lease);
+        store
+            .report_for_lease(
+                &claim,
+                Stage::Failed,
+                "worker failed".into(),
+                None,
+                Some("worker failed".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let released = store.release_worker_lease(&claim).await.unwrap().unwrap();
+
+        assert_eq!(released.stage, Stage::Failed);
+        let released_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT released_at FROM attempt_leases WHERE id=$1")
+                .bind(lease.id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert!(released_at.is_some());
+        assert_eq!(
+            store.get_attempt(attempt.id).await.unwrap().unwrap().stage,
+            Stage::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn releasing_a_build_artifact_after_failure_does_not_deploy_it() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "release-failed-build-worker").await;
+        let project = new_project("worker-release-failed-build");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "failed build release");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = LeaseClaim::from(&lease);
+        store
+            .report_for_lease(&claim, Stage::Generating, "generating".into(), None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .report_for_lease(&claim, Stage::Building, "building".into(), None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store
+            .put_artifact_metadata_for_lease(
+                &claim,
+                "build",
+                &"b".repeat(64),
+                16,
+                &format!("artifacts/{}/{}.tar.gz", attempt.id, "b".repeat(64)),
+            )
+            .await
+            .unwrap());
+        store
+            .report_for_lease(
+                &claim,
+                Stage::Failed,
+                "worker failed".into(),
+                None,
+                Some("worker failed".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let released = store.release_worker_lease(&claim).await.unwrap().unwrap();
+
+        assert_eq!(released.stage, Stage::Failed);
+        assert_eq!(
+            store.get_attempt(attempt.id).await.unwrap().unwrap().stage,
+            Stage::Failed
+        );
+        let released_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT released_at FROM attempt_leases WHERE id=$1")
+                .bind(lease.id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert!(released_at.is_some());
     }
 
     #[tokio::test]
