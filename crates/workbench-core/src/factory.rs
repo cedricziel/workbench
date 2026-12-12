@@ -5686,7 +5686,7 @@ mod tests {
                 "port must be between 1024 and 65535",
             ),
             (
-                "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"secret\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"string\"\n",
+                "version = 1\nkind = \"web\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"string\"\n\n[[env]]\nname = \"TOKEN\"\ntype = \"string\"\n",
                 "duplicate environment variable `TOKEN`",
             ),
             (

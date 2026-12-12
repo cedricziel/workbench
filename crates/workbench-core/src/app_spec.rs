@@ -8,6 +8,9 @@ const MAX_STORAGE_MIB: u32 = 4_096;
 const MAX_HEALTH_PATH_BYTES: usize = 2_048;
 const MAX_ENV_NAME_BYTES: usize = 128;
 const MAX_ENV_VARS: usize = 64;
+const MAX_SERVICES: usize = 8;
+const MAX_SECRETS: usize = 32;
+const MAX_SERVICE_NAME_BYTES: usize = 32;
 
 impl Default for AppSpec {
     fn default() -> Self {
@@ -20,6 +23,8 @@ impl Default for AppSpec {
                 path: Some("/".into()),
             },
             env: Vec::new(),
+            services: Vec::new(),
+            secrets: Vec::new(),
             resources: ResourceBounds::default(),
         }
     }
@@ -35,7 +40,65 @@ pub struct AppSpec {
     #[serde(default)]
     pub env: Vec<EnvVar>,
     #[serde(default)]
+    pub services: Vec<ServiceDeclaration>,
+    #[serde(default)]
+    pub secrets: Vec<SecretReference>,
+    #[serde(default)]
     pub resources: ResourceBounds,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceDeclaration {
+    pub name: String,
+    pub kind: ServiceKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceKind {
+    Postgres,
+    ObjectStorage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretReference {
+    pub name: String,
+    pub scope: SecretScope,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretScope {
+    Org,
+    Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentBinding {
+    pub name: String,
+    pub source: EnvironmentBindingSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvironmentBindingSource {
+    Service {
+        name: String,
+        field: ServiceBindingField,
+    },
+    Secret {
+        scope: SecretScope,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceBindingField {
+    DatabaseUrl,
+    Endpoint,
+    Bucket,
+    AccessKeyId,
+    SecretAccessKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +139,6 @@ pub enum EnvValueType {
     String,
     Integer,
     Boolean,
-    Secret,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,7 +246,19 @@ impl AppSpec {
                 return Err(invalid("TCP health check must not include a path"));
             }
         }
-        if self.env.len() > MAX_ENV_VARS {
+        if self.services.len() > MAX_SERVICES {
+            return Err(invalid(format!("service count exceeds {MAX_SERVICES}")));
+        }
+        if self.secrets.len() > MAX_SECRETS {
+            return Err(invalid(format!("secret count exceeds {MAX_SECRETS}")));
+        }
+        let binding_count = self
+            .services
+            .iter()
+            .map(|service| service.environment_bindings().len())
+            .sum::<usize>()
+            + self.secrets.len();
+        if self.env.len() + binding_count > MAX_ENV_VARS {
             return Err(invalid(format!(
                 "environment variable count exceeds {MAX_ENV_VARS}"
             )));
@@ -203,10 +277,51 @@ impl AppSpec {
                     variable.name
                 )));
             }
-            if !names.insert(&variable.name) {
+            if !names.insert(variable.name.clone()) {
                 return Err(invalid(format!(
                     "duplicate environment variable `{}`",
                     variable.name
+                )));
+            }
+        }
+        let mut service_names = std::collections::HashSet::new();
+        for service in &self.services {
+            if !valid_service_name(&service.name) {
+                return Err(invalid(format!("invalid service name `{}`", service.name)));
+            }
+            if !service_names.insert(&service.name) {
+                return Err(invalid(format!(
+                    "duplicate service name `{}`",
+                    service.name
+                )));
+            }
+        }
+        let mut secret_names = std::collections::HashSet::new();
+        for secret in &self.secrets {
+            if reserved_env_name(&secret.name) {
+                return Err(invalid(format!(
+                    "secret name `{}` is reserved",
+                    secret.name
+                )));
+            }
+            if !valid_env_name(&secret.name) {
+                return Err(invalid(format!("invalid secret name `{}`", secret.name)));
+            }
+            if !secret_names.insert(&secret.name) {
+                return Err(invalid(format!("duplicate secret name `{}`", secret.name)));
+            }
+        }
+        for binding in self.environment_bindings() {
+            if !valid_env_name(&binding.name) {
+                return Err(invalid(format!(
+                    "invalid generated environment variable name `{}`",
+                    binding.name
+                )));
+            }
+            if !names.insert(binding.name.clone()) {
+                return Err(invalid(format!(
+                    "duplicate environment variable `{}`",
+                    binding.name
                 )));
             }
         }
@@ -238,6 +353,49 @@ impl AppSpec {
         )?;
         Ok(())
     }
+
+    pub fn environment_bindings(&self) -> Vec<EnvironmentBinding> {
+        let mut bindings = self
+            .services
+            .iter()
+            .flat_map(ServiceDeclaration::environment_bindings)
+            .collect::<Vec<_>>();
+        bindings.extend(self.secrets.iter().map(|secret| EnvironmentBinding {
+            name: secret.name.clone(),
+            source: EnvironmentBindingSource::Secret {
+                scope: secret.scope,
+            },
+        }));
+        bindings
+    }
+}
+
+impl ServiceDeclaration {
+    pub fn environment_bindings(&self) -> Vec<EnvironmentBinding> {
+        let prefix = format!(
+            "WORKBENCH_SERVICE_{}",
+            self.name.to_ascii_uppercase().replace('-', "_")
+        );
+        let fields: &[(&str, ServiceBindingField)] = match self.kind {
+            ServiceKind::Postgres => &[("DATABASE_URL", ServiceBindingField::DatabaseUrl)],
+            ServiceKind::ObjectStorage => &[
+                ("ENDPOINT", ServiceBindingField::Endpoint),
+                ("BUCKET", ServiceBindingField::Bucket),
+                ("ACCESS_KEY_ID", ServiceBindingField::AccessKeyId),
+                ("SECRET_ACCESS_KEY", ServiceBindingField::SecretAccessKey),
+            ],
+        };
+        fields
+            .iter()
+            .map(|(suffix, field)| EnvironmentBinding {
+                name: format!("{prefix}_{suffix}"),
+                source: EnvironmentBindingSource::Service {
+                    name: self.name.clone(),
+                    field: *field,
+                },
+            })
+            .collect()
+    }
 }
 
 fn validate_resource(name: &str, request: u32, limit: u32, hard_cap: u32) -> crate::Result<()> {
@@ -264,6 +422,32 @@ fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some('A'..='Z' | '_'))
         && chars.all(|ch| matches!(ch, 'A'..='Z' | '0'..='9' | '_'))
+}
+
+fn valid_service_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_SERVICE_NAME_BYTES {
+        return false;
+    }
+    let mut chars = name.chars().peekable();
+    if !matches!(chars.next(), Some('a'..='z')) {
+        return false;
+    }
+    let mut separator = None;
+    let mut previous_separator = false;
+    for ch in chars {
+        if matches!(ch, '-' | '_') {
+            if previous_separator || separator.is_some_and(|style| style != ch) {
+                return false;
+            }
+            separator = Some(ch);
+            previous_separator = true;
+        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            previous_separator = false;
+        } else {
+            return false;
+        }
+    }
+    !previous_separator
 }
 
 fn reserved_env_name(name: &str) -> bool {
@@ -391,6 +575,8 @@ fn default_storage_mib() -> u32 {
 mod tests {
     use super::*;
 
+    const MANAGED_SERVICES: &str = include_str!("../tests/fixtures/managed-services.toml");
+
     const VALID: &str = r#"
 version = 1
 kind = "web"
@@ -402,7 +588,7 @@ path = "/health"
 
 [[env]]
 name = "DATABASE_URL"
-type = "secret"
+type = "string"
 required = true
 "#;
 
@@ -412,9 +598,117 @@ required = true
         assert_eq!(spec.version, 1);
         assert_eq!(spec.kind, RuntimeKind::Web);
         assert_eq!(spec.port, 8080);
-        assert_eq!(spec.env[0].value_type, EnvValueType::Secret);
+        assert_eq!(spec.env[0].value_type, EnvValueType::String);
         assert_eq!(spec.resources.requests.cpu_millis, 1_000);
         assert_eq!(spec.resources.limits.storage_mib, 1_024);
+    }
+
+    #[test]
+    fn parses_managed_service_and_secret_fixtures_into_typed_bindings() {
+        let spec = AppSpec::parse(MANAGED_SERVICES).unwrap();
+        assert_eq!(spec.services.len(), 2);
+        assert_eq!(spec.services[0].kind, ServiceKind::Postgres);
+        assert_eq!(spec.services[1].kind, ServiceKind::ObjectStorage);
+        assert_eq!(spec.secrets[0].scope, SecretScope::Org);
+        assert_eq!(spec.secrets[1].scope, SecretScope::Project);
+        let binding_names = spec
+            .environment_bindings()
+            .into_iter()
+            .map(|binding| binding.name)
+            .collect::<Vec<_>>();
+        assert_eq!(binding_names.len(), 7);
+        assert_eq!(binding_names[0], "WORKBENCH_SERVICE_DATABASE_DATABASE_URL");
+        assert!(binding_names.contains(&"WORKBENCH_SERVICE_UPLOADS_BUCKET".into()));
+        assert!(binding_names.contains(&"PAYMENTS_KEY".into()));
+    }
+
+    #[test]
+    fn rejects_invalid_service_declarations_and_generated_environment_names() {
+        let unsupported = MANAGED_SERVICES.replace("postgres", "redis");
+        assert!(AppSpec::parse(&unsupported).is_err());
+        let duplicate =
+            format!("{MANAGED_SERVICES}\n[[services]]\nname = \"database\"\nkind = \"postgres\"\n");
+        assert!(AppSpec::parse(&duplicate).is_err());
+        assert!(
+            AppSpec::parse(&MANAGED_SERVICES.replace("scope = \"org\"", "scope = \"global\""))
+                .is_err()
+        );
+        let generated_name_collision = MANAGED_SERVICES.replace(
+            "name = \"PAYMENTS_KEY\"",
+            "name = \"WORKBENCH_SERVICE_DATABASE_DATABASE_URL\"",
+        );
+        assert!(AppSpec::parse(&generated_name_collision).is_err());
+
+        let user_claims_service_binding = format!(
+            "{MANAGED_SERVICES}\n[[env]]\nname = \"WORKBENCH_SERVICE_DATABASE_DATABASE_URL\"\ntype = \"string\"\n"
+        );
+        assert!(AppSpec::parse(&user_claims_service_binding).is_err());
+    }
+
+    #[test]
+    fn documented_managed_service_example_matches_the_parser_fixture() {
+        let docs = include_str!(
+            "../../../crates/workbench-core/skills/shipping-attempts/references/app-contract.md"
+        );
+        let example = docs
+            .split("```toml\n")
+            .nth(2)
+            .and_then(|block| block.split("\n```").next())
+            .expect("app contract documents a TOML example");
+        assert_eq!(
+            AppSpec::parse(example).unwrap(),
+            AppSpec::parse(MANAGED_SERVICES).unwrap()
+        );
+    }
+
+    #[test]
+    fn rejects_reserved_secret_names_and_caps_declarations_and_bindings() {
+        for name in ["PATH", "WORKBENCH_SERVICE_MISSING_DATABASE_URL"] {
+            let source = format!("{VALID}\n[[secrets]]\nname = \"{name}\"\nscope = \"project\"\n");
+            assert!(AppSpec::parse(&source).is_err(), "accepted secret {name}");
+        }
+        let services = (0..=MAX_SERVICES)
+            .map(|index| format!("\n[[services]]\nname = \"s{index}\"\nkind = \"postgres\"\n"))
+            .collect::<String>();
+        assert!(AppSpec::parse(&format!("{VALID}{services}")).is_err());
+        let secrets = (0..=MAX_SECRETS)
+            .map(|index| format!("\n[[secrets]]\nname = \"SECRET_{index}\"\nscope = \"project\"\n"))
+            .collect::<String>();
+        assert!(AppSpec::parse(&format!("{VALID}{secrets}")).is_err());
+        let bindings = (0..MAX_SERVICES)
+            .map(|index| {
+                format!("\n[[services]]\nname = \"service{index}\"\nkind = \"object-storage\"\n")
+            })
+            .collect::<String>();
+        let secrets = (0..MAX_SECRETS - 1)
+            .map(|index| format!("\n[[secrets]]\nname = \"SECRET_{index}\"\nscope = \"project\"\n"))
+            .collect::<String>();
+        let at_binding_cap = format!("{VALID}{bindings}{secrets}");
+        assert!(AppSpec::parse(&at_binding_cap).is_ok());
+        assert!(AppSpec::parse(&format!(
+            "{at_binding_cap}\n[[env]]\nname = \"EXTRA\"\ntype = \"string\"\n"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn service_names_use_one_separator_style_without_trailing_separators() {
+        let valid = ["a-b", "a_b"];
+        for name in valid {
+            let source = format!("{VALID}\n[[services]]\nname = \"{name}\"\nkind = \"postgres\"\n");
+            assert!(AppSpec::parse(&source).is_ok(), "rejected service {name}");
+        }
+        for name in [
+            "a-",
+            "a_",
+            "a--b",
+            "a__b",
+            "a-_b",
+            &format!("a{}", "b".repeat(32)),
+        ] {
+            let source = format!("{VALID}\n[[services]]\nname = \"{name}\"\nkind = \"postgres\"\n");
+            assert!(AppSpec::parse(&source).is_err(), "accepted service {name}");
+        }
     }
 
     #[test]
@@ -441,7 +735,7 @@ required = true
                 "unknown field `extra`",
             ),
             (
-                VALID.replace("type = \"secret\"", "type = \"secret\"\nextra = true"),
+                VALID.replace("type = \"string\"", "type = \"string\"\nextra = true"),
                 "unknown field `extra`",
             ),
             (
