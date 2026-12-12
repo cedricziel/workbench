@@ -1621,7 +1621,19 @@ async fn worker_lease(
         .await?;
     let response = match leased {
         Some((attempt, lease)) => {
-            let source = state.factory.worker_source_snapshot(attempt.id).await?;
+            let source = match state.factory.worker_source_snapshot(attempt.id).await {
+                Ok(source) => source,
+                Err(error) => {
+                    let claim = LeaseClaim::from(&lease);
+                    state
+                        .factory
+                        .fail_worker_source_snapshot(&claim, error.to_string())
+                        .await?;
+                    return Err(ApiError::Internal(format!(
+                        "source snapshot failed and the attempt was marked failed: {error}"
+                    )));
+                }
+            };
             workbench_adapters::validate_artifact_archive(
                 &source,
                 MAX_WORKER_ARTIFACT_BYTES,
