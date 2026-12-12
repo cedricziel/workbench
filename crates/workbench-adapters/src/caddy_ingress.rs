@@ -273,6 +273,68 @@ impl Ingress for CaddyIngress {
     }
 }
 
+async fn unknown_id_response(response: reqwest::Response) -> bool {
+    if response.status() != StatusCode::NOT_FOUND {
+        return false;
+    }
+    response
+        .text()
+        .await
+        .is_ok_and(|body| body.contains("unknown object ID"))
+}
+
+async fn duplicate_id_response(response: reqwest::Response) -> bool {
+    let status = response.status();
+    if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
+        return false;
+    }
+    response
+        .text()
+        .await
+        .is_ok_and(|body| body.contains("duplicate ID"))
+}
+
+fn validate_routes_path(path: &str) -> Result<String> {
+    let server = path
+        .strip_prefix("/config/apps/http/servers/")
+        .and_then(|path| path.strip_suffix("/routes"));
+    if !path.starts_with("/config/apps/http/servers/")
+        || !path.ends_with("/routes")
+        || server.is_none_or(|name| {
+            name.is_empty()
+                || name.contains('/')
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        || path.contains("..")
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains("//")
+    {
+        return Err(Error::Config(
+            "Caddy routes path must name a server routes array under /config/apps/http/servers"
+                .into(),
+        ));
+    }
+    Ok(path.trim_end_matches('/').to_string())
+}
+
+fn validate_domain(domain: &str) -> Result<Hostname> {
+    let domain = domain
+        .strip_suffix('.')
+        .unwrap_or(domain)
+        .to_ascii_lowercase();
+    let hostname = Hostname::parse(domain)
+        .map_err(|_| Error::Config(format!("{APPS_BASE_DOMAIN_ENV} must be a DNS hostname")))?;
+    if !hostname.as_str().contains('.') {
+        return Err(Error::Config(format!(
+            "{APPS_BASE_DOMAIN_ENV} must contain at least two labels"
+        )));
+    }
+    Ok(hostname)
+}
+
 #[cfg(test)]
 mod tls_tests {
     use super::*;
@@ -375,66 +437,4 @@ mod tls_tests {
             .await
             .unwrap());
     }
-}
-
-async fn unknown_id_response(response: reqwest::Response) -> bool {
-    if response.status() != StatusCode::NOT_FOUND {
-        return false;
-    }
-    response
-        .text()
-        .await
-        .is_ok_and(|body| body.contains("unknown object ID"))
-}
-
-async fn duplicate_id_response(response: reqwest::Response) -> bool {
-    let status = response.status();
-    if !matches!(status, StatusCode::BAD_REQUEST | StatusCode::CONFLICT) {
-        return false;
-    }
-    response
-        .text()
-        .await
-        .is_ok_and(|body| body.contains("duplicate ID"))
-}
-
-fn validate_routes_path(path: &str) -> Result<String> {
-    let server = path
-        .strip_prefix("/config/apps/http/servers/")
-        .and_then(|path| path.strip_suffix("/routes"));
-    if !path.starts_with("/config/apps/http/servers/")
-        || !path.ends_with("/routes")
-        || server.is_none_or(|name| {
-            name.is_empty()
-                || name.contains('/')
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        })
-        || path.contains("..")
-        || path.contains('?')
-        || path.contains('#')
-        || path.contains("//")
-    {
-        return Err(Error::Config(
-            "Caddy routes path must name a server routes array under /config/apps/http/servers"
-                .into(),
-        ));
-    }
-    Ok(path.trim_end_matches('/').to_string())
-}
-
-fn validate_domain(domain: &str) -> Result<Hostname> {
-    let domain = domain
-        .strip_suffix('.')
-        .unwrap_or(domain)
-        .to_ascii_lowercase();
-    let hostname = Hostname::parse(domain)
-        .map_err(|_| Error::Config(format!("{APPS_BASE_DOMAIN_ENV} must be a DNS hostname")))?;
-    if !hostname.as_str().contains('.') {
-        return Err(Error::Config(format!(
-            "{APPS_BASE_DOMAIN_ENV} must contain at least two labels"
-        )));
-    }
-    Ok(hostname)
 }
