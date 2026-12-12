@@ -11,9 +11,9 @@ use crate::domain::{
     ThreadId, ToolDefinition,
 };
 use crate::ports::{
-    Agent, Builder, ChatModel, Deployer, Repository, Sandbox, SandboxCommand, SandboxError,
-    SandboxExecutionResult, SandboxFile, SandboxLimits, SandboxOutput, SandboxRequest,
-    SandboxResult, SandboxSession, SpecWriter, Store,
+    Agent, Builder, ChatModel, Deployer, ImageReferences, Registry, Repository, Sandbox,
+    SandboxCommand, SandboxError, SandboxExecutionResult, SandboxFile, SandboxLimits,
+    SandboxOutput, SandboxRequest, SandboxResult, SandboxSession, SpecWriter, Store,
 };
 use crate::{Error, Result};
 use async_trait::async_trait;
@@ -687,6 +687,57 @@ pub struct FakeBuilder {
     images: Mutex<Vec<crate::OciImageDescriptor>>,
 }
 
+#[derive(Default)]
+pub struct FakeRegistry {
+    images: Mutex<std::collections::BTreeMap<(String, String), crate::OciImageDescriptor>>,
+}
+
+impl FakeRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+}
+
+#[async_trait]
+impl Registry for FakeRegistry {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+
+    async fn push(&self, _layout: &Path, image: &crate::OciImageDescriptor) -> Result<()> {
+        self.images.lock().unwrap().insert(
+            (image.repository.clone(), image.digest.as_str().to_string()),
+            image.clone(),
+        );
+        Ok(())
+    }
+
+    async fn lookup(&self, repository: &str, digest: &crate::OciDigest) -> Result<bool> {
+        Ok(self
+            .images
+            .lock()
+            .unwrap()
+            .contains_key(&(repository.to_string(), digest.as_str().to_string())))
+    }
+
+    async fn delete(
+        &self,
+        repository: &str,
+        digest: &crate::OciDigest,
+        references: ImageReferences,
+    ) -> Result<bool> {
+        if !references.may_delete() {
+            return Ok(false);
+        }
+        Ok(self
+            .images
+            .lock()
+            .unwrap()
+            .remove(&(repository.to_string(), digest.as_str().to_string()))
+            .is_some())
+    }
+}
+
 impl FakeBuilder {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -1165,6 +1216,23 @@ impl Store for NoWakeupStore {
     ) -> Result<Option<DiscoveryRevision>> {
         self.inner.get_discovery_revision(project, counter).await
     }
+    async fn record_registry_image(&self, record: crate::store::RegistryImageRecord) -> Result<()> {
+        self.inner.record_registry_image(record).await
+    }
+    async fn registry_cleanup_candidates(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> Result<Vec<(String, crate::OciDigest)>> {
+        self.inner.registry_cleanup_candidates(now, limit).await
+    }
+    async fn forget_registry_image(
+        &self,
+        repository: &str,
+        digest: &crate::OciDigest,
+    ) -> Result<()> {
+        self.inner.forget_registry_image(repository, digest).await
+    }
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool> {
         self.inner.record_model_usage(usage).await
     }
@@ -1539,6 +1607,23 @@ impl Store for InsertFailingStore {
             .await
     }
 
+    async fn record_registry_image(&self, record: crate::store::RegistryImageRecord) -> Result<()> {
+        self.inner.record_registry_image(record).await
+    }
+    async fn registry_cleanup_candidates(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> Result<Vec<(String, crate::OciDigest)>> {
+        self.inner.registry_cleanup_candidates(now, limit).await
+    }
+    async fn forget_registry_image(
+        &self,
+        repository: &str,
+        digest: &crate::OciDigest,
+    ) -> Result<()> {
+        self.inner.forget_registry_image(repository, digest).await
+    }
     async fn record_model_usage(&self, usage: crate::domain::ModelUsage) -> Result<bool> {
         self.inner.record_model_usage(usage).await
     }
@@ -2216,5 +2301,63 @@ mod sandbox_tests {
             fake.collect(&session).await,
             Err(SandboxError::InvalidLifecycle(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod registry_contract_tests {
+    use super::*;
+    use crate::{AppSpec, HealthCheck, HealthCheckKind, ImageReferences, RuntimeKind};
+
+    #[tokio::test]
+    async fn fake_registry_refuses_to_delete_active_preview_or_retained_images() {
+        let registry = FakeRegistry::new();
+        let image = crate::OciImageDescriptor {
+            repository: "team/app".into(),
+            digest: crate::OciDigest::parse(format!("sha256:{}", "a".repeat(64))).unwrap(),
+            app_spec: AppSpec {
+                version: 1,
+                kind: RuntimeKind::Web,
+                port: 3000,
+                health_check: HealthCheck {
+                    kind: HealthCheckKind::Http,
+                    path: Some("/".into()),
+                },
+                env: Vec::new(),
+                resources: Default::default(),
+            },
+        };
+        registry.push(Path::new("unused"), &image).await.unwrap();
+        for references in [
+            ImageReferences {
+                active: true,
+                ..Default::default()
+            },
+            ImageReferences {
+                preview: true,
+                ..Default::default()
+            },
+            ImageReferences {
+                retained: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(!registry
+                .delete(&image.repository, &image.digest, references)
+                .await
+                .unwrap());
+            assert!(registry
+                .lookup(&image.repository, &image.digest)
+                .await
+                .unwrap());
+        }
+        assert!(registry
+            .delete(&image.repository, &image.digest, Default::default())
+            .await
+            .unwrap());
+        assert!(!registry
+            .lookup(&image.repository, &image.digest)
+            .await
+            .unwrap());
     }
 }
