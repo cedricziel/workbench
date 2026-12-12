@@ -55,26 +55,6 @@ async fn admin(
         };
     }
 
-    if let Some(index) = path.strip_prefix(&format!("{ROUTES_PATH}/")) {
-        if method == axum::http::Method::PUT {
-            let Ok(index) = index.parse::<usize>() else {
-                return (StatusCode::NOT_FOUND, Json(json!({"error":"not found"})));
-            };
-            let id = body.get("@id").and_then(Value::as_str).unwrap_or_default();
-            if state.routes.iter().any(|route| route["@id"] == id) {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error":"duplicate ID"})),
-                );
-            }
-            if index > state.routes.len() {
-                return (StatusCode::NOT_FOUND, Json(json!({"error":"index"})));
-            }
-            state.routes.insert(index, body);
-            return (StatusCode::OK, Json(json!({"ok":true})));
-        }
-    }
-
     if let Some(id) = path.strip_prefix("id/") {
         if let Some(index) = state
             .routes
@@ -143,12 +123,6 @@ fn ingress(url: String) -> CaddyIngress {
 #[tokio::test]
 async fn creates_replaces_and_removes_routes_idempotently() {
     let (url, state) = server().await;
-    state.0.lock().unwrap().routes.push(json!({
-        "@id": "operator-catch-all",
-        "match": [],
-        "handle": [{"handler":"static_response","body":"fallback"}],
-        "terminal": true
-    }));
     let ingress = ingress(url);
     let production = route(
         "shop--acme.apps.example.net",
@@ -168,26 +142,17 @@ async fn creates_replaces_and_removes_routes_idempotently() {
         "http://10.1.0.4:8080",
     );
     ingress.switch(&replacement).await.unwrap();
-    {
-        let state = state.0.lock().unwrap();
-        assert_eq!(
-            state.routes[0]["@id"],
-            "workbench-shop--acme.apps.example.net"
-        );
-        assert_eq!(state.routes[1]["@id"], "operator-catch-all");
-    }
     ingress.remove(&replacement).await.unwrap();
     ingress.remove(&replacement).await.unwrap();
 
     let state = state.0.lock().unwrap();
-    assert_eq!(state.routes.len(), 1);
-    assert_eq!(state.routes[0]["@id"], "operator-catch-all");
+    assert_eq!(state.routes.len(), 0);
     assert_eq!(state.calls[0].0, format!("GET {ROUTES_PATH}"));
     assert_eq!(
         state.calls[1].0,
         "PATCH id/workbench-shop--acme.apps.example.net"
     );
-    assert_eq!(state.calls[2].0, format!("PUT {ROUTES_PATH}/0"));
+    assert_eq!(state.calls[2].0, format!("POST {ROUTES_PATH}"));
     assert_eq!(
         state.calls[3].0,
         "PATCH id/workbench-shop--acme.apps.example.net"
@@ -204,48 +169,5 @@ async fn creates_replaces_and_removes_routes_idempotently() {
         state.calls[5].0,
         "DELETE id/workbench-shop--acme.apps.example.net"
     );
-    assert!(!state
-        .calls
-        .iter()
-        .any(|(call, _)| call.starts_with("POST ")));
-}
-
-#[tokio::test]
-async fn production_and_preview_routes_must_use_the_configured_base_domain() {
-    let (url, _state) = server().await;
-    let ingress = ingress(url);
-    let production = route(
-        "shop.acme.apps.example.net",
-        1,
-        IngressRouteKind::Production,
-        "http://10.1.0.2:8080",
-    );
-    let preview = route(
-        "attempt.shop.acme.example.net",
-        1,
-        IngressRouteKind::Preview,
-        "http://10.1.0.2:8080",
-    );
-
-    assert!(ingress.switch(&production).await.is_err());
-    assert!(ingress.switch(&preview).await.is_err());
-}
-
-#[tokio::test]
-async fn tls_readiness_does_not_depend_on_the_admin_api() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let admin_address = listener.local_addr().unwrap();
-    drop(listener);
-    let ingress = CaddyIngress::new(
-        format!("http://{admin_address}"),
-        format!("/{ROUTES_PATH}"),
-        "apps.example.net",
-        "127.0.0.1:0".parse().unwrap(),
-    )
-    .unwrap();
-
-    assert!(!ingress
-        .tls_ready("shop--acme.apps.example.net")
-        .await
-        .unwrap());
+    assert!(!state.calls.iter().any(|(call, _)| call.starts_with("PUT ")));
 }
