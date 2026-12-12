@@ -169,13 +169,35 @@ impl CaddyIngress {
         })
     }
 
-    async fn tls_client(&self, hostname: &str) -> Result<Client> {
-        Client::builder()
+    async fn tls_client(
+        &self,
+        hostname: &str,
+        root_certificate: Option<reqwest::Certificate>,
+    ) -> Result<Client> {
+        let mut builder = Client::builder()
             .timeout(TLS_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
-            .resolve(hostname, self.proxy_address)
+            .resolve(hostname, self.proxy_address);
+        if let Some(root_certificate) = root_certificate {
+            builder = builder.add_root_certificate(root_certificate);
+        }
+        builder
             .build()
             .map_err(|_| Error::Deploy("could not create TLS readiness client".into()))
+    }
+
+    async fn tls_probe(
+        &self,
+        hostname: &str,
+        root_certificate: Option<reqwest::Certificate>,
+    ) -> Result<bool> {
+        let hostname = match Hostname::parse(hostname) {
+            Ok(hostname) => hostname,
+            Err(_) => return Ok(false),
+        };
+        let client = self.tls_client(hostname.as_str(), root_certificate).await?;
+        let url = format!("https://{hostname}/");
+        Ok(client.get(url).send().await.is_ok())
     }
 }
 
@@ -241,13 +263,7 @@ impl Ingress for CaddyIngress {
     }
 
     async fn tls_ready(&self, hostname: &str) -> Result<bool> {
-        let hostname = match Hostname::parse(hostname) {
-            Ok(hostname) => hostname,
-            Err(_) => return Ok(false),
-        };
-        let client = self.tls_client(hostname.as_str()).await?;
-        let url = format!("https://{hostname}/");
-        Ok(client.get(url).send().await.is_ok())
+        self.tls_probe(hostname, None).await
     }
 }
 
@@ -311,4 +327,108 @@ fn validate_domain(domain: &str) -> Result<Hostname> {
         )));
     }
     Ok(hostname)
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+
+    const HOSTNAME: &str = "shop--acme.apps.example.net";
+
+    fn new_ca() -> (Certificate, KeyPair) {
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        (params.self_signed(&key).unwrap(), key)
+    }
+
+    fn signed_server_certificate(
+        hostname: &str,
+        ca: &Certificate,
+        ca_key: &KeyPair,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let params = CertificateParams::new(vec![hostname.into()]).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let certificate = params.signed_by(&key, ca, ca_key).unwrap();
+        (certificate.der().to_vec(), key.serialize_der())
+    }
+
+    fn self_signed_server_certificate(hostname: &str) -> (Vec<u8>, Vec<u8>) {
+        let params = CertificateParams::new(vec![hostname.into()]).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+        (certificate.der().to_vec(), key.serialize_der())
+    }
+
+    async fn serve_certificate(certificate: Vec<u8>, key: Vec<u8>) -> SocketAddr {
+        crate::crypto::install_provider();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(certificate)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            let mut request = [0; 1024];
+            if stream.read(&mut request).await.is_ok() {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        address
+    }
+
+    fn ingress(address: SocketAddr) -> CaddyIngress {
+        CaddyIngress::new(
+            "http://127.0.0.1:1",
+            "/config/apps/http/servers/srv0/routes",
+            "apps.example.net",
+            address,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tls_readiness_requires_a_trusted_chain_and_matching_hostname() {
+        let (ca, ca_key) = new_ca();
+        let root = reqwest::Certificate::from_der(ca.der().as_ref()).unwrap();
+        let (valid_certificate, valid_key) = signed_server_certificate(HOSTNAME, &ca, &ca_key);
+        let valid_address = serve_certificate(valid_certificate, valid_key).await;
+        assert!(ingress(valid_address)
+            .tls_probe(HOSTNAME, Some(root.clone()))
+            .await
+            .unwrap());
+
+        let (self_signed_certificate, self_signed_key) = self_signed_server_certificate(HOSTNAME);
+        let self_signed_address = serve_certificate(self_signed_certificate, self_signed_key).await;
+        assert!(!ingress(self_signed_address)
+            .tls_probe(HOSTNAME, None)
+            .await
+            .unwrap());
+
+        let (wrong_name_certificate, wrong_name_key) =
+            signed_server_certificate("wrong.apps.example.net", &ca, &ca_key);
+        let wrong_name_address = serve_certificate(wrong_name_certificate, wrong_name_key).await;
+        assert!(!ingress(wrong_name_address)
+            .tls_probe(HOSTNAME, Some(root))
+            .await
+            .unwrap());
+    }
 }
