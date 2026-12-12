@@ -5,7 +5,9 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path};
 use tar::{Builder, EntryType, Header};
-use workbench_core::{Attempt, Project, Repository};
+use workbench_core::{
+    AppSpec, Artifact, Attempt, OciDigest, OciImageDescriptor, Project, Repository,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerArtifactError {
@@ -176,6 +178,53 @@ pub async fn commit_generated_source(
         }
     }
     result
+}
+
+/// Restores build output from a validated worker archive into the temporary
+/// directory supplied by the control plane.
+pub fn restore_build_artifact(
+    compressed: &[u8],
+    destination: &Path,
+    digest: &str,
+) -> workbench_core::Result<Artifact> {
+    let expanded = validate_artifact_archive(compressed, 512 * 1024 * 1024, 512 * 1024 * 1024)
+        .map_err(|error| workbench_core::Error::Build(error.to_string()))?;
+    fs::create_dir_all(destination)?;
+    let mut archive = tar::Archive::new(Cursor::new(expanded));
+    for entry in archive
+        .entries()
+        .map_err(|error| workbench_core::Error::Build(error.to_string()))?
+    {
+        let mut entry = entry.map_err(|error| workbench_core::Error::Build(error.to_string()))?;
+        let relative = entry
+            .path()
+            .map_err(|error| workbench_core::Error::Build(error.to_string()))?
+            .into_owned();
+        if relative == Path::new("workbench-attempt.json") {
+            continue;
+        }
+        let path = destination.join(relative);
+        if entry.header().entry_type().is_dir() {
+            fs::create_dir_all(path)?;
+        } else {
+            let parent = path.parent().ok_or_else(|| {
+                workbench_core::Error::Build("archive entry has no parent".into())
+            })?;
+            fs::create_dir_all(parent)?;
+            let mut file = fs::File::create(path)?;
+            std::io::copy(&mut entry, &mut file)?;
+        }
+    }
+    let app_spec = AppSpec::read_from(destination)?;
+    let digest = OciDigest::parse(format!("sha256:{digest}"))?;
+    Ok(Artifact {
+        dir: destination.to_path_buf(),
+        image: OciImageDescriptor {
+            repository: "workbench/worker-artifact".into(),
+            digest,
+            app_spec,
+        },
+    })
 }
 
 /// Creates a gzip-compressed tar snapshot without repository metadata.

@@ -1846,10 +1846,71 @@ async fn worker_release(
     body: Result<Json<WorkerLeaseRef>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let claim = worker_claim(&lease_id, &extract_typed_body(body)?, &worker)?;
-    if !state.factory.release_lease(&claim).await? {
+    let build_metadata = state
+        .factory
+        .get_artifact_metadata_for_lease(&claim, "build")
+        .await?;
+    let restored = if let Some(metadata) = build_metadata {
+        let data_dir = state
+            .deployments_dir
+            .parent()
+            .unwrap_or(&state.deployments_dir);
+        let archive_path = data_dir
+            .join("artifacts")
+            .join(claim.attempt_id.to_string())
+            .join(format!("{}.tar.gz", metadata.digest));
+        let bytes = tokio::fs::read(&archive_path)
+            .await
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+        let artifact_dir = std::env::temp_dir().join(format!(
+            "workbench-worker-build-{}-{}",
+            claim.attempt_id,
+            Uuid::new_v4()
+        ));
+        let artifact = match workbench_adapters::restore_build_artifact(
+            &bytes,
+            &artifact_dir,
+            &metadata.digest,
+        ) {
+            Ok(artifact) => artifact,
+            Err(error) => {
+                let _ = tokio::fs::remove_dir_all(&artifact_dir).await;
+                return Err(ApiError::BadRequest(error.to_string()));
+            }
+        };
+        Some((artifact_dir, artifact))
+    } else {
+        None
+    };
+    let released = match state.factory.release_lease(&claim).await {
+        Ok(released) => released,
+        Err(error) => {
+            if let Some((artifact_dir, _)) = &restored {
+                let _ = tokio::fs::remove_dir_all(artifact_dir).await;
+            }
+            return Err(ApiError::from(error));
+        }
+    };
+    if !released {
+        if let Some((artifact_dir, _)) = &restored {
+            let _ = tokio::fs::remove_dir_all(artifact_dir).await;
+        }
         return Err(ApiError::Conflict(
             "lease is foreign, expired, or stale".into(),
         ));
+    }
+    if let Some((artifact_dir, artifact)) = restored {
+        let deployment = state
+            .factory
+            .deploy_worker_artifact(claim.attempt_id, artifact)
+            .await;
+        let cleanup = tokio::fs::remove_dir_all(&artifact_dir).await;
+        if let Err(error) = cleanup {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(error = %error, "failed to remove worker build artifact directory");
+            }
+        }
+        deployment?;
     }
     Ok(Json(json!({"released": true})))
 }

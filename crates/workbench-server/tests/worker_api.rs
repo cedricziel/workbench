@@ -229,6 +229,55 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     assert_eq!(get.status(), StatusCode::OK);
     assert_eq!(json(get).await["digest"], digest);
 
+    let report_building = request(
+        &router,
+        Method::POST,
+        &format!("/api/workers/v1/leases/{}/reports", claim.id),
+        &token,
+        Some(json!({
+            "attempt_id": claim.attempt_id,
+            "fencing_value": claim.fencing_value,
+            "stage": "building",
+            "message": "worker finished generation"
+        })),
+    )
+    .await;
+    assert_eq!(report_building.status(), StatusCode::OK);
+
+    let build_dir = tempfile::tempdir().unwrap();
+    std::fs::write(build_dir.path().join("index.html"), "worker build output").unwrap();
+    std::fs::write(
+        build_dir.path().join("workbench.app.toml"),
+        "version = 1\nkind = \"static\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
+    )
+    .unwrap();
+    let build_archive = workbench_adapters::create_source_snapshot(
+        build_dir.path(),
+        &json!({"attempt_id": claim.attempt_id}),
+    )
+    .unwrap();
+    let build_digest = hex::encode(sha2::Sha256::digest(&build_archive));
+    let build_put = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/workers/v1/leases/{}/artifacts/build",
+                    claim.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/gzip")
+                .header("x-workbench-attempt-id", claim.attempt_id.to_string())
+                .header("x-workbench-fencing-value", claim.fencing_value.to_string())
+                .header("x-workbench-sha256", build_digest.as_str())
+                .body(Body::from(build_archive))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(build_put.status(), StatusCode::ACCEPTED);
+
     let release = request(
         &router,
         Method::DELETE,
@@ -239,6 +288,16 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     .await;
     assert_eq!(release.status(), StatusCode::OK);
     assert_eq!(json(release).await["released"], true);
+    let deployed = server.factory.get_attempt(attempt.id).await.unwrap();
+    assert_eq!(deployed.stage, workbench_core::Stage::Deployed);
+    let page = router
+        .clone()
+        .oneshot(Request::get(&project.url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = axum::body::to_bytes(page.into_body(), 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&page).contains("worker build output"));
 }
 
 #[tokio::test]

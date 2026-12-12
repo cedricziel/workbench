@@ -2322,6 +2322,34 @@ impl Factory {
             .await
     }
 
+    /// Takes control of an accepted worker build after the lease is released
+    /// and sends it through the configured control-plane deployer.
+    pub async fn deploy_worker_artifact(
+        &self,
+        id: AttemptId,
+        artifact: crate::Artifact,
+    ) -> Result<bool> {
+        let mut attempt = self.get_attempt(id).await?;
+        let project = self.get_project(attempt.project_id).await?;
+        let settings = self.get_workflow_settings(project.id).await?;
+        self.transition(
+            &mut attempt,
+            Stage::Deploying,
+            format!("deploying with `{}`", self.deployer.name()),
+        )
+        .await?;
+        let deployment = self.deployer.stage(&artifact, &project, attempt.id).await?;
+        self.continue_staged_candidate(
+            &mut attempt,
+            &project,
+            deployment,
+            Stage::Deploying,
+            None,
+            settings.as_ref(),
+        )
+        .await
+    }
+
     pub async fn get_attempt_for_subject(&self, id: AttemptId, subject: &str) -> Result<Attempt> {
         let attempt = self.get_attempt(id).await?;
         self.get_project_for_subject(attempt.project_id, subject)
