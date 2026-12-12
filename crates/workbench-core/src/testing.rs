@@ -2350,6 +2350,8 @@ mod registry_contract_tests {
                     path: Some("/".into()),
                 },
                 env: Vec::new(),
+                services: Vec::new(),
+                secrets: Vec::new(),
                 resources: Default::default(),
             },
         };

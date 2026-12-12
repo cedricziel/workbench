@@ -69,18 +69,29 @@ pub async fn cleanup_registry_images(
         {
             continue;
         }
-        if registry
+        match registry
             .delete(
                 &repository,
                 &digest,
                 crate::ports::ImageReferences::default(),
             )
-            .await?
-            && store
-                .forget_registry_image(now, &repository, &digest)
-                .await?
+            .await
         {
-            cleaned += 1;
+            Ok(_) => {
+                if store
+                    .forget_registry_image(now, &repository, &digest)
+                    .await?
+                {
+                    cleaned += 1;
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    repository,
+                    digest = digest.as_str(),
+                    "registry image cleanup delete failed; will retry"
+                );
+            }
         }
     }
     Ok(cleaned)
@@ -92,7 +103,7 @@ const WORKER_LEASE_LOCK_KEY: i64 = SCHEMA_LOCK_KEY ^ 0x4c45415345;
 
 /// Bump whenever `SCHEMA` changes. A missing marker permits creation only when
 /// the configured schema has no application tables; other versions are refused.
-const SCHEMA_VERSION: i32 = 24;
+const SCHEMA_VERSION: i32 = 25;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -387,6 +398,7 @@ CREATE TABLE IF NOT EXISTS registry_images (
   preview_expires_at timestamptz,
   active boolean NOT NULL DEFAULT false,
   deleting boolean NOT NULL DEFAULT false,
+  delete_attempted_at timestamptz,
   PRIMARY KEY (project_id, repository, digest)
 );
 
@@ -995,7 +1007,7 @@ impl PostgresStore {
 
     pub async fn record_registry_image(&self, record: RegistryImageRecord) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || $2, 0))")
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 0))")
             .bind(&record.repository)
             .bind(record.digest.as_str())
             .execute(&mut *tx)
@@ -1017,6 +1029,7 @@ impl PostgresStore {
              (project_id, repository, digest, created_at, activated_at, preview_expires_at, active, deleting) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, false) \
              ON CONFLICT (project_id, repository, digest) DO UPDATE SET \
+             created_at = EXCLUDED.created_at, \
              activated_at = COALESCE(EXCLUDED.activated_at, registry_images.activated_at), \
              preview_expires_at = EXCLUDED.preview_expires_at, active = EXCLUDED.active",
         )
@@ -1053,11 +1066,17 @@ impl PostgresStore {
                  SELECT repository, digest FROM registry_images WHERE active OR preview_expires_at > $1
                  UNION SELECT repository, digest FROM ranked WHERE position <= 10
                )
-               SELECT DISTINCT image.repository, image.digest FROM registry_images image
-               WHERE image.deleting OR (image.created_at <= $1 - INTERVAL '24 hours'
+               SELECT image.repository, image.digest,
+                 MIN(image.delete_attempted_at) AS delete_attempted_at,
+                 MIN(image.created_at) AS created_at
+               FROM registry_images image
+               WHERE (image.deleting AND image.delete_attempted_at <= $1 - INTERVAL '5 minutes')
+                 OR (NOT image.deleting AND image.created_at <= $1 - INTERVAL '24 hours'
                  AND NOT EXISTS (SELECT 1 FROM protected WHERE protected.repository = image.repository
                    AND protected.digest = image.digest))
-               ORDER BY image.repository, image.digest LIMIT $2"#,
+               GROUP BY image.repository, image.digest
+               ORDER BY delete_attempted_at ASC NULLS FIRST, created_at, image.repository, image.digest
+               LIMIT $2"#,
         )
         .bind(now)
         .bind(limit as i64)
@@ -1080,7 +1099,7 @@ impl PostgresStore {
         digest: &crate::OciDigest,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || $2, 0))")
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 0))")
             .bind(repository)
             .bind(digest.as_str())
             .execute(&mut *tx)
@@ -1092,9 +1111,10 @@ impl PostgresStore {
                    row_number() OVER (PARTITION BY project_id ORDER BY activated_at DESC NULLS LAST) AS position
                  FROM registry_images WHERE activated_at IS NOT NULL
                )
-               UPDATE registry_images image SET deleting = true
+               UPDATE registry_images image SET deleting = true, delete_attempted_at = $3
                WHERE image.repository = $1 AND image.digest = $2
-                 AND (image.deleting OR image.created_at <= $3 - INTERVAL '24 hours')
+                 AND ((image.deleting AND image.delete_attempted_at <= $3 - INTERVAL '5 minutes')
+                   OR (NOT image.deleting AND image.created_at <= $3 - INTERVAL '24 hours'))
                  AND NOT EXISTS (
                    SELECT 1 FROM registry_images protected
                    WHERE protected.repository = $1 AND protected.digest = $2
@@ -1122,6 +1142,13 @@ impl PostgresStore {
         repository: &str,
         digest: &crate::OciDigest,
     ) -> Result<bool> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 0))")
+            .bind(repository)
+            .bind(digest.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         let deleted = sqlx::query(
             r#"WITH ranked AS (
                  SELECT project_id, repository, digest,
@@ -1143,9 +1170,10 @@ impl PostgresStore {
         .bind(repository)
         .bind(digest.as_str())
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(deleted.rows_affected() > 0)
     }
 }
@@ -4356,6 +4384,47 @@ mod tests {
         (db, store)
     }
 
+    #[derive(Default)]
+    struct FailingDeleteRegistry {
+        failures_remaining: Mutex<HashMap<String, usize>>,
+    }
+
+    #[async_trait]
+    impl crate::ports::Registry for FailingDeleteRegistry {
+        fn name(&self) -> &'static str {
+            "failing-delete-test"
+        }
+
+        async fn push(
+            &self,
+            _layout: &std::path::Path,
+            _image: &crate::OciImageDescriptor,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn lookup(&self, _repository: &str, _digest: &crate::OciDigest) -> Result<bool> {
+            Ok(false)
+        }
+
+        async fn delete(
+            &self,
+            _repository: &str,
+            digest: &crate::OciDigest,
+            _references: crate::ports::ImageReferences,
+        ) -> Result<bool> {
+            let mut remaining = self.failures_remaining.lock().unwrap();
+            if let Some(count) = remaining.get_mut(digest.as_str()) {
+                if *count > 0 {
+                    *count -= 1;
+                    return Err(Error::Store("injected delete failure".into()));
+                }
+            }
+            // False models an already-absent manifest, as FakeRegistry does.
+            Ok(false)
+        }
+    }
+
     #[tokio::test]
     async fn project_slugs_are_unique_within_each_org() {
         let (_db, store) = store().await;
@@ -4481,6 +4550,130 @@ mod tests {
         let candidates = store.registry_cleanup_candidates(now, 100).await.unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].1.as_str(), format!("sha256:{:064x}", 2));
+    }
+
+    #[tokio::test]
+    async fn repushing_an_old_registry_digest_resets_its_grace_period() {
+        let (_db, store) = store().await;
+        let project = new_project("registry-repush-grace-period");
+        store.insert_project(project.clone()).await.unwrap();
+        let now = Utc::now();
+        let digest = crate::OciDigest::parse(format!("sha256:{}", "5".repeat(64))).unwrap();
+        let record = |created_at| RegistryImageRecord {
+            project_id: project.id,
+            repository: "team/repush".into(),
+            digest: digest.clone(),
+            created_at,
+            activated_at: None,
+            preview_expires_at: None,
+            active: false,
+        };
+        store
+            .record_registry_image(record(now - chrono::Duration::days(2)))
+            .await
+            .unwrap();
+        store.record_registry_image(record(now)).await.unwrap();
+
+        assert!(store
+            .registry_cleanup_candidates(now, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn registry_cleanup_finalizes_missing_images_and_retries_failed_deletes() {
+        let (_db, store) = store().await;
+        let project = new_project("registry-cleanup-retry");
+        store.insert_project(project.clone()).await.unwrap();
+        let now = Utc::now();
+        let retry_digest = crate::OciDigest::parse(format!("sha256:{}", "1".repeat(64))).unwrap();
+        let missing_digest = crate::OciDigest::parse(format!("sha256:{}", "2".repeat(64))).unwrap();
+        for digest in [&retry_digest, &missing_digest] {
+            store
+                .record_registry_image(RegistryImageRecord {
+                    project_id: project.id,
+                    repository: "team/retry".into(),
+                    digest: digest.clone(),
+                    created_at: now - chrono::Duration::days(2),
+                    activated_at: None,
+                    preview_expires_at: None,
+                    active: false,
+                })
+                .await
+                .unwrap();
+        }
+        let registry = FailingDeleteRegistry::default();
+        registry
+            .failures_remaining
+            .lock()
+            .unwrap()
+            .insert(retry_digest.as_str().to_string(), 1);
+
+        assert_eq!(
+            cleanup_registry_images(&store, &registry, now, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store.registry_cleanup_candidates(now, 10).await.unwrap(),
+            Vec::new()
+        );
+        let retry_at = now + chrono::Duration::minutes(6);
+        assert_eq!(
+            cleanup_registry_images(&store, &registry, retry_at, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(store
+            .registry_cleanup_candidates(retry_at, 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn permanently_failing_registry_image_does_not_block_cleanup_pass() {
+        let (_db, store) = store().await;
+        let project = new_project("registry-cleanup-permanent-failure");
+        store.insert_project(project.clone()).await.unwrap();
+        let now = Utc::now();
+        let failing_digest = crate::OciDigest::parse(format!("sha256:{}", "3".repeat(64))).unwrap();
+        let missing_digest = crate::OciDigest::parse(format!("sha256:{}", "4".repeat(64))).unwrap();
+        for digest in [&failing_digest, &missing_digest] {
+            store
+                .record_registry_image(RegistryImageRecord {
+                    project_id: project.id,
+                    repository: "team/permanent".into(),
+                    digest: digest.clone(),
+                    created_at: now - chrono::Duration::days(2),
+                    activated_at: None,
+                    preview_expires_at: None,
+                    active: false,
+                })
+                .await
+                .unwrap();
+        }
+        let registry = FailingDeleteRegistry::default();
+        registry
+            .failures_remaining
+            .lock()
+            .unwrap()
+            .insert(failing_digest.as_str().to_string(), usize::MAX);
+
+        assert_eq!(
+            cleanup_registry_images(&store, &registry, now, 10)
+                .await
+                .unwrap(),
+            1
+        );
+        let candidates = store
+            .registry_cleanup_candidates(now + chrono::Duration::minutes(6), 10)
+            .await
+            .unwrap();
+        assert_eq!(candidates, vec![("team/permanent".into(), failing_digest)]);
     }
 
     #[tokio::test]
