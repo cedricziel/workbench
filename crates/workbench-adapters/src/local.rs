@@ -255,7 +255,9 @@ impl Deployer for LocalDeployer {
     ) -> Result<()> {
         if rollback.failed_candidate.adapter == self.name() {
             let failed_path = PathBuf::from(&rollback.failed_candidate.target);
-            if failed_path.starts_with(self.project_dir(project)) && failed_path.exists() {
+            if failed_path == self.version_dir(project, rollback.failed_attempt)
+                && failed_path.exists()
+            {
                 tokio::fs::remove_dir_all(failed_path)
                     .await
                     .map_err(|err| Error::Deploy(err.to_string()))?;
