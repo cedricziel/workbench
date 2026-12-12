@@ -111,6 +111,7 @@ pub use ports::{
     SandboxRuntimeConfig, SandboxRuntimeMode, SandboxSession, SecretStore, ServiceProvisioner,
     SpecWriter, Store, Workspace,
 };
+pub use ports::{ProvisionedResource, ProvisionedServices};
 pub use public_view::PublicView;
 pub use recovery::{reconcile_deployments, recover, RESTART_REASON};
 pub use runner::{AgentRunner, RunInput};
