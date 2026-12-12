@@ -2318,11 +2318,16 @@ impl Factory {
     /// Commits source produced by a worker through the control-plane
     /// repository adapter. Worker services only upload archives and never
     /// hold repository credentials.
-    pub async fn commit_worker_source(&self, id: AttemptId, archive: &[u8]) -> Result<()> {
+    pub async fn commit_worker_source(
+        &self,
+        id: AttemptId,
+        archive: &[u8],
+        max_bytes: usize,
+    ) -> Result<()> {
         let attempt = self.get_attempt(id).await?;
         let project = self.get_project(attempt.project_id).await?;
         self.repository
-            .commit_generated_source(&project, &attempt, archive)
+            .commit_generated_source(&project, &attempt, archive, max_bytes)
             .await
     }
 

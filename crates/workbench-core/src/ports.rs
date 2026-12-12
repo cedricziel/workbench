@@ -638,6 +638,7 @@ pub trait Repository: Send + Sync {
         _project: &Project,
         _attempt: &Attempt,
         _archive: &[u8],
+        _max_bytes: usize,
     ) -> Result<()> {
         Err(crate::Error::Repository(
             "generated source commits are not supported by this repository adapter".into(),
@@ -666,6 +667,19 @@ pub trait Repository: Send + Sync {
         dir: &Path,
         summary: &str,
     ) -> Result<()>;
+    /// Commits an attempt source artifact and force-updates only its
+    /// factory-owned `attempt/<id>` ref.
+    async fn replace_attempt_branch(
+        &self,
+        _project: &Project,
+        _attempt: AttemptId,
+        _dir: &Path,
+        _summary: &str,
+    ) -> Result<()> {
+        Err(crate::Error::Repository(
+            "attempt branch replacement is not supported by this repository adapter".into(),
+        ))
+    }
     /// Deletes the repository. Used to roll back a failed project insert.
     async fn remove(&self, slug: &str) -> Result<()>;
 }

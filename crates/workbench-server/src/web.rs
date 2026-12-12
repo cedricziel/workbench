@@ -1840,7 +1840,7 @@ async fn worker_put_artifact(
     if kind == "source" {
         state
             .factory
-            .commit_worker_source(attempt_id, &bytes)
+            .commit_worker_source(attempt_id, &bytes, MAX_WORKER_ARTIFACT_BYTES)
             .await
             .map_err(|error| ApiError::Internal(error.to_string()))?;
     }
