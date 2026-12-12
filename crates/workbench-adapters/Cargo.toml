@@ -11,6 +11,7 @@ chrono.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 flate2.workspace = true
 fastrand.workspace = true
 getrandom.workspace = true
@@ -29,6 +30,7 @@ tracing.workspace = true
 tracing-opentelemetry.workspace = true
 thiserror.workspace = true
 tar.workspace = true
+tempfile.workspace = true
 uuid.workspace = true
 workbench-core = { path = "../workbench-core" }
 

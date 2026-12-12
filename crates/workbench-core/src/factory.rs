@@ -167,6 +167,7 @@ pub struct Factory {
     board: Arc<dyn BoardStore>,
     conversations: Arc<dyn ConversationStore>,
     repository: Arc<dyn Repository>,
+    artifact_store: Option<Arc<dyn crate::ArtifactStore>>,
     agent: Arc<dyn Agent>,
     spec_writer: Arc<dyn SpecWriter>,
     reconciler: Option<Arc<dyn Reconciler>>,
@@ -498,6 +499,7 @@ impl Factory {
             board,
             conversations,
             repository,
+            artifact_store: None,
             agent,
             spec_writer,
             reconciler: None,
@@ -899,6 +901,11 @@ impl Factory {
     /// Sets the reconciliation adapter used after successful attempts.
     pub fn with_reconciler(mut self, reconciler: Arc<dyn Reconciler>) -> Self {
         self.reconciler = Some(reconciler);
+        self
+    }
+
+    pub fn with_artifact_store(mut self, artifact_store: Arc<dyn crate::ArtifactStore>) -> Self {
+        self.artifact_store = Some(artifact_store);
         self
     }
 
@@ -1776,9 +1783,29 @@ impl Factory {
     pub async fn release_worker_lease(
         self: &Arc<Self>,
         claim: &crate::domain::LeaseClaim,
-        artifact: Option<(crate::Artifact, tempfile::TempDir)>,
-        artifact_error: Option<String>,
+        max_bytes: usize,
     ) -> Result<bool> {
+        let build_metadata = self
+            .store
+            .get_artifact_metadata_for_lease(claim, "build")
+            .await?;
+        let (artifact, artifact_error) = if let Some(metadata) = build_metadata {
+            let result = self
+                .artifact_store()?
+                .restore_build(claim.attempt_id, &metadata.digest, max_bytes)
+                .await;
+            match result {
+                Ok(restored) => (Some(restored), None),
+                Err(error) => (
+                    None,
+                    Some(format!(
+                        "accepted build artifact could not be restored: {error}"
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
         let Some(attempt) = self.store.release_worker_lease(claim).await? else {
             return Ok(false);
         };
@@ -1848,6 +1875,50 @@ impl Factory {
             .await
     }
 
+    fn artifact_store(&self) -> Result<&Arc<dyn crate::ArtifactStore>> {
+        self.artifact_store
+            .as_ref()
+            .ok_or_else(|| Error::Build("worker artifact storage is not configured".into()))
+    }
+
+    pub async fn validate_worker_archive(&self, archive: &[u8], max_bytes: usize) -> Result<()> {
+        self.artifact_store()?
+            .validate_archive(archive, max_bytes)
+            .await
+    }
+
+    pub async fn accept_worker_artifact(
+        &self,
+        claim: &crate::domain::LeaseClaim,
+        kind: &str,
+        digest: &str,
+        archive: &[u8],
+        max_bytes: usize,
+    ) -> Result<bool> {
+        self.artifact_store()?
+            .put_archive(claim.attempt_id, digest, archive, max_bytes)
+            .await?;
+        let storage_key = format!("artifacts/{}/{digest}.tar.gz", claim.attempt_id);
+        if !self
+            .store
+            .put_artifact_metadata_for_lease(
+                claim,
+                kind,
+                digest,
+                archive.len() as i64,
+                &storage_key,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        if kind == "source" {
+            self.commit_worker_source(claim.attempt_id, archive, max_bytes)
+                .await?;
+        }
+        Ok(true)
+    }
+
     pub async fn get_artifact_metadata_for_lease(
         &self,
         claim: &crate::domain::LeaseClaim,
@@ -1862,7 +1933,11 @@ impl Factory {
         &self,
         cutoff: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<crate::domain::AttemptArtifactMetadata>> {
-        self.store.expire_terminal_artifacts(cutoff).await
+        let expired = self.store.expire_terminal_artifacts(cutoff).await?;
+        if !expired.is_empty() {
+            remove_expired_artifact_archives(self.artifact_store()?.as_ref(), &expired).await;
+        }
+        Ok(expired)
     }
 
     /// Marks in-flight attempts failed and repairs deployment pointers. Startup
@@ -2378,10 +2453,12 @@ impl Factory {
             .ok_or(Error::AttemptNotFound(id))
     }
 
-    pub async fn worker_source_snapshot(&self, id: AttemptId) -> Result<Vec<u8>> {
+    pub async fn worker_source_snapshot(&self, id: AttemptId, max_bytes: usize) -> Result<Vec<u8>> {
         let attempt = self.get_attempt(id).await?;
         let project = self.get_project(attempt.project_id).await?;
-        self.repository.source_snapshot(&project, &attempt).await
+        let archive = self.repository.source_snapshot(&project, &attempt).await?;
+        self.validate_worker_archive(&archive, max_bytes).await?;
+        Ok(archive)
     }
 
     /// Commits source produced by a worker through the control-plane
@@ -3978,6 +4055,25 @@ impl Factory {
     }
 }
 
+async fn remove_expired_artifact_archives(
+    artifact_store: &dyn crate::ArtifactStore,
+    expired: &[crate::domain::AttemptArtifactMetadata],
+) {
+    for metadata in expired {
+        if let Err(error) = artifact_store
+            .remove_archive(metadata.attempt_id, &metadata.digest)
+            .await
+        {
+            tracing::error!(
+                attempt = %metadata.attempt_id,
+                digest = %metadata.digest,
+                error = %error,
+                "failed to remove expired worker artifact archive"
+            );
+        }
+    }
+}
+
 /// One job queued for an agent run.
 struct RunJob {
     run_id: Uuid,
@@ -4108,6 +4204,100 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
     use std::time::Duration;
+
+    struct TestArtifactStore;
+
+    #[async_trait::async_trait]
+    impl crate::ArtifactStore for TestArtifactStore {
+        async fn validate_archive(&self, _: &[u8], _: usize) -> Result<()> {
+            Ok(())
+        }
+
+        async fn put_archive(
+            &self,
+            _: crate::AttemptId,
+            _: &str,
+            _: &[u8],
+            _: usize,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn get_archive(&self, _: crate::AttemptId, _: &str) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn restore_build(
+            &self,
+            _: crate::AttemptId,
+            _: &str,
+            _: usize,
+        ) -> Result<(crate::Artifact, tempfile::TempDir)> {
+            let directory = tempfile::tempdir()?;
+            let app_spec = crate::AppSpec::parse(
+                "version = 1\nkind = \"web\"\nport = 8080\n[health_check]\nkind = \"http\"\npath = \"/health\"\n",
+            )?;
+            Ok((
+                crate::Artifact {
+                    dir: directory.path().to_path_buf(),
+                    image: crate::OciImageDescriptor {
+                        repository: "worker/generated".into(),
+                        digest: crate::OciDigest::parse(format!("sha256:{}", "d".repeat(64)))?,
+                        app_spec,
+                    },
+                },
+                directory,
+            ))
+        }
+
+        async fn remove_archive(&self, _: crate::AttemptId, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ArchiveRemovalRecorder {
+        calls: std::sync::Mutex<Vec<crate::AttemptId>>,
+        fail_on: crate::AttemptId,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ArtifactStore for ArchiveRemovalRecorder {
+        async fn validate_archive(&self, _: &[u8], _: usize) -> Result<()> {
+            Ok(())
+        }
+
+        async fn put_archive(
+            &self,
+            _: crate::AttemptId,
+            _: &str,
+            _: &[u8],
+            _: usize,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn get_archive(&self, _: crate::AttemptId, _: &str) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn restore_build(
+            &self,
+            _: crate::AttemptId,
+            _: &str,
+            _: usize,
+        ) -> Result<(crate::Artifact, tempfile::TempDir)> {
+            Err(Error::Build("restore is unused in this test".into()))
+        }
+
+        async fn remove_archive(&self, attempt_id: crate::AttemptId, _: &str) -> Result<()> {
+            self.calls.lock().unwrap().push(attempt_id);
+            if attempt_id == self.fail_on {
+                Err(Error::Build("injected file removal failure".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
 
     struct PassthroughTranslator;
 
@@ -4307,6 +4497,7 @@ mod tests {
         )
         .with_customer_link_secret([42; 32])
         .unwrap()
+        .with_artifact_store(Arc::new(TestArtifactStore))
         .with_reconciler(Arc::new(TestReconciler {
             fail: Arc::clone(&reconciler_failure),
         }));
@@ -7212,21 +7403,9 @@ mod tests {
             .await
             .unwrap());
 
-        let artifact_dir = tempfile::tempdir().unwrap();
-        let artifact = crate::Artifact {
-            dir: artifact_dir.path().to_path_buf(),
-            image: crate::OciImageDescriptor {
-                repository: "worker/generated".into(),
-                digest: crate::OciDigest::parse(format!("sha256:{}", "d".repeat(64))).unwrap(),
-                app_spec: crate::AppSpec::parse(
-                    "version = 1\nkind = \"web\"\nport = 8080\n[health_check]\nkind = \"http\"\npath = \"/health\"\n",
-                )
-                .unwrap(),
-            },
-        };
         assert!(harness
             .factory
-            .release_worker_lease(&claim, Some((artifact, artifact_dir)), None)
+            .release_worker_lease(&claim, 64 * 1024)
             .await
             .unwrap());
 
@@ -7247,6 +7426,34 @@ mod tests {
         .await
         .expect("successful fleet deploy did not route its work item");
         assert_eq!(harness.deployer.activated(), vec![attempt.id]);
+    }
+
+    #[tokio::test]
+    async fn artifact_expiration_continues_after_an_archive_removal_error() {
+        let failed_id = crate::AttemptId::new_v4();
+        let later_id = crate::AttemptId::new_v4();
+        let artifact_store = ArchiveRemovalRecorder {
+            calls: std::sync::Mutex::new(Vec::new()),
+            fail_on: failed_id,
+        };
+        let now = crate::domain::now();
+        let expired = [failed_id, later_id]
+            .into_iter()
+            .map(|attempt_id| crate::domain::AttemptArtifactMetadata {
+                attempt_id,
+                kind: "build".into(),
+                digest: "e".repeat(64),
+                byte_size: 1,
+                created_at: now,
+            })
+            .collect::<Vec<_>>();
+
+        remove_expired_artifact_archives(&artifact_store, &expired).await;
+
+        assert_eq!(
+            *artifact_store.calls.lock().unwrap(),
+            vec![failed_id, later_id]
+        );
     }
 
     #[tokio::test]

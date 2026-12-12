@@ -105,7 +105,7 @@ pub use gateway::{
     HmacAttemptCredentialVerifier, VerifiedScope,
 };
 pub use ports::{
-    Agent, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
+    Agent, ArtifactStore, BoardStore, Builder, ChatModel, CheckRunner, Checkout, CheckoutRequest,
     ConversationStore, Deployer, DeploymentEnvironment, DeploymentIdentity, EventStore,
     ForgeClient, ImageReferences, Ingress, IngressRoute, IngressRouteKind, ModelGateway,
     PullRequests, Reconciler, Registry, Repository, RuntimeEnvironmentVariable, Sandbox,

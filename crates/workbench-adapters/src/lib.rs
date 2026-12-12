@@ -1,3 +1,4 @@
+mod artifact_store;
 mod checks;
 mod crypto;
 mod docker_deployer;
@@ -31,6 +32,7 @@ pub use caddy_ingress::{
 #[cfg(test)]
 mod docker_deployer_probe_retry_tests;
 
+pub use artifact_store::FilesystemArtifactStore;
 pub use checks::{CargoChecker, DEFAULT_CHECK_TIMEOUT};
 pub use crypto::install_provider as install_crypto_provider;
 pub use docker_deployer::{DockerDeployer, DockerEngine, DockerHttpClient, DockerRegistryAuth};
