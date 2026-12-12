@@ -607,9 +607,36 @@ pub trait Deployer: Send + Sync {
         attempt: AttemptId,
         deployment: &Deployment,
     ) -> Result<()>;
+    /// Ensures a retained deployment process is running before startup adopts it.
+    async fn ensure_running(
+        &self,
+        _project: &Project,
+        _attempt: AttemptId,
+        _deployment: &Deployment,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Removes the project's current pointer, if any. Used by startup
     /// reconciliation when no attempt is deployed.
     async fn deactivate(&self, project: &Project) -> Result<()>;
+    /// Restores the previous deployment after a candidate activation failure.
+    async fn rollback(
+        &self,
+        project: &Project,
+        rollback: &crate::domain::DeploymentRollback,
+    ) -> Result<()> {
+        match &rollback.previous {
+            Some(previous) => {
+                self.activate(project, previous.attempt_id, &previous.deployment)
+                    .await
+            }
+            None => self.deactivate(project).await,
+        }
+    }
+    /// Adopts desired deployments and removes stale containers owned by this adapter.
+    async fn reconcile(&self, _desired: &[crate::domain::DesiredDeployment]) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Provisions and writes the git repository a project owns.
@@ -687,6 +714,43 @@ pub trait Repository: Send + Sync {
 /// Persistence boundary for projects and attempts.
 #[async_trait]
 pub trait Store: Send + Sync {
+    async fn get_managed_postgres_binding(
+        &self,
+        _: &DeploymentIdentity,
+        _: &str,
+    ) -> Result<Option<crate::store::ManagedPostgresBinding>> {
+        Err(crate::Error::Store(
+            "managed service storage unavailable".into(),
+        ))
+    }
+    async fn prepare_managed_postgres_binding(
+        &self,
+        _: &DeploymentIdentity,
+        _: &str,
+        _: Uuid,
+        _: crate::SecretValue,
+    ) -> Result<crate::store::ManagedPostgresBinding> {
+        Err(crate::Error::Store(
+            "managed service storage unavailable".into(),
+        ))
+    }
+    async fn mark_managed_postgres_binding_ready(
+        &self,
+        _: &DeploymentIdentity,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: u16,
+    ) -> Result<()> {
+        Err(crate::Error::Store(
+            "managed service storage unavailable".into(),
+        ))
+    }
+    async fn delete_managed_postgres_binding(&self, _: &DeploymentIdentity, _: &str) -> Result<()> {
+        Err(crate::Error::Store(
+            "managed service storage unavailable".into(),
+        ))
+    }
     async fn put_secret(
         &self,
         _: crate::store::SecretScopeIdentity,

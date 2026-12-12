@@ -55,11 +55,11 @@ Keep the active production digest, the last ten successfully activated digests p
 
 ### Stage by pull, start, and health check; activate through ingress
 
-The container `Deployer` pulls the digest on the configured runtime host, starts a candidate with the validated resource limits, and waits for the configured HTTP or TCP health check. A successful `stage` returns immutable deployment metadata and a preview URL. The candidate is not the production target yet. `activate` changes the `Ingress` route to the candidate. Keep the prior healthy deployment running until activation succeeds and the rollback window ends. `deactivate` removes production routing; rollback switches the route to the last healthy deployment.
+The container `Deployer` pulls the digest on the configured runtime host, starts a candidate with the validated resource limits, and waits for the configured HTTP or TCP health check. Health checks run in a short-lived probe container on the candidate's internal project network. The probe image is operator-configured and pinned by sha256 digest. HTTP probes make one GET with redirects and proxy use disabled; TCP probes make one connection. The probe container uses `runsc`, a read-only root, no capabilities, no-new-privileges, a non-root uid, and bounded CPU, memory, processes, and storage. It is removed after the result is read. No app or probe port is published on the host. A successful `stage` returns immutable deployment metadata and a preview URL. The candidate is not the production target yet. `activate` changes the `Ingress` route to the candidate. Keep the prior healthy deployment running until activation succeeds and the rollback window ends. `deactivate` removes production routing; rollback switches the route to the last healthy deployment.
 
 Run the first adapter on the worker's Docker host. Allow `WORKBENCH_RUNTIME_DOCKER_HOST` to select a separate Linux host when the operator separates build and runtime. Fail startup if no runtime endpoint or gVisor runtime is available. The first adapter requires Docker with `runsc`; do not silently fall back to `runc`.
 
-Use a project network per app, no host mounts, no privileged mode, a read-only root filesystem, a writable size-limited temp directory, no-new-privileges, dropped capabilities, and per-container CPU, memory, pids, and storage caps. Block access to control-plane and worker subnets at the host firewall. Use `runsc` for app containers as well as build sandboxes.
+Use a project network per app and factory instance, with `Internal=true`; no host mounts, no privileged mode, no image-declared `VOLUME`s, no published host ports, a read-only root filesystem, a writable size-limited temp directory, no-new-privileges, dropped capabilities, and per-container CPU, memory, pids, and storage caps. The runtime rejects images that declare `VOLUME` paths. Docker's `StorageOpt.size` requires a storage driver that supports per-container size limits; startup or container creation fails clearly if the driver cannot honor the requested cap. Block access to control-plane and worker subnets at the host firewall. Use `runsc` for app containers as well as build sandboxes.
 
 **Rejected:** Point production traffic directly at a candidate during `stage`. The preview gate must inspect the candidate without changing production. Stop the prior container before the new health check. That makes a bad release an outage and removes the rollback target.
 
@@ -82,6 +82,8 @@ After a candidate passes health checks, register its preview host and include th
 Workers receive a build request and upload the resulting OCI image layout as a `worker-fleet` build-output archive, with a sanitized build result. The control plane validates the archive, pushes it through the `Registry` port, and records the resolved digest. They do not receive runtime credentials, mutate routes, or activate deployments. The control plane owns the `Registry`, `Deployer`, and `Ingress` ports and drives stage, gate, activation, and rollback. In the first deployment, worker and runtime endpoints may refer to the same host, but credentials and APIs stay separate.
 
 This matches the `worker-fleet` archive handoff and stays implementable with the current in-process pipeline before that change lands: the in-process builder hands the OCI layout to the same control-plane registry path.
+
+Container runtime work (group 4) lands ahead of the sandboxed OCI builder (group 3), because group 3 depends on worker-fleet archive transfer. The runtime adapter consumes the existing OCI image descriptor and remains independent of how that image was built.
 
 ### Make fake adapters the CI contract
 
@@ -110,6 +112,9 @@ These are initial operator defaults for this slice. Operators may tighten them. 
 
 ## Open questions
 
+- Active deployment records currently live in process memory; decide whether the adapter should persist or reconstruct them from a durable route/deployment record.
+- Rejected-gate candidates remain running until preview expiry; decide whether the gate stop path should stop them immediately while preserving the preview cleanup record.
+- Project Docker networks are not garbage-collected when their last deployment is removed; add bounded network cleanup.
 - Should startup derive the default registry URL and image namespace from `WORKBENCH_FORGEJO_HOST` and `WORKBENCH_FORGEJO_OWNER`, or require explicit registry settings? The adapter currently accepts an explicit endpoint and control-plane credential; startup wiring remains in task group 7.
 
 ## User questions

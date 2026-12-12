@@ -111,6 +111,16 @@ pub struct SecretMetadata {
     pub updated_at: DateTime<Utc>,
 }
 
+/// A durable Postgres service binding. The credential is decrypted only for
+/// provisioning and deployment-time resolution.
+pub struct ManagedPostgresBinding {
+    pub id: Uuid,
+    pub resource_id: Option<String>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub credential: SecretValue,
+}
+
 fn scope_parts(scope: SecretScopeIdentity) -> (&'static str, Uuid, Option<ProjectId>) {
     match scope {
         SecretScopeIdentity::Org { org_id } => ("org", org_id, None),
@@ -156,7 +166,7 @@ const WORKER_LEASE_LOCK_KEY: i64 = SCHEMA_LOCK_KEY ^ 0x4c45415345;
 
 /// Bump whenever `SCHEMA` changes. A missing marker permits creation only when
 /// the configured schema has no application tables; other versions are refused.
-const SCHEMA_VERSION: i32 = 26;
+const SCHEMA_VERSION: i32 = 27;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -1585,6 +1595,203 @@ async fn lock_schema(tx: &mut Transaction<'_, Postgres>) -> std::result::Result<
 
 #[async_trait]
 impl Store for PostgresStore {
+    async fn get_managed_postgres_binding(
+        &self,
+        identity: &crate::ports::DeploymentIdentity,
+        name: &str,
+    ) -> Result<Option<ManagedPostgresBinding>> {
+        let key = self.secret_encryption_key()?;
+        let (environment, org_id, project_id, attempt_id) = match identity {
+            crate::ports::DeploymentIdentity::Production { org_id, project_id } => {
+                ("production", *org_id, *project_id, None)
+            }
+            crate::ports::DeploymentIdentity::Preview {
+                org_id,
+                project_id,
+                attempt_id,
+            } => ("preview", *org_id, *project_id, Some(*attempt_id)),
+        };
+        let row = sqlx::query(
+            "SELECT b.id, b.resource_id, b.endpoint_host, b.endpoint_port, c.ciphertext FROM managed_service_bindings b JOIN managed_service_credentials c ON c.binding_id = b.id WHERE b.org_id = $1 AND b.project_id = $2 AND b.environment = $3 AND b.attempt_id IS NOT DISTINCT FROM $4 AND b.name = $5 AND b.kind = 'postgres'",
+        )
+        .bind(org_id)
+        .bind(project_id)
+        .bind(environment)
+        .bind(attempt_id)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else { return Ok(None) };
+        let id = row.try_get("id").map_err(db_err)?;
+        let ciphertext: Vec<u8> = row.try_get("ciphertext").map_err(db_err)?;
+        let credential = crate::secret_encryption::decrypt_service_credentials(
+            key,
+            identity,
+            name,
+            crate::ServiceKind::Postgres,
+            &ciphertext,
+        )?;
+        let endpoint_port: Option<i32> = row.try_get("endpoint_port").map_err(db_err)?;
+        Ok(Some(ManagedPostgresBinding {
+            id,
+            resource_id: row.try_get("resource_id").map_err(db_err)?,
+            host: row.try_get("endpoint_host").map_err(db_err)?,
+            port: endpoint_port.and_then(|port| u16::try_from(port).ok()),
+            credential,
+        }))
+    }
+
+    async fn prepare_managed_postgres_binding(
+        &self,
+        identity: &crate::ports::DeploymentIdentity,
+        name: &str,
+        proposed_id: Uuid,
+        proposed_credential: SecretValue,
+    ) -> Result<ManagedPostgresBinding> {
+        let key = self.secret_encryption_key()?;
+        let (environment, org_id, project_id, attempt_id) = match identity {
+            crate::ports::DeploymentIdentity::Production { org_id, project_id } => {
+                ("production", *org_id, *project_id, None)
+            }
+            crate::ports::DeploymentIdentity::Preview {
+                org_id,
+                project_id,
+                attempt_id,
+            } => ("preview", *org_id, *project_id, Some(*attempt_id)),
+        };
+        let encrypted = crate::secret_encryption::encrypt_service_credentials(
+            key,
+            identity,
+            name,
+            crate::ServiceKind::Postgres,
+            &proposed_credential,
+        )?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query(
+            "INSERT INTO managed_service_bindings (id, org_id, project_id, environment, attempt_id, name, kind, provision_state, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'postgres', 'pending', now(), now()) ON CONFLICT DO NOTHING",
+        )
+        .bind(proposed_id)
+        .bind(org_id)
+        .bind(project_id)
+        .bind(environment)
+        .bind(attempt_id)
+        .bind(name)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT id, resource_id, endpoint_host, endpoint_port FROM managed_service_bindings WHERE org_id = $1 AND project_id = $2 AND environment = $3 AND attempt_id IS NOT DISTINCT FROM $4 AND name = $5 AND kind = 'postgres' FOR UPDATE",
+        )
+        .bind(org_id)
+        .bind(project_id)
+        .bind(environment)
+        .bind(attempt_id)
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let id: Uuid = row.try_get("id").map_err(db_err)?;
+        sqlx::query(
+            "INSERT INTO managed_service_credentials (binding_id, ciphertext, updated_at) VALUES ($1, $2, now()) ON CONFLICT (binding_id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(encrypted)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let ciphertext: Vec<u8> = sqlx::query_scalar(
+            "SELECT ciphertext FROM managed_service_credentials WHERE binding_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        let credential = crate::secret_encryption::decrypt_service_credentials(
+            key,
+            identity,
+            name,
+            crate::ServiceKind::Postgres,
+            &ciphertext,
+        )?;
+        let endpoint_port: Option<i32> = row.try_get("endpoint_port").map_err(db_err)?;
+        Ok(ManagedPostgresBinding {
+            id,
+            resource_id: row.try_get("resource_id").map_err(db_err)?,
+            host: row.try_get("endpoint_host").map_err(db_err)?,
+            port: endpoint_port.and_then(|port| u16::try_from(port).ok()),
+            credential,
+        })
+    }
+
+    async fn mark_managed_postgres_binding_ready(
+        &self,
+        identity: &crate::ports::DeploymentIdentity,
+        name: &str,
+        resource_id: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<()> {
+        let (environment, org_id, project_id, attempt_id) = match identity {
+            crate::ports::DeploymentIdentity::Production { org_id, project_id } => {
+                ("production", *org_id, *project_id, None)
+            }
+            crate::ports::DeploymentIdentity::Preview {
+                org_id,
+                project_id,
+                attempt_id,
+            } => ("preview", *org_id, *project_id, Some(*attempt_id)),
+        };
+        let result = sqlx::query(
+            "UPDATE managed_service_bindings SET resource_id = $1, endpoint_host = $2, endpoint_port = $3, provision_state = 'ready', updated_at = now() WHERE org_id = $4 AND project_id = $5 AND environment = $6 AND attempt_id IS NOT DISTINCT FROM $7 AND name = $8 AND kind = 'postgres'",
+        )
+        .bind(resource_id)
+        .bind(host)
+        .bind(i32::from(port))
+        .bind(org_id)
+        .bind(project_id)
+        .bind(environment)
+        .bind(attempt_id)
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() != 1 {
+            return Err(Error::Store("managed service binding unavailable".into()));
+        }
+        Ok(())
+    }
+
+    async fn delete_managed_postgres_binding(
+        &self,
+        identity: &crate::ports::DeploymentIdentity,
+        name: &str,
+    ) -> Result<()> {
+        let (environment, org_id, project_id, attempt_id) = match identity {
+            crate::ports::DeploymentIdentity::Production { org_id, project_id } => {
+                ("production", *org_id, *project_id, None)
+            }
+            crate::ports::DeploymentIdentity::Preview {
+                org_id,
+                project_id,
+                attempt_id,
+            } => ("preview", *org_id, *project_id, Some(*attempt_id)),
+        };
+        sqlx::query(
+            "DELETE FROM managed_service_bindings WHERE org_id = $1 AND project_id = $2 AND environment = $3 AND attempt_id IS NOT DISTINCT FROM $4 AND name = $5 AND kind = 'postgres'",
+        )
+        .bind(org_id)
+        .bind(project_id)
+        .bind(environment)
+        .bind(attempt_id)
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn put_secret(
         &self,
         scope: SecretScopeIdentity,
@@ -4969,6 +5176,83 @@ mod tests {
         assert!(store.list_secrets(org_scope).await.unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn managed_postgres_bindings_reuse_encrypted_credentials_and_delete_cleanly() {
+        use crate::ports::Store as _;
+        use crate::{DeploymentIdentity, SecretEncryptionKey, SecretValue};
+
+        let (_db, plain_store) = store().await;
+        let project = new_project("managed-postgres-binding");
+        plain_store.insert_project(project.clone()).await.unwrap();
+        let key = SecretEncryptionKey::from_base64(&base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [8; 32],
+        ))
+        .unwrap();
+        let store = plain_store.with_secret_encryption_key(key);
+        let identity = DeploymentIdentity::Production {
+            org_id: project.org_id,
+            project_id: project.id,
+        };
+        let first = store
+            .prepare_managed_postgres_binding(
+                &identity,
+                "database",
+                Uuid::from_u128(101),
+                SecretValue::new("credential-sentinel-1"),
+            )
+            .await
+            .unwrap();
+        let retry = store
+            .prepare_managed_postgres_binding(
+                &identity,
+                "database",
+                Uuid::from_u128(102),
+                SecretValue::new("credential-sentinel-2"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.id, retry.id);
+        assert_eq!(retry.credential.expose(), "credential-sentinel-1");
+        store
+            .mark_managed_postgres_binding_ready(
+                &identity,
+                "database",
+                "wb_db_00000000000000000000000000000065",
+                "127.0.0.1",
+                55432,
+            )
+            .await
+            .unwrap();
+        let loaded = store
+            .get_managed_postgres_binding(&identity, "database")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.credential.expose(), "credential-sentinel-1");
+        assert_eq!(
+            loaded.resource_id.as_deref(),
+            Some("wb_db_00000000000000000000000000000065")
+        );
+        let ciphertext: Vec<u8> = sqlx::query_scalar(
+            "SELECT ciphertext FROM managed_service_credentials WHERE binding_id = $1",
+        )
+        .bind(first.id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(!String::from_utf8_lossy(&ciphertext).contains("credential-sentinel-1"));
+        store
+            .delete_managed_postgres_binding(&identity, "database")
+            .await
+            .unwrap();
+        assert!(store
+            .get_managed_postgres_binding(&identity, "database")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     async fn store_with_model_budgets(
         budgets: crate::config::ModelBudgetLimits,
     ) -> (TestDatabase, PostgresStore) {
@@ -5826,6 +6110,7 @@ mod tests {
             url: "/apps/projects/notes/".into(),
             target: "/data/deployments/project/attempt".into(),
             adapter: "local".into(),
+            candidate: None,
         }
     }
 

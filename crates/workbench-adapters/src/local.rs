@@ -216,6 +216,7 @@ impl Deployer for LocalDeployer {
             url: project.url.clone(),
             target: version_dir.display().to_string(),
             adapter: self.name().to_string(),
+            candidate: None,
         })
     }
 
@@ -245,6 +246,37 @@ impl Deployer for LocalDeployer {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(Error::Deploy(err.to_string())),
         }
+    }
+
+    async fn rollback(
+        &self,
+        project: &Project,
+        rollback: &workbench_core::domain::DeploymentRollback,
+    ) -> Result<()> {
+        if rollback.failed_candidate.adapter == self.name() {
+            let failed_path = PathBuf::from(&rollback.failed_candidate.target);
+            if failed_path == self.version_dir(project, rollback.failed_attempt)
+                && failed_path.exists()
+            {
+                tokio::fs::remove_dir_all(failed_path)
+                    .await
+                    .map_err(|err| Error::Deploy(err.to_string()))?;
+            }
+        }
+        match &rollback.previous {
+            Some(previous) => {
+                self.activate(project, previous.attempt_id, &previous.deployment)
+                    .await
+            }
+            None => self.deactivate(project).await,
+        }
+    }
+
+    async fn reconcile(
+        &self,
+        _desired: &[workbench_core::domain::DesiredDeployment],
+    ) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -490,6 +522,60 @@ mod tests {
         deployer.deactivate(&project).await.unwrap();
         assert!(!deployer.pointer_path(&project).exists());
         deployer.deactivate(&project).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rollback_removes_failed_version_and_restores_previous_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let deployer = LocalDeployer::new(dir.path().join("deployments"));
+        let project = project();
+        let previous_attempt = AttemptId::new_v4();
+        let failed_attempt = AttemptId::new_v4();
+        let artifact_dir = dir.path().join("artifact");
+        tokio::fs::create_dir_all(&artifact_dir).await.unwrap();
+        tokio::fs::write(artifact_dir.join("index.html"), "previous")
+            .await
+            .unwrap();
+        let previous = deployer
+            .stage(&artifact(&artifact_dir), &project, previous_attempt)
+            .await
+            .unwrap();
+        deployer
+            .activate(&project, previous_attempt, &previous)
+            .await
+            .unwrap();
+        tokio::fs::write(artifact_dir.join("index.html"), "failed")
+            .await
+            .unwrap();
+        let failed = deployer
+            .stage(&artifact(&artifact_dir), &project, failed_attempt)
+            .await
+            .unwrap();
+
+        deployer
+            .rollback(
+                &project,
+                &workbench_core::DeploymentRollback {
+                    failed_attempt,
+                    failed_candidate: failed,
+                    previous: Some(workbench_core::DesiredDeployment {
+                        project_id: project.id,
+                        attempt_id: previous_attempt,
+                        deployment: previous,
+                        active: true,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tokio::fs::read_to_string(deployer.pointer_path(&project))
+                .await
+                .unwrap(),
+            previous_attempt.to_string()
+        );
+        assert!(!deployer.version_dir(&project, failed_attempt).exists());
     }
 
     #[tokio::test]
