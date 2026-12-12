@@ -16,8 +16,8 @@ use workbench_adapters::{
     DockerSandboxConfig, ForgejoClient, ForgejoPullRequests, ForgejoRepository, ForgejoWebhook,
     GitWorkspace, GithubClient, GithubWebhook, LocalDeployer, LocalRepository, ModelSpecWriter,
     OidcProvider, OpenAiChatModel, OpenAiCompatibleGateway, OpencodeAgent,
-    PassthroughCustomerTranslator, StaticBuilder, TemplateAgent, TemplateSpecWriter,
-    DEFAULT_CHECK_TIMEOUT,
+    PassthroughCustomerTranslator, PostgresAdminConfig, StaticBuilder, TemplateAgent,
+    TemplateSpecWriter, DEFAULT_CHECK_TIMEOUT,
 };
 use workbench_core::{
     Actor, AgentRunner, AuthService, BoardStore, ChatModel, Config, ConversationStore, EventStore,
@@ -82,6 +82,14 @@ impl Server {
     ) -> anyhow::Result<Self> {
         workbench_core::skills::validate_builtin_catalog()
             .context("the embedded built-in skills are invalid; refusing to serve")?;
+        let managed_postgres =
+            PostgresAdminConfig::from_lookup(config.managed_postgres_admin_url())
+                .context("invalid managed Postgres configuration")?;
+        let secret_encryption_key = workbench_core::SecretEncryptionKey::from_lookup(
+            managed_postgres.is_some(),
+            config.secret_encryption_key(),
+        )
+        .context("invalid managed service encryption configuration")?;
         let paths = config.paths();
         paths
             .create_all()
@@ -89,15 +97,17 @@ impl Server {
         config.check_git()?;
 
         let store_budgets = store_budget_limits(&config);
-        let store = Arc::new(
-            PostgresStore::connect_with_limits(
-                config.database_url(),
-                config.discovery_limits(),
-                store_budgets,
-            )
-            .await
-            .context("failed to open the workbench database")?,
-        );
+        let mut postgres_store = PostgresStore::connect_with_limits(
+            config.database_url(),
+            config.discovery_limits(),
+            store_budgets,
+        )
+        .await
+        .context("failed to open the workbench database")?;
+        if let Some(key) = secret_encryption_key {
+            postgres_store = postgres_store.with_secret_encryption_key(key);
+        }
+        let store = Arc::new(postgres_store);
         let sessions: Arc<dyn SessionStore> = store.clone();
         let board: Arc<dyn BoardStore> = store.clone();
         let conversations: Arc<dyn ConversationStore> = store.clone();
