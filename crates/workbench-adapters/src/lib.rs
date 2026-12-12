@@ -1,4 +1,3 @@
-mod caddy_ingress;
 mod checks;
 mod crypto;
 mod docker_deployer;
@@ -21,14 +20,20 @@ mod spec_writer;
 mod template;
 mod webhook;
 mod worker;
+mod worker_artifact;
 mod workspace;
 
+mod caddy_ingress;
 pub use caddy_ingress::{
     CaddyIngress, APPS_BASE_DOMAIN_ENV, APPS_PROXY_ADDRESS_ENV, CADDY_ROUTES_PATH_ENV,
 };
+
+#[cfg(test)]
+mod docker_deployer_probe_retry_tests;
+
 pub use checks::{CargoChecker, DEFAULT_CHECK_TIMEOUT};
 pub use crypto::install_provider as install_crypto_provider;
-pub use docker_deployer::{DockerDeployer, DockerEngine, DockerHttpClient};
+pub use docker_deployer::{DockerDeployer, DockerEngine, DockerHttpClient, DockerRegistryAuth};
 pub use docker_sandbox::{DockerSandbox, DockerSandboxConfig};
 pub use forge::{ForgejoClient, GithubClient};
 pub use forgejo::ForgejoRepository;
@@ -48,4 +53,7 @@ pub use spec_writer::{ModelSpecWriter, TemplateSpecWriter};
 pub use template::TemplateAgent;
 pub use webhook::{ForgejoWebhook, GithubWebhook};
 pub use worker::{WorkerApiClient, WorkerApiError, WorkerLoop, WorkerLoopConfig, WorkerProcessor};
+pub use worker_artifact::{
+    create_source_snapshot, restore_build_artifact, validate_artifact_archive, WorkerArtifactError,
+};
 pub use workspace::GitWorkspace;

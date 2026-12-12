@@ -970,6 +970,7 @@ struct DeployerState {
     deactivated: Vec<ProjectId>,
     fail_stage: bool,
     fail_activate: bool,
+    fail_ensure_running: Option<ProjectId>,
     reconciled: Vec<crate::domain::DesiredDeployment>,
     rollbacks: Vec<crate::domain::DeploymentRollback>,
 }
@@ -1066,6 +1067,10 @@ impl FakeDeployer {
         self.state().fail_activate = true;
     }
 
+    pub fn fail_ensure_running_for(&self, project_id: ProjectId) {
+        self.state().fail_ensure_running = Some(project_id);
+    }
+
     pub fn calls(&self) -> Vec<String> {
         self.state().calls.clone()
     }
@@ -1134,6 +1139,22 @@ impl Deployer for FakeDeployer {
             return Err(Error::Deploy("activate rejected".into()));
         }
         state.activated.push(attempt);
+        Ok(())
+    }
+
+    async fn ensure_running(
+        &self,
+        project: &Project,
+        attempt: AttemptId,
+        _deployment: &Deployment,
+    ) -> Result<()> {
+        let mut state = self.state();
+        state
+            .calls
+            .push(format!("ensure-running:{}:{attempt}", project.id));
+        if state.fail_ensure_running == Some(project.id) {
+            return Err(Error::Deploy("container recovery rejected".into()));
+        }
         Ok(())
     }
 

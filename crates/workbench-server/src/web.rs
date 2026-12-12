@@ -8,9 +8,11 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Json, Router};
+use base64::Engine as _;
 use include_dir::{include_dir, Dir};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -37,6 +39,7 @@ const INDEX_HTML: &str = include_str!("../static/index.html");
 static UI_ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/static");
 /// Stable-named files must revalidate so a deploy is picked up immediately.
 const REVALIDATE: &str = "no-cache";
+const MAX_WORKER_ARTIFACT_BYTES: usize = 512 * 1024 * 1024;
 /// Vite content-hashes everything under `assets/`; `private` because it sits behind auth.
 const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 const MAX_WEBHOOK_BODY: usize = 1024 * 1024;
@@ -1585,15 +1588,6 @@ struct WorkerReport {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ArtifactMetadataInput {
-    attempt_id: Uuid,
-    fencing_value: i64,
-    digest: String,
-    byte_size: i64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ArtifactMetadataQuery {
     attempt_id: Uuid,
     fencing_value: i64,
@@ -1625,10 +1619,47 @@ async fn worker_lease(
         .factory
         .lease_next_attempt(worker.id, WORKER_LEASE_TTL_SECS)
         .await?;
-    Ok(Json(match leased {
-        Some((attempt, lease)) => json!({"lease": lease, "attempt": attempt}),
-        None => json!({"lease": null, "attempt": null}),
-    }))
+    let response = match leased {
+        Some((attempt, lease)) => {
+            let source = match state.factory.worker_source_snapshot(attempt.id).await {
+                Ok(source) => source,
+                Err(error) => {
+                    let claim = LeaseClaim::from(&lease);
+                    state
+                        .factory
+                        .fail_worker_source_snapshot(&claim, error.to_string())
+                        .await?;
+                    return Err(ApiError::Internal(format!(
+                        "source snapshot failed and the attempt was marked failed: {error}"
+                    )));
+                }
+            };
+            let validation_source = source.clone();
+            tokio::task::spawn_blocking(move || {
+                workbench_adapters::validate_artifact_archive(
+                    &validation_source,
+                    MAX_WORKER_ARTIFACT_BYTES,
+                    MAX_WORKER_ARTIFACT_BYTES,
+                )
+            })
+            .await
+            .map_err(|error| {
+                ApiError::Internal(format!("source archive validation task failed: {error}"))
+            })?
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+            let digest = hex::encode(Sha256::digest(&source));
+            json!({
+                "lease": lease,
+                "attempt": attempt,
+                "source_archive": base64::engine::general_purpose::STANDARD.encode(source),
+                "source_digest": digest
+            })
+        }
+        None => {
+            json!({"lease": null, "attempt": null, "source_archive": null, "source_digest": null})
+        }
+    };
+    Ok(Json(response))
 }
 
 async fn worker_heartbeat(
@@ -1711,45 +1742,111 @@ async fn worker_put_artifact(
     State(state): State<AppState>,
     Extension(worker): Extension<WorkerIdentity>,
     AxumPath((lease_id, kind)): AxumPath<(String, String)>,
-    body: Result<Json<ArtifactMetadataInput>, JsonRejection>,
+    headers: HeaderMap,
+    body: Body,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     validate_artifact_kind(&kind)?;
-    let input = extract_typed_body(body)?;
-    if input.byte_size < 0
-        || input.digest.len() != 64
-        || !input.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        != Some("application/gzip")
     {
         return Err(ApiError::BadRequest(
-            "digest must be 64 hexadecimal characters and byte_size non-negative".into(),
+            "artifact uploads must use application/gzip".into(),
         ));
     }
+    let attempt_id = headers
+        .get("x-workbench-attempt-id")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::BadRequest("x-workbench-attempt-id is required".into()))?;
+    let attempt_id = parse_uuid(attempt_id, "attempt")?;
+    let fencing_value = headers
+        .get("x-workbench-fencing-value")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .ok_or_else(|| ApiError::BadRequest("x-workbench-fencing-value must be positive".into()))?;
+    let digest = headers
+        .get("x-workbench-sha256")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_ascii_lowercase)
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            ApiError::BadRequest("x-workbench-sha256 must be a SHA-256 digest".into())
+        })?;
     let claim = worker_claim(
         &lease_id,
         &WorkerLeaseRef {
-            attempt_id: input.attempt_id,
-            fencing_value: input.fencing_value,
+            attempt_id,
+            fencing_value,
         },
         &worker,
     )?;
+    if !state.factory.validate_worker_lease(&claim).await? {
+        return Err(ApiError::Conflict(
+            "lease is foreign, expired, or stale".into(),
+        ));
+    }
+    let bytes = to_bytes(body, MAX_WORKER_ARTIFACT_BYTES)
+        .await
+        .map_err(|_| {
+            ApiError::BadRequest("artifact archive exceeds the compressed size limit".into())
+        })?;
+    if digest != hex::encode(Sha256::digest(&bytes)) {
+        return Err(ApiError::BadRequest(
+            "artifact SHA-256 digest does not match the request body".into(),
+        ));
+    }
+    let validation_bytes = bytes.clone();
+    tokio::task::spawn_blocking(move || {
+        workbench_adapters::validate_artifact_archive(
+            &validation_bytes,
+            MAX_WORKER_ARTIFACT_BYTES,
+            MAX_WORKER_ARTIFACT_BYTES,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::Internal(format!("artifact validation task failed: {error}")))?
+    .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    let data_dir = state
+        .deployments_dir
+        .parent()
+        .unwrap_or(&state.deployments_dir);
+    let artifact_dir = data_dir.join("artifacts").join(attempt_id.to_string());
+    tokio::fs::create_dir_all(&artifact_dir)
+        .await
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    let final_path = artifact_dir.join(format!("{digest}.tar.gz"));
+    let temporary_path = artifact_dir.join(format!(".{digest}-{}.tmp", Uuid::new_v4()));
+    if let Err(error) = tokio::fs::write(&temporary_path, &bytes).await {
+        let _ = tokio::fs::remove_file(&temporary_path).await;
+        return Err(ApiError::Internal(error.to_string()));
+    }
+    if let Err(error) = tokio::fs::rename(&temporary_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&temporary_path).await;
+        return Err(ApiError::Internal(error.to_string()));
+    }
+
+    let storage_key = format!("artifacts/{attempt_id}/{digest}.tar.gz");
     if !state
         .factory
-        .put_artifact_metadata_for_lease(
-            &claim,
-            &kind,
-            &input.digest.to_ascii_lowercase(),
-            input.byte_size,
-        )
+        .put_artifact_metadata_for_lease(&claim, &kind, &digest, bytes.len() as i64, &storage_key)
         .await?
     {
         return Err(ApiError::Conflict(
             "lease is foreign, expired, or stale".into(),
         ));
     }
+    if kind == "source" {
+        state
+            .factory
+            .commit_worker_source(attempt_id, &bytes, MAX_WORKER_ARTIFACT_BYTES)
+            .await
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+    }
     Ok((
         StatusCode::ACCEPTED,
-        Json(
-            json!({"accepted": true, "kind": kind, "digest": input.digest.to_ascii_lowercase(), "byte_size": input.byte_size}),
-        ),
+        Json(json!({"accepted": true, "kind": kind, "digest": digest, "byte_size": bytes.len()})),
     ))
 }
 
@@ -1770,7 +1867,54 @@ async fn worker_release(
     body: Result<Json<WorkerLeaseRef>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let claim = worker_claim(&lease_id, &extract_typed_body(body)?, &worker)?;
-    if !state.factory.release_lease(&claim).await? {
+    let build_metadata = state
+        .factory
+        .get_artifact_metadata_for_lease(&claim, "build")
+        .await?;
+    let mut restored = None;
+    let mut artifact_error = None;
+    if let Some(metadata) = build_metadata {
+        let data_dir = state
+            .deployments_dir
+            .parent()
+            .unwrap_or(&state.deployments_dir);
+        let archive_path = data_dir
+            .join("artifacts")
+            .join(claim.attempt_id.to_string())
+            .join(format!("{}.tar.gz", metadata.digest));
+        match tokio::fs::read(&archive_path).await {
+            Ok(bytes) => {
+                let artifact_dir = tempfile::Builder::new()
+                    .prefix("workbench-worker-build-")
+                    .tempdir()
+                    .map_err(|error| ApiError::Internal(error.to_string()))?;
+                let restore_path = artifact_dir.path().to_path_buf();
+                let digest = metadata.digest;
+                match tokio::task::spawn_blocking(move || {
+                    workbench_adapters::restore_build_artifact(&bytes, &restore_path, &digest)
+                        .map(|artifact| (artifact, artifact_dir))
+                })
+                .await
+                {
+                    Ok(Ok(artifact)) => restored = Some(artifact),
+                    Ok(Err(error)) => artifact_error = Some(error.to_string()),
+                    Err(error) => {
+                        artifact_error = Some(format!("artifact restore task failed: {error}"))
+                    }
+                }
+            }
+            Err(error) => {
+                artifact_error = Some(format!(
+                    "accepted build artifact could not be read: {error}"
+                ))
+            }
+        }
+    }
+    if !state
+        .factory
+        .release_worker_lease(&claim, restored, artifact_error)
+        .await?
+    {
         return Err(ApiError::Conflict(
             "lease is foreign, expired, or stale".into(),
         ));

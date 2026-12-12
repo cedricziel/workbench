@@ -341,6 +341,46 @@ pub(crate) async fn commit_and_push(
     Ok(())
 }
 
+/// Commits an attempt source artifact and force-updates only its factory-owned ref.
+pub(crate) async fn commit_and_force_push_attempt(
+    runner: &GitRunner,
+    dir: &Path,
+    attempt: workbench_core::AttemptId,
+    summary: &str,
+) -> Result<()> {
+    let refspec = attempt_refspec(&format!(
+        "refs/heads/{}",
+        workbench_core::attempt_branch(attempt)
+    ))?;
+    let summary = summary.lines().next().unwrap_or_default().trim();
+    let message = if summary.is_empty() {
+        format!("attempt {attempt}")
+    } else {
+        format!("attempt {attempt}: {summary}")
+    };
+    runner.run(Some(dir), &["add", "--all"], "add").await?;
+    runner
+        .run(
+            Some(dir),
+            &[
+                "-c",
+                "user.name=workbench",
+                "-c",
+                "user.email=workbench@localhost",
+                "commit",
+                "--allow-empty",
+                "-m",
+                &message,
+            ],
+            "commit",
+        )
+        .await?;
+    runner
+        .run(Some(dir), &["push", "--force", "origin", &refspec], "push")
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

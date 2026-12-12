@@ -93,7 +93,7 @@ pub use domain::{
     ThreadMessage, ToolDefinition, UserStory, UserStoryId, WorkItem, WorkItemDetail, WorkItemId,
     WorkItemInput, WorkItemPatch, WorkerId, WorkerIdentity, WorkerRecord, WorkerToken,
     WorkflowGate, WorkflowPolicy, WorkflowPolicyPatch, WorkflowSettings, AGENT_RESULT_CONTRACT,
-    DEFAULT_BRANCH, MAX_SLUG_LEN,
+    DEFAULT_BRANCH, DEPLOYMENT_RETENTION_PER_PROJECT, MAX_SLUG_LEN,
 };
 pub use domain::{JobContent, UserStoryContent};
 pub use error::{DecisionBulkFailure, Error, Result};

@@ -1,9 +1,11 @@
 mod common;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode};
+use base64::Engine as _;
 use common::{json, test_server_without_dispatch};
 use serde_json::{json, Value};
+use sha2::Digest;
 use tower::ServiceExt;
 use uuid::Uuid;
 use workbench_core::{Attempt, AttemptLease, LeaseClaim};
@@ -82,7 +84,7 @@ async fn queued_attempt(
 }
 
 #[tokio::test]
-async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifact_metadata() {
+async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifact_archive() {
     let (server, _dir, db) = test_server_without_dispatch().await;
     let state = server.state();
     let token = worker_token(&state, "worker-api-flow").await;
@@ -100,6 +102,14 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     assert_eq!(lease_response.status(), StatusCode::OK);
     let lease_body = json(lease_response).await;
     let lease: AttemptLease = serde_json::from_value(lease_body["lease"].clone()).unwrap();
+    let source_archive = base64::engine::general_purpose::STANDARD
+        .decode(lease_body["source_archive"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        hex::encode(sha2::Sha256::digest(&source_archive)),
+        lease_body["source_digest"]
+    );
+    assert!(!source_archive.is_empty());
     let claim = LeaseClaim::from(&lease);
     assert_eq!(claim.attempt_id, attempt.id);
     let reference = json!({
@@ -135,21 +145,96 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     assert_eq!(report_status, StatusCode::OK, "{report_body}");
     assert_eq!(report_body["attempt"]["stage"], "generating");
 
-    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let put = request(
-        &router,
-        Method::PUT,
-        &format!("/api/workers/v1/leases/{}/artifacts/source", claim.id),
-        &token,
-        Some(json!({
-            "attempt_id": claim.attempt_id,
-            "fencing_value": claim.fencing_value,
-            "digest": digest,
-            "byte_size": 2048
-        })),
+    let source_dir = tempfile::tempdir().unwrap();
+    std::fs::write(source_dir.path().join("index.html"), "worker output").unwrap();
+    let archive = workbench_adapters::create_source_snapshot(
+        source_dir.path(),
+        &json!({"prompt":"uploaded archive"}),
     )
-    .await;
+    .unwrap();
+    let digest = hex::encode(sha2::Sha256::digest(&archive));
+    let bad_digest = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/workers/v1/leases/{}/artifacts/source",
+                    claim.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/gzip")
+                .header("x-workbench-attempt-id", claim.attempt_id.to_string())
+                .header("x-workbench-fencing-value", claim.fencing_value.to_string())
+                .header("x-workbench-sha256", "0".repeat(64))
+                .body(Body::from(archive.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_digest.status(), StatusCode::BAD_REQUEST);
+    let put = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/workers/v1/leases/{}/artifacts/source",
+                    claim.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/gzip")
+                .header("x-workbench-attempt-id", claim.attempt_id.to_string())
+                .header("x-workbench-fencing-value", claim.fencing_value.to_string())
+                .header("x-workbench-sha256", digest.as_str())
+                .body(Body::from(archive.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(put.status(), StatusCode::ACCEPTED);
+    let duplicate_put = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/workers/v1/leases/{}/artifacts/source",
+                    claim.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/gzip")
+                .header("x-workbench-attempt-id", claim.attempt_id.to_string())
+                .header("x-workbench-fencing-value", claim.fencing_value.to_string())
+                .header("x-workbench-sha256", digest.as_str())
+                .body(Body::from(archive))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_put.status(), StatusCode::ACCEPTED);
+    let project = server
+        .factory
+        .get_project(attempt.project_id)
+        .await
+        .unwrap();
+    let repo = project
+        .repository_url
+        .strip_prefix("file://")
+        .expect("local repository URL")
+        .to_string();
+    let branch = format!("refs/heads/attempt/{}", attempt.id);
+    let committed_source = std::process::Command::new("git")
+        .args(["--git-dir"])
+        .arg(&repo)
+        .args(["show", &format!("{branch}:index.html")])
+        .output()
+        .unwrap();
+    assert!(committed_source.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&committed_source.stdout),
+        "worker output"
+    );
     let get = request(
         &router,
         Method::GET,
@@ -164,6 +249,55 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     assert_eq!(get.status(), StatusCode::OK);
     assert_eq!(json(get).await["digest"], digest);
 
+    let report_building = request(
+        &router,
+        Method::POST,
+        &format!("/api/workers/v1/leases/{}/reports", claim.id),
+        &token,
+        Some(json!({
+            "attempt_id": claim.attempt_id,
+            "fencing_value": claim.fencing_value,
+            "stage": "building",
+            "message": "worker finished generation"
+        })),
+    )
+    .await;
+    assert_eq!(report_building.status(), StatusCode::OK);
+
+    let build_dir = tempfile::tempdir().unwrap();
+    std::fs::write(build_dir.path().join("index.html"), "worker build output").unwrap();
+    std::fs::write(
+        build_dir.path().join("workbench.app.toml"),
+        "version = 1\nkind = \"static\"\nport = 8080\n\n[health_check]\nkind = \"http\"\npath = \"/\"\n",
+    )
+    .unwrap();
+    let build_archive = workbench_adapters::create_source_snapshot(
+        build_dir.path(),
+        &json!({"attempt_id": claim.attempt_id}),
+    )
+    .unwrap();
+    let build_digest = hex::encode(sha2::Sha256::digest(&build_archive));
+    let build_put = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/workers/v1/leases/{}/artifacts/build",
+                    claim.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/gzip")
+                .header("x-workbench-attempt-id", claim.attempt_id.to_string())
+                .header("x-workbench-fencing-value", claim.fencing_value.to_string())
+                .header("x-workbench-sha256", build_digest.as_str())
+                .body(Body::from(build_archive))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(build_put.status(), StatusCode::ACCEPTED);
+
     let release = request(
         &router,
         Method::DELETE,
@@ -174,6 +308,53 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     .await;
     assert_eq!(release.status(), StatusCode::OK);
     assert_eq!(json(release).await["released"], true);
+    let after_release = server.factory.get_attempt(attempt.id).await.unwrap();
+    assert!(matches!(
+        after_release.stage,
+        workbench_core::Stage::Deploying | workbench_core::Stage::Deployed
+    ));
+    let deployed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let current = server.factory.get_attempt(attempt.id).await.unwrap();
+            if current.stage.is_terminal() {
+                break current;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(deployed.stage, workbench_core::Stage::Deployed);
+    let page = router
+        .clone()
+        .oneshot(Request::get(&project.url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = axum::body::to_bytes(page.into_body(), 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&page).contains("worker build output"));
+
+    let stale_put = router
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/workers/v1/leases/{}/artifacts/source",
+                    claim.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/gzip")
+                .header("x-workbench-attempt-id", claim.attempt_id.to_string())
+                .header("x-workbench-fencing-value", claim.fencing_value.to_string())
+                .header("x-workbench-sha256", digest)
+                .body(Body::from_stream(tokio_stream::iter([Err::<Bytes, _>(
+                    std::io::Error::other("stale upload body must not be read"),
+                )])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_put.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -303,7 +484,7 @@ fn worker_api_request_examples_match_openapi_component_fields() {
         .split("```json\n")
         .skip(1)
         .filter_map(|block| block.split_once("\n```").map(|(json, _)| json));
-    let schemas = ["WorkerLeaseRef", "WorkerReport", "ArtifactMetadataInput"];
+    let schemas = ["WorkerLeaseRef", "WorkerReport"];
     let parsed = examples
         .map(|example| serde_json::from_str::<Value>(example).unwrap())
         .collect::<Vec<_>>();

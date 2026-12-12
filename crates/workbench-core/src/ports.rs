@@ -607,6 +607,15 @@ pub trait Deployer: Send + Sync {
         attempt: AttemptId,
         deployment: &Deployment,
     ) -> Result<()>;
+    /// Ensures a retained deployment process is running before startup adopts it.
+    async fn ensure_running(
+        &self,
+        _project: &Project,
+        _attempt: AttemptId,
+        _deployment: &Deployment,
+    ) -> Result<()> {
+        Ok(())
+    }
     /// Removes the project's current pointer, if any. Used by startup
     /// reconciliation when no attempt is deployed.
     async fn deactivate(&self, project: &Project) -> Result<()>;
@@ -671,6 +680,27 @@ pub trait Repository: Send + Sync {
     fn validate_attached(&self, url: &str) -> Result<String>;
     /// Clones the project repository into a fresh directory.
     async fn checkout(&self, project: &Project, dir: &Path) -> Result<()>;
+    /// Builds a bounded worker input snapshot for an attempt. The snapshot
+    /// contains source files and attempt input, never repository metadata.
+    async fn source_snapshot(&self, _project: &Project, _attempt: &Attempt) -> Result<Vec<u8>> {
+        Err(crate::Error::Repository(
+            "source snapshots are not supported by this repository adapter".into(),
+        ))
+    }
+    /// Commits generated source received from a worker to `attempt/<id>`.
+    /// The control plane calls this method after validating and storing the
+    /// uploaded archive; worker processes never receive repository credentials.
+    async fn commit_generated_source(
+        &self,
+        _project: &Project,
+        _attempt: &Attempt,
+        _archive: &[u8],
+        _max_bytes: usize,
+    ) -> Result<()> {
+        Err(crate::Error::Repository(
+            "generated source commits are not supported by this repository adapter".into(),
+        ))
+    }
     /// Current commit of a checkout.
     async fn head(&self, dir: &Path) -> Result<String>;
     /// Working-tree status and unified diff against the checkout's base.
@@ -694,6 +724,19 @@ pub trait Repository: Send + Sync {
         dir: &Path,
         summary: &str,
     ) -> Result<()>;
+    /// Commits an attempt source artifact and force-updates only its
+    /// factory-owned `attempt/<id>` ref.
+    async fn replace_attempt_branch(
+        &self,
+        _project: &Project,
+        _attempt: AttemptId,
+        _dir: &Path,
+        _summary: &str,
+    ) -> Result<()> {
+        Err(crate::Error::Repository(
+            "attempt branch replacement is not supported by this repository adapter".into(),
+        ))
+    }
     /// Deletes the repository. Used to roll back a failed project insert.
     async fn remove(&self, slug: &str) -> Result<()>;
 }
@@ -1293,6 +1336,11 @@ pub trait Store: Send + Sync {
             "worker lease storage unavailable".into(),
         ))
     }
+    async fn validate_worker_lease(&self, _claim: &crate::domain::LeaseClaim) -> Result<bool> {
+        Err(crate::Error::Store(
+            "worker lease storage unavailable".into(),
+        ))
+    }
     async fn heartbeat_lease(
         &self,
         _claim: &crate::domain::LeaseClaim,
@@ -1328,12 +1376,21 @@ pub trait Store: Send + Sync {
             "worker lease storage unavailable".into(),
         ))
     }
+    async fn release_worker_lease(
+        &self,
+        _claim: &crate::domain::LeaseClaim,
+    ) -> Result<Option<Attempt>> {
+        Err(crate::Error::Store(
+            "worker lease storage unavailable".into(),
+        ))
+    }
     async fn put_artifact_metadata_for_lease(
         &self,
         _claim: &crate::domain::LeaseClaim,
         _kind: &str,
         _digest: &str,
         _byte_size: i64,
+        _storage_key: &str,
     ) -> Result<bool> {
         Err(crate::Error::Store(
             "worker artifact storage unavailable".into(),

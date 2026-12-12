@@ -18,7 +18,7 @@ Each group is one reviewable PR. Keep each PR below 500 changed lines; split a g
 
 ## 3. PR 3: Shared Postgres adapter
 
-- [ ] 3.1 Add the shared-Postgres `ServiceProvisioner` adapter using a dedicated admin URL and database plus role per project, environment, and service; verify fake-client tests cover idempotence and cleanup.
+- [x] 3.1 Add the shared-Postgres `ServiceProvisioner` adapter using a dedicated admin URL and database plus role per project, environment, and service; verify fake-client tests cover idempotence and cleanup.
 - [x] 3.2 Create databases and least-privilege roles with generated credentials and encrypted persisted bindings; verify generated credentials cannot access another binding's database.
 - [x] 3.3 Add local-Postgres adapter integration coverage to CI for provision, reuse, credential stability, isolation, and deprovision; verify ordinary CI does not need a remote database.
 - [x] 3.4 Document Postgres endpoint and admin credential configuration; verify startup rejects incomplete settings without logging credential values.

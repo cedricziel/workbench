@@ -166,7 +166,7 @@ const WORKER_LEASE_LOCK_KEY: i64 = SCHEMA_LOCK_KEY ^ 0x4c45415345;
 
 /// Bump whenever `SCHEMA` changes. A missing marker permits creation only when
 /// the configured schema has no application tables; other versions are refused.
-const SCHEMA_VERSION: i32 = 26;
+const SCHEMA_VERSION: i32 = 27;
 
 /// Postgres SQLSTATE for a detected deadlock.
 const DEADLOCK_DETECTED: &str = "40P01";
@@ -2991,6 +2991,27 @@ impl Store for PostgresStore {
         PostgresStore::authenticate_worker_token(self, token).await
     }
 
+    async fn validate_worker_lease(&self, claim: &LeaseClaim) -> Result<bool> {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM attempt_leases l
+                JOIN workers w ON w.id = l.worker_id
+                WHERE l.id = $1 AND l.attempt_id = $2 AND l.worker_id = $3
+                  AND l.fencing_value = $4 AND l.released_at IS NULL
+                  AND l.expires_at > $5 AND w.disabled_at IS NULL
+            )",
+        )
+        .bind(claim.id)
+        .bind(claim.attempt_id)
+        .bind(claim.worker_id)
+        .bind(claim.fencing_value)
+        .bind(crate::domain::now())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(valid)
+    }
+
     async fn lease_next_attempt(
         &self,
         worker_id: WorkerId,
@@ -3316,12 +3337,91 @@ impl Store for PostgresStore {
         Ok(released.is_some())
     }
 
+    async fn release_worker_lease(&self, claim: &LeaseClaim) -> Result<Option<Attempt>> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(WORKER_LEASE_LOCK_KEY)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let at = crate::domain::now();
+        let valid = sqlx::query(
+            "SELECT l.attempt_id FROM attempt_leases l
+             JOIN workers w ON w.id=l.worker_id
+             WHERE l.id=$1 AND l.attempt_id=$2 AND l.worker_id=$3 AND l.fencing_value=$4
+               AND l.released_at IS NULL AND l.expires_at>$5 AND w.disabled_at IS NULL
+             FOR UPDATE OF l, w",
+        )
+        .bind(claim.id)
+        .bind(claim.attempt_id)
+        .bind(claim.worker_id)
+        .bind(claim.fencing_value)
+        .bind(at)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if valid.is_none() {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(None);
+        }
+        let build_accepted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM attempt_artifacts
+             WHERE attempt_id=$1 AND kind='build')",
+        )
+        .bind(claim.attempt_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE attempt_leases SET released_at=$1
+             WHERE id=$2 AND released_at IS NULL",
+        )
+        .bind(at)
+        .bind(claim.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let row = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE attempts a SET
+               stage=CASE
+                 WHEN $3 AND a.stage='building' THEN 'deploying'
+                 WHEN a.stage NOT IN ('deployed', 'failed') THEN 'queued'
+                 ELSE a.stage
+               END,
+               logs=CASE
+                 WHEN $3 AND a.stage='building' THEN a.logs || jsonb_build_array(
+                   jsonb_build_object('at', $1, 'message', 'worker released build artifact; deployment started'))
+                 ELSE a.logs
+               END,
+               updated_at=CASE
+                 WHEN a.stage NOT IN ('deployed', 'failed') THEN $1
+                 ELSE a.updated_at
+               END
+             WHERE a.id=$2 RETURNING {ATTEMPT_COLUMNS_A}"
+        )))
+            .bind(at)
+            .bind(claim.attempt_id)
+            .bind(build_accepted)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let Some(row) = row else {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(None);
+        };
+        let attempt = attempt_from_row(&row)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(attempt))
+    }
+
     async fn put_artifact_metadata_for_lease(
         &self,
         claim: &LeaseClaim,
         kind: &str,
         digest: &str,
         byte_size: i64,
+        storage_key: &str,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let valid = sqlx::query_scalar::<_, bool>(
@@ -3351,7 +3451,7 @@ impl Store for PostgresStore {
         .bind(kind)
         .bind(digest)
         .bind(byte_size)
-        .bind(format!("metadata-only:{digest}"))
+        .bind(storage_key)
         .bind(crate::domain::now())
         .execute(&mut *tx)
         .await
@@ -7351,6 +7451,227 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_snapshot_failure_is_terminal_and_releases_capacity() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "snapshot-failure-worker").await;
+        let project = new_project("worker-snapshot-failure");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "snapshot failure");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = LeaseClaim::from(&lease);
+
+        let failed = store
+            .report_for_lease(
+                &claim,
+                Stage::Failed,
+                "source snapshot failed: unsupported symlink".into(),
+                None,
+                Some("source snapshot failed: unsupported symlink".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.stage, Stage::Failed);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("source snapshot failed: unsupported symlink")
+        );
+        assert!(store.release_lease(&claim).await.unwrap());
+        assert!(store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_lease_preflight_checks_owner_fencing_and_expiry() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "lease-preflight-worker").await;
+        let project = new_project("worker-lease-preflight");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "upload");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = LeaseClaim::from(&lease);
+        assert!(store.validate_worker_lease(&claim).await.unwrap());
+
+        let stale_claim = LeaseClaim {
+            fencing_value: claim.fencing_value + 1,
+            ..claim.clone()
+        };
+        assert!(!store.validate_worker_lease(&stale_claim).await.unwrap());
+        assert!(store.release_lease(&claim).await.unwrap());
+        assert!(!store.validate_worker_lease(&claim).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn releasing_a_build_artifact_moves_to_deploying_atomically() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "release-build-worker").await;
+        let project = new_project("worker-release-build");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "build release");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = LeaseClaim::from(&lease);
+        store
+            .report_for_lease(&claim, Stage::Generating, "generating".into(), None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .report_for_lease(&claim, Stage::Building, "building".into(), None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store
+            .put_artifact_metadata_for_lease(
+                &claim,
+                "build",
+                &"a".repeat(64),
+                16,
+                &format!("artifacts/{}/{}.tar.gz", attempt.id, "a".repeat(64)),
+            )
+            .await
+            .unwrap());
+
+        let released = store.release_worker_lease(&claim).await.unwrap().unwrap();
+
+        assert_eq!(released.stage, Stage::Deploying);
+        assert_eq!(
+            released.logs.last().unwrap().message,
+            "worker released build artifact; deployment started"
+        );
+        assert!(store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store.get_attempt(attempt.id).await.unwrap().unwrap().stage,
+            Stage::Deploying
+        );
+    }
+
+    #[tokio::test]
+    async fn releasing_after_a_failed_report_frees_the_lease_without_requeueing() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "release-failed-worker").await;
+        let project = new_project("worker-release-failed");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "failed release");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = LeaseClaim::from(&lease);
+        store
+            .report_for_lease(
+                &claim,
+                Stage::Failed,
+                "worker failed".into(),
+                None,
+                Some("worker failed".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let released = store.release_worker_lease(&claim).await.unwrap().unwrap();
+
+        assert_eq!(released.stage, Stage::Failed);
+        let released_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT released_at FROM attempt_leases WHERE id=$1")
+                .bind(lease.id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert!(released_at.is_some());
+        assert_eq!(
+            store.get_attempt(attempt.id).await.unwrap().unwrap().stage,
+            Stage::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn releasing_a_build_artifact_after_failure_does_not_deploy_it() {
+        let (_db, store) = store().await;
+        let worker = insert_worker(&store, "release-failed-build-worker").await;
+        let project = new_project("worker-release-failed-build");
+        store.insert_project(project.clone()).await.unwrap();
+        let attempt = Attempt::new(&project, "failed build release");
+        store.insert_attempt(attempt.clone()).await.unwrap();
+        let (_, lease) = store
+            .lease_next_attempt(worker, 90, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = LeaseClaim::from(&lease);
+        store
+            .report_for_lease(&claim, Stage::Generating, "generating".into(), None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .report_for_lease(&claim, Stage::Building, "building".into(), None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store
+            .put_artifact_metadata_for_lease(
+                &claim,
+                "build",
+                &"b".repeat(64),
+                16,
+                &format!("artifacts/{}/{}.tar.gz", attempt.id, "b".repeat(64)),
+            )
+            .await
+            .unwrap());
+        store
+            .report_for_lease(
+                &claim,
+                Stage::Failed,
+                "worker failed".into(),
+                None,
+                Some("worker failed".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let released = store.release_worker_lease(&claim).await.unwrap().unwrap();
+
+        assert_eq!(released.stage, Stage::Failed);
+        assert_eq!(
+            store.get_attempt(attempt.id).await.unwrap().unwrap().stage,
+            Stage::Failed
+        );
+        let released_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT released_at FROM attempt_leases WHERE id=$1")
+                .bind(lease.id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert!(released_at.is_some());
+    }
+
+    #[tokio::test]
     async fn artifact_metadata_is_fenced_to_the_active_lease() {
         let (_db, store) = store().await;
         let worker = insert_worker(&store, "artifact-worker").await;
@@ -7376,6 +7697,7 @@ mod tests {
                 "source",
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                 2048,
+                "artifacts/test/source.tar.gz",
             )
             .await
             .unwrap());
@@ -7387,6 +7709,15 @@ mod tests {
         assert_eq!(metadata.attempt_id, attempt.id);
         assert_eq!(metadata.kind, "source");
         assert_eq!(metadata.byte_size, 2048);
+        let storage_key: String = sqlx::query_scalar(
+            "SELECT storage_key FROM attempt_artifacts WHERE attempt_id=$1 AND kind='source' AND digest=$2",
+        )
+        .bind(attempt.id)
+        .bind(&metadata.digest)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(storage_key, "artifacts/test/source.tar.gz");
 
         sqlx::query("UPDATE attempt_artifacts SET created_at=now()-interval '1 hour' WHERE attempt_id=$1 AND kind='source' AND digest=$2")
             .bind(attempt.id)
@@ -7395,7 +7726,13 @@ mod tests {
             .await
             .unwrap();
         assert!(store
-            .put_artifact_metadata_for_lease(&claim, "source", &metadata.digest, 2048)
+            .put_artifact_metadata_for_lease(
+                &claim,
+                "source",
+                &metadata.digest,
+                2048,
+                "artifacts/test/source.tar.gz",
+            )
             .await
             .unwrap());
         let refreshed = store
@@ -7417,6 +7754,7 @@ mod tests {
                 "build",
                 "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
                 512,
+                "artifacts/test/build.tar.gz",
             )
             .await
             .unwrap());
