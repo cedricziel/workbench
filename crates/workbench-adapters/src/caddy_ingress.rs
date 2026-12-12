@@ -107,22 +107,16 @@ impl CaddyIngress {
     }
 
     fn validate_route_hostname(&self, route: &IngressRoute) -> Result<()> {
+        let suffix = format!(".{}", self.base_domain.as_str());
         if matches!(
             route.kind,
             workbench_core::IngressRouteKind::Production
                 | workbench_core::IngressRouteKind::Preview
-        ) {
-            let suffix = format!(".{}", self.base_domain.as_str());
-            let label = route
-                .hostname
-                .as_str()
-                .strip_suffix(&suffix)
-                .filter(|label| !label.is_empty() && !label.contains('.'));
-            if label.is_none() {
-                return Err(Error::Deploy(
-                    "production and preview ingress hostnames must be under the configured apps base domain".into(),
-                ));
-            }
+        ) && !route.hostname.as_str().ends_with(&suffix)
+        {
+            return Err(Error::Deploy(
+                "production and preview ingress hostnames must be under the configured apps base domain".into(),
+            ));
         }
         Ok(())
     }
