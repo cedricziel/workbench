@@ -312,7 +312,9 @@ test.
 | `WORKBENCH_ADDR`                               | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                                                                       |
 | `WORKBENCH_DATABASE_URL`                       | —                             | Postgres URL holding projects, attempts, threads, work items, deliveries, agents, triggers, and runs. Required.                                    |
 | `WORKBENCH_MANAGED_SERVICES_POSTGRES_ADMIN_URL` | unset                         | Dedicated superuser Postgres URL for generated-app databases; also requires the encryption key below. Never logged. |
-| `WORKBENCH_DATA_DIR`                           | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                                                                     |
+| `WORKBENCH_DATA_DIR`                           | `.workbench`                  | Repositories, worktrees, builds, deployments, and worker archives; no database.                                                                    |
+| `WORKBENCH_ARTIFACT_MAX_BYTES`                 | `536870912`                   | Maximum compressed archive upload and expanded archive size, in bytes.                                                                             |
+| `WORKBENCH_ARTIFACT_RETENTION_DAYS`            | `30`                          | Days to keep artifacts after an attempt reaches `deployed` or `failed`. Active and gate-waiting attempts keep their artifacts.                    |
 | `WORKBENCH_CUSTOMER_LINK_SECRET`               | unset                         | HMAC key for customer sheet links; at least 32 bytes. When unset, link issuance and replacement return `503`. The key is never logged or returned. |
 | `WORKBENCH_SECRET_ENCRYPTION_KEY`         | unset                         | Standard base64 encoding of exactly 32 random bytes. Required when managed services or stored secrets are enabled; never logged. Key rotation is not supported in v1. |
 | `WORKBENCH_MAX_PERSONAS_PER_ORG`               | `50`                          | Maximum number of live personas in one org.                                                                                                        |
@@ -377,16 +379,12 @@ test.
 | `OTEL_RESOURCE_ATTRIBUTES`                     | unset                         | Extra resource attributes as `key=value` pairs. `service.version` is the crate version.                                                            |
 | `RUST_LOG`                                     | `info`                        | Log filter for stderr and exported logs and spans.                                                                                                 |
 
-The shared Postgres adapter requires a superuser admin connection and creates
-one isolated database and role for each project, environment, and named
-Postgres service. Its endpoint uses the admin URL's host and port, which must be
-reachable from app containers. The admin URL is separate from
-`WORKBENCH_DATABASE_URL`. The startup check rejects an admin URL without
-`WORKBENCH_SECRET_ENCRYPTION_KEY` and does not include either value in errors
-or `Debug` output. Revoke `CONNECT` from `PUBLIC` on databases that already
-exist on the server if generated roles must not connect to them. The integration
-test uses the repository's local Postgres fixture; CI does not need a remote
-database.
+Worker source and build archives live under
+`$WORKBENCH_DATA_DIR/artifacts/<attempt-id>/<sha256>.tar.gz`. The archive byte
+limit applies independently to the compressed upload and its expanded tar
+contents. The control plane checks for expired terminal attempts at startup
+and hourly; active attempts and attempts waiting at a workflow gate keep their
+archives regardless of age.
 
 When `WORKBENCH_MODEL_GATEWAY_ENABLED=true` while
 `WORKBENCH_CODING_AGENT_MODE=template` (the default), the template agent makes

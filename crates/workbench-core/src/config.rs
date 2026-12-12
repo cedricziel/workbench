@@ -8,6 +8,10 @@ pub const DEFAULT_DATA_DIR: &str = ".workbench";
 pub const DEFAULT_REPO_PREFIX: &str = "workbench-";
 pub const DATA_DIR_ENV: &str = "WORKBENCH_DATA_DIR";
 pub const DATABASE_URL_ENV: &str = "WORKBENCH_DATABASE_URL";
+pub const ARTIFACT_MAX_BYTES_ENV: &str = "WORKBENCH_ARTIFACT_MAX_BYTES";
+pub const ARTIFACT_RETENTION_DAYS_ENV: &str = "WORKBENCH_ARTIFACT_RETENTION_DAYS";
+pub const DEFAULT_ARTIFACT_MAX_BYTES: usize = 512 * 1024 * 1024;
+pub const DEFAULT_ARTIFACT_RETENTION_DAYS: i64 = 30;
 pub const CUSTOMER_LINK_SECRET_ENV: &str = "WORKBENCH_CUSTOMER_LINK_SECRET";
 pub const SECRET_ENCRYPTION_KEY_ENV: &str = "WORKBENCH_SECRET_ENCRYPTION_KEY";
 pub const MANAGED_SERVICES_POSTGRES_ADMIN_URL_ENV: &str =
@@ -442,6 +446,8 @@ pub struct Config {
     sandboxed_agent: bool,
     model_gateway_agent_url: Option<String>,
     customer_link_secret: Option<SecretValue>,
+    artifact_max_bytes: usize,
+    artifact_retention_days: i64,
     managed_postgres_admin_url: Option<SecretValue>,
     secret_encryption_key: Option<SecretValue>,
 }
@@ -613,6 +619,25 @@ fn optional_positive_i64(
             Ok(tokens)
         })
         .transpose()
+}
+
+fn positive_i64(
+    non_empty: &impl Fn(&str) -> Option<String>,
+    variable: &str,
+    default: i64,
+) -> Result<i64> {
+    let Some(value) = non_empty(variable) else {
+        return Ok(default);
+    };
+    let parsed = value
+        .parse::<i64>()
+        .map_err(|_| Error::Config(format!("{variable} must be a whole number")))?;
+    if parsed <= 0 {
+        return Err(Error::Config(format!(
+            "{variable} must be greater than zero"
+        )));
+    }
+    Ok(parsed)
 }
 
 impl DiscoveryLimits {
@@ -1006,6 +1031,16 @@ impl Config {
         let webhooks = webhooks_config(&non_empty)?;
         let factory_repository = factory_repository(&non_empty)?;
         let run_timeout = positive_seconds(&non_empty, RUN_TIMEOUT_ENV, DEFAULT_RUN_TIMEOUT_SECS)?;
+        let artifact_max_bytes = positive_usize(
+            &non_empty,
+            ARTIFACT_MAX_BYTES_ENV,
+            DEFAULT_ARTIFACT_MAX_BYTES,
+        )?;
+        let artifact_retention_days = positive_i64(
+            &non_empty,
+            ARTIFACT_RETENTION_DAYS_ENV,
+            DEFAULT_ARTIFACT_RETENTION_DAYS,
+        )?;
         let model_gateway_timeout = positive_seconds(
             &non_empty,
             MODEL_GATEWAY_TIMEOUT_SECS_ENV,
@@ -1145,6 +1180,8 @@ impl Config {
                 sandboxed_agent,
                 model_gateway_agent_url,
                 customer_link_secret,
+                artifact_max_bytes,
+                artifact_retention_days,
                 managed_postgres_admin_url: managed_postgres_admin_url.map(SecretValue),
                 secret_encryption_key: secret_encryption_key.map(SecretValue),
             });
@@ -1186,6 +1223,8 @@ impl Config {
             sandboxed_agent,
             model_gateway_agent_url,
             customer_link_secret,
+            artifact_max_bytes,
+            artifact_retention_days,
             managed_postgres_admin_url: managed_postgres_admin_url.map(SecretValue),
             secret_encryption_key: secret_encryption_key.map(SecretValue),
         })
@@ -1212,6 +1251,8 @@ impl Config {
             sandboxed_agent: false,
             model_gateway_agent_url: None,
             customer_link_secret: None,
+            artifact_max_bytes: DEFAULT_ARTIFACT_MAX_BYTES,
+            artifact_retention_days: DEFAULT_ARTIFACT_RETENTION_DAYS,
             managed_postgres_admin_url: None,
             secret_encryption_key: None,
         }
@@ -1230,6 +1271,14 @@ impl Config {
 
     pub fn database_url(&self) -> &str {
         &self.database_url
+    }
+
+    pub fn artifact_max_bytes(&self) -> usize {
+        self.artifact_max_bytes
+    }
+
+    pub fn artifact_retention_days(&self) -> i64 {
+        self.artifact_retention_days
     }
 
     /// Returns the optional HMAC key for customer sheet links.
@@ -1409,6 +1458,10 @@ impl Paths {
         self.data_dir.join("deployments")
     }
 
+    pub fn artifacts_dir(&self) -> PathBuf {
+        self.data_dir.join("artifacts")
+    }
+
     pub fn runs_dir(&self) -> PathBuf {
         self.data_dir.join("runs")
     }
@@ -1424,6 +1477,7 @@ impl Paths {
             self.worktrees_dir(),
             self.builds_dir(),
             self.deployments_dir(),
+            self.artifacts_dir(),
             self.runs_dir(),
         ] {
             std::fs::create_dir_all(dir)?;
@@ -1854,6 +1908,31 @@ mod tests {
         let config = config_with(&[]).unwrap();
         assert_eq!(config.data_dir(), Path::new(DEFAULT_DATA_DIR));
         assert!(config.forgejo().is_none());
+        assert_eq!(config.artifact_max_bytes(), DEFAULT_ARTIFACT_MAX_BYTES);
+        assert_eq!(
+            config.artifact_retention_days(),
+            DEFAULT_ARTIFACT_RETENTION_DAYS
+        );
+    }
+
+    #[test]
+    fn artifact_limits_use_documented_names_and_reject_non_positive_values() {
+        let custom = config_with(&[
+            (ARTIFACT_MAX_BYTES_ENV, "1024"),
+            (ARTIFACT_RETENTION_DAYS_ENV, "7"),
+        ])
+        .unwrap();
+        assert_eq!(custom.artifact_max_bytes(), 1024);
+        assert_eq!(custom.artifact_retention_days(), 7);
+        for (variable, value) in [
+            (ARTIFACT_MAX_BYTES_ENV, "0"),
+            (ARTIFACT_MAX_BYTES_ENV, "many"),
+            (ARTIFACT_RETENTION_DAYS_ENV, "0"),
+            (ARTIFACT_RETENTION_DAYS_ENV, "many"),
+        ] {
+            let error = config_with(&[(variable, value)]).unwrap_err();
+            assert!(error.to_string().contains(variable), "{error}");
+        }
     }
 
     #[test]
