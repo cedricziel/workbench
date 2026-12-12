@@ -311,12 +311,21 @@ test.
 | ---------------------------------------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `WORKBENCH_ADDR`                               | `127.0.0.1:8787`              | HTTP bind address (`serve`).                                                                                                                       |
 | `WORKBENCH_DATABASE_URL`                       | —                             | Postgres URL holding projects, attempts, threads, work items, deliveries, agents, triggers, and runs. Required.                                    |
+| `WORKBENCH_MANAGED_SERVICES_POSTGRES_ADMIN_URL` | unset                         | Dedicated Postgres admin URL for generated-app databases. Requires `CREATEDB` and `CREATEROLE` (or superuser); also requires the encryption key below. Never logged. |
 | `WORKBENCH_DATA_DIR`                           | `.workbench`                  | Repositories, worktrees, builds, and deployments; no database.                                                                                     |
 | `WORKBENCH_CUSTOMER_LINK_SECRET`               | unset                         | HMAC key for customer sheet links; at least 32 bytes. When unset, link issuance and replacement return `503`. The key is never logged or returned. |
 | `WORKBENCH_SECRET_ENCRYPTION_KEY`         | unset                         | Standard base64 encoding of exactly 32 random bytes. Required when managed services or stored secrets are enabled; never logged. Key rotation is not supported in v1. |
 | `WORKBENCH_MAX_PERSONAS_PER_ORG`               | `50`                          | Maximum number of live personas in one org.                                                                                                        |
 | `WORKBENCH_MAX_STORIES_PER_PROJECT`            | `100`                         | Maximum number of live stories in one project.                                                                                                     |
 | `WORKBENCH_MAX_JOBS_PER_PROJECT`               | `40`                          | Maximum number of live jobs in one project.                                                                                                        |
+
+The shared Postgres adapter creates one isolated database and role for each
+project, environment, and named Postgres service. Its admin URL is separate
+from `WORKBENCH_DATABASE_URL`. The startup check rejects an admin URL without
+`WORKBENCH_SECRET_ENCRYPTION_KEY` and does not include either value in errors
+or `Debug` output. `cargo test --workspace` runs adapter integration tests on
+the repository's local Postgres test fixture; CI uses its local Docker service
+and does not need a remote database.
 | `WORKBENCH_FACTORY_REPOSITORY`                 | unset                         | `owner/repo` or URL of the repository workbench is built from; attaching it is refused. Unset refuses nothing.                                     |
 | `WORKBENCH_FORGEJO_HOST`                       | unset                         | Forgejo base URL reachable for API and git; unset selects local bare repositories.                                                                 |
 | `WORKBENCH_FORGEJO_PUBLIC_HOST`                | unset                         | Public Forgejo base URL shown to clients as the repository link; presentation only, never used for git or API.                                     |
