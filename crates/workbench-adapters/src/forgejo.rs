@@ -254,8 +254,10 @@ impl Repository for ForgejoRepository {
         project: &Project,
         attempt: &workbench_core::Attempt,
         archive: &[u8],
+        max_bytes: usize,
     ) -> Result<()> {
-        crate::worker_artifact::commit_generated_source(self, project, attempt, archive).await
+        crate::worker_artifact::commit_generated_source(self, project, attempt, archive, max_bytes)
+            .await
     }
 
     async fn head(&self, dir: &std::path::Path) -> Result<String> {
@@ -284,6 +286,16 @@ impl Repository for ForgejoRepository {
         summary: &str,
     ) -> Result<()> {
         commit_and_push(&self.git, dir, attempt, summary).await
+    }
+
+    async fn replace_attempt_branch(
+        &self,
+        _project: &Project,
+        attempt: AttemptId,
+        dir: &std::path::Path,
+        summary: &str,
+    ) -> Result<()> {
+        crate::git::commit_and_force_push_attempt(&self.git, dir, attempt, summary).await
     }
 
     async fn remove(&self, slug: &str) -> Result<()> {

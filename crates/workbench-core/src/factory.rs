@@ -1736,6 +1736,10 @@ impl Factory {
             .await
     }
 
+    pub async fn validate_worker_lease(&self, claim: &crate::domain::LeaseClaim) -> Result<bool> {
+        self.store.validate_worker_lease(claim).await
+    }
+
     pub async fn heartbeat_lease(
         &self,
         claim: &crate::domain::LeaseClaim,
@@ -1767,6 +1771,40 @@ impl Factory {
 
     pub async fn release_lease(&self, claim: &crate::domain::LeaseClaim) -> Result<bool> {
         self.store.release_lease(claim).await
+    }
+
+    pub async fn release_worker_lease(
+        self: &Arc<Self>,
+        claim: &crate::domain::LeaseClaim,
+        artifact: Option<(crate::Artifact, tempfile::TempDir)>,
+        artifact_error: Option<String>,
+    ) -> Result<bool> {
+        let Some(attempt) = self.store.release_worker_lease(claim).await? else {
+            return Ok(false);
+        };
+        if attempt.stage == Stage::Deploying {
+            let factory = Arc::clone(self);
+            tokio::spawn(async move {
+                let result = match (artifact, artifact_error) {
+                    (Some((artifact, _temp_dir)), None) => {
+                        factory.deploy_worker_artifact(attempt.id, artifact).await
+                    }
+                    (_, Some(error)) => Err(Error::Build(error)),
+                    (None, None) => Err(Error::Build(
+                        "accepted build artifact was unavailable during release".into(),
+                    )),
+                };
+                if let Err(error) = result {
+                    if let Err(failure) = factory
+                        .fail_worker_deployment(attempt.id, error.to_string())
+                        .await
+                    {
+                        tracing::error!(attempt = %attempt.id, error = %failure, "failed to settle worker deployment failure");
+                    }
+                }
+            });
+        }
+        Ok(true)
     }
 
     pub async fn put_artifact_metadata_for_lease(
@@ -2314,11 +2352,16 @@ impl Factory {
     /// Commits source produced by a worker through the control-plane
     /// repository adapter. Worker services only upload archives and never
     /// hold repository credentials.
-    pub async fn commit_worker_source(&self, id: AttemptId, archive: &[u8]) -> Result<()> {
+    pub async fn commit_worker_source(
+        &self,
+        id: AttemptId,
+        archive: &[u8],
+        max_bytes: usize,
+    ) -> Result<()> {
         let attempt = self.get_attempt(id).await?;
         let project = self.get_project(attempt.project_id).await?;
         self.repository
-            .commit_generated_source(&project, &attempt, archive)
+            .commit_generated_source(&project, &attempt, archive, max_bytes)
             .await
     }
 
@@ -2330,14 +2373,13 @@ impl Factory {
         artifact: crate::Artifact,
     ) -> Result<bool> {
         let mut attempt = self.get_attempt(id).await?;
+        if attempt.stage != Stage::Deploying {
+            return Err(Error::Conflict(
+                "worker build is not in the deploying stage".into(),
+            ));
+        }
         let project = self.get_project(attempt.project_id).await?;
         let settings = self.get_workflow_settings(project.id).await?;
-        self.transition(
-            &mut attempt,
-            Stage::Deploying,
-            format!("deploying with `{}`", self.deployer.name()),
-        )
-        .await?;
         let deployment = self.deployer.stage(&artifact, &project, attempt.id).await?;
         self.continue_staged_candidate(
             &mut attempt,
@@ -2348,6 +2390,45 @@ impl Factory {
             settings.as_ref(),
         )
         .await
+    }
+
+    async fn fail_worker_deployment(
+        self: &Arc<Self>,
+        id: AttemptId,
+        message: String,
+    ) -> Result<()> {
+        let mut attempt = self.get_attempt(id).await?;
+        if attempt.stage.is_terminal() {
+            return Ok(());
+        }
+        attempt.stage = Stage::Failed;
+        attempt.error = Some(message.clone());
+        attempt.deployment = None;
+        attempt.gate_decision_id = None;
+        attempt.gate_checkpoint = None;
+        attempt.log(format!("deployment failed: {message}"));
+        self.persist_attempt(&attempt).await?;
+        self.touch_project(attempt.project_id).await?;
+        self.settle_attempt(&attempt).await
+    }
+
+    pub async fn fail_worker_source_snapshot(
+        self: &Arc<Self>,
+        claim: &crate::domain::LeaseClaim,
+        message: String,
+    ) -> Result<bool> {
+        let error = format!("source snapshot failed: {message}");
+        let Some(attempt) = self
+            .store
+            .report_for_lease(claim, Stage::Failed, error.clone(), None, Some(error))
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.store.release_lease(claim).await?;
+        self.settle_attempt(&attempt).await?;
+        self.touch_project(attempt.project_id).await?;
+        Ok(true)
     }
 
     pub async fn get_attempt_for_subject(&self, id: AttemptId, subject: &str) -> Result<Attempt> {
@@ -6936,6 +7017,33 @@ mod tests {
         assert!(attempt.error.as_deref().unwrap().contains("agent"));
         assert_eq!(h.builder.calls(), 0);
         assert_eq!(h.deployer.staged(), Vec::<AttemptId>::new());
+    }
+
+    #[tokio::test]
+    async fn worker_deploy_failure_fails_and_settles_the_attempt() {
+        let harness = harness().await;
+        let project = harness
+            .create_project(Some("worker-deploy-failure"))
+            .await
+            .unwrap();
+        let mut attempt = Attempt::new(&project, "worker deploy failure");
+        attempt.stage = Stage::Deploying;
+        harness.store.insert_attempt(attempt.clone()).await.unwrap();
+
+        harness
+            .factory
+            .fail_worker_deployment(attempt.id, "stage failed".into())
+            .await
+            .unwrap();
+
+        let failed = harness.factory.get_attempt(attempt.id).await.unwrap();
+        assert_eq!(failed.stage, Stage::Failed);
+        assert_eq!(failed.error.as_deref(), Some("stage failed"));
+        assert_eq!(
+            failed.logs.last().unwrap().message,
+            "deployment failed: stage failed"
+        );
+        assert!(failed.deployment.is_none());
     }
 
     #[tokio::test]

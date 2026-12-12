@@ -1,6 +1,6 @@
 mod common;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode};
 use base64::Engine as _;
 use common::{json, test_server_without_dispatch};
@@ -187,12 +187,32 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
                 .header("x-workbench-attempt-id", claim.attempt_id.to_string())
                 .header("x-workbench-fencing-value", claim.fencing_value.to_string())
                 .header("x-workbench-sha256", digest.as_str())
-                .body(Body::from(archive))
+                .body(Body::from(archive.clone()))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(put.status(), StatusCode::ACCEPTED);
+    let duplicate_put = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/workers/v1/leases/{}/artifacts/source",
+                    claim.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/gzip")
+                .header("x-workbench-attempt-id", claim.attempt_id.to_string())
+                .header("x-workbench-fencing-value", claim.fencing_value.to_string())
+                .header("x-workbench-sha256", digest.as_str())
+                .body(Body::from(archive))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate_put.status(), StatusCode::ACCEPTED);
     let project = server
         .factory
         .get_project(attempt.project_id)
@@ -288,7 +308,22 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     .await;
     assert_eq!(release.status(), StatusCode::OK);
     assert_eq!(json(release).await["released"], true);
-    let deployed = server.factory.get_attempt(attempt.id).await.unwrap();
+    let after_release = server.factory.get_attempt(attempt.id).await.unwrap();
+    assert!(matches!(
+        after_release.stage,
+        workbench_core::Stage::Deploying | workbench_core::Stage::Deployed
+    ));
+    let deployed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let current = server.factory.get_attempt(attempt.id).await.unwrap();
+            if current.stage.is_terminal() {
+                break current;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(deployed.stage, workbench_core::Stage::Deployed);
     let page = router
         .clone()
@@ -298,6 +333,28 @@ async fn worker_http_api_leases_heartbeats_reports_releases_and_transfers_artifa
     assert_eq!(page.status(), StatusCode::OK);
     let page = axum::body::to_bytes(page.into_body(), 4096).await.unwrap();
     assert!(String::from_utf8_lossy(&page).contains("worker build output"));
+
+    let stale_put = router
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/workers/v1/leases/{}/artifacts/source",
+                    claim.id
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/gzip")
+                .header("x-workbench-attempt-id", claim.attempt_id.to_string())
+                .header("x-workbench-fencing-value", claim.fencing_value.to_string())
+                .header("x-workbench-sha256", digest)
+                .body(Body::from_stream(tokio_stream::iter([Err::<Bytes, _>(
+                    std::io::Error::other("stale upload body must not be read"),
+                )])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_put.status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]
