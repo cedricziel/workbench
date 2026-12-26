@@ -6,8 +6,9 @@
 #
 # Required:
 #   REGISTRY        registry host, e.g. code.58lab.org
-#   REGISTRY_USER   registry user (basic auth)
-#   REGISTRY_TOKEN  registry token (basic auth), never printed
+#   REGISTRY_USER   registry user
+#   REGISTRY_TOKEN  registry token, never printed; sent as basic auth, or
+#                   traded for a bearer token when the registry asks for one
 #
 # Optional:
 #   REGISTRY_SCHEME  default: https
@@ -33,14 +34,13 @@ accept+="application/vnd.oci.image.index.v1+json"
 headers="$(mktemp)"
 trap 'rm -f "$headers"' EXIT
 
-# The credentials go to curl on stdin, so they never reach a command line.
+# shellcheck source=scripts/registry-auth.sh
+. "$(dirname "$0")/registry-auth.sh"
+REGISTRY_SCOPE="repository:$repository:pull"
 status="$(
-    printf 'user = "%s:%s"\n' "$REGISTRY_USER" "$REGISTRY_TOKEN" |
-        curl --silent --show-error --head --max-time 30 --config - \
-            --header "Accept: $accept" \
-            --dump-header "$headers" --output /dev/null \
-            --write-out '%{http_code}' "$url"
-)" || die "cannot reach $REGISTRY"
+    registry_curl "$headers" --head --max-time 30 \
+        --header "Accept: $accept" --output /dev/null "$url"
+)" || exit 1
 
 case "$status" in
     200) ;;

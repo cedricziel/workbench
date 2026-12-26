@@ -12,8 +12,10 @@
 #
 # Required:
 #   REGISTRY        registry host, e.g. code.58lab.org
-#   REGISTRY_USER   registry user (basic auth)
-#   REGISTRY_TOKEN  token with write:package (basic auth), never printed
+#   REGISTRY_USER   registry user
+#   REGISTRY_TOKEN  token with package write access, never printed; sent as
+#                   basic auth, or traded for a bearer token when the
+#                   registry asks for one
 #
 # Optional:
 #   REGISTRY_SCHEME  default: https
@@ -42,11 +44,12 @@ accept="$(printf '%s' "$media_types" | tr '\n' ',')"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# The credentials go to curl on stdin, so they never reach a command line.
+# shellcheck source=scripts/registry-auth.sh
+. "$(dirname "$0")/registry-auth.sh"
+REGISTRY_SCOPE="repository:$repository:pull,push"
+
 registry() {
-    printf 'user = "%s:%s"\n' "$REGISTRY_USER" "$REGISTRY_TOKEN" |
-        curl --silent --show-error --max-time 60 --config - \
-            --dump-header "$work/headers" --write-out '%{http_code}' "$@"
+    registry_curl "$work/headers" --max-time 60 "$@"
 }
 
 header() {
@@ -62,7 +65,7 @@ sha256_of() {
 
 # 1. Read the source manifest exactly as stored.
 status="$(registry --header "Accept: $accept" --output "$work/manifest" "$manifests/$from")" ||
-    die "cannot reach $REGISTRY"
+    exit 1
 case "$status" in
     200) ;;
     404) die "$repository:$from not found in $REGISTRY" ;;
@@ -79,7 +82,7 @@ printf '%s\n' "$media_types" | grep -qxF -- "$content_type" ||
 
 # 2. A release tag never moves; a matching one means this already ran.
 status="$(registry --head --header "Accept: $accept" --output /dev/null "$manifests/$to")" ||
-    die "cannot reach $REGISTRY"
+    exit 1
 case "$status" in
     200)
         existing="$(header docker-content-digest)"
@@ -96,7 +99,7 @@ esac
 # 3. Store the same bytes, with their own media type, under the new tag.
 status="$(registry --request PUT --header "Content-Type: $content_type" \
     --data-binary "@$work/manifest" --output /dev/null "$manifests/$to")" ||
-    die "cannot reach $REGISTRY"
+    exit 1
 [ "$status" = 201 ] || die "registry answered HTTP $status storing $repository:$to"
 stored="$(header docker-content-digest)"
 [ "$stored" = "$digest" ] || die "registry stored $repository:$to as '$stored', expected $digest"
