@@ -42,8 +42,7 @@ running one instead of cancelling it.
 
 The CI deploy job SHALL fail, with an error naming each missing secret, when a
 required deploy secret is empty, for `push` and `workflow_dispatch` alike.
-`WORKBENCH_PUBLIC_URL` is required; registry credentials are not secrets and
-come from the workflow token. After a successful deploy the job SHALL write a
+`WORKBENCH_PUBLIC_URL` is required. After a successful deploy the job SHALL write a
 `deploy/hive` commit status on the deployed SHA through the GitHub API, and
 fail if the write fails. The deploy script suites SHALL run on every event in a
 job the deploy job depends on. Two deploys SHALL NOT run at once.
