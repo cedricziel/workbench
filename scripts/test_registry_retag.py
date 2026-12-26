@@ -11,6 +11,7 @@ import os
 import subprocess
 import threading
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,6 +24,8 @@ RELEASE = "v0.1.0"
 DOCKER_V2 = "application/vnd.docker.distribution.manifest.v2+json"
 OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 SCHEMA1 = "application/vnd.docker.distribution.manifest.v1+prettyjws"
+ISSUED = "issued-bearer-token"
+BASIC = "Basic " + base64.b64encode(f"{USER}:{TOKEN}".encode()).decode()
 
 
 def digest_of(body):
@@ -42,8 +45,27 @@ class Handler(BaseHTTPRequestHandler):
         return self.path[len(prefix):] if self.path.startswith(prefix) else None
 
     def _authorized(self):
-        expected = "Basic " + base64.b64encode(f"{USER}:{TOKEN}".encode()).decode()
+        expected = f"Bearer {ISSUED}" if self.server.state["bearer"] else BASIC
         return self.headers.get("Authorization") == expected
+
+    def _deny(self, head=False):
+        self.send_response(401)
+        if self.server.state["bearer"]:
+            port = self.server.server_port
+            self.send_header(
+                "WWW-Authenticate",
+                f'Bearer realm="http://127.0.0.1:{port}/token",service="mock"',
+            )
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _token(self):
+        self.server.state["token_requests"].append(
+            {"path": self.path, "authorization": self.headers.get("Authorization")}
+        )
+        if self.headers.get("Authorization") != BASIC:
+            return self._send(401)
+        self._send(200, "application/json", body=json.dumps({"token": ISSUED}).encode())
 
     def _record(self, body=None):
         self.server.state["requests"].append(
@@ -52,6 +74,7 @@ class Handler(BaseHTTPRequestHandler):
                 "path": self.path,
                 "content_type": self.headers.get("Content-Type"),
                 "accept": self.headers.get("Accept", ""),
+                "authorization": self.headers.get("Authorization"),
                 "body": body,
             }
         )
@@ -70,7 +93,7 @@ class Handler(BaseHTTPRequestHandler):
     def _read(self, head):
         self._record()
         if not self._authorized():
-            return self._send(401, head=head)
+            return self._deny(head)
         tag = self._tag()
         entry = self.server.state["tags"].get(tag)
         if entry is None:
@@ -79,6 +102,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, content_type, header_digest or digest_of(body), body, head)
 
     def do_GET(self):
+        if self.path.startswith("/token?"):
+            return self._token()
         self._read(head=False)
 
     def do_HEAD(self):
@@ -88,7 +113,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self._record(body)
         if not self._authorized():
-            return self._send(401)
+            return self._deny()
         state = self.server.state
         if state["put_status"] != 201:
             return self._send(state["put_status"])
@@ -97,11 +122,13 @@ class Handler(BaseHTTPRequestHandler):
         self._send(201, digest=state["put_digest"] or digest_of(body))
 
 
-def run(tags, to=RELEASE, token=TOKEN, put_status=201, put_digest=None):
+def run(tags, to=RELEASE, token=TOKEN, put_status=201, put_digest=None, bearer=False):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.state = {
         "tags": dict(tags),
         "requests": [],
+        "token_requests": [],
+        "bearer": bearer,
         "put_status": put_status,
         "put_digest": put_digest,
     }
@@ -232,6 +259,31 @@ class RegistryRetagTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("HTTP 401", result.stderr)
         self.assertNotIn("wrong-token", result.stdout + result.stderr)
+
+    def test_bearer_challenge_trades_credentials_for_a_push_token(self):
+        body = manifest("one")
+        result, state = run({SHA: (DOCKER_V2, body, None)}, bearer=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), digest_of(body))
+        self.assertTrue(state["token_requests"])
+        for token_request in state["token_requests"]:
+            self.assertEqual(token_request["authorization"], BASIC)
+            query = parse_qs(urlsplit(token_request["path"]).query)
+            self.assertEqual(query["scope"], [f"repository:{REPOSITORY}:pull,push"])
+        bearer = f"Bearer {ISSUED}"
+        authorized = [p for p in puts(state) if p["authorization"] == bearer]
+        self.assertEqual(len(authorized), 1)
+        self.assertEqual(state["tags"][RELEASE][1], body)
+        self.assertNotIn(ISSUED, result.stdout + result.stderr)
+
+    def test_refused_token_fails_and_writes_nothing(self):
+        result, state = run(
+            {SHA: (DOCKER_V2, manifest("one"), None)}, token="wrong-token", bearer=True
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("refused a token", result.stderr)
+        self.assertNotIn("wrong-token", result.stdout + result.stderr)
+        self.assertEqual(puts(state), [])
 
     def test_token_never_printed(self):
         result, _ = run({SHA: (DOCKER_V2, manifest("one"), None)})

@@ -4,8 +4,8 @@ Each group is one reviewable PR under 500 changed lines. Merge in order.
 
 ## 1. Registry token auth (PR 1)
 
-- [ ] 1.1 Add a failing mock-API test for a `401` Bearer challenge to `test_registry_digest.py` and `test_registry_retag.py`; verify they fail on the current scripts.
-- [ ] 1.2 Implement the challenge handshake in `registry-digest.sh` and `registry-retag.sh` with credentials on stdin; verify all script tests pass and basic-auth registries still work.
+- [x] 1.1 Add a failing mock-API test for a `401` Bearer challenge to `test_registry_digest.py` and `test_registry_retag.py`; verify they fail on the current scripts.
+- [x] 1.2 Implement the challenge handshake in `registry-digest.sh` and `registry-retag.sh` with credentials on stdin; verify all script tests pass and basic-auth registries still work.
 
 ## 2. GitHub Actions CI and deploy (PR 2)
 
